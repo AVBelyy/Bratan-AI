@@ -1,0 +1,27 @@
+# Python and local tooling
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.vscode/
+.idea/
+.DS_Store
+
+# Installation data and credentials
+.env
+.env.*
+.local/
+data/
+*.db
+*.db-*
+*.sqlite*
+*.pem
+*.key
+*.log
+options.json
+secrets.*
+installation.*
+*.tar
+*.zip

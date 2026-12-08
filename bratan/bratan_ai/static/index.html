@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Братан AI</title>
+  <link rel="stylesheet" href="static/app.css">
+  <script defer src="static/app.js"></script>
+  <script defer src="static/live.js"></script>
+</head>
+<body>
+  <header class="shell header">
+    <div>
+      <h1>Братан AI</h1>
+      <p id="connection">Connecting…</p>
+    </div>
+    <nav aria-label="Братан AI">
+      <button type="button" data-view="chat" aria-current="page">Chat</button>
+      <button type="button" data-view="home">Home</button>
+      <button type="button" data-view="settings">Settings</button>
+    </nav>
+  </header>
+  <main class="shell">
+    <section id="chat" aria-label="Chat">
+      <div class="conversation">
+        <div class="conversation-header">
+          <p id="model">GPT-6 Luna</p>
+          <button type="button" id="reset">New chat</button>
+        </div>
+        <div id="messages" aria-label="Conversation">
+          <p id="empty">Ask about your home.</p>
+        </div>
+        <p id="chat-status" class="status" role="status"></p>
+        <audio id="playback" controls hidden></audio>
+        <form id="composer">
+          <label class="visually-hidden" for="message">Message</label>
+          <textarea id="message" rows="2" maxlength="2000" placeholder="Message Братан AI" required></textarea>
+          <div class="composer-actions">
+            <button type="button" id="mic">Record</button>
+            <button type="button" id="live-start" hidden>Start Live</button>
+            <label><input type="checkbox" id="deep"> Think deeper</label>
+            <button type="button" id="stop" hidden>Stop reply</button>
+            <button type="submit" class="primary" id="send">Send</button>
+          </div>
+        </form>
+      </div>
+    </section>
+    <section id="home" aria-labelledby="home-title" hidden>
+      <div class="panel">
+        <h2 id="home-title">Home entities</h2>
+        <p>Approve individual lights and switches for on/off proposals. Each change needs your confirmation in Chat.</p>
+        <label for="entity-filter">Filter by name or entity ID</label>
+        <input type="search" id="entity-filter">
+        <div id="entities" class="entries"></div>
+      </div>
+      <div class="panel">
+        <h2>Saved aliases</h2>
+        <p>Give an entity a name you use in conversation. Aliases stay on this Home Assistant installation.</p>
+        <form id="alias-form">
+          <label for="alias-name">Alias</label>
+          <input id="alias-name" type="text" maxlength="80" required>
+          <label for="alias-target">Entity</label>
+          <select id="alias-target" required></select>
+          <button type="submit" class="primary">Save alias</button>
+          <button type="button" id="alias-new" hidden>New alias</button>
+        </form>
+        <div id="aliases" class="entries"></div>
+      </div>
+      <p id="home-status" class="status" role="status"></p>
+    </section>
+    <section id="settings" aria-labelledby="settings-title" hidden>
+      <div class="panel">
+        <h2 id="settings-title">Settings</h2>
+        <form id="settings-form">
+          <label for="pipeline">Local voice pipeline</label>
+          <select id="pipeline"></select>
+          <p id="pipeline-note">Choose an Assist pipeline with Whisper and Piper to enable local voice.</p>
+          <div id="live-settings" hidden>
+            <label for="live-model">Full-duplex Live model</label>
+            <select id="live-model">
+              <option value="">Live disabled</option>
+              <option value="gpt-live-1.1">GPT-Live 1.1</option>
+              <option value="gpt-live-1">GPT-Live 1</option>
+            </select>
+            <p>Live sends microphone audio to OpenAI during the call. Calls end after 45 seconds.</p>
+          </div>
+          <div class="field-pair">
+            <div>
+              <label for="daily">Daily cap (USD)</label>
+              <input type="number" id="daily" min="0" max="10" step=".01" required>
+            </div>
+            <div>
+              <label for="monthly">Monthly cap (USD)</label>
+              <input type="number" id="monthly" min="0" max="10" step=".01" required>
+            </div>
+          </div>
+          <button type="submit" class="primary">Save settings</button>
+        </form>
+      </div>
+      <div id="key-panel" class="panel">
+        <h2>OpenAI API key</h2>
+        <p id="key-status"></p>
+        <form id="key-form" autocomplete="off">
+          <label for="key">New key</label>
+          <input id="key" type="password" autocomplete="new-password" spellcheck="false" required>
+          <button type="submit" class="primary">Save key</button>
+          <button type="button" id="key-clear">Remove key</button>
+        </form>
+      </div>
+      <div class="panel">
+        <h2>Usage</h2>
+        <p id="budget"></p>
+        <p id="unsettled"></p>
+        <table>
+          <caption>Estimates for rolling periods</caption>
+          <thead><tr><th scope="col">Period</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">Live sec</th><th scope="col">USD</th></tr></thead>
+          <tbody id="usage"></tbody>
+        </table>
+      </div>
+      <p id="settings-status" class="status" role="status"></p>
+    </section>
+  </main>
+</body>
+</html>

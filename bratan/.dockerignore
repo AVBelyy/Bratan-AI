@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!requirements.txt
+!bratan_ai/
+!bratan_ai/**
+**/__pycache__/
+**/*.pyc

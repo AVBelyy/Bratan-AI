@@ -1,0 +1,168 @@
+"use strict";
+
+const LIVE_RATE = 24000;
+let liveCall;
+
+function appendLiveCaption(call, role, text, fresh = false) {
+  if (!text) return;
+  if (!call.caption[role] || fresh) call.caption[role] = addMessage(role, "").paragraph;
+  call.caption[role].textContent += text;
+  scrollConversation();
+}
+
+function playLiveAudio(call, bytes) {
+  const context = call.context;
+  const pcm = new DataView(bytes);
+  if (!pcm.byteLength || pcm.byteLength % 2) return;
+  const now = context.currentTime;
+  if (call.nextAudio > now + 0.8) {
+    // Keep a lagging tab from playing stale speech when it catches up.
+    for (const source of call.sources) source.stop();
+    call.sources.clear();
+    call.nextAudio = now + 0.03;
+  }
+  const buffer = context.createBuffer(1, pcm.byteLength / 2, LIVE_RATE);
+  const samples = buffer.getChannelData(0);
+  for (let index = 0; index < samples.length; index++) {
+    samples[index] = pcm.getInt16(index * 2, true) / 32768;
+  }
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.connect(context.destination);
+  source.onended = () => call.sources.delete(source);
+  call.sources.add(source);
+  const start = Math.max(now + 0.025, call.nextAudio);
+  source.start(start);
+  call.nextAudio = start + buffer.duration;
+}
+
+async function clearLive(call, message) {
+  if (liveCall !== call) return;
+  liveCall = undefined;
+  liveActive = false;
+  clearTimeout(call.closeTimer);
+  call.stream?.getTracks().forEach((track) => track.stop());
+  for (const source of call.sources) {
+    try { source.stop(); } catch { /* Finished between events. */ }
+  }
+  call.node?.disconnect();
+  if (call.socket && call.socket.readyState < WebSocket.CLOSING) call.socket.close();
+  await call.context?.close().catch(() => {});
+  el("live-start").textContent = "Start Live";
+  syncComposer();
+  showStatus("chat", message);
+  refreshStatus().catch(() => {});
+}
+
+function stopLive() {
+  const call = liveCall;
+  if (!call || call.stopping) return;
+  call.stopping = true;
+  call.stream?.getTracks().forEach((track) => track.stop());
+  if (call.socket?.readyState !== WebSocket.OPEN) {
+    clearLive(call, "Live ended.");
+    return;
+  }
+  call.socket.send("stop");
+  showStatus("chat", "Ending Live call…");
+  call.closeTimer = setTimeout(() => clearLive(call, "Live ended."), 5000);
+}
+
+async function startLive() {
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    showStatus("chat", "Open Home Assistant over HTTPS to start a Live call.");
+    return;
+  }
+  el("playback").pause();
+  el("playback").hidden = true;
+  const call = {
+    sources: new Set(), nextAudio: 0, caption: {}, chunks: [], captured: 0, ready: false,
+  };
+  liveCall = call;
+  liveActive = true;
+  el("live-start").textContent = "End Live";
+  syncComposer();
+  showStatus("chat", "Connecting to OpenAI Live…");
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    });
+    if (liveCall !== call) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    call.stream = stream;
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    const context = new Audio({ sampleRate: LIVE_RATE });
+    call.context = context;
+    if (context.sampleRate !== LIVE_RATE) throw new Error("This browser cannot capture 24 kHz audio.");
+    await context.resume();
+    await context.audioWorklet.addModule("static/recorder.js");
+    if (liveCall !== call) return;
+    const { ticket } = await (await post("live-ticket", {})).json();
+    if (liveCall !== call) return;
+
+    const url = new URL("api/live-audio", document.baseURI);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new WebSocket(url, ["bratan-audio", ticket]);
+    call.socket = socket;
+    socket.binaryType = "arraybuffer";
+    call.node = new AudioWorkletNode(context, "bratan-recorder", {
+      channelCount: 1, channelCountMode: "explicit", numberOfOutputs: 0,
+    });
+    call.node.port.onmessage = (event) => {
+      if (!call.ready || call.stopping || socket.readyState !== WebSocket.OPEN) return;
+      call.chunks.push(new Uint8Array(event.data));
+      call.captured += event.data.byteLength;
+      if (call.captured < 1920) return;
+      if (socket.bufferedAmount > 24_000) {
+        clearLive(call, "Live ended because the microphone connection fell behind.");
+        return;
+      }
+      const frame = new Uint8Array(call.captured);
+      let offset = 0;
+      for (const chunk of call.chunks) {
+        frame.set(chunk, offset);
+        offset += chunk.length;
+      }
+      socket.send(frame);
+      call.chunks = [];
+      call.captured = 0;
+    };
+    call.source = context.createMediaStreamSource(stream);
+    call.source.connect(call.node);
+    socket.onmessage = (event) => {
+      if (liveCall !== call) return;
+      if (event.data instanceof ArrayBuffer) {
+        if (!call.stopping) playLiveAudio(call, event.data);
+        return;
+      }
+      const data = JSON.parse(event.data);
+      if (data.type === "ready") {
+        call.ready = true;
+        showStatus("chat", "Live · microphone on · up to " + data.value + " seconds");
+      } else if (data.type === "input") {
+        appendLiveCaption(call, "user", data.value.text, data.value.new);
+        if (data.value.new) call.caption.assistant = undefined;
+      } else if (data.type === "output") {
+        appendLiveCaption(call, "assistant", data.value);
+      } else if (data.type === "review") {
+        addReview(data.value);
+      } else if (data.type === "error") {
+        clearLive(call, data.value);
+      } else if (data.type === "closed") {
+        clearLive(call, "Live ended.");
+      }
+    };
+    socket.onclose = () => clearLive(call, call.ready ? "Live ended." : "Live could not connect.");
+    socket.onerror = () => clearLive(call, "Live could not connect through Home Assistant.");
+  } catch (error) {
+    await clearLive(call, error.name === "NotAllowedError"
+      ? "Microphone access was denied." : error.message);
+  }
+}
+
+el("live-start").addEventListener("click", () => liveCall ? stopLive() : startLive());
+window.addEventListener("pagehide", () => {
+  if (liveCall) stopLive();
+});

@@ -1,0 +1,157 @@
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from bratan_ai.web import SUPERVISOR_PEER, create_app
+
+
+class HTTP:
+    """Drive the ASGI app in-process, without a real network port."""
+
+    def __init__(self, app, address="127.0.0.1"):
+        self.app = app
+        self.address = address
+
+    async def request(self, path, payload=None, headers=(), *, body=None):
+        if payload is not None:
+            body = json.dumps(payload).encode()
+            headers = (*headers, (b"content-type", b"application/json"))
+        method = "POST" if body is not None else "GET"
+        queue = asyncio.Queue()
+        queue.put_nowait({"type": "http.request", "body": body or b"", "more_body": False})
+        events = []
+
+        async def send(event):
+            events.append(event)
+
+        await self.app({
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+            "http_version": "1.1", "method": method, "scheme": "http", "path": path,
+            "query_string": b"", "root_path": "", "headers": list(headers),
+            "client": (self.address, 12345), "server": ("testserver", 80),
+        }, queue.get, send)
+        return events[0]["status"], b"".join(event["body"] for event in events[1:])
+
+    async def post(self, path, payload):
+        return await self.request(path, payload, ((b"x-bratan-request", b"1"),))
+
+    async def ask(self, message, history=()):
+        status, body = await self.post("/api/chat", {
+            "messages": [*history, {"role": "user", "content": message}],
+        })
+        assert status == 200, body
+        return [json.loads(line) for line in body.splitlines()]
+
+
+class DemoTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.app = create_app(Path(self.directory), demo=True)
+        await self.enterAsyncContext(self.app.router.lifespan_context(self.app))
+        self.http = HTTP(self.app)
+
+    async def test_dashboard_and_streaming_sensor_read(self):
+        status, html = await self.http.request("/")
+        self.assertEqual(status, 200)
+        self.assertIn("Братан AI", html.decode())
+        self.assertIn(b"static/live.js", html)
+        events = await self.http.ask("What is the temperature?")
+        self.assertEqual([event["type"] for event in events], ["delta", "delta", "done"])
+        self.assertIn("22.5 °C", "".join(event["value"] for event in events[:-1]))
+
+    async def test_control_requires_confirmation_and_cannot_replay(self):
+        events = await self.http.ask("Turn on the lamp")
+        proposal = next(event["value"] for event in events if event["type"] == "review")
+        self.assertEqual(self.app.state.runtime.home.lamp.state, "off")
+        body = {"id": proposal["id"], "confirm": True}
+        status, result = await self.http.post("/api/review", body)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(result), {"outcome": "verified", "state": "on"})
+        status, _ = await self.http.post("/api/review", body)
+        self.assertEqual(status, 404)
+
+    async def test_grant_is_rechecked_after_proposal(self):
+        events = await self.http.ask("Turn on the lamp")
+        proposal = next(event["value"] for event in events if event["type"] == "review")
+        self.assertEqual((await self.http.post("/api/grant", {
+            "identity": "demo-2", "enabled": False,
+        }))[0], 204)
+        status, _ = await self.http.post("/api/review", {"id": proposal["id"], "confirm": True})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.app.state.runtime.home.lamp.state, "off")
+
+    async def test_reconsidering_never_proposes_a_write(self):
+        events = await self.http.ask("Think deeper and turn on the lamp")
+        self.assertNotIn("review", [event["type"] for event in events])
+
+    async def test_local_voice_and_audio_validation(self):
+        headers = (
+            (b"x-bratan-request", b"1"),
+            (b"x-bratan-sample-rate", b"16000"),
+            (b"content-type", b"application/octet-stream"),
+        )
+        self.assertEqual((await self.http.request("/api/transcribe", headers=headers, body=b""))[0],
+                         400)
+        status, result = await self.http.request(
+            "/api/transcribe", headers=headers, body=b"\0" * 3200,
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("temperature", json.loads(result)["text"])
+        status, audio = await self.http.post("/api/speak", {"text": "22.5 degrees"})
+        self.assertEqual(status, 200)
+        self.assertEqual(audio[:4], b"RIFF")
+
+    async def test_alias_is_editable_and_persists_across_app_restart(self):
+        status, _ = await self.http.post("/api/alias", {"label": "Room temp", "identity": "demo-1"})
+        self.assertEqual(status, 204)
+        status, _ = await self.http.post("/api/alias", {
+            "label": "Indoor reading", "previous": "Room temp", "identity": "demo-1",
+        })
+        self.assertEqual(status, 204)
+        second = create_app(Path(self.directory), demo=True)
+        async with second.router.lifespan_context(second):
+            status, content = await HTTP(second).request("/api/home")
+        self.assertEqual(status, 200)
+        self.assertEqual([row["label"] for row in json.loads(content)["aliases"]],
+                         ["Indoor reading"])
+
+    async def test_settings_and_key_guard(self):
+        status, _ = await self.http.request("/api/settings", {"daily": "0", "monthly": "0"})
+        self.assertEqual(status, 403)
+        status, content = await self.http.post(
+            "/api/settings", {"daily": "0", "monthly": "10", "pipeline": "demo"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(content)["settings"]["daily"], 0)
+        self.assertEqual((await self.http.post("/api/key", {"clear": True}))[0], 403)
+        self.assertEqual((await self.http.post("/api/live-ticket", {}))[0], 400)
+
+
+class GuardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ingress_checks_peer_user_and_admin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_app(Path(directory), "fixture")
+            async with app.router.lifespan_context(app):
+                async def is_admin(user):
+                    return user == "fixture-admin"
+
+                app.state.runtime.home.is_admin = is_admin
+                self.assertEqual((await HTTP(app).request("/api/status", headers=(
+                    (b"x-remote-user-id", b"fixture-admin"),
+                )))[0], 403)
+
+                ingress = HTTP(app, SUPERVISOR_PEER)
+                self.assertEqual((await ingress.request("/api/status"))[0], 403)
+                self.assertEqual((await ingress.request("/api/status", headers=(
+                    (b"x-remote-user-id", b"fixture-guest"),
+                )))[0], 403)
+                self.assertEqual((await ingress.request("/api/status", headers=(
+                    (b"x-remote-user-id", b"fixture-admin"),
+                )))[0], 200)
+                self.assertEqual((await ingress.request("/api/live-ticket", {}, headers=(
+                    (b"x-remote-user-id", b"fixture-admin"),
+                    (b"x-bratan-request", b"1"),
+                    (b"sec-fetch-site", b"cross-site"),
+                )))[0], 403)
