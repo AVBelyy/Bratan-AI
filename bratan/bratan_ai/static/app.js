@@ -3,6 +3,9 @@
 const el = (id) => document.getElementById(id);
 const modelHistory = [];
 let configuration;
+let activeThreadId = null;
+let threadArchived = false;
+let workspaceBusy = false;
 let homeData = { entities: [], aliases: [] };
 let requestController;
 let recording;
@@ -40,11 +43,15 @@ function money(micros, digits = 2) {
 }
 
 function syncComposer() {
-  el("send").disabled = Boolean(requestController) || voiceBusy || Boolean(recording) || liveActive;
+  const busy = Boolean(requestController) || voiceBusy || Boolean(recording) || liveActive || workspaceBusy;
+  for (const button of document.querySelectorAll(".thread-sidebar button, .thread-sidebar input, #thread-actions button, #thread-older")) {
+    button.disabled = busy;
+  }
+  el("composer").hidden = threadArchived;
+  el("send").disabled = busy;
   el("stop").hidden = !requestController;
   el("mic").disabled = !recording && (voiceBusy || Boolean(requestController) || liveActive ||
     !configuration?.settings.pipeline);
-  el("reset").disabled = voiceBusy || Boolean(recording) || liveActive;
   el("live-start").disabled = !liveActive && (voiceBusy || Boolean(requestController) || Boolean(recording));
   el("live-start").hidden = !configuration?.settings.live_model && !liveActive;
 }
@@ -53,9 +60,10 @@ async function refreshStatus() {
   configuration = await (await api("status")).json();
   const { demo, has_key: hasKey, settings, usage } = configuration;
   el("connection").textContent = demo ? "Demo · synthetic devices and voice" :
-    "Home Assistant · " + (hasKey ? "OpenAI key configured" : "Add an OpenAI key in Settings");
-  el("model").textContent = demo ? "Demo response engine" : "GPT-6 Luna";
+    "Home Assistant · " + (hasKey ? "OpenAI key configured" : "Add an OpenAI key in Secrets");
+  el("model").textContent = demo ? "Demo response engine" : settings.model;
   el("key-panel").hidden = demo;
+  el("demo-key-note").hidden = !demo;
   el("live-settings").hidden = demo;
   el("key-status").textContent = hasKey ? "A key is configured." : "Add your project service-account key.";
   el("key-clear").disabled = !hasKey;
@@ -63,12 +71,13 @@ async function refreshStatus() {
     " · This month " + money(usage.monthly, 4) + " of " + money(settings.monthly) + " · UTC";
   el("unsettled").textContent = usage.unsettled
     ? usage.unsettled + " incomplete request(s) still count at their reserved estimate."
-    : "Estimates use standard GPT-6 Luna and GPT-Live rates.";
+    : "Costs are estimated from model usage.";
   const rows = [];
   for (const [days, stats] of Object.entries(usage.trends)) {
     const tr = document.createElement("tr");
     const period = days === "1" ? "24 hours" : days + " days";
-    for (const value of [period, stats.input.toLocaleString(), stats.output.toLocaleString(), stats.voice,
+    for (const value of [period, stats.input.toLocaleString(), stats.output.toLocaleString(), stats.cache_read.toLocaleString(),
+      stats.cache_write.toLocaleString(), stats.voice,
       money(stats.cost, 4)]) {
       const td = document.createElement("td");
       td.textContent = value;
@@ -77,6 +86,16 @@ async function refreshStatus() {
     rows.push(tr);
   }
   el("usage").replaceChildren(...rows);
+  const max = Math.max(1, ...Object.values(usage.trends).map((stats) => stats.cost));
+  el("usage-chart").replaceChildren(...Object.entries(usage.trends).map(([days, stats]) => {
+    const label = document.createElement("label");
+    label.className = "usage-bar";
+    const meter = document.createElement("meter");
+    meter.max = max;
+    meter.value = stats.cost;
+    label.append(days === "1" ? "24 h" : days + " d", meter, money(stats.cost, 4));
+    return label;
+  }));
   syncComposer();
 }
 
@@ -90,6 +109,15 @@ function option(value, label) {
 async function loadSettings() {
   await refreshStatus();
   const settings = configuration.settings;
+  el("text-model").replaceChildren(...configuration.models.map((name) => option(name, name)));
+  el("text-model").value = settings.model;
+  for (const id of ["effort", "deep-effort"]) {
+    el(id).replaceChildren(...configuration.efforts.map((effort) => option(effort, effort)));
+  }
+  el("effort").value = settings.effort;
+  el("deep-effort").value = settings.deep_effort;
+  el("follow-up").value = settings.follow_up_minutes;
+  el("save-household").checked = settings.save_household_voice;
   el("daily").value = (settings.daily / 1e6).toFixed(2);
   el("monthly").value = (settings.monthly / 1e6).toFixed(2);
   el("live-model").value = settings.live_model;
@@ -128,11 +156,11 @@ function makeEntry(title, detail) {
   return { row, actions };
 }
 
-async function homeMutation(path, body, button, success) {
+async function homeMutation(path, body, button, success, reload = loadHome) {
   button.disabled = true;
   try {
     await post(path, body);
-    await loadHome();
+    await reload();
     showStatus("home", success);
   } catch (error) {
     showStatus("home", error.message);
@@ -212,9 +240,10 @@ function addMessage(role, text) {
   return { container, paragraph };
 }
 
-function addReview(review) {
+function addReview(review, target = el("messages")) {
   const card = document.createElement("div");
   card.className = "review";
+  card.dataset.reviewId = review.id;
   const summary = document.createElement("p");
   summary.textContent = "Turn " + review.target + " " + review.name + "?";
   const respond = async (confirm) => {
@@ -237,8 +266,8 @@ function addReview(review) {
   const confirmButton = makeButton("Confirm change", () => respond(true), true);
   const cancelButton = makeButton("Decline", () => respond(false));
   card.append(summary, confirmButton, cancelButton);
-  el("messages").append(card);
-  scrollConversation();
+  target.append(card);
+  if (target === el("messages")) scrollConversation();
 }
 
 async function playSpeech(text) {
@@ -263,7 +292,7 @@ async function playSpeech(text) {
 }
 
 async function sendMessage(text, spoken = false) {
-  if (!text || requestController) return;
+  if (!text || requestController || workspaceBusy || threadArchived) return;
   const controller = new AbortController();
   requestController = controller;
   const deeper = el("deep").checked;
@@ -294,7 +323,10 @@ async function sendMessage(text, spoken = false) {
 
   try {
     const response = await post("chat", {
-      messages: [...modelHistory.slice(-4), { role: "user", content: text }],
+      ...(activeThreadId
+        ? { thread_id: activeThreadId, text, request_id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+            channel: spoken ? "local_voice" : "text" }
+        : { messages: [...modelHistory.slice(-4), { role: "user", content: text }] }),
       deep: deeper,
     }, controller.signal);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -330,6 +362,7 @@ async function sendMessage(text, spoken = false) {
     requestController = undefined;
     syncComposer();
     refreshStatus().catch(() => {});
+    if (activeThreadId) refreshThreads().catch(() => {});
   }
 }
 
@@ -415,8 +448,13 @@ document.querySelectorAll("[data-view]").forEach((button) => {
       el(item.dataset.view).hidden = item !== button;
     }
     try {
-      if (view === "home") await loadHome();
+      if (view === "home") await Promise.all([loadHome(), loadInventory()]);
       if (view === "settings") await loadSettings();
+      if (view === "secrets") await Promise.all([refreshStatus(), loadSatellites()]);
+      if (view === "spending") await refreshStatus();
+      if (view !== "secrets") dismissPairing();
+      if (view === "knowledge") await loadKnowledge();
+      if (view === "chat" && !activeThreadId && !privateChat) await initializeThreads();
     } catch (error) { showStatus(view, error.message); }
   });
 });
@@ -437,15 +475,14 @@ el("message").addEventListener("keydown", (event) => {
 });
 el("mic").addEventListener("click", () => recording ? endRecording() : beginRecording());
 el("stop").addEventListener("click", () => requestController?.abort());
-el("reset").addEventListener("click", () => {
-  requestController?.abort();
+function clearConversation() {
   el("playback").pause();
   el("playback").hidden = true;
   modelHistory.length = 0;
   el("messages").replaceChildren(el("empty"));
   el("empty").hidden = false;
   showStatus("chat");
-});
+}
 el("entity-filter").addEventListener("input", renderEntities);
 el("alias-new").addEventListener("click", () => {
   editedAlias = undefined;
@@ -472,7 +509,10 @@ el("settings-form").addEventListener("submit", async (event) => {
   try {
     await post("settings", {
       pipeline: el("pipeline").value, daily: el("daily").value, monthly: el("monthly").value,
-      live_model: el("live-model").value,
+      live_model: el("live-model").value, model: el("text-model").value,
+      effort: el("effort").value, deep_effort: el("deep-effort").value,
+      follow_up_minutes: Number(el("follow-up").value),
+      save_household_voice: el("save-household").checked,
     });
     await refreshStatus();
     showStatus("settings", "Settings saved.");
@@ -486,15 +526,15 @@ el("key-form").addEventListener("submit", async (event) => {
   try {
     await post("key", { key });
     await refreshStatus();
-    showStatus("settings", "Key saved on this Home Assistant installation.");
-  } catch (error) { showStatus("settings", error.message); }
+    showStatus("secrets", "Key saved on this Home Assistant installation.");
+  } catch (error) { showStatus("secrets", error.message); }
 });
 el("key-clear").addEventListener("click", async () => {
   try {
     await post("key", { clear: true });
     await refreshStatus();
-    showStatus("settings", "Key removed.");
-  } catch (error) { showStatus("settings", error.message); }
+    showStatus("secrets", "Key removed.");
+  } catch (error) { showStatus("secrets", error.message); }
 });
 
 syncComposer();

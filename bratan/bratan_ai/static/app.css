@@ -137,3 +137,36 @@ td:first-child, th:first-child { text-align: left; }
   .message { max-width: 95%; }
   .entry-controls { flex-wrap: wrap; }
 }
+.shell { width: min(1040px, calc(100% - 36px)); }
+nav, .button-row { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+.chat-layout { display: grid; grid-template-columns: minmax(175px, .32fr) minmax(0, 1fr); gap: .8rem; align-items: start; }
+.thread-sidebar { margin: 0; }
+.thread-archive { margin-top: .8rem; }
+.thread-list { margin-top: .55rem; max-height: 60vh; overflow: auto; }
+.thread-list button { display: block; width: 100%; text-align: left; overflow-wrap: anywhere; }
+.thread-list button + button { margin-top: .3rem; }
+.thread-list button[aria-current] { background: var(--soft); }
+.thread-list small, details summary small { display: block; color: var(--muted); }
+#thread-older { margin: .45rem 1rem 0; }
+#thread-title { overflow-wrap: anywhere; }
+.heading-row { display: flex; justify-content: space-between; align-items: baseline; gap: .7rem; flex-wrap: wrap; }
+.heading-row a { color: var(--accent); }
+details { padding: .5rem 0; }
+.panel > div > details { border-top: 1px solid var(--line); }
+summary { cursor: pointer; overflow-wrap: anywhere; }
+details button { margin-top: .45rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--canvas); padding: .7rem; border-radius: 8px; }
+h3 { font-size: .9rem; }
+.receipt { padding: .4rem; margin: 0; color: var(--muted); font-size: .84rem; }
+.field-pair select { width: 100%; margin-top: .3rem; }
+.usage-bar { display: grid; grid-template-columns: 3rem minmax(0, 22rem) 5rem; gap: .6rem; align-items: center; margin: .4rem 0; }
+.usage-bar meter { width: 100%; }
+.table-scroll { overflow-x: auto; }
+@media (max-width: 660px) {
+  .shell { width: calc(100% - 20px); }
+  .chat-layout { grid-template-columns: minmax(0, 1fr); }
+  .thread-list { max-height: 9rem; }
+}
+#household-reviews { display: grid; gap: .5rem; margin: .6rem 1rem; }
+#camera-result { white-space: pre-wrap; }
+#satellite-token { margin-top: 1rem; }

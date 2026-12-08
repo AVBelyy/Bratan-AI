@@ -13,3 +13,14 @@ panel_admin: true
 homeassistant_api: true
 init: false
 startup: application
+ports:
+  8102/tcp: null
+ports_description:
+  8102/tcp: TLS satellite audio (optional)
+map:
+  - type: ssl
+    read_only: true
+options:
+  satellite_listener: false
+schema:
+  satellite_listener: bool

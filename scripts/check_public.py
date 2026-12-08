@@ -7,7 +7,8 @@ import subprocess
 import sys
 from pathlib import PurePosixPath
 
-RUNTIME_NAMES = {"options.json", "configuration.yaml", "secrets.yaml", "install.toml"}
+RUNTIME_NAMES = {"options.json", "configuration.yaml", "secrets.yaml",
+                 "install.toml", "inventory.toml", "openai.enc"}
 RUNTIME_DIRS = {".local", ".storage", "data", "config", "secrets"}
 RUNTIME_FILE = re.compile(r"\.(?:db|sqlite\d*|pem|key|log|zip|tar)(?:[-.].*)?$", re.I)
 CONTENT_RULES = {

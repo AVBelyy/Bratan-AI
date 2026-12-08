@@ -1,11 +1,10 @@
-import os
 import sqlite3
-import tempfile
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 from .errors import AppError
+from .vault import Vault
 
 # Reserve one cent per bounded provider call, including failed or interrupted calls.
 RESERVATION = 10_000
@@ -21,8 +20,9 @@ class Store:
     def __init__(self, directory: Path):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "bratan.sqlite3"
-        self.key_path = directory / "openai.key"
+        self.vault = Vault(directory)
         with self.connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS setting (name TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS alias (
@@ -38,12 +38,17 @@ class Store:
             """)
             if "voice_seconds" not in {row[1] for row in db.execute("PRAGMA table_info(usage)")}:
                 db.execute("ALTER TABLE usage ADD COLUMN voice_seconds INTEGER")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(usage)")}
+            for name in ("cache_read_tokens", "cache_write_tokens"):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE usage ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
         self.path.chmod(0o600)
 
     @contextmanager
     def connect(self):
         db = sqlite3.connect(self.path, timeout=2)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
         try:
             with db:
                 yield db
@@ -55,17 +60,22 @@ class Store:
             values = dict(db.execute("SELECT name, value FROM setting"))
         return {
             "pipeline": values.get("pipeline", ""),
+            "model": values.get("model", "gpt-6-luna"),
+            "effort": values.get("effort", "low"),
+            "deep_effort": values.get("deep_effort", "high"),
+            "follow_up_minutes": int(values.get("follow_up_minutes", "10")),
+            "save_household_voice": values.get("save_household_voice", "0") == "1",
             "live_model": values.get("live_model", ""),
             "daily": int(values.get("daily", DEFAULT_DAILY)),
             "monthly": int(values.get("monthly", DEFAULT_MONTHLY)),
         }
 
-    def save_settings(self, pipeline: str, daily: int, monthly: int, live_model: str = "") -> None:
+    def save_settings(self, pipeline: str, daily: int, monthly: int, live_model: str = "", **extra) -> None:
         with self.connect() as db:
             db.executemany(
                 "INSERT OR REPLACE INTO setting VALUES (?, ?)",
                 (("pipeline", pipeline), ("daily", str(daily)), ("monthly", str(monthly)),
-                 ("live_model", live_model)),
+                 ("live_model", live_model), *((name, str(value)) for name, value in extra.items())),
             )
 
     def aliases(self) -> list[dict]:
@@ -97,28 +107,13 @@ class Store:
                 db.execute("DELETE FROM write_grant WHERE identity = ?", (identity,))
 
     def read_key(self) -> str:
-        try:
-            return self.key_path.read_text(encoding="utf-8").strip()
-        except FileNotFoundError:
-            return ""
+        return self.vault.read()
 
     def replace_key(self, key: str) -> None:
-        if not key.startswith("sk-") or not key.isascii() or not 20 <= len(key) <= 512:
-            raise AppError("Enter an OpenAI API key.")
-        if any(character.isspace() for character in key):
-            raise AppError("Remove whitespace from the API key.")
-        fd, temporary = tempfile.mkstemp(dir=self.key_path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as file:
-                file.write(key)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary, self.key_path)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+        self.vault.save(key)
 
     def clear_key(self) -> None:
-        self.key_path.unlink(missing_ok=True)
+        self.vault.clear()
 
     def usage(self) -> dict:
         now = datetime.now(UTC)
@@ -134,10 +129,11 @@ class Store:
             for days in (1, 7, 30):
                 row = db.execute("""
                     SELECT COALESCE(SUM(micro_usd), 0), COALESCE(SUM(input_tokens), 0),
-                        COALESCE(SUM(output_tokens), 0), COALESCE(SUM(voice_seconds), 0)
+                        COALESCE(SUM(output_tokens), 0), COALESCE(SUM(voice_seconds), 0),
+                        COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0)
                     FROM usage WHERE julianday(created) >= julianday(?) - ?
                 """, (now.isoformat(), days)).fetchone()
-                trends[str(days)] = dict(zip(("cost", "input", "output", "voice"), row, strict=True))
+                trends[str(days)] = dict(zip(("cost", "input", "output", "voice", "cache_read", "cache_write"), row, strict=True))
         return {
             "daily": daily, "monthly": monthly, "input": totals[0],
             "output": totals[1], "unsettled": totals[2], "trends": trends,
@@ -162,14 +158,27 @@ class Store:
             assert receipt is not None
             return receipt
 
-    def settle(self, receipt: int, input_tokens: int, output_tokens: int) -> None:
-        # Standard Luna rates. Count every input token at the cache-write rate.
-        estimate = (input_tokens + 7) // 8 + (output_tokens + 1) // 2
+    def settle(self, receipt: int, input_tokens: int, output_tokens: int,
+               cache_read: int | None = None, cache_write: int | None = None,
+               model: str = "gpt-6-luna") -> None:
+        ordinary_rate, read_rate, write_rate, output_rate = (
+            (2000, 100, 2500, 10_000) if model == "gpt-6.2-sol" else (100, 10, 125, 500)
+        )
+        if cache_read is None or cache_write is None:
+            # Older receipts do not distinguish cache writes from ordinary input.
+            weighted = input_tokens * write_rate
+            cache_read = cache_write = 0
+        else:
+            cache_read = max(0, min(input_tokens, cache_read))
+            cache_write = max(0, min(input_tokens - cache_read, cache_write))
+            ordinary = input_tokens - cache_read - cache_write
+            weighted = ordinary * ordinary_rate + cache_read * read_rate + cache_write * write_rate
+        estimate = (weighted + output_tokens * output_rate + 999) // 1000
         with self.connect() as db:
             db.execute("""
-                UPDATE usage SET micro_usd = ?, input_tokens = ?, output_tokens = ?, settled = 1
-                WHERE id = ? AND settled = 0
-            """, (estimate, input_tokens, output_tokens, receipt))
+                UPDATE usage SET micro_usd=?, input_tokens=?, output_tokens=?,
+                cache_read_tokens=?, cache_write_tokens=?, settled=1 WHERE id=? AND settled=0
+            """, (estimate, input_tokens, output_tokens, cache_read, cache_write, receipt))
 
     def settle_voice(self, receipt: int, seconds: int) -> None:
         # Live WebSockets are billed at the active rate, $0.05 per minute.

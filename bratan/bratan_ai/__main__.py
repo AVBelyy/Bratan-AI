@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 from pathlib import Path
 
@@ -16,15 +17,20 @@ def main() -> None:
     token = os.getenv("SUPERVISOR_TOKEN")
     if not args.demo and not token:
         parser.error("Run inside Home Assistant Supervisor, or use --demo.")
+    options = Path("/data/options.json")
+    satellite_tls = None
+    if not args.demo and options.exists():
+        if json.loads(options.read_text()).get("satellite_listener") is True:
+            satellite_tls = (Path("/ssl/fullchain.pem"), Path("/ssl/privkey.pem"))
     uvicorn.run(
         create_app(args.data or Path(".local" if args.demo else "/data"), token or "",
-                   demo=args.demo),
+                   demo=args.demo, satellite_tls=satellite_tls),
         host="127.0.0.1" if args.demo else "0.0.0.0",
         port=args.port or (8080 if args.demo else 8099),
         proxy_headers=False,
         access_log=False,
         server_header=False,
-        ws="websockets",
+        ws="websockets-sansio",
         ws_max_size=16_384,
         ws_max_queue=8,
     )

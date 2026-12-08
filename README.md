@@ -1,45 +1,41 @@
 # Братан AI
 
-A Home Assistant OS app for text and voice in Russian or English. GPT‑6 Luna streams replies and looks up live entity states. You can save local aliases and approve individual lights and switches for on/off proposals. Each change requires a separate confirmation.
+A Home Assistant OS app for Russian and English chat, local push-to-talk and full-duplex voice. It discovers your home automatically and asks before changing a device.
 
-## Try it locally
+## Try it on your computer
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run these commands from the repo root.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run from the repo root.
 
 ```sh
 uv venv --python 3.15
 uv pip install -r requirements-dev.in
+.venv/bin/python -m pytest -q
 PYTHONPATH=bratan .venv/bin/python -m bratan_ai --demo
 ```
 
-Open [the local demo](http://127.0.0.1:8080). Try “What is the temperature?” or “Turn on the lamp.” Demo mode uses synthetic entities, replies and speech fixtures. It requires zero credentials or paid calls.
-
-Run the integration checks with `.venv/bin/python -m pytest -q`.
+Open [the local demo](http://127.0.0.1:8080). Ask “What is the temperature?” or “Turn on the lamp.” The demo uses synthetic devices, replies, and speech. It needs no OpenAI key and makes no paid calls.
 
 ## Install on Home Assistant OS
 
-1. Copy the `bratan/` directory into the host's local apps share as `local_apps/bratan`, using Samba or Terminal & SSH. In Home Assistant, open **Settings → Apps → Install app**, check for updates, then install **Bratan AI** under **Local apps**. For another development build, copy the updated folder and choose **Rebuild** in the app controls. [Home Assistant local app instructions](https://contributors.home-assistant.io/apps/guides/testing/#a-real-device)
-2. Start the app and open **Web UI**. Turn on **Show in sidebar** if desired. Under **Settings**, enter a project service-account key with Responses access. The key field only supports replacing or removing the key.
-3. Try a sensor question. Under **Home**, add a saved alias or grant one specific light or switch the ability to receive on/off proposals.
-4. For native full duplex, open HA over HTTPS and select **GPT-Live 1.1** in **Settings → Full-duplex Live model**. Make sure the OpenAI project allows this model. In **Chat**, choose **Start Live**. The browser sends microphone audio to OpenAI during the call. GPT‑Live generates speech directly. Calls end automatically after 45 seconds.
-5. For push-to-talk with audio processed on your HA host, configure a local Whisper and Piper Assist pipeline and choose it under **Settings → Local voice pipeline**. [Home Assistant local voice setup](https://www.home-assistant.io/voice_control/voice_remote_local_assistant/)
+Use **Install Bratan AI** from a published release. For local development, copy `bratan/` into the HA host’s `local_apps/bratan` directory and install it under **Settings → Apps → Install app → Local apps**. To update a local build, replace those sources and choose **Rebuild**. [Home Assistant local app instructions](https://contributors.home-assistant.io/apps/guides/testing/#a-real-device)
 
-## Data and limits
+1. Start the app and open **Web UI** as a Home Assistant administrator. The **Inventory** page fills automatically, even before you add an OpenAI key.
+2. Open **Secrets** and save an OpenAI project service-account key with access to your chosen models. Enable Responses for the text agent and Live sessions for direct audio. **Models** selects the reasoning effort and sets the local spending limits.
+3. Open **Chat** for text. To test direct audio, open Home Assistant over HTTPS, select a Live model, and choose **Start Live**. Use an Assist pipeline with local Wyoming speech engines such as Whisper and Piper for push-to-talk. [Home Assistant local voice setup](https://www.home-assistant.io/voice_control/voice_remote_local_assistant/)
+4. In **Inventory**, allow on/off proposals for individual lights or switches. An administrator confirms each proposed change in Chat. Camera analysis has a separate button that sends one frame from an available camera to OpenAI.
 
-The app runs behind HA ingress and verifies an active administrator for each API request. The Supervisor gives it administrative API access. The assistant can only invoke its defined entity tools, and hardware control requires an installation-local grant plus a one-time browser confirmation.
+## Inventory and conversations
 
-Aliases, settings and estimates are stored under the app’s private `/data` mount. The key is a separate file readable by its owner and is sensitive if included in a backup. Audio and chat are transient in this app. Spoken audio for **Live** and selected text and entity readings for inference go to OpenAI.
+The HA app creates `/data/bratan.sqlite3` and `/data/inventory.toml` on startup. No setup script is needed. Home Assistant registry events refresh the inventory after devices are added, moved, renamed, or removed. **Inventory** shows the current catalog, downloads the private TOML, and lets you change labels, areas, notes and aliases. Edits follow a registered entity through renames. Removed entities disappear from results, and their edits remain available to clear.
 
-Local caps default to $1 daily and $10 monthly, in UTC. The app reserves estimated spend before a provider request and keeps the reservation when final usage is missing. The limits page in your OpenAI project controls the provider-side cap.
+Chat reads recent turns from SQLite as needed. **Private chat** keeps its transcript in the browser session. **Knowledge** manages free-form memories, user-supplied `SKILL.md` files and the tools’ input/output schemas. The agent matches entity names and natural-language measurements locally and asks for clarification when several candidates are equally plausible.
 
-## Publish
+**Models** controls the household voice follow-up window. When household voice history is enabled, a short follow-up can resume one recent conversation across speakers. Say “new conversation” to start fresh or “resume” followed by the thread title. [Satellite setup and protocol](satellite/README.md)
 
-GitHub Actions verifies changes and builds a multi-architecture GHCR image on a matching version tag such as `v0.1.0`. Set the published package to public and add its image name to `bratan/config.yaml` when ready to distribute prebuilt installations. Keep the local development copy without an `image` key.
+## Data and usage
 
-Generate a working **Install Bratan AI** badge after choosing the public GitHub URL. The release job also prints it in its summary.
+The installation stores the encrypted API key and its separate master key in the HA app data directory. Treat full backups as sensitive. Audio and camera frames pass through memory during their requests. OpenAI receives audio during Live, the confirmed camera frame during camera analysis, and selected conversation context and tool results for model calls.
 
-```sh
-python3 scripts/install_link.py https://github.com/OWNER/REPO
-```
+The **Usage** page shows rolling 1-, 7-, and 30-day estimates, cache hits, and Live audio seconds. Local caps default to $1 per UTC day and $10 per UTC month. Unsettled provider calls count at their reserved estimate.
 
-The prototype has fixture coverage for the browser API, HA speech framing and Live audio relay. Native audio latency and HA Green deployment need an on-device test.
+GitHub Actions checks the public history, runs tests, and builds a multi-architecture image. A matching version tag publishes the image and includes a one-click installation link in the GitHub release. For a local Git check, run `.venv/bin/python scripts/check_public.py --history`.

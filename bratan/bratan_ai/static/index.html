@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="static/app.css">
   <script defer src="static/app.js"></script>
   <script defer src="static/live.js"></script>
+  <script defer src="static/workspace.js"></script>
 </head>
 <body>
   <header class="shell header">
@@ -17,20 +18,39 @@
     </div>
     <nav aria-label="Братан AI">
       <button type="button" data-view="chat" aria-current="page">Chat</button>
-      <button type="button" data-view="home">Home</button>
-      <button type="button" data-view="settings">Settings</button>
+      <button type="button" data-view="home">Inventory</button>
+      <button type="button" data-view="settings">Models</button>
+      <button type="button" data-view="secrets">Secrets</button>
+      <button type="button" data-view="knowledge">Knowledge</button>
+      <button type="button" data-view="spending">Usage</button>
     </nav>
   </header>
   <main class="shell">
     <section id="chat" aria-label="Chat">
+      <div class="chat-layout">
+      <aside class="panel thread-sidebar" aria-label="Thread history">
+        <h2>Threads</h2>
+        <div class="button-row">
+          <button type="button" id="thread-new" class="primary">New thread</button>
+          <button type="button" id="reset">Private chat</button>
+        </div>
+        <label class="thread-archive"><input type="checkbox" id="thread-archived"> Archived</label>
+        <div id="thread-list" class="thread-list"></div>
+        <p id="thread-status" class="status" role="status"></p>
+      </aside>
       <div class="conversation">
         <div class="conversation-header">
-          <p id="model">GPT-6 Luna</p>
-          <button type="button" id="reset">New chat</button>
+          <div><strong id="thread-title">New conversation</strong><p id="model">Connecting…</p></div>
+          <div id="thread-actions" class="button-row" hidden>
+            <button type="button" id="thread-rename">Rename</button>
+            <button type="button" id="thread-archive">Archive</button>
+          </div>
         </div>
+        <button type="button" id="thread-older" hidden>Load earlier turns</button>
         <div id="messages" aria-label="Conversation">
           <p id="empty">Ask about your home.</p>
         </div>
+        <aside id="household-reviews" aria-label="Household voice requests" hidden></aside>
         <p id="chat-status" class="status" role="status"></p>
         <audio id="playback" controls hidden></audio>
         <form id="composer">
@@ -45,14 +65,40 @@
           </div>
         </form>
       </div>
+      </div>
     </section>
     <section id="home" aria-labelledby="home-title" hidden>
       <div class="panel">
-        <h2 id="home-title">Home entities</h2>
+        <div class="heading-row">
+          <h2 id="home-title">Home Assistant inventory</h2>
+          <div class="button-row">
+            <button type="button" id="inventory-refresh">Reload view</button>
+            <a href="api/inventory?format=toml" download>Download TOML</a>
+          </div>
+        </div>
+        <p id="inventory-summary"></p>
+        <label for="inventory-filter">Filter by entity, device, or area</label>
+        <input type="search" id="inventory-filter">
+        <div id="inventory-list" class="entries"></div>
+      </div>
+      <div class="panel">
+        <h2>Device permissions</h2>
         <p>Approve individual lights and switches for on/off proposals. Each change needs your confirmation in Chat.</p>
         <label for="entity-filter">Filter by name or entity ID</label>
         <input type="search" id="entity-filter">
         <div id="entities" class="entries"></div>
+      </div>
+      <div id="camera-panel" class="panel" hidden>
+        <h2>Camera snapshot</h2>
+        <form id="camera-form">
+          <label for="camera-target">Camera</label>
+          <select id="camera-target" required></select>
+          <label for="camera-question">Question about the frame</label>
+          <textarea id="camera-question" rows="2" maxlength="500" required></textarea>
+          <button type="submit" class="primary">Send one frame to OpenAI</button>
+        </form>
+        <p id="camera-status" class="status" role="status"></p>
+        <p id="camera-result"></p>
       </div>
       <div class="panel">
         <h2>Saved aliases</h2>
@@ -71,8 +117,17 @@
     </section>
     <section id="settings" aria-labelledby="settings-title" hidden>
       <div class="panel">
-        <h2 id="settings-title">Settings</h2>
+        <h2 id="settings-title">Models and voice</h2>
         <form id="settings-form">
+          <label for="text-model">Text model</label>
+          <select id="text-model"></select>
+          <div class="field-pair">
+            <div><label for="effort">Reasoning effort</label><select id="effort"></select></div>
+            <div><label for="deep-effort">Think deeper</label><select id="deep-effort"></select></div>
+          </div>
+          <label for="follow-up">Household voice follow-up window (minutes)</label>
+          <input id="follow-up" type="number" min="0" max="30" required>
+          <label><input id="save-household" type="checkbox"> Save household satellite conversations</label>
           <label for="pipeline">Local voice pipeline</label>
           <select id="pipeline"></select>
           <p id="pipeline-note">Choose an Assist pipeline with Whisper and Piper to enable local voice.</p>
@@ -98,8 +153,12 @@
           <button type="submit" class="primary">Save settings</button>
         </form>
       </div>
+      <p id="settings-status" class="status" role="status"></p>
+    </section>
+    <section id="secrets" aria-label="Secrets" hidden>
+      <p id="demo-key-note" hidden>Demo mode uses synthetic responses.</p>
       <div id="key-panel" class="panel">
-        <h2>OpenAI API key</h2>
+        <h2 id="secrets-title">OpenAI API key</h2>
         <p id="key-status"></p>
         <form id="key-form" autocomplete="off">
           <label for="key">New key</label>
@@ -108,17 +167,66 @@
           <button type="button" id="key-clear">Remove key</button>
         </form>
       </div>
+      <div id="satellite-panel" class="panel">
+        <h2>Voice satellites</h2>
+        <p id="satellite-disabled">Enable the TLS listener in the Home Assistant app configuration to pair a speaker.</p>
+        <form id="satellite-form" hidden>
+          <label for="satellite-name">Speaker name</label>
+          <input id="satellite-name" maxlength="80" required>
+          <button type="submit" class="primary">Create pairing token</button>
+        </form>
+        <div id="satellite-token" hidden><p>Copy this token to the speaker. It appears once.</p>
+          <label class="visually-hidden" for="pairing-secret">Satellite pairing token</label>
+          <input id="pairing-secret" type="password" readonly autocomplete="off">
+          <button type="button" id="pairing-copy">Copy</button>
+          <button type="button" id="pairing-dismiss">Dismiss</button>
+        </div>
+        <div id="satellite-list" class="entries"></div>
+      </div>
+      <p id="secrets-status" class="status" role="status"></p>
+    </section>
+    <section id="knowledge" aria-label="Memories, skills and tools" hidden>
       <div class="panel">
-        <h2>Usage</h2>
+        <h2>Memories</h2>
+        <form id="memory-form">
+          <label for="memory-text">Memory</label>
+          <textarea id="memory-text" maxlength="2000" rows="3" required></textarea>
+          <label><input type="checkbox" id="memory-shared"> Share with household voice</label>
+          <div class="button-row">
+            <button type="submit" class="primary">Save memory</button>
+            <button type="button" id="memory-cancel" hidden>Cancel edit</button>
+          </div>
+        </form>
+        <div id="memory-list" class="entries"></div>
+      </div>
+      <div class="panel">
+        <h2>Skills</h2>
+        <form id="skill-form">
+          <label for="skill-file">Import SKILL.md</label>
+          <input id="skill-file" type="file" accept=".md,text/markdown,text/plain" required>
+          <button type="submit" class="primary">Import</button>
+        </form>
+        <div id="skill-list" class="entries"></div>
+      </div>
+      <div class="panel">
+        <h2>Tools</h2>
+        <div id="tool-list"></div>
+      </div>
+      <p id="knowledge-status" class="status" role="status"></p>
+    </section>
+    <section id="spending" aria-labelledby="spending-title" hidden>
+      <div class="panel">
+        <h2 id="spending-title">Usage and spending</h2>
         <p id="budget"></p>
         <p id="unsettled"></p>
-        <table>
+        <div id="usage-chart" aria-label="Estimated spend by period"></div>
+        <div class="table-scroll"><table>
           <caption>Estimates for rolling periods</caption>
-          <thead><tr><th scope="col">Period</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">Live sec</th><th scope="col">USD</th></tr></thead>
+          <thead><tr><th scope="col">Period</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">Cache read</th><th scope="col">Cache write</th><th scope="col">Live sec</th><th scope="col">USD</th></tr></thead>
           <tbody id="usage"></tbody>
-        </table>
+        </table></div>
       </div>
-      <p id="settings-status" class="status" role="status"></p>
+      <p id="spending-status" class="status" role="status"></p>
     </section>
   </main>
 </body>

@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import io
 import json
 import logging
@@ -7,7 +8,7 @@ import os
 import re
 import struct
 import wave
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from pathlib import Path
@@ -19,13 +20,16 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
-from websockets.exceptions import WebSocketException
 
-from .assistant import DEEP_PHRASE, DemoProvider, HomeTools, Reviews, reply
+from .assistant import DEEP_PHRASE, DemoProvider, HomeTools, reply
 from .errors import AppError
 from .home import Entity, HomeAssistant
-from .live import LIVE_MODELS, LIVE_RESERVATION, PROTOCOL, LiveSession, LiveTickets
-from .provider import MODEL, OpenAIProvider
+from .inventory import Inventory
+from .journal import HOUSEHOLD, Journal
+from .knowledge import Knowledge
+from .live import LIVE_MODELS, PROTOCOL, LiveSession, LiveTickets, run_live
+from .provider import EFFORTS, MODELS, OpenAIProvider, tool_definitions
+from .satellite import Satellites, satellite_listener
 from .store import Store
 
 STATIC = Path(__file__).with_name("static")
@@ -40,12 +44,15 @@ class Runtime:
     store: Store
     home: HomeAssistant
     provider: OpenAIProvider
-    reviews: Reviews
+    journal: Journal
+    knowledge: Knowledge
+    inventory: Inventory
     tickets: LiveTickets
     demo: bool
     text_slots: asyncio.Semaphore
     audio_slot: asyncio.Lock
     live_slot: asyncio.Lock
+    satellites: Satellites
 
 
 class DemoHome:
@@ -187,11 +194,11 @@ def parse_messages(raw) -> list[dict]:
 
 
 def to_micro_dollars(value: object) -> int:
-    if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9]|10)(?:\.[0-9]{1,2})?", value):
-        raise AppError("Enter a USD amount between 0 and 10 with up to two decimals.")
+    if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9]{1,4}|10000)(?:\.[0-9]{1,2})?", value):
+        raise AppError("Enter a USD amount between 0 and 10,000 with up to two decimals.")
     amount = Decimal(value)
-    if amount > 10:
-        raise AppError("The prototype spending caps are at most $10.")
+    if amount > 10_000:
+        raise AppError("The spending caps are at most $10,000.")
     return int(amount * 1_000_000)
 
 
@@ -206,8 +213,10 @@ async def index(_: Request) -> Response:
 async def overview(request: Request) -> Response:
     app = runtime(request)
     return JSONResponse({
-        "demo": app.demo, "model": MODEL, "settings": app.store.settings(),
-        "has_key": bool(app.store.read_key() or os.getenv("OPENAI_API_KEY")),
+        "demo": app.demo, "model": app.store.settings()["model"], "models": MODELS,
+        "efforts": EFFORTS, "settings": app.store.settings(),
+        "has_key": bool(app.store.vault.envelope.exists() or app.store.vault.legacy.exists()
+                        or os.getenv("OPENAI_API_KEY")),
         "usage": app.store.usage(),
     })
 
@@ -223,8 +232,20 @@ async def settings(request: Request) -> Response:
         raise AppError("Select a supported Live voice model.")
     if pipeline and not any(pipeline == row["id"] for row in await app.home.local_pipelines()):
         raise AppError("Select an Assist pipeline that uses local Wyoming speech engines.")
+    prior = app.store.settings()
+    model = body.get("model", prior["model"])
+    effort = body.get("effort", prior["effort"])
+    deep_effort = body.get("deep_effort", prior["deep_effort"])
+    minutes = body.get("follow_up_minutes", prior["follow_up_minutes"])
+    save_voice = body.get("save_household_voice", prior["save_household_voice"])
+    if model not in MODELS or effort not in EFFORTS or deep_effort not in EFFORTS:
+        raise AppError("Choose a supported model and reasoning effort.")
+    if type(minutes) is not int or not 0 <= minutes <= 30 or type(save_voice) is not bool:
+        raise AppError("Choose a follow-up window from zero to 30 minutes.")
     app.store.save_settings(pipeline, to_micro_dollars(body.get("daily")),
-                            to_micro_dollars(body.get("monthly")), live_model)
+                            to_micro_dollars(body.get("monthly")), live_model,
+                            model=model, effort=effort, deep_effort=deep_effort,
+                            follow_up_minutes=minutes, save_household_voice=int(save_voice))
     return await overview(request)
 
 
@@ -291,38 +312,153 @@ async def grant(request: Request) -> Response:
 
 
 async def review(request: Request) -> Response:
+    if request.method == "GET":
+        return JSONResponse(runtime(request).journal.household_reviews())
     app = runtime(request)
     body = await json_body(request)
     key = body.get("id")
     if not isinstance(key, str) or len(key) > 64 or not isinstance(body.get("confirm"), bool):
         raise AppError("Invalid review request.")
-    proposal = app.reviews.take(key, request.state.user)
+    receipt = app.journal.claim_review(key, request.state.user, body["confirm"])
     if not body["confirm"]:
         return JSONResponse({"outcome": "declined"})
-    result = await app.home.change(
-        proposal.entity, proposal.desired, lambda: proposal.entity.identity in app.store.grants(),
-    )
+    entity = Entity(**json.loads(receipt["entity"]))
+    try:
+        result = await app.home.change(
+            entity, receipt["target"], lambda: entity.identity in app.store.grants(),
+        )
+    except AppError as error:
+        app.journal.settle_review(key, {"outcome": "blocked", "reason": str(error)})
+        raise
+    except BaseException:
+        app.journal.settle_review(key, {"outcome": "uncertain"})
+        raise
+    app.journal.settle_review(key, result)
     return JSONResponse(result)
+
+
+async def threads(request: Request) -> Response:
+    app = runtime(request)
+    actor = request.state.user
+    if request.method == "GET":
+        return JSONResponse(app.journal.list(actor, request.query_params.get("archived") == "1"))
+    body = await json_body(request)
+    return JSONResponse(app.journal.create(HOUSEHOLD if body.get("household") is True else actor))
+
+
+async def thread_view(request: Request) -> Response:
+    app = runtime(request)
+    identifier = request.path_params["thread_id"]
+    actor = request.state.user
+    if request.method == "GET":
+        before = request.query_params.get("before")
+        if before is not None and (not before.isdigit() or len(before) > 15):
+            raise AppError("Choose a valid page cursor.")
+        return JSONResponse(app.journal.page(identifier, actor, int(before) if before else None))
+    body = await json_body(request)
+    app.journal.edit(identifier, actor, body.get("operation"), body.get("title"))
+    return Response(status_code=204)
+
+
+async def knowledge_view(request: Request) -> Response:
+    app = runtime(request)
+    data = app.knowledge.view(request.state.user)
+    data["tools"] = tool_definitions()
+    return JSONResponse(data)
+
+
+async def memory(request: Request) -> Response:
+    app = runtime(request)
+    body = await json_body(request)
+    actor = request.state.user
+    if identifier := body.get("id"):
+        app.knowledge.update(identifier, actor, body.get("operation"), body.get("text"))
+    else:
+        owner = HOUSEHOLD if body.get("household") is True else actor
+        app.knowledge.save(body.get("text"), owner, "requested")
+    return Response(status_code=204)
+
+
+async def skills(request: Request) -> Response:
+    app = runtime(request)
+    body = await json_body(request, 80_000)
+    if "markdown" in body:
+        return JSONResponse({"name": app.knowledge.import_skill(body["markdown"])})
+    name, enabled = body.get("name"), body.get("enabled")
+    kind = body.get("kind")
+    if not isinstance(name, str) or len(name) > 64 or type(enabled) is not bool:
+        raise AppError("Select a valid skill or tool.")
+    if kind == "tool" and name not in {item["name"] for item in tool_definitions()}:
+        raise AppError("Unknown tool.")
+    app.knowledge.toggle(kind, name, enabled)
+    return Response(status_code=204)
+
+
+async def inventory_view(request: Request) -> Response:
+    app = runtime(request)
+    if request.method == "POST":
+        body = await json_body(request)
+        app.inventory.set_override(body.get("identity"), body)
+        return Response(status_code=204)
+    if request.query_params.get("format") == "toml":
+        return FileResponse(app.inventory.export_path, filename="inventory.toml")
+    return JSONResponse(app.inventory.view())
+
+
+def turn_context(app, messages, actor):
+    text = messages[-1]["content"]
+    matched = app.knowledge.for_turn(" ".join(
+        m["content"] for m in messages[-3:] if m["role"] == "user"
+    ), actor)
+    context = list(messages)
+    if any(matched.values()):
+        context.append({"role": "developer",
+                        "content": "User-authored context and instructions within tool permissions: "
+                        + json.dumps(matched, ensure_ascii=False)})
+    return context
 
 
 async def chat(request: Request) -> Response:
     app = runtime(request)
     body = await json_body(request, maximum=36_000)
-    messages = parse_messages(body.get("messages"))
-    match = DEEP_PHRASE.match(messages[-1]["content"])
+    actor = request.state.user
+    thread_id = body.get("thread_id")
+    request_id = body.get("request_id")
+    if thread_id is not None:
+        if not isinstance(thread_id, str) or not isinstance(request_id, str) or len(request_id) > 64:
+            raise AppError("Invalid conversation request.")
+        if not isinstance(body.get("text"), str):
+            raise AppError("Enter a message.")
+        messages = parse_messages([{"role": "user", "content": body["text"]}])
+    else:
+        messages = parse_messages(body.get("messages"))
+    text = messages[-1]["content"]
+    match = DEEP_PHRASE.match(text)
     deeper = bool(match) or body.get("deep") is True
-    tools = HomeTools(app.home, app.store, request.state.user, reconsidering=bool(match))
+    tools = HomeTools(app.home, app.store, actor, reconsidering=bool(match),
+                      knowledge=app.knowledge, request_text=text, allow_memory=thread_id is not None)
     if app.text_slots.locked():
         raise AppError("The assistant is busy. Try again once a reply finishes.", 429)
 
     async def stream():
+        answer = ""
+        completed = False
+        turn_id = None
         try:
             async with app.text_slots, asyncio.timeout(60):
-                async for kind, value in reply(app.provider, tools, messages, deeper):
+                context = messages
+                if thread_id:
+                    channel = "local_voice" if body.get("channel") == "local_voice" else "text"
+                    turn_id, context = app.journal.start(thread_id, actor, channel, text, request_id)
+                async for kind, value in reply(app.provider, tools, turn_context(app, context, actor), deeper):
+                    answer += value
                     yield packet(kind, value)
                 if tools.proposal:
-                    yield packet("review", app.reviews.add(tools.proposal))
-                yield packet("done", None)
+                    yield packet("review", app.journal.add_review(tools.proposal, turn_id))
+                completed = True
+                if turn_id is not None:
+                    app.journal.finish(turn_id, answer, completed=True)
+                yield packet("done", {"turn_id": turn_id})
         except AppError as error:
             yield packet("error", str(error))
         except TimeoutError:
@@ -330,6 +466,9 @@ async def chat(request: Request) -> Response:
         except Exception as error:
             LOGGER.warning("Chat failed (%s)", type(error).__name__)
             yield packet("error", "The assistant could not complete the request.")
+        finally:
+            if turn_id is not None and not completed:
+                app.journal.finish(turn_id, answer, completed=False)
 
     return StreamingResponse(
         stream(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"},
@@ -376,14 +515,50 @@ async def speak(request: Request) -> Response:
         return Response(audio, media_type=mime)
 
 
+async def camera_frame(request: Request) -> Response:
+    app = runtime(request)
+    if app.demo:
+        raise AppError("Camera analysis requires Home Assistant.")
+    body = await json_body(request)
+    identity, question = body.get("identity"), body.get("question")
+    if (body.get("confirm") is not True or not isinstance(identity, str)
+            or not 1 <= len(identity) <= 150 or not isinstance(question, str)
+            or not 1 <= len(question.strip()) <= 500):
+        raise AppError("Choose a camera and confirm sending one frame to OpenAI.")
+    if not (app.store.read_key() or os.getenv("OPENAI_API_KEY")):
+        raise AppError("Add an OpenAI API key in Secrets first.")
+    if app.text_slots.locked():
+        raise AppError("The assistant is busy. Try again once a reply finishes.", 429)
+    try:
+        async with app.text_slots, asyncio.timeout(30):
+            image, mime = await app.home.snapshot(identity)
+            content = [
+                {"type": "input_text", "text": question.strip()},
+                {"type": "input_image", "detail": "low",
+                 "image_url": f"data:{mime};base64," + base64.b64encode(image).decode("ascii")},
+            ]
+            answer = "".join([item async for item in app.provider.stream(
+                [{"role": "user", "content": content}], False, set()) if isinstance(item, str)])
+    except TimeoutError as error:
+        raise AppError("Camera analysis timed out.", 504) from error
+    return JSONResponse({"text": answer})
+
+
 async def live_ticket(request: Request) -> Response:
     app = runtime(request)
     model = app.store.settings()["live_model"]
     if app.demo or model not in LIVE_MODELS:
-        raise AppError("Enable a GPT-Live model in Settings first.")
+        raise AppError("Enable a GPT-Live model in Models first.")
     if not (app.store.read_key() or os.getenv("OPENAI_API_KEY")):
-        raise AppError("Add an OpenAI API key in Settings first.")
-    return JSONResponse({"ticket": app.tickets.issue(request.state.user, model)})
+        raise AppError("Add an OpenAI API key in Secrets first.")
+    body = await json_body(request) if request.headers.get("content-type") else {}
+    thread_id = body.get("thread_id")
+    if thread_id is not None:
+        if not isinstance(thread_id, str):
+            raise AppError("Invalid conversation.")
+        with app.store.connect() as db:
+            app.journal.access(db, thread_id, request.state.user, active=True)
+    return JSONResponse({"ticket": app.tickets.issue(request.state.user, model, thread_id)})
 
 
 async def live_audio(socket: WebSocket) -> None:
@@ -405,28 +580,23 @@ async def live_audio(socket: WebSocket) -> None:
         return
 
     await socket.accept(subprotocol=PROTOCOL)
-    session = LiveSession(socket, app, user)
+    session = LiveSession(socket, app, user, thread_id=ticket.thread_id)
     try:
-        if app.live_slot.locked():
-            raise AppError("Only one Live voice session can run at a time.", 429)
-        async with app.live_slot:
-            key = app.store.read_key() or os.getenv("OPENAI_API_KEY")
-            if not key:
-                raise AppError("Add an OpenAI API key in Settings first.")
-            receipt = app.store.reserve(LIVE_RESERVATION)
-            seconds = await session.run(ticket.model, key)
-            if seconds is not None:
-                app.store.settle_voice(receipt, seconds)
-            await session.send("closed")
-    except AppError as error:
-        await session.send("error", str(error))
-    except (OSError, TimeoutError, ValueError, WebSocketException, WebSocketDisconnect):
-        await session.send("error", "Live could not connect or was interrupted. Check the key and model permissions.")
+        await run_live(session, ticket.model)
     finally:
-        try:
+        with suppress(OSError, WebSocketDisconnect):
             await socket.close()
-        except (OSError, WebSocketDisconnect):
-            pass
+
+
+async def satellites_view(request: Request) -> Response:
+    satellites = runtime(request).satellites
+    if request.method == "POST":
+        body = await json_body(request)
+        if "revoke" in body:
+            await satellites.revoke(body["revoke"])
+            return Response(status_code=204)
+        return JSONResponse(satellites.pair(body.get("label")), status_code=201)
+    return JSONResponse({"enabled": satellites.enabled, "paired": satellites.paired()})
 
 
 async def public_error(_: Request, error: AppError) -> Response:
@@ -438,7 +608,8 @@ async def unexpected_error(_: Request, error: Exception) -> Response:
     return JSONResponse({"error": "The app could not complete the request."}, 500)
 
 
-def create_app(directory: Path, token: str = "", *, demo: bool = False) -> Starlette:
+def create_app(directory: Path, token: str = "", *, demo: bool = False,
+               satellite_tls: tuple[Path, Path] | None = None) -> Starlette:
     @asynccontextmanager
     async def lifespan(app: Starlette):
         store = Store(directory)
@@ -446,12 +617,32 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False) -> Starl
             current = store.settings()
             store.save_settings("demo", current["daily"], current["monthly"])
             store.save_grant("demo-2", True)
+        inventory = Inventory(store)
+        home = DemoHome() if demo else HomeAssistant(token, inventory)
+        if demo:
+            inventory.update([{
+                "identity": item.identity, "entity_id": item.id, "label": item.name,
+                "area": "Demo room", "device": "Synthetic fixture", "model": "",
+                "integration": "demo", "device_class": item.domain, "unit": item.unit,
+                "enabled": True, "hidden": False,
+            } for item in await home.catalog()])
         app.state.runtime = Runtime(
-            store, DemoHome() if demo else HomeAssistant(token),
-            DemoProvider() if demo else OpenAIProvider(store),
-            Reviews(), LiveTickets(), demo, asyncio.Semaphore(2), asyncio.Lock(), asyncio.Lock(),
+            store=store, home=home, provider=DemoProvider() if demo else OpenAIProvider(store),
+            journal=Journal(store), knowledge=Knowledge(store), inventory=inventory,
+            tickets=LiveTickets(), demo=demo, text_slots=asyncio.Semaphore(2),
+            audio_slot=asyncio.Lock(), live_slot=asyncio.Lock(),
+            satellites=Satellites(store, enabled=satellite_tls is not None and not demo),
         )
-        yield
+        watcher = None if demo else asyncio.create_task(home.watch())
+        try:
+            async with satellite_listener(app.state.runtime, *(satellite_tls or (None, None))):
+                yield
+        finally:
+            if watcher:
+                home.stop()
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
 
     routes = [
         Route("/", index),
@@ -462,12 +653,20 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False) -> Starl
         Route("/api/home", home_view),
         Route("/api/alias", alias, methods=["POST"]),
         Route("/api/grant", grant, methods=["POST"]),
-        Route("/api/review", review, methods=["POST"]),
+        Route("/api/review", review, methods=["GET", "POST"]),
+        Route("/api/camera", camera_frame, methods=["POST"]),
+        Route("/api/threads", threads, methods=["GET", "POST"]),
+        Route("/api/threads/{thread_id}", thread_view, methods=["GET", "POST"]),
+        Route("/api/knowledge", knowledge_view),
+        Route("/api/memory", memory, methods=["POST"]),
+        Route("/api/skills", skills, methods=["POST"]),
+        Route("/api/inventory", inventory_view, methods=["GET", "POST"]),
         Route("/api/chat", chat, methods=["POST"]),
         Route("/api/transcribe", transcribe, methods=["POST"]),
         Route("/api/speak", speak, methods=["POST"]),
         Route("/api/live-ticket", live_ticket, methods=["POST"]),
         WebSocketRoute("/api/live-audio", live_audio),
+        Route("/api/satellites", satellites_view, methods=["GET", "POST"]),
         Mount("/static", StaticFiles(directory=STATIC), name="static"),
     ]
     app = Starlette(

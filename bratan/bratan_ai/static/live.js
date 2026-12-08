@@ -52,6 +52,7 @@ async function clearLive(call, message) {
   syncComposer();
   showStatus("chat", message);
   refreshStatus().catch(() => {});
+  if (activeThreadId) refreshThreads().catch(() => {});
 }
 
 function stopLive() {
@@ -99,7 +100,7 @@ async function startLive() {
     await context.resume();
     await context.audioWorklet.addModule("static/recorder.js");
     if (liveCall !== call) return;
-    const { ticket } = await (await post("live-ticket", {})).json();
+    const { ticket } = await (await post("live-ticket", { thread_id: activeThreadId })).json();
     if (liveCall !== call) return;
 
     const url = new URL("api/live-audio", document.baseURI);
@@ -146,6 +147,10 @@ async function startLive() {
         if (data.value.new) call.caption.assistant = undefined;
       } else if (data.type === "output") {
         appendLiveCaption(call, "assistant", data.value);
+      } else if (data.type === "interrupt") {
+        for (const source of call.sources) source.stop();
+        call.sources.clear();
+        call.nextAudio = call.context.currentTime;
       } else if (data.type === "review") {
         addReview(data.value);
       } else if (data.type === "error") {

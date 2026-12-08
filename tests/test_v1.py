@@ -1,0 +1,194 @@
+"""Regression tests for installation data, restart recovery and voice admission."""
+
+import asyncio
+import json
+import tempfile
+import tomllib
+import unittest
+from contextlib import asynccontextmanager
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+from bratan_ai.errors import AppError
+from bratan_ai.home import HomeAssistant
+from bratan_ai.inventory import Inventory
+from bratan_ai.journal import HOUSEHOLD, Journal
+from bratan_ai.knowledge import Knowledge
+from bratan_ai.satellite import Satellites
+from bratan_ai.store import Store
+from bratan_ai.web import create_app
+
+from test_app import HTTP
+
+
+class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(directory)
+        self.store = Store(self.path)
+
+    async def test_startup_inventory_and_ui_edits_survive_restart(self):
+        app = create_app(self.path, demo=True)
+        async with app.router.lifespan_context(app):
+            client = HTTP(app)
+            status, raw = await client.request("/api/inventory")
+            self.assertEqual(status, 200)
+            self.assertEqual(len(json.loads(raw)["discovered"]), 2)
+            self.assertEqual((await client.post("/api/inventory", {
+                "identity": "demo-1", "label": "Lab thermometer", "area": "Lab",
+                "note": "Use when asked for ambient temperature.",
+            }))[0], 204)
+        app = create_app(self.path, demo=True)
+        async with app.router.lifespan_context(app):
+            _, raw = await HTTP(app).request("/api/inventory")
+            self.assertEqual(json.loads(raw)["overrides"][0]["area"], "Lab")
+        snapshot = self.path / "inventory.toml"
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+        data = tomllib.loads(snapshot.read_text())
+        self.assertEqual(data["discovered_count"], 2)
+        self.assertNotIn("state", data["discovered"][0])
+
+    async def test_registry_refresh_moves_renames_and_removes_entities(self):
+        inventory = Inventory(self.store)
+        home = HomeAssistant("fixture", inventory)
+        original = "sensor.example_temperature"
+        replacement = ".".join(("sensor", "example_renamed"))
+        states = [{"entity_id": original, "state": "20", "attributes": {"friendly_name": "Fixture"}}]
+        registry = [{"entity_id": original, "id": "entity-id", "device_id": "device-id"}]
+        devices = [{"id": "device-id", "area_id": "first"}]
+        areas = [{"area_id": "first", "name": "First"}, {"area_id": "second", "name": "Second"}]
+
+        @asynccontextmanager
+        async def socket():
+            yield None
+
+        async def call(_, number, __):
+            return [states, registry, devices, areas][number - 1]
+
+        home.socket, home.call = socket, call
+        await home.refresh()
+        inventory.set_override("entity-id", {"label": "Preferred reading"})
+        states[0]["entity_id"] = registry[0]["entity_id"] = replacement
+        devices[0]["area_id"] = "second"
+        await home.refresh(force=True)
+        view = inventory.view()
+        self.assertEqual(view["discovered"][0]["area"], "Second")
+        self.assertEqual(view["discovered"][0]["entity_id"], replacement)
+        self.assertEqual((await home.catalog())[0].name, "Preferred reading")
+        states.clear()
+        registry.clear()
+        await home.refresh(force=True)
+        self.assertFalse(inventory.view()["discovered"])
+        self.assertEqual(inventory.overrides()["entity-id"]["label"], "Preferred reading")
+        home.apply_state_event({"entity_id": original, "new_state": {
+            "entity_id": original, "state": "19", "last_updated": "a", "attributes": {},
+        }})
+        self.assertIsNotNone(home._inventory_write)
+        home._inventory_write.cancel()
+        home.publish_inventory()
+        self.assertEqual(inventory.view()["discovered"][0]["entity_id"], original)
+        self.assertNotIn("19", (self.path / "inventory.toml").read_text())
+        home.stop()
+
+    async def test_threads_survive_restart_and_private_context_stays_scoped(self):
+        app = create_app(self.path, demo=True)
+        async with app.router.lifespan_context(app):
+            client = HTTP(app)
+            _, body = await client.post("/api/threads", {})
+            identifier = json.loads(body)["id"]
+            body = {"thread_id": identifier, "text": "What is the temperature?", "request_id": "first"}
+            status, response = await client.post("/api/chat", body)
+            self.assertEqual(status, 200)
+            self.assertIn("22.5 °C", response.decode())
+            _, duplicate = await client.post("/api/chat", body)
+            self.assertEqual(json.loads(duplicate)["type"], "error")
+            room = app.state.runtime.journal.create(HOUSEHOLD)
+            self.assertNotEqual(room["id"], identifier)
+        app = create_app(self.path, demo=True)
+        async with app.router.lifespan_context(app):
+            status, body = await HTTP(app).request("/api/threads/" + identifier)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(json.loads(body)["turns"]), 1)
+            journal = app.state.runtime.journal
+            with self.assertRaises(AppError):
+                journal.page(identifier, HOUSEHOLD)
+            self.assertEqual(journal.voice_thread("What about yesterday?", 10)["id"], room["id"])
+            self.assertNotEqual(journal.voice_thread("New conversation", 10)["id"], room["id"])
+
+    async def test_memory_and_skills_retrieve_only_applicable_scopes(self):
+        knowledge = Knowledge(self.store)
+        personal = knowledge.save("I prefer concise replies.", "reader", "requested")
+        knowledge.save("Office temperature comes from the wall thermometer.", HOUSEHOLD, "requested")
+        knowledge.import_skill("---\nname: office-temperature\ndescription: Office thermometer guidance"
+                               "\n---\nReport the reading with units.")
+        context = knowledge.for_turn("office temperature", "reader")
+        self.assertEqual(len(context["memories"]), 2)
+        self.assertEqual(context["skills"][0]["name"], "office-temperature")
+        self.assertEqual(len(knowledge.for_turn("office temperature", HOUSEHOLD)["memories"]), 1)
+        self.assertEqual(knowledge.for_turn("What time is it?", "reader")["memories"][0]["text"],
+                         "I prefer concise replies.")
+        knowledge.update(personal, "reader", "edit", "I prefer replies in Spanish.")
+        self.assertTrue(knowledge.for_turn("hello", "reader")["memories"])
+        with self.assertRaises(AppError):
+            knowledge.update(personal, "other", "forget")
+
+    async def test_satellite_election_is_household_wide_and_tokens_are_revocable(self):
+        satellites = Satellites(self.store, enabled=True)
+        one, two = satellites.pair("First speaker"), satellites.pair("Second speaker")
+        self.assertEqual(satellites.authenticate("Bearer " + one["token"]), one["id"])
+        self.assertNotIn(one["token"].encode(), self.store.path.read_bytes())
+        results = await asyncio.gather(satellites.elect(one["id"], 600), satellites.elect(two["id"], 900))
+        self.assertEqual(results, [False, True])
+        self.assertFalse(await satellites.elect(one["id"], 1000))
+        await satellites.revoke(two["id"])
+        self.assertIsNone(satellites.authenticate("Bearer " + two["token"]))
+
+    async def test_camera_consumes_only_explicitly_confirmed_requests(self):
+        app = create_app(self.path, token="supervisor")
+        from bratan_ai.web import SUPERVISOR_PEER
+
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            runtime.home.is_admin = AsyncMock(return_value=True)
+            runtime.home.snapshot = AsyncMock()
+            request = HTTP(app, SUPERVISOR_PEER)
+            headers = ((b"x-bratan-request", b"1"), (b"x-remote-user-id", b"fixture-admin"))
+            status, _ = await request.request("/api/camera", {
+                "identity": "camera-id", "question": "Describe the frame",
+            }, headers)
+            self.assertEqual(status, 400)
+            runtime.home.snapshot.assert_not_awaited()
+
+    async def test_review_interrupted_during_dispatch_cannot_replay(self):
+        from bratan_ai.assistant import Proposal
+        from bratan_ai.home import Entity
+
+        journal = Journal(self.store)
+        entity = Entity("light.example_lamp", "fixture", "Fixture", "off")
+        approval = journal.add_review(Proposal(entity, "on", "admin", 0), None)["id"]
+        journal.claim_review(approval, "admin", True)
+        reopened = Journal(self.store)
+        with self.assertRaises(AppError):
+            reopened.claim_review(approval, "admin", True)
+
+
+def test_vault_encrypts_authenticates_and_migrates(tmp_path):
+    import pytest
+
+    pytest.importorskip("cryptography")
+    store = Store(tmp_path)
+    original = "sk-" + "fixture" * 6
+    store.vault.legacy.write_text(original)
+    assert store.read_key() == original
+    assert not store.vault.legacy.exists()
+    assert original.encode() not in store.vault.envelope.read_bytes()
+    assert store.vault.master.stat().st_mode & 0o777 == 0o600
+    assert store.vault.envelope.stat().st_mode & 0o777 == 0o600
+    assert Store(tmp_path).read_key() == original
+    tampered = bytearray(store.vault.envelope.read_bytes())
+    tampered[-1] ^= 1
+    store.vault.envelope.write_bytes(tampered)
+    with pytest.raises(AppError):
+        store.read_key()
+    store.clear_key()
+    assert store.read_key() == ""

@@ -7,7 +7,9 @@ from dataclasses import dataclass
 
 from .errors import AppError
 from .home import Entity
-from .provider import ModelResult
+from .journal import HOUSEHOLD
+from .provider import TOOLS, ModelResult
+from .resolver import resolve
 from .store import Store, normalize_alias
 
 DEEP_PHRASE = re.compile(r"^\s*(подумай[ -]+ещ[её]|think (?:deeper|harder))\b", re.IGNORECASE)
@@ -19,29 +21,6 @@ class Proposal:
     desired: str
     user: str
     expires: float
-
-
-class Reviews:
-    def __init__(self) -> None:
-        self.pending: dict[str, Proposal] = {}
-
-    def add(self, proposal: Proposal) -> dict:
-        now = time.monotonic()
-        self.pending = {key: saved for key, saved in self.pending.items() if saved.expires > now}
-        if len(self.pending) >= 100:
-            raise AppError("Too many requests are waiting for review.", 429)
-        key = secrets.token_urlsafe(24)
-        self.pending[key] = proposal
-        return {"id": key, "name": proposal.entity.name, "target": proposal.desired}
-
-    def take(self, key: str, user: str) -> Proposal:
-        proposal = self.pending.get(key)
-        if not proposal or proposal.user != user:
-            raise AppError("This review is no longer available.", 404)
-        self.pending.pop(key)
-        if proposal.expires <= time.monotonic():
-            raise AppError("This review expired. Ask for the change again.", 409)
-        return proposal
 
 
 def find_matches(query: str, entities: list[Entity], aliases: list[dict]) -> list[Entity]:
@@ -58,8 +37,10 @@ def find_matches(query: str, entities: list[Entity], aliases: list[dict]) -> lis
         return []
     for entity in entities:
         name = normalize_alias(entity.name)
-        label_tokens = set(re.findall(r"\w+", f"{name} {entity.id}".replace("_", " ")))
-        if words in {name, entity.id}:
+        names = {name, entity.id, *map(normalize_alias, entity.aliases)}
+        vocabulary = " ".join(sorted(names)) + " " + entity.note
+        label_tokens = set(re.findall(r"\w+", vocabulary.replace("_", " ")))
+        if words in names:
             candidates.append((3, entity))
         elif words in name:
             candidates.append((2, entity))
@@ -72,53 +53,123 @@ def find_matches(query: str, entities: list[Entity], aliases: list[dict]) -> lis
 
 
 class HomeTools:
-    def __init__(self, home, store: Store, user: str, reconsidering: bool):
+    def __init__(self, home, store: Store, user: str, reconsidering: bool, *, knowledge=None,
+                 request_text: str = "", allow_memory: bool = True):
         self.home = home
         self.store = store
         self.user = user
         self.reconsidering = reconsidering
+        self.knowledge = knowledge
+        self.request_text = request_text
+        self.allow_memory = allow_memory
+        self.inferred: dict[str, str] = {}
         self.entities: list[Entity] | None = None
         self.handles: dict[str, Entity] = {}
         self.proposal: Proposal | None = None
 
+    def allowed(self):
+        names = {tool["name"] for tool in TOOLS if not self.knowledge or self.knowledge.enabled(tool["name"])}
+        if not self.allow_memory:
+            names.discard("propose_memory")
+        if self.reconsidering:
+            names.discard("propose_on_off")
+        return names
+
+    def semantic_matches(self, query: str) -> list[Entity]:
+        indexed = [{"entity_id": e.id, "label": e.name, "area": e.area, "device": e.device,
+                    "model": e.model, "integration": e.integration, "device_class": e.device_class,
+                    "availability": "unavailable" if e.state in {"unknown", "unavailable"} else "available"}
+                   for e in self.entities or []]
+        result = resolve(query, indexed)
+        by_id = {e.id: e for e in self.entities or []}
+        if selected := result.get("selected_entity_id"):
+            item = by_id[selected]
+            if result.get("selected_role") == "pet_profile_weight":
+                self.inferred[item.identity] = query
+            return [item]
+        if result["status"] == "ambiguous":
+            return [by_id[item["entity_id"]] for item in result["candidates"][:6]]
+        return []
+
     async def run(self, name: str, arguments: dict) -> dict:
+        if name not in self.allowed():
+            return {"error": "This tool is disabled for the current turn."}
+        if name == "propose_memory":
+            if not self.knowledge or not re.match(
+                r"^\s*(remember\b|save (?:a |this )?memory\b|запомни\b|сохрани в память\b)",
+                self.request_text, re.I,
+            ):
+                return {"error": "Ask explicitly to save this memory."}
+            identifier = self.knowledge.save(arguments.get("text"), self.user, "requested")
+            return {"status": "saved", "memory_id": identifier}
         if name == "find_entities":
             query = arguments.get("query")
             if not isinstance(query, str) or not 1 <= len(query) <= 160:
                 return {"error": "Provide a short entity name or alias."}
             if self.entities is None:
                 self.entities = await self.home.catalog()
-            matches = find_matches(query, self.entities, self.store.aliases())
+            aliases = self.store.aliases()
+            exact_alias = any(alias["name"] == normalize_alias(query) for alias in aliases)
+            if exact_alias:
+                matches = find_matches(query, self.entities, aliases)
+            else:
+                refs = set(self.knowledge.bindings(query, self.user)) if self.knowledge else set()
+                bound = [entity for entity in self.entities if entity.identity in refs]
+                matches = bound or self.semantic_matches(query) or find_matches(query, self.entities, [])
             grants = self.store.grants()
             results = []
             for entity in matches:
                 handle = secrets.token_hex(5)
-                self.handles[handle] = entity
+                unique = len(matches) == 1
+                if unique:
+                    self.handles[handle] = entity
                 results.append({
-                    "handle": handle,
+                    "handle": handle if unique else None,
                     "name": entity.name,
                     "type": entity.domain,
-                    "may_propose_on_off": entity.writable and entity.identity in grants,
+                    "area": entity.area[:80],
+                    "device_class": entity.device_class[:40],
+                    "may_propose_on_off": unique and entity.writable and entity.identity in grants,
                 })
             return {"matches": results}
-        if name not in {"read_state", "propose_on_off"}:
+        if name not in {"read_state", "read_history", "propose_on_off"}:
             return {"error": "Unknown tool."}
         handle = arguments.get("handle")
         entity = self.handles.get(handle) if isinstance(handle, str) else None
         if entity is None:
             return {"error": "Find the entity before using a handle."}
+        if name == "read_history":
+            hours = arguments.get("hours")
+            if type(hours) is not int or not 1 <= hours <= 24 or not hasattr(self.home, "history"):
+                return {"error": "Recording is unavailable, or the period exceeds 24 hours."}
+            try:
+                return await self.home.history(entity, hours)
+            except AppError as error:
+                return {"error": str(error)}
         if name == "read_state":
             # Fetch a fresh reading instead of sending the earlier discovery snapshot.
-            current = next(
-                (item for item in await self.home.catalog() if item.identity == entity.identity),
-                None,
-            )
-            return current.reading() if current else {"error": "This entity is unavailable."}
+            if hasattr(self.home, "read"):
+                current = await self.home.read(entity)
+            else:
+                current = next((item for item in await self.home.catalog()
+                                if item.identity == entity.identity), None)
+            if not current:
+                return {"error": "This entity is unavailable."}
+            if (self.knowledge and self.allow_memory and current.identity in self.inferred
+                    and current.reading()["availability"] and not current.identity.startswith("unregistered:")):
+                text = f'“{self.inferred[current.identity]}” refers to the reading from {current.name}.'
+                self.knowledge.save(text, HOUSEHOLD, "matched", entity_ref=current.identity)
+            return current.reading()
         if self.reconsidering:
             return {"error": "A request to reconsider does not propose new actions."}
         if not entity.writable or entity.identity not in self.store.grants():
             return {"error": "This entity has no on/off grant."}
         desired = arguments.get("state")
+        if self.request_text and not re.search(
+            r"\b(turn|switch)\b.{0,70}\b(on|off)\b|\b(?:выключи|включи|вруби|отключи)\b",
+            self.request_text, re.I,
+        ):
+            return {"error": "A current explicit request to change this device is required."}
         if desired not in ("on", "off") or self.proposal is not None:
             return {"error": "Only one explicit on/off change can be proposed per request."}
         self.proposal = Proposal(entity, desired, self.user, time.monotonic() + 90)
@@ -131,7 +182,7 @@ async def reply(
     context = list(messages)
     for _ in range(5):
         result = None
-        async for event in provider.stream(context, deep):
+        async for event in provider.stream(context, deep, tools.allowed()):
             if isinstance(event, str):
                 yield "delta", event
             else:
@@ -163,8 +214,8 @@ async def reply(
 class DemoProvider:
     """A deterministic demo using the same tool loop with synthetic devices."""
 
-    async def stream(self, items: list[dict], deep: bool):
-        del deep
+    async def stream(self, items: list[dict], deep: bool, allowed=None):
+        del deep, allowed
         prompt = next(item["content"] for item in reversed(items) if item.get("role") == "user")
         prompt = prompt.casefold()
         russian = bool(re.search("[а-яё]", prompt))
