@@ -1,6 +1,6 @@
 *
 !Dockerfile
-!requirements.txt
+!requirements.in
 !bratan_ai/
 !bratan_ai/**
 **/__pycache__/

@@ -4,17 +4,17 @@ A Home Assistant OS app for text and voice in Russian or English. GPT‑6 Luna s
 
 ## Try it locally
 
-Run these commands from the repo root with Python 3.12.
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and run these commands from the repo root.
 
 ```sh
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r bratan/requirements.txt
+uv venv --python 3.15
+uv pip install -r requirements-dev.in
 PYTHONPATH=bratan .venv/bin/python -m bratan_ai --demo
 ```
 
 Open [the local demo](http://127.0.0.1:8080). Try “What is the temperature?” or “Turn on the lamp.” Demo mode uses synthetic entities, replies and speech fixtures. It requires zero credentials or paid calls.
 
-Run the integration checks with `PYTHONPATH=bratan .venv/bin/python -m unittest discover -s tests -v`.
+Run the integration checks with `.venv/bin/python -m pytest -q`.
 
 ## Install on Home Assistant OS
 
