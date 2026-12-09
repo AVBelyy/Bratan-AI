@@ -416,19 +416,23 @@ class HomeAssistant:
         except requests.RequestException as error:
             raise AppError("Home Assistant could not provide this reading.", 503) from error
 
-    async def history(self, entity: Entity, hours: int, *, start=None, end=None) -> dict:
+    async def history(self, entity: Entity, hours: int | None = None, *, start=None, end=None) -> dict:
         current = await self.read(entity)
         if not current:
             raise AppError("This entity is unavailable.", 404)
         now = datetime.now(UTC)
         try:
+            if (hours is None and start is None or hours is not None
+                    and (type(hours) is not int or not 1 <= hours <= 168 or start is not None)):
+                raise ValueError
             end = datetime.fromisoformat(end) if end else now
             start = datetime.fromisoformat(start) if start else end - timedelta(hours=hours)
             if (not start.tzinfo or not end.tzinfo or start >= end
                     or end - start > timedelta(hours=168) or end > now + timedelta(minutes=1)):
                 raise ValueError
         except (ValueError, TypeError) as error:
-            raise AppError("Use timezone-aware dates covering at most seven days, ending no later than now.") from error
+            raise AppError("Supply start or rolling hours, covering at most seven days with timezone-aware dates. "
+                           "Use read_statistics for longer numeric periods or all available time.") from error
         body, _ = await asyncio.to_thread(self.fetch_core, "history/period/" + start.isoformat(),
             maximum=1_000_000, params={"filter_entity_id": current.id, "end_time": end.isoformat(),
                                       "minimal_response": "", "no_attributes": ""})
@@ -457,7 +461,90 @@ class HomeAssistant:
             raise AppError("Home Assistant returned an invalid history response.", 502) from error
         return {"name": current.name, "unit": current.unit, "samples": samples,
                 "entity_id": current.id, "start": start.isoformat(), "end": end.isoformat(),
-                "total_samples": len(readings), "summary": summary, "truncated": len(readings) > 24}
+                "total_samples": len(readings), "summary": summary, "source": "recorder_history",
+                "summary_scope": "all_returned_states", "samples_downsampled": len(readings) > 24}
+
+    async def statistics(self, entity: Entity, scope: str, *, start=None, end=None) -> dict:
+        now = datetime.now(UTC)
+        try:
+            if scope == "all_available":
+                if start is not None or end is not None:
+                    raise ValueError
+                first, last = None, now
+            elif scope == "period":
+                first = datetime.fromisoformat(start)
+                last = datetime.fromisoformat(end) if end else now
+                if (not first.tzinfo or not last.tzinfo or first >= last
+                        or last > now + timedelta(minutes=1)):
+                    raise ValueError
+            else:
+                raise ValueError
+        except (ValueError, TypeError) as error:
+            raise AppError("Use scope=all_available with no dates, or scope=period with a timezone-aware "
+                           "start and optional end, ending no later than now.") from error
+
+        current = await self.read(entity)
+        if not current:
+            raise AppError("This entity is unavailable.", 404)
+        async with self.socket(timeout=15) as ws:
+            metadata = await self.call(ws, 1, "recorder/get_statistics_metadata", statistic_ids=[current.id])
+            if not isinstance(metadata, list):
+                raise AppError("Home Assistant returned invalid statistics metadata.", 502)
+            meta = next((row for row in metadata if isinstance(row, dict)
+                         and row.get("statistic_id") == current.id), None)
+            if meta is None:
+                raise AppError("This sensor has no available statistics. Raw recorded history may still exist; "
+                               "this does not establish the period it covers.", 404)
+            if meta.get("mean_type", 1 if meta.get("has_mean") else 0) != 1:
+                raise AppError("This sensor's statistics do not preserve numeric minima and maxima. "
+                               "Use raw history for an explicit period; all-time extrema are not established.", 404)
+            unit = meta.get("display_unit_of_measurement", current.unit)
+            fields = {"statistic_id": current.id, "types": ["min", "max"]}
+            # HA converts stored statistics to the display unit; never relabel stored Fahrenheit as Celsius.
+            if meta.get("unit_class") and unit is not None:
+                fields["units"] = {meta["unit_class"]: unit}
+            if first is not None:
+                fields["fixed_period"] = {"start_time": first.isoformat(), "end_time": last.isoformat()}
+            # Omitting the period asks HA for all retained statistics, without an invented lower bound.
+            recorded = await self.call(ws, 2, "recorder/statistic_during_period", **fields)
+        if not isinstance(recorded, dict):
+            raise AppError("Home Assistant returned an invalid statistics response.", 502)
+        summary = {}
+        for key in ("min", "max"):
+            value = recorded.get(key)
+            if value is not None and (type(value) not in {float, int} or not math.isfinite(value)):
+                raise AppError("Home Assistant returned an invalid numeric statistic.", 502)
+            summary[key] = value
+        sources = [{"source": "recorder_statistics", "summary": dict(summary),
+                    "scope": scope, "start": first.isoformat() if first else None,
+                    "end": last.isoformat()}]
+        limitations = ["Statistics preserve interval extrema, not their exact occurrence timestamps. "
+                       "Older period boundaries have hourly resolution; retained short-term boundaries have "
+                       "five-minute resolution. Requested dates do not identify the first or last stored record."]
+        if any(value is None for value in summary.values()):
+            limitations.append("Compiled extrema are missing for this scope. Recent raw states alone cannot "
+                               "establish the extrema for the full requested period or all available time.")
+        # Statistics are compiled periodically. Read the last hour too, including the unfinished interval.
+        recent_start = max(first, last - timedelta(hours=1)) if first else last - timedelta(hours=1)
+        try:
+            recent = await self.history(current, start=recent_start.isoformat(), end=last.isoformat())
+            if recent["unit"] != unit:
+                raise AppError("Recent raw history and statistics have different display units.")
+            for key, choose in (("min", min), ("max", max)):
+                value = recent["summary"][key]
+                if value is not None:
+                    summary[key] = choose(summary[key], value) if summary[key] is not None else value
+            sources.append({"source": "recorder_history", "start": recent["start"], "end": recent["end"],
+                            "total_samples": recent["total_samples"], "summary": recent["summary"]})
+        except AppError as error:
+            limitations.append("Recent raw history could not be combined: " + str(error)
+                               + " Extrema cover compiled statistics only; the latest readings may be missing.")
+        if all(value is None for value in summary.values()):
+            limitations.append("No numeric extrema were returned. This does not establish absence of raw history.")
+        return {"name": current.name, "entity_id": current.id, "unit": unit, "scope": scope,
+                "start": first.isoformat() if first else None, "end": last.isoformat(),
+                "retrieved_at": datetime.now(UTC).isoformat(), "summary": summary,
+                "sources": sources, "limitations": limitations}
 
     async def snapshot(self, identity: str) -> tuple[bytes, str]:
         await self.refresh(force=True)

@@ -72,15 +72,35 @@ TOOLS = [
     },
     {
         "type": "function", "name": "read_history",
-        "description": "Read recorded states for a matched entity. Use timezone-aware ISO start/end "
-                       "for calendar periods, or hours for a rolling window (up to seven days). "
-                       "The exact summary uses all returned states; the graph samples may be downsampled.",
+        "description": "Read raw recorded states for an explicit period. Supply timezone-aware ISO start/end "
+                       "or hours for a rolling window (up to seven days per request). There is no default period. "
+                       "For numeric minimum/maximum over longer periods or all available time, use read_statistics. "
+                       "The summary uses all returned states; samples_downsampled affects only the sample array. "
+                       "A requested window or empty raw history does not establish the recorder's retention range.",
         "parameters": {
             "type": "object", "properties": {"handle": {"type": "string"},
                 "hours": {"type": ["integer", "null"], "minimum": 1, "maximum": 168},
                 "start": {"type": ["string", "null"]},
                 "end": {"type": ["string", "null"]}},
             "required": ["handle", "hours", "start", "end"], "additionalProperties": False,
+        }, "strict": True,
+    },
+    {
+        "type": "function", "name": "read_statistics",
+        "description": "Read a sensor's recorded numeric minimum and maximum using Home Assistant's long-term "
+                       "and short-term statistics, plus recent raw states. Use scope=all_available for all time, "
+                       "ever, or the entire observation period, with start/end=null; no lookback limit is imposed. "
+                       "Use scope=period with timezone-aware ISO start and optional end for a specified interval. "
+                       "Returns extrema, not a graph or exact occurrence times. Inspect limitations before answering; "
+                       "missing statistics does not mean the entity has no raw history.",
+        "parameters": {
+            "type": "object", "properties": {
+                "handle": {"type": "string"},
+                "scope": {"type": "string", "enum": ["all_available", "period"]},
+                "start": {"type": ["string", "null"]},
+                "end": {"type": ["string", "null"]},
+            },
+            "required": ["handle", "scope", "start", "end"], "additionalProperties": False,
         }, "strict": True,
     },
     {
@@ -277,7 +297,11 @@ DATA_SCHEMAS = {
                     "items": object_schema({"state": STRING, "time": STRING})},
         "entity_id": STRING, "start": STRING, "end": STRING,
         "total_samples": {"type": "integer"}, "summary": {"type": "object"},
-        "truncated": {"type": "boolean"}}),
+        "source": STRING, "summary_scope": STRING, "samples_downsampled": {"type": "boolean"}}),
+    "read_statistics": object_schema({"name": STRING, "entity_id": STRING, "unit": NULLABLE_STRING,
+        "scope": STRING, "start": NULLABLE_STRING, "end": STRING, "retrieved_at": STRING,
+        "summary": {"type": "object"}, "sources": {"type": "array", "items": {"type": "object"}},
+        "limitations": {"type": "array", "items": STRING}}),
     "recall_context": {"type": "object"},
     "request_camera": {"type": "object"},
     "propose_on_off": object_schema({"status": STRING, "name": STRING, "state": STRING}),

@@ -264,14 +264,17 @@ def test_history_preserves_exact_summary_and_calendar_boundaries(tmp_path):
             return json.dumps([readings]).encode(), "application/json"
 
         home.fetch_core = fetch
-        result = await home.history(item, 24, start=start.isoformat(), end=end.isoformat())
+        result = await home.history(item, start=start.isoformat(), end=end.isoformat())
         assert len(result["samples"]) == 24
         assert result["summary"]["max"] == 99
         assert result["summary"]["last"]["state"] == readings[-1]["state"]
         assert result["total_samples"] == 80
+        assert result["samples_downsampled"]
+        assert result["summary_scope"] == "all_returned_states"
+        assert "truncated" not in result
         assert calls[0][1]["end_time"] == end.isoformat()
         assert calls[0][0].endswith(start.isoformat())
         with pytest.raises(AppError):
-            await home.history(item, 24, start="2020-01-01T00:00:00", end=end.isoformat())
+            await home.history(item, start="2020-01-01T00:00:00", end=end.isoformat())
 
     run(scenario())
