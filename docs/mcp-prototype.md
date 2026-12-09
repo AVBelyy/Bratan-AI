@@ -32,6 +32,9 @@ test this route using its own token.
   generated calls are inspected and never dispatched.
 - The same four requests using one strict `control_home` contract, with stable
   synthetic target IDs and separate power, brightness, position and speed actions.
+- A separate synthetic home exercised through the production agent loop, including
+  explicit skill loading, scoped memory, ambiguity and a clarification follow-up.
+  Its executor has no HA connection; changes affect fixture objects only.
 
 The routing experiment's second revision constrains entity IDs with a JSON Schema
 enum and explicitly distinguishes skill loading, memory facts and configured
@@ -82,7 +85,9 @@ frames remain Bratan responsibilities.
 
 The prototype's `control_home` contract only tests four actions. It does not yet
 implement capability validation, ambiguous-target clarification, policy checks or
-an MCP execution adapter. Production should discover capabilities from HA, retain
+an MCP execution adapter. The [production facade](agent-context.md) separately
+implements capability validation, exact execution and durable clarification.
+Production discovers capabilities from HA and retains
 stable identity and verify that a requested exact target cannot expand into a
 larger name/area match. Use the trusted exact-entity executor when that guarantee
 cannot be provided by native intents.

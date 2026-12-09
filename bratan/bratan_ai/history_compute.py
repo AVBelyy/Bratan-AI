@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 MAX_ROWS = 8192
 MAX_BYTES = 2_000_000
-METRICS = {"min", "max", "mean", "time_mean", "change"}
+METRICS = {"min", "max", "mean", "time_mean", "change", "last"}
 RESERVED = {"target", "name", "unit", "start", "end", "recorded_intervals"}
 
 
@@ -249,6 +249,8 @@ def compute(payload):
                     "_mean": 0.0,
                     "_weight": 0.0,
                     "_change": [],
+                    "_final_value": None,
+                    "_final_until": None,
                     "recorded_intervals": 0,
                     "duration_seconds": 0.0,
                     "count": 0,
@@ -332,6 +334,8 @@ def compute(payload):
                         ):
                             cell["count"] += 1
                     else:
+                        if kind == "segments":
+                            cell["_final_value"], cell["_final_until"] = value, stop
                         lo, hi = (
                             (value, value)
                             if kind == "segments"
@@ -381,6 +385,10 @@ def compute(payload):
                         "mean": cell["_mean"] / cell["_weight"] if cell["_weight"] else None,
                         "time_mean": cell["_mean"] / cell["_weight"] if cell["_weight"] else None,
                         "change": sum(cell["_change"]) if cell["_change"] else None,
+                        "last": cell["_final_value"]
+                        if cell["_final_until"] is not None
+                        and abs(cell["_final_until"] - cell["_last"]) < 0.001
+                        else None,
                     }[key]
             elif analysis["type"] == "duration":
                 row.pop("count")
@@ -399,7 +407,8 @@ def compute(payload):
             )
             else "partial",
             "targets": coverage_details,
-            "meaning": "Coverage of retained source intervals, not proof of continuous physical observation.",
+            "meaning": "Coverage of retained source intervals, "
+            "not proof of continuous physical observation.",
         }
     rows = transform(base, request["transforms"])
     return {"base_rows": base, "rows": rows, "coverage": coverage, "approximate": approximate}

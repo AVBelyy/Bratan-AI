@@ -80,7 +80,9 @@ def test_handshake_and_readonly_round_trip_preserve_optional_native_schema():
     assert session.closed
 
 
-@pytest.mark.parametrize("annotation", [{}, {"readOnlyHint": False}, {"readOnlyHint": "true"}])
+@pytest.mark.parametrize(
+    "annotation", [None, [], {}, {"readOnlyHint": False}, {"readOnlyHint": "true"}]
+)
 def test_even_direct_rpc_cannot_bypass_readonly_gate(annotation):
     session = Session(lambda _: {})
     client = MCPProbe("fixture", session=session)

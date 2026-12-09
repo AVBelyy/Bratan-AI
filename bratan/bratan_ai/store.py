@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .errors import AppError
-from .prompts import LIVE_PROMPT, TEXT_PROMPT
+from .prompts import LIVE_PROMPT, PREVIOUS_TEXT_PROMPT, TEXT_PROMPT
 from .vault import Vault
 
 # Reserve one cent per bounded provider call, including failed or interrupted calls.
@@ -50,6 +50,8 @@ class Store:
             db.executemany("INSERT OR IGNORE INTO setting VALUES (?,?)",
                            (("text_prompt", TEXT_PROMPT), ("live_prompt", LIVE_PROMPT),
                             ("parallel_tools", "1")))
+            db.execute("UPDATE setting SET value=? WHERE name='text_prompt' AND value=?",
+                       (TEXT_PROMPT, PREVIOUS_TEXT_PROMPT))
         self.path.chmod(0o600)
 
     @contextmanager

@@ -1,6 +1,6 @@
 # Братан AI
 
-A Home Assistant OS app for Russian and English chat, local push-to-talk and full-duplex voice. It discovers your home automatically and asks before changing a device.
+A Home Assistant OS app for Russian and English chat, local push-to-talk and full-duplex voice. It discovers your home automatically and follows your control permissions.
 
 ## Try it on your computer
 
@@ -28,7 +28,7 @@ Use **Install Bratan AI** from a published release. For local development, copy 
 
 The HA app creates `/data/bratan.sqlite3` and `/data/inventory.toml` on startup. No setup script is needed. Home Assistant registry events refresh the inventory after devices are added, moved, renamed, or removed. **Inventory** shows the current catalog, downloads the private TOML, and lets you change labels, areas, notes and aliases. Edits follow a registered entity through renames. Removed entities disappear from results, and their edits remain available to clear.
 
-Bratan prepares a local discovery profile from HA services, areas, entity metadata, device links and dashboard cards. It saves the profile in SQLite and refreshes it as the inventory changes. Common room commands, battery summaries and some current climate readings use the local profile. Other requests get a short list of likely entities when the profile finds a match. Each thread retains references to previously retrieved memories and skills and reloads their current contents within its context budget.
+Bratan gives the model a compact catalog from HA services, areas, entity metadata, device links and dashboard cards. The model resolves language and selects exact targets. Approved scoped memories and an enabled skill index are included without keyword filtering; full skill instructions load on demand. `control_home` validates exact device plans, permissions and capabilities before execution. [Context and tool architecture](docs/agent-context.md)
 
 Custom dashboard measurements are included in the model's catalog, including counters without a standard device class. Entity search covers identifiers, labels, devices, integrations and dashboard paths, with optional room, type, class and device filters. Period-specific counters use their current readings. History accepts timezone-aware calendar ranges and returns first/last/min/max from all recorded states before sampling the graph.
 
@@ -36,13 +36,13 @@ Threads retain timestamped tool results and confirmed camera frames separately f
 
 `analyze_history` supports aggregates, calendar series, state durations, transition counts and bounded transformations. It estimates source work before reading HA, preserves coverage and precision, and saves the full base result with its query. Follow-ups reuse `previous_result` to correct an analysis, change periods or replace top-k without losing omitted rows. Saved threads survive restarts; unrecorded Live sessions keep their results in session memory only. [History analysis contract and limits](docs/history.md)
 
-Chat records model requests and responses, tool calls and results, and requests handled locally in SQLite. **Debug mode** shows those records for new and saved turns. **Models → System prompts and tools** edits the text and Live instructions and the parallel tool setting. Parallel reads are bounded. **Knowledge** manages free-form memories, user-supplied `SKILL.md` files and tool access.
+Chat records model requests and responses and tool calls and results in SQLite. **Debug mode** shows those records, active tools and context size for new and saved turns. **Models → System prompts and tools** edits the text and Live instructions and the parallel tool setting. Parallel reads are bounded. **Knowledge** manages free-form memories, user-supplied `SKILL.md` files and tool access.
 
 Assistant replies support Markdown in streaming chat, saved threads, voice captions and camera descriptions. The parser is bundled locally; raw HTML is displayed as text, image URLs do not load automatically, and links open in a separate tab. User messages and debug traces remain literal text. Run `node --test tests/*.test.cjs` for the renderer's formatting and security checks.
 
 **Models** controls the household voice follow-up window. When household voice history is enabled, a short follow-up can resume one recent conversation across speakers. Say “new conversation” to start fresh or “resume” followed by the thread title. [Satellite setup and protocol](satellite/README.md)
 
-An isolated [HA MCP feasibility prototype](docs/mcp-prototype.md) checks native tool discovery, read-only context and model-schema compatibility. It does not replace normal conversation tools.
+Optional HA MCP supplies exposed-entity summaries through `read_home`; exact readings and device execution retain their registry-backed paths. Enable HA's MCP integration with Device control and Read-only. Bratan uses its existing app access and falls back to registry reads if MCP is unavailable. An isolated [MCP probe](docs/mcp-prototype.md) remains available for diagnostics.
 
 ## Data and usage
 

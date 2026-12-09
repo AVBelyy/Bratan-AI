@@ -64,11 +64,13 @@ def utcnow() -> str:
 
 
 def review_details(payload):
+    from .controls import action_label
+
     if "_camera" in payload:
         return {"name": payload["name"], "camera": True, "will_enable_camera": bool(payload.get("_power"))}
     if "_batch" in payload:
         return {"name": payload["name"], "changes": [
-            {"name": entity["name"], "area": entity["area"], "target": target}
+            {"name": entity["name"], "area": entity["area"], "target": action_label(target)}
             for entity, target in payload["_batch"]
         ]}
     return {"name": payload["name"]}

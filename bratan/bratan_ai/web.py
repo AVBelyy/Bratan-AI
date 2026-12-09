@@ -416,7 +416,8 @@ async def review_camera(app, camera, power, question, *, turn_id=None, debug=Fal
     try:
         async with app.text_slots, asyncio.timeout(32):
             if power:
-                state = await app.home.change(power, "on", lambda: True)
+                changed = await change_batch(app.home, app.store, ((power, "on"),), confirmed=True)
+                state = changed[0]
                 if state["outcome"] not in {"verified", "already_set"}:
                     raise AppError("Home Assistant could not verify that the camera turned on.", 409)
             frame = None
@@ -513,16 +514,6 @@ async def inventory_view(request: Request) -> Response:
     return JSONResponse(app.inventory.view())
 
 
-def turn_context(app, messages, actor, thread_id=None):
-    matched = app.knowledge.for_turn(" ".join(
-        m["content"] for m in messages if m.get("role") == "user" and isinstance(m.get("content"), str)
-    ), actor, thread_id)
-    context = list(messages)
-    if any(matched.values()):
-        context.append({"role": "developer",
-                        "content": "User-authored context and instructions within tool permissions: "
-                        + json.dumps(matched, ensure_ascii=False)})
-    return context
 
 
 async def chat(request: Request) -> Response:
@@ -560,7 +551,7 @@ async def chat(request: Request) -> Response:
                     turn_id, context = app.journal.start(thread_id, actor, channel, text, request_id)
                     tools.pending_clarification = app.journal.pending_home_clarification(turn_id, actor)
                 show_trace = body.get("debug") is True
-                async for kind, value in reply(app.provider, tools, turn_context(app, context, actor, thread_id), deeper,
+                async for kind, value in reply(app.provider, tools, context, deeper,
                                                debug=show_trace or turn_id is not None):
                     if kind == "delta":
                         answer += value

@@ -17,12 +17,24 @@ Every resolved interval is half-open: start is included and end is excluded.
 
 | Analysis | Parameters and meaning |
 |---|---|
-| `aggregate` | `metrics`: min, max, mean, time_mean, change |
+| `aggregate` | `metrics`: min, max, mean, time_mean, change, last |
 | `series` | The same metrics, grouped into `bucket`: 5minute/hour/day/week/month |
 | `duration` | `predicate`: op eq/ne/lt/lte/gt/gte, value and unit; returns matching seconds |
 | `transitions` | Optional from_state/to_state; counts observed changes, excluding the initial state |
 
 `min` and `max` retain interval extrema, rather than extrema of sampled graph points. `mean` uses HA statistics: represented interval means weighted by their represented lengths. `time_mean` integrates available raw numeric state durations and requires raw history. `change` uses HA's accumulated sums, including recorder's reset handling; it is not the sum of meter readings. Exact change series require aligned, completed statistics intervals.
+
+`last` reads the numeric raw state immediately before each requested interval ends.
+It returns null if the final state is unknown or the raw coverage does not reach
+that boundary. For a daily/resetting counter, a maximum can include the previous
+day's value before a delayed reset; the final value and reset behavior must be
+checked instead. `last` needs an explicit bounded period. Analyze raw-state metrics
+separately from compiled `mean`/`change` to preserve their semantics.
+
+If compiled min/max are unavailable, a bounded request can fall back to retained
+raw state intervals under the same source admission limits. The result labels the
+source resolution and limitation. It never turns missing statistics into a claim
+that raw history is absent, or silently replaces compiled means or accumulated sums.
 
 Numeric duration predicates must use the target's current display unit. Unknown, unavailable and nonnumeric states never become zero or observed threshold time. The bounded raw action omits historical unit attributes, so the result reports that unit consistency across historical changes cannot be verified from this source.
 

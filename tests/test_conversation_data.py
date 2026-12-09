@@ -49,11 +49,12 @@ def test_custom_measurements_are_discoverable_and_readable_across_turns(tmp_path
         home = Home(item)
         first = HomeTools(home, store, "reader", False)
         context = first.home_context(await home.discovery_profile())
-        assert context["dashboard_measurements"][0]["entity_id"] == item.id
-        found = await first.run("find_entities", {"query": "cat litter visits today"})
+        assert context["entities"][0][0] == entity_handle(item)
+        assert context["entities"][0][1] == item.name
+        found = await first.run("find_entities", {"query": "visits today"})
         assert found["total"] == 1
         handle = found["matches"][0]["handle"]
-        assert (await first.run("find_entities", {"query": "pet care"}))["total"] == 1
+        assert (await first.run("find_entities", {"query": "pet-care"}))["total"] == 1
         second = HomeTools(home, store, "reader", False)
         home.entities = [Entity(item.id, item.identity, item.name, "4", unit="visits")]
         reading = await second.run("read_state", {"handle": handle})
@@ -68,7 +69,7 @@ def test_chat_replays_original_tool_data_with_debug_disabled(tmp_path):
     item = measurement()
 
     class Model:
-        async def stream(self, context, deep, allowed, *, debug):
+        async def stream(self, context, deep, allowed, *, debug, definitions=None):
             del deep, debug
             question = next(m["content"] for m in reversed(context)
                             if m.get("role") == "user" and isinstance(m.get("content"), str))
@@ -119,7 +120,7 @@ def test_camera_follow_up_gets_same_image_after_restart_without_new_capture(tmp_
         journal.finish(turn, "Please confirm the frame.", completed=True)
 
         class CameraModel:
-            async def stream(self, context, deep, allowed, *, debug):
+            async def stream(self, context, deep, allowed, *, debug, definitions=None):
                 yield "An animal is on the rug."
                 yield ModelResult([])
 
@@ -133,7 +134,7 @@ def test_camera_follow_up_gets_same_image_after_restart_without_new_capture(tmp_
                           journal=reopened, thread_id=thread)
 
         class FollowUpModel:
-            async def stream(self, context, deep, allowed, *, debug):
+            async def stream(self, context, deep, allowed, *, debug, definitions=None):
                 frames = [p for m in context if isinstance(m.get("content"), list)
                           for p in m["content"] if p["type"] == "input_image"]
                 assert len(frames) == 1
@@ -167,7 +168,7 @@ def test_recalling_an_older_image_replaces_the_automatically_included_frame(tmp_
         _, context = journal.start(thread, "reader", "text", "Look at the earlier frame", "follow-up")
 
         class Model:
-            async def stream(self, context, deep, allowed, *, debug):
+            async def stream(self, context, deep, allowed, *, debug, definitions=None):
                 if not any(m.get("type") == "function_call_output" for m in context):
                     yield ModelResult([{"type": "function_call", "name": "recall_context",
                                         "call_id": "recall", "arguments": json.dumps({
@@ -195,13 +196,14 @@ def test_partial_search_never_authorizes_a_device_change(tmp_path):
         tools = HomeTools(Home(light), Store(tmp_path), "reader", False,
                           request_text="Turn on the missing lamp")
         results = await tools.run("find_entities", {"query": "missing lamp"})
-        assert results["total"] == 1
+        assert results["total"] == 0
+        results = await tools.run("find_entities", {"query": "lamp"})
         match = results["matches"][0]
-        assert not match["may_propose_on_off"]
+        assert "action_candidate" not in results
         assert "error" in await tools.run("propose_on_off", {"handle": match["handle"], "state": "on"})
         exact = await tools.run("find_entities", {"query": "missing lamp", "action": "on"})
         assert exact["total"] == 0
-        assert exact["action_candidate"] is None
+        assert "action_candidate" not in exact
 
     run(scenario())
 

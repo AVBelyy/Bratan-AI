@@ -1,5 +1,6 @@
 """User-written skills and scoped free-form memory."""
 
+import json
 import re
 import sqlite3
 from uuid import uuid4
@@ -7,20 +8,9 @@ from uuid import uuid4
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 
-WORD = re.compile(r"[^\W_]+")
-TOPICS = (
-    ("weight", "weigh", "вес", "взвес", "масс"),
-    ("pet", "cat", "dog", "кот", "кош", "питом"),
-    ("temperature", "температур", "градус"),
-    ("humidity", "влажн"),
-    ("brief", "concise", "short", "кратк", "коротк"),
+SECRET = re.compile(
+    r"\b(?:sk-[a-z0-9_-]{15,}|gh[pousr]_[a-z0-9_]{15,}|github_pat_[a-z0-9_]{15,})", re.I
 )
-STYLE_PREFERENCE = re.compile(
-    r"\b(?:prefer\w*|предпочита\w*|люблю)\b.{0,100}"
-    r"\b(?:repl\w*|respons\w*|answer\w*|ответ\w*|кратк\w*|коротк\w*|language|язык\w*)\b",
-    re.I,
-)
-SECRET = re.compile(r"\b(?:sk-[a-z0-9_-]{15,}|gh[pousr]_[a-z0-9_]{15,}|github_pat_[a-z0-9_]{15,})", re.I)
 SKILL_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 DDL = """
 CREATE TABLE IF NOT EXISTS memory (
@@ -28,17 +18,6 @@ CREATE TABLE IF NOT EXISTS memory (
     source TEXT NOT NULL, entity_ref TEXT, created TEXT NOT NULL, updated TEXT NOT NULL,
     approved INTEGER NOT NULL, UNIQUE(owner, body)
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS memory_search USING fts5(id UNINDEXED, body, tokenize='unicode61');
-CREATE TRIGGER IF NOT EXISTS memory_insert AFTER INSERT ON memory BEGIN
-    INSERT INTO memory_search VALUES (new.id, new.body);
-END;
-CREATE TRIGGER IF NOT EXISTS memory_update AFTER UPDATE OF body ON memory BEGIN
-    DELETE FROM memory_search WHERE id=old.id;
-    INSERT INTO memory_search VALUES (new.id, new.body);
-END;
-CREATE TRIGGER IF NOT EXISTS memory_delete AFTER DELETE ON memory BEGIN
-    DELETE FROM memory_search WHERE id=old.id;
-END;
 CREATE TABLE IF NOT EXISTS skill (
     name TEXT PRIMARY KEY, description TEXT NOT NULL, markdown TEXT NOT NULL,
     enabled INTEGER NOT NULL, updated TEXT NOT NULL
@@ -50,19 +29,6 @@ CREATE TABLE IF NOT EXISTS thread_knowledge (
 );
 CREATE TABLE IF NOT EXISTS tool_permission (name TEXT PRIMARY KEY, enabled INTEGER NOT NULL);
 """
-
-
-def words(text: str) -> set[str]:
-    return {word for word in WORD.findall(text.casefold().replace("ё", "е")) if 3 <= len(word) <= 40}
-
-
-def keywords(query: str) -> list[str]:
-    tokens = words(query)
-    expanded = set(tokens)
-    for topic in TOPICS:
-        if any(token.startswith(term) for term in topic for token in tokens):
-            expanded.update(topic)
-    return sorted(expanded)[:45]
 
 
 def skill_fields(markdown: str) -> tuple[str, str]:
@@ -101,15 +67,32 @@ class Knowledge:
         self.store = store
         with store.connect() as db:
             db.executescript(DDL)
+            # Preserve opt-outs from the old tool layout when upgrading.
+            for name, previous in {
+                "control_home": ("home_request", "apply_home_action", "propose_on_off"),
+                "read_home": ("read_state",),
+            }.items():
+                if any(
+                    db.execute(
+                        "SELECT 1 FROM tool_permission WHERE name=? AND enabled=0", (old,)
+                    ).fetchone()
+                    for old in previous
+                ):
+                    db.execute("INSERT OR IGNORE INTO tool_permission VALUES (?,0)", (name,))
 
     def view(self, user: str):
         with self.store.connect() as db:
-            memory = db.execute("""SELECT * FROM memory WHERE owner IN (?,?) ORDER BY updated DESC LIMIT 250""",
-                                (HOUSEHOLD, user)).fetchall()
+            memory = db.execute(
+                """SELECT * FROM memory WHERE owner IN (?,?) ORDER BY updated DESC LIMIT 250""",
+                (HOUSEHOLD, user),
+            ).fetchall()
             skills = db.execute("SELECT * FROM skill ORDER BY name").fetchall()
             permissions = dict(db.execute("SELECT name, enabled FROM tool_permission"))
-        return {"memories": [dict(row) for row in memory], "skills": [dict(row) for row in skills],
-                "permissions": permissions}
+        return {
+            "memories": [dict(row) for row in memory],
+            "skills": [dict(row) for row in skills],
+            "permissions": permissions,
+        }
 
     def save(self, body: str, owner: str, source: str, *, approved=True, entity_ref=None) -> str:
         text = memory_text(body)
@@ -117,24 +100,34 @@ class Knowledge:
             raise AppError("Invalid entity reference.")
         now = utcnow()
         with self.store.connect() as db:
-            db.execute("INSERT OR IGNORE INTO memory VALUES (?,?,?,?,?,?,?,?)",
-                       (uuid4().hex, owner, text, source, entity_ref, now, now, approved))
-            return db.execute("SELECT id FROM memory WHERE owner=? AND body=?", (owner, text)).fetchone()[0]
+            db.execute(
+                "INSERT OR IGNORE INTO memory VALUES (?,?,?,?,?,?,?,?)",
+                (uuid4().hex, owner, text, source, entity_ref, now, now, approved),
+            )
+            return db.execute(
+                "SELECT id FROM memory WHERE owner=? AND body=?", (owner, text)
+            ).fetchone()[0]
 
     def update(self, identifier: str, user: str, operation: str, body=None):
         with self.store.connect() as db:
-            entry = db.execute("SELECT * FROM memory WHERE id=? AND owner IN (?,?)",
-                               (identifier, user, HOUSEHOLD)).fetchone()
+            entry = db.execute(
+                "SELECT * FROM memory WHERE id=? AND owner IN (?,?)", (identifier, user, HOUSEHOLD)
+            ).fetchone()
             if not entry:
                 raise AppError("Memory is unavailable.", 404)
             if operation == "forget":
                 db.execute("DELETE FROM memory WHERE id=?", (identifier,))
             elif operation == "approve":
-                db.execute("UPDATE memory SET approved=1, updated=? WHERE id=?", (utcnow(), identifier))
+                db.execute(
+                    "UPDATE memory SET approved=1, updated=? WHERE id=?", (utcnow(), identifier)
+                )
             elif operation == "edit":
                 try:
-                    db.execute("""UPDATE memory SET body=?, entity_ref=NULL, approved=1,
-                        source='edited',updated=? WHERE id=?""", (memory_text(body), utcnow(), identifier))
+                    db.execute(
+                        """UPDATE memory SET body=?, entity_ref=NULL, approved=1,
+                        source='edited',updated=? WHERE id=?""",
+                        (memory_text(body), utcnow(), identifier),
+                    )
                 except sqlite3.IntegrityError as error:
                     raise AppError("This memory is already saved.", 409) from error
             else:
@@ -145,15 +138,21 @@ class Knowledge:
         if SECRET.search(markdown):
             raise AppError("Use the separate secrets page for credentials.")
         with self.store.connect() as db:
-            db.execute("""INSERT INTO skill VALUES (?,?,?,1,?) ON CONFLICT(name) DO UPDATE SET
-                description=excluded.description, markdown=excluded.markdown, updated=excluded.updated""",
-                       (name, description, markdown, utcnow()))
+            db.execute(
+                """INSERT INTO skill VALUES (?,?,?,1,?) ON CONFLICT(name) DO UPDATE SET
+                description=excluded.description, markdown=excluded.markdown,
+                updated=excluded.updated""",
+                (name, description, markdown, utcnow()),
+            )
         return name
 
     def toggle(self, kind: str, name: str, enabled: bool):
         with self.store.connect() as db:
             if kind == "skill":
-                if db.execute("UPDATE skill SET enabled=? WHERE name=?", (enabled, name)).rowcount != 1:
+                if (
+                    db.execute("UPDATE skill SET enabled=? WHERE name=?", (enabled, name)).rowcount
+                    != 1
+                ):
                     raise AppError("Skill is unavailable.", 404)
             elif kind == "tool":
                 db.execute("INSERT OR REPLACE INTO tool_permission VALUES (?,?)", (name, enabled))
@@ -165,82 +164,114 @@ class Knowledge:
             row = db.execute("SELECT enabled FROM tool_permission WHERE name=?", (name,)).fetchone()
             return not row or bool(row["enabled"])
 
-    def bindings(self, query: str, user: str) -> list[str]:
-        phrase = " ".join(WORD.findall(query.casefold()))
-        with self.store.connect() as db:
-            rows = db.execute("""SELECT body,entity_ref FROM memory
-                WHERE owner IN (?,?) AND entity_ref IS NOT NULL AND approved=1 LIMIT 300""",
-                              (user, HOUSEHOLD)).fetchall()
-        if not phrase:
-            return []
-        matches = [row["entity_ref"] for row in rows if len(phrase) >= 5
-                   and f" {phrase} " in " " + " ".join(WORD.findall(row["body"].casefold())) + " "]
-        return list(dict.fromkeys(matches))
-
     def for_turn(self, query: str, user: str, thread_id: str | None = None) -> dict:
-        tokens = keywords(query)
-        expression = " OR ".join(f'"{token}"*' for token in tokens)
+        # No query-dependent filtering: a different language must not hide saved context.
+        del query
         with self.store.connect() as db:
-            matches = []
-            if expression:
-                matches = db.execute("""
-                    SELECT memory.id,memory.body,memory.source
-                    FROM memory_search JOIN memory ON memory.id=memory_search.id
-                    WHERE memory_search MATCH ? AND owner IN (?,?) AND approved=1
-                    ORDER BY bm25(memory_search),updated DESC LIMIT 5
-                """, (expression, user, HOUSEHOLD)).fetchall()
-            recent = db.execute("""
-                SELECT id,body,source FROM memory WHERE owner IN (?,?) AND approved=1
-                AND entity_ref IS NULL ORDER BY updated DESC LIMIT 50
-            """, (user, HOUSEHOLD)).fetchall()
-            skills = db.execute("SELECT * FROM skill WHERE enabled=1 ORDER BY name").fetchall()
-            prior_memories = []
-            prior_skills = []
             if thread_id:
-                prior_memories = db.execute("""
-                    SELECT m.id,m.body,m.source FROM thread_knowledge t JOIN memory m ON t.reference=m.id
-                    WHERE t.thread_id=? AND t.actor=? AND t.kind='memory'
-                        AND m.owner IN (?,?) AND m.approved=1 ORDER BY t.touched DESC, m.id
-                """, (thread_id, user, user, HOUSEHOLD)).fetchall()
-                prior_skills = db.execute("""
-                    SELECT s.* FROM thread_knowledge t JOIN skill s ON t.reference=s.name
+                from .journal import Journal
+
+                Journal.access(db, thread_id, user, active=True)
+            memories = db.execute(
+                """SELECT id,body,source,entity_ref FROM memory
+                WHERE owner IN (?,?) AND approved=1 ORDER BY updated DESC,id""",
+                (user, HOUSEHOLD),
+            ).fetchall()
+            skills = db.execute(
+                "SELECT name,description FROM skill WHERE enabled=1 ORDER BY name"
+            ).fetchall()
+            loaded = []
+            if thread_id:
+                loaded = db.execute(
+                    """SELECT s.* FROM thread_knowledge t JOIN skill s ON t.reference=s.name
                     WHERE t.thread_id=? AND t.actor=? AND t.kind='skill' AND s.enabled=1
-                    ORDER BY t.touched DESC, s.name
-                """, (thread_id, user)).fetchall()
-            preferences = [row for row in recent if STYLE_PREFERENCE.search(row["body"])][:2]
-            query_words = set(tokens)
-            ranked = sorted(
-                ((len(query_words & words(row["name"] + " " + row["description"])), row) for row in skills),
-                key=lambda item: (-item[0], item[1]["name"]),
-            )
-            fresh_skills = [row for score, row in ranked[:2] if score]
-            if thread_id:
-                now = utcnow()
-                db.executemany("INSERT OR REPLACE INTO thread_knowledge VALUES (?,?,?,?,?)", [
-                    *((thread_id, user, "memory", row["id"], now) for row in [*preferences, *matches]),
-                    *((thread_id, user, "skill", row["name"], now) for row in fresh_skills),
-                ])
+                    ORDER BY t.touched DESC,s.name""",
+                    (thread_id, user),
+                ).fetchall()
 
-        def within_budget(rows, key, field, limit, budget):
-            selected = []
-            seen = set()
+        def page(rows, budget):
+            result, used = [], 0
             for row in rows:
-                if row[key] in seen:
-                    continue
-                content = row[field][:limit]
-                cost = len(content.encode()) + 128
-                if cost > budget:
-                    continue
-                budget -= cost
-                seen.add(row[key])
-                selected.append((row, content))
-            return selected
+                size = len(json.dumps(row, ensure_ascii=False).encode())
+                if used + size > budget:
+                    break
+                result.append(row)
+                used += size
+            return result
 
+        memory_rows = [
+            {
+                "id": row["id"],
+                "text": row["body"],
+                "source": row["source"],
+                **({"entity_ref": row["entity_ref"]} if row["entity_ref"] else {}),
+            }
+            for row in memories
+        ]
+        selected = page(memory_rows, 24_000)
+        skill_rows = page([dict(row) for row in skills], 16_000)
+        instructions = page(
+            [{"name": row["name"], "instructions": row["markdown"]} for row in loaded], 32_000
+        )
         return {
-            "memories": [{"text": body, "source": row["source"]} for row, body in within_budget(
-                [*preferences, *matches, *prior_memories], "id", "body", 800, 5_000,
-            )],
-            "skills": [{"name": row["name"], "instructions": body} for row, body in within_budget(
-                [*fresh_skills, *prior_skills], "name", "markdown", 3500, 7_000,
-            )],
+            "memories": selected,
+            "memories_total": len(memories),
+            "memories_complete": len(selected) == len(memories),
+            "skills": skill_rows,
+            "skills_total": len(skills),
+            "skills_complete": len(skill_rows) == len(skills),
+            "loaded_skills": instructions,
         }
+
+    def read(self, user, kind, reference=None, offset=0, *, thread_id=None):
+        if type(offset) is not int or offset < 0 or kind not in {"skill", "memory"}:
+            raise AppError("Choose skill or memory and a nonnegative offset.")
+        if reference is not None and (not isinstance(reference, str) or len(reference) > 100):
+            raise AppError("Choose a saved knowledge reference.")
+        with self.store.connect() as db:
+            if thread_id:
+                from .journal import Journal
+
+                Journal.access(db, thread_id, user, active=True)
+            if kind == "skill":
+                if reference:
+                    row = db.execute(
+                        "SELECT * FROM skill WHERE name=? AND enabled=1", (reference,)
+                    ).fetchone()
+                    if not row:
+                        raise AppError("Skill is unavailable.", 404)
+                    text = row["markdown"]
+                    end = min(offset + 16_000, len(text))
+                    if thread_id:
+                        db.execute(
+                            "INSERT OR REPLACE INTO thread_knowledge VALUES (?,?,?,?,?)",
+                            (thread_id, user, "skill", reference, utcnow()),
+                        )
+                    return {
+                        "name": reference,
+                        "instructions": text[offset:end],
+                        "complete": offset == 0 and end == len(text),
+                        "offset": offset,
+                        "next_offset": end if end < len(text) else None,
+                    }
+                rows = db.execute(
+                    "SELECT name,description FROM skill WHERE enabled=1 ORDER BY name"
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    """SELECT id,body AS text,source,entity_ref FROM memory
+                    WHERE owner IN (?,?) AND approved=1 ORDER BY updated DESC,id""",
+                    (user, HOUSEHOLD),
+                ).fetchall()
+                if reference:
+                    row = next((row for row in rows if row["id"] == reference), None)
+                    if row is None:
+                        raise AppError("Memory is unavailable.", 404)
+                    return dict(row)
+            selected = [dict(row) for row in rows[offset : offset + 8]]
+            end = offset + len(selected)
+            return {
+                "items": selected,
+                "total": len(rows),
+                "next_offset": end if end < len(rows) else None,
+            }

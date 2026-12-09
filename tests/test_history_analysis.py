@@ -461,7 +461,7 @@ def test_tool_loop_replays_query_provenance_without_debug_enabled(tmp_path):
         tools = HomeTools(home, store, "reader", False, journal=journal, thread_id=thread)
 
         class Model:
-            async def stream(self, context, deep, allowed, *, debug):
+            async def stream(self, context, deep, allowed, *, debug, definitions=None):
                 if not any(m.get("type") == "function_call_output" for m in context):
                     yield ModelResult(
                         [
@@ -830,7 +830,7 @@ def test_unrecorded_live_delegations_replay_query_evidence_before_the_followup(t
         contexts = []
 
         class Model:
-            async def stream(self, context, deep, allowed, *, debug):
+            async def stream(self, context, deep, allowed, *, debug, definitions=None):
                 if any(m.get("type") == "function_call_output" for m in context):
                     yield "The historical calculation is complete."
                     yield ModelResult([])
@@ -887,5 +887,84 @@ def test_unrecorded_live_delegations_replay_query_evidence_before_the_followup(t
             assert db.execute("SELECT COUNT(*) FROM turn").fetchone()[0] == 0
             assert db.execute("SELECT COUNT(*) FROM history_result").fetchone()[0] == 0
         assert len(session.history_results) == 2
+
+    asyncio.run(scenario())
+
+
+def test_last_raw_value_handles_late_daily_reset_and_unknown_tail(tmp_path):
+    async def scenario():
+        home, journal, thread, handles = setup(tmp_path)
+        key = next(iter(handles))
+        entity = handles[key]
+
+        def point(start, end, state):
+            return {
+                "start": (FIRST + timedelta(seconds=start)).isoformat(),
+                "end": (FIRST + timedelta(seconds=end)).isoformat(),
+                "state": state,
+            }
+
+        home.analysis_segments.return_value = {
+            entity.id: [point(0, 120, "9"), point(120, 3600, "0"), point(3600, 86400, "2")]
+        }
+        engine = HistoryAnalysis(home, journal, "reader", thread)
+        last = await engine.analyze(
+            query(key, period=interval(1), analysis={"type": "aggregate", "metrics": ["last"]}),
+            handles,
+        )
+        assert last["status"] == "ok" and last["rows"][0]["last"] == 2, last
+        assert last["coverage"]["status"] == "complete"
+        home.analysis_statistics.assert_not_awaited()
+        maximum = await engine.analyze(
+            follow(last["result_ref"], analysis={"type": "aggregate", "metrics": ["max"]}), handles
+        )
+        assert maximum["rows"][0]["max"] == 9 and maximum["execution"]["cache_hit"]
+        assert home.analysis_segments.await_count == 1
+        home.analysis_segments.return_value[entity.id][-1] = point(3600, 82800, "2")
+        home.analysis_segments.return_value[entity.id].append(point(82800, 86400, "unknown"))
+        unknown = await engine.analyze(
+            query(key, period=interval(1), analysis={"type": "aggregate", "metrics": ["last"]}),
+            handles,
+        )
+        assert unknown["rows"][0]["last"] is None and unknown["coverage"]["status"] == "partial"
+
+    asyncio.run(scenario())
+
+
+def test_missing_compiled_extrema_can_fall_back_but_not_change_mean_semantics(tmp_path):
+    async def scenario():
+        home, journal, thread, handles = setup(tmp_path)
+        key = next(iter(handles))
+        entity = handles[key]
+        home.analysis_statistics.side_effect = AppError("No compiled extrema", 422)
+        home.analysis_segments.return_value = {
+            entity.id: [
+                {
+                    "start": FIRST.isoformat(),
+                    "end": (FIRST + timedelta(days=1)).isoformat(),
+                    "state": "2",
+                }
+            ]
+        }
+        engine = HistoryAnalysis(home, journal, "reader", thread)
+        result = await engine.analyze(
+            query(
+                key,
+                period=interval(1),
+                analysis={"type": "series", "bucket": "hour", "metrics": ["min", "max"]},
+            ),
+            handles,
+        )
+        assert result["status"] == "ok" and len(result["rows"]) == 24, result
+        assert result["accuracy"]["source_resolution"] == "states"
+        assert any("bounded retained raw" in item for item in result["limitations"])
+        assert home.analysis_segments.await_count == 1
+        engine = HistoryAnalysis(home, journal, "reader", thread)
+        mean = await engine.analyze(
+            query(key, period=interval(1), analysis={"type": "aggregate", "metrics": ["mean"]}),
+            handles,
+        )
+        assert mean["status"] == "unsupported"
+        assert home.analysis_segments.await_count == 1
 
     asyncio.run(scenario())

@@ -87,7 +87,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         home._inventory_write.cancel()
         home.publish_inventory()
         self.assertEqual(inventory.view()["discovered"][0]["entity_id"], original)
-        self.assertNotIn("19", (self.path / "inventory.toml").read_text())
+        self.assertNotIn("state", tomllib.loads(
+            (self.path / "inventory.toml").read_text()
+        )["discovered"][0])
         home.stop()
 
     async def test_threads_survive_restart_and_private_context_stays_scoped(self):
@@ -125,8 +127,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(context["memories"]), 2)
         self.assertEqual(context["skills"][0]["name"], "office-temperature")
         self.assertEqual(len(knowledge.for_turn("office temperature", HOUSEHOLD)["memories"]), 1)
-        self.assertEqual(knowledge.for_turn("What time is it?", "reader")["memories"][0]["text"],
-                         "I prefer concise replies.")
+        self.assertIn("I prefer concise replies.",
+                      [m["text"] for m in knowledge.for_turn("What time is it?", "reader")["memories"]])
         knowledge.update(personal, "reader", "edit", "I prefer replies in Spanish.")
         self.assertTrue(knowledge.for_turn("hello", "reader")["memories"])
         with self.assertRaises(AppError):

@@ -163,13 +163,6 @@ class LiveSession:
                         tools.pending_clarification = self.app.journal.pending_home_clarification(turn_id, self.user)
                         self.attach_trace(turn_id)
                         self.journaled = True
-                    context = self.app.knowledge.for_turn(" ".join(
-                        message["content"] for message in messages if message.get("role") == "user"
-                        and isinstance(message.get("content"), str)
-                    ), self.user, self.thread_id)
-                    if any(context.values()):
-                        messages = [*messages, {"role": "developer", "content":
-                                    "Scoped user context: " + json.dumps(context, ensure_ascii=False)}]
                     async for kind, value in reply(self.app.provider, tools, messages, deep,
                                                    debug=self.debug or turn_id is not None):
                         if kind == "delta":

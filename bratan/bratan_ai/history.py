@@ -106,19 +106,35 @@ HISTORY_TOOLS = [
         "type": "function",
         "name": "analyze_history",
         "strict": True,
-        "description": "Analyze discovered entities' history with aggregate, series, duration or transitions. "
-        "Targets accept returned entity_ handles or exact discovered entity_id values; prefer handles. "
-        "Choose an explicit period; calendar periods use HA's timezone (offset -1 means previous period). "
-        "min/max/mean use retained HA statistics; time_mean integrates numeric raw state durations; change is "
-        "meter consumption from recorded sums. duration returns seconds matching a predicate (supply the "
-        "display unit for numeric thresholds); transitions counts actual from/to changes, not an initial state. "
-        "Transforms run after the base analysis: subtract, compare targets, difference, rolling_mean (window "
-        "in consecutive buckets), filter, sort, top_k. Nulls stay unknown. For a follow-up, pass previous_result "
-        "and null for unchanged targets/period/analysis/transforms. A supplied transforms array REPLACES the "
-        "previous pipeline over its FULL BASE data, never over a truncated preview or top-k subset. [] clears "
-        "transforms. Period bounds stay frozen unless replaced or refresh=true. Read status, coverage and "
-        "accuracy; never treat requested dates as retention. Limits may require a narrower request; never "
-        "silently change dates or precision. Results and unsuccessful valid requests have durable result_ref "
+        "description": "Analyze discovered entities' history with aggregate, series, "
+        "duration or transitions. "
+        "Targets accept returned entity_ handles or exact discovered "
+        "entity_id values; prefer handles. "
+        "Choose an explicit period; calendar periods use HA's timezone "
+        "(offset -1 means previous period). "
+        "min/max/mean use retained HA statistics; bounded min/max can fall back to raw states. "
+        "last returns the numeric raw state immediately before the period "
+        "ends, or null if unknown; "
+        "use last for a past daily/resetting counter, not max or transitions. "
+        "time_mean integrates numeric raw state durations; change is "
+        "meter consumption from recorded sums. duration returns seconds "
+        "matching a predicate (supply the "
+        "display unit for numeric thresholds); transitions counts actual "
+        "from/to changes, not an initial state. "
+        "Transforms run after the base analysis: subtract, compare "
+        "targets, difference, rolling_mean (window "
+        "in consecutive buckets), filter, sort, top_k. Nulls stay "
+        "unknown. For a follow-up, pass previous_result "
+        "and null for unchanged targets/period/analysis/transforms. A "
+        "supplied transforms array REPLACES the "
+        "previous pipeline over its FULL BASE data, never over a "
+        "truncated preview or top-k subset. [] clears "
+        "transforms. Period bounds stay frozen unless replaced or "
+        "refresh=true. Read status, coverage and "
+        "accuracy; never treat requested dates as retention. Limits may "
+        "require a narrower request; never "
+        "silently change dates or precision. Results and unsuccessful "
+        "valid requests have durable result_ref "
         "handles within this thread. Exact occurrence times are unavailable from statistics.",
         "parameters": schema(
             {
@@ -127,7 +143,8 @@ HISTORY_TOOLS = [
                     "type": ["array", "null"],
                     "items": STRING,
                     "maxItems": MAX_TARGETS,
-                    "description": "Entity handles or exact entity_id values from the catalog/find_entities. Null inherits previous_result targets.",
+                    "description": "Entity handles or exact entity_id values from the "
+                    "catalog/find_entities. Null inherits previous_result targets.",
                 },
                 "period": {"anyOf": [{"type": "null"}, *PERIODS]},
                 "analysis": {"anyOf": [{"type": "null"}, *ANALYSES]},
@@ -145,9 +162,12 @@ HISTORY_TOOLS = [
         "type": "function",
         "name": "read_history_result",
         "strict": True,
-        "description": "Read a saved analysis result or the next page using result_ref and next_offset. "
-        "No new HA query occurs. For corrections or another calculation, use analyze_history(previous_result=ref). "
-        "Offsets index the complete computed result; coverage and the original request accompany every page.",
+        "description": "Read a saved analysis result or the next page using result_ref "
+        "and next_offset. "
+        "No new HA query occurs. For corrections or another calculation, "
+        "use analyze_history(previous_result=ref). "
+        "Offsets index the complete computed result; coverage and the "
+        "original request accompany every page.",
         "parameters": schema(
             {"result_ref": STRING, "offset": {"type": ["integer", "null"], "minimum": 0}}
         ),
@@ -267,9 +287,10 @@ def resolve_period(period, home_timezone, now=None):
 
 
 def source_kind(period, analysis):
-    if analysis["type"] in {"duration", "transitions"} or "time_mean" in analysis.get(
-        "metrics", []
-    ):
+    if analysis["type"] in {"duration", "transitions"} or set(analysis.get("metrics", [])) & {
+        "time_mean",
+        "last",
+    }:
         return "segments"
     aligned = period["start"] is None or all(
         timestamp(period[key]) % 3600 == 0 for key in ("start", "end")
@@ -433,8 +454,12 @@ class HistoryAnalysis:
         if (
             meta["period"] == period
             and [t["identity"] for t in meta["targets"]] == [t["identity"] for t in targets]
-            and data["kind"] == kind
-            and (kind == "segments" or set(metrics) <= set(data["metrics"]))
+            and (
+                data["kind"] == kind
+                or data["kind"] == "segments"
+                and set(metrics) <= {"min", "max", "last", "time_mean"}
+            )
+            and (data["kind"] == "segments" or set(metrics) <= set(data["metrics"]))
             and not (
                 request["analysis"].get("bucket") == "5minute" and data["resolution"] != "5minute"
             )
@@ -442,13 +467,13 @@ class HistoryAnalysis:
             return data
         return None
 
-    async def source(self, entities, targets, period, analysis, allow_approximation=False):
+    async def source(
+        self, entities, targets, period, analysis, allow_approximation=False, *, force_raw=False
+    ):
         first = timestamp(period["start"]) if period["start"] else None
         last = timestamp(period["end"])
-        raw = analysis["type"] in {"duration", "transitions"} or "time_mean" in analysis.get(
-            "metrics", []
-        )
-        kind = source_kind(period, analysis)
+        raw = force_raw or source_kind(period, analysis) == "segments"
+        kind = "segments" if raw else source_kind(period, analysis)
         metrics = analysis.get("metrics", [])
         resolution = "5minute" if analysis.get("bucket") == "5minute" else "hour"
         if kind != "summary" and first is None:
@@ -584,7 +609,7 @@ class HistoryAnalysis:
                                     "mean": value,
                                 }
                             )
-                # Recent uncompiled states may contain a new extreme. Means and changes remain compiled statistics.
+                # Fresh states can add an extreme; means/changes remain compiled statistics.
                 if kind == "summary" and set(metrics) & {"min", "max"}:
                     recent_start = datetime.fromtimestamp(
                         max(first or last - 3600, last - 3600), UTC
@@ -704,10 +729,16 @@ class HistoryAnalysis:
             analysis = request["analysis"]
             if "metrics" in analysis and (
                 not analysis["metrics"]
-                or len(analysis["metrics"]) > 5
+                or len(analysis["metrics"]) > 6
                 or any(m not in METRICS for m in analysis["metrics"])
             ):
                 raise AnalysisError("unsupported", "Choose supported numeric metrics.")
+            if set(analysis.get("metrics", [])) & {"last", "time_mean"} and set(
+                analysis["metrics"]
+            ) & {"mean", "change"}:
+                raise AnalysisError(
+                    "unsupported", "Analyze raw-state metrics separately from compiled mean/change."
+                )
             if analysis["type"] == "duration":
                 validate_object(analysis["predicate"], [PREDICATE])
                 if isinstance(analysis["predicate"]["value"], str) and analysis["predicate"][
@@ -729,8 +760,10 @@ class HistoryAnalysis:
                 if entity is None:
                     raise AnalysisError(
                         "unsupported",
-                        "The target identifier does not match the supplied catalog. Use find_entities and "
-                        "copy its handle or exact entity_id. This argument error does not establish "
+                        "The target identifier does not match the supplied catalog. Use "
+                        "find_entities and "
+                        "copy its handle or exact entity_id. This argument error does not "
+                        "establish "
                         "that the sensor or its history is unavailable.",
                     )
                 handle = next(
@@ -816,9 +849,25 @@ class HistoryAnalysis:
                 )
                 if source is None:
                     self.check_predicate(analysis, targets)
-                    source = await self.source(
-                        entities, targets, period, analysis, request["allow_approximation"]
-                    )
+                    try:
+                        source = await self.source(
+                            entities, targets, period, analysis, request["allow_approximation"]
+                        )
+                    except AppError as error:
+                        if (
+                            error.status not in {404, 422}
+                            or period["start"] is None
+                            or not set(analysis.get("metrics", [])) <= {"min", "max"}
+                            or not analysis.get("metrics")
+                        ):
+                            raise
+                        # A second admitted read uses the same row/call/deadline limits.
+                        source = await self.source(
+                            entities, targets, period, analysis, force_raw=True
+                        )
+                        meta["limitations"].append(
+                            "Compiled extrema unavailable; using bounded retained raw states."
+                        )
                 else:
                     source = {
                         key: source[key]
@@ -846,7 +895,8 @@ class HistoryAnalysis:
                     raise AnalysisError(
                         "insufficient_data",
                         "No applicable records were returned. This does not "
-                        "establish absence of other history or finer statistics outside this query.",
+                        "establish absence of other history or finer statistics outside "
+                        "this query.",
                     )
                 computed = await self.worker(
                     {**source, "targets": targets, "period": period, "request": request}
@@ -868,8 +918,8 @@ class HistoryAnalysis:
             meta["accuracy"] = {
                 "approximation_used": computed["approximate"],
                 "source_resolution": source["resolution"],
-                "mean_semantics": "mean is the duration-weighted mean of represented HA interval means; "
-                "time_mean integrates available raw numeric state durations",
+                "mean_semantics": "mean is the duration-weighted mean of represented HA "
+                "interval means; time_mean integrates available raw numeric state durations",
                 "occurrence_times": "interval only"
                 if source["kind"] != "segments"
                 else "recorded transitions",
@@ -877,12 +927,14 @@ class HistoryAnalysis:
             if source["kind"] == "summary":
                 meta["limitations"].append(
                     "HA scalar statistics do not expose their first record or gaps. "
-                    "Means and changes cover compiled statistics; fresh raw values supplement extrema only."
+                    "Means and changes cover compiled statistics; fresh raw values "
+                    "supplement extrema only."
                 )
             elif source["kind"] == "segments":
                 meta["limitations"].append(
                     "Raw numeric values use the current display unit; this HA action "
-                    "does not expose past unit attributes. Unknown/unavailable states are excluded, not zero."
+                    "does not expose past unit attributes. Unknown/unavailable states "
+                    "are excluded, not zero."
                 )
             meta["execution"].update(
                 estimated_source_rows=source["estimated_source_rows"],
@@ -898,7 +950,7 @@ class HistoryAnalysis:
                 or isinstance(error, AppError)
                 and error.status == 503
             ):
-                # Closing a client socket cannot guarantee that HA's executor stopped its database work.
+                # Client cancellation cannot guarantee that HA's database work stopped.
                 self.home.analysis_cooldown = time.monotonic() + 30
             if isinstance(error, AppError) and error.status == 403:
                 raise

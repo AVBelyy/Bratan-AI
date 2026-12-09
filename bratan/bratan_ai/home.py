@@ -13,14 +13,29 @@ import requests
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
+from .controls import service_plan, state_matches
 from .errors import AppError
+from .mcp import HomeContextMCP
 
 CORE = "http://supervisor/core"
 CORE_SOCKET = "ws://supervisor/core/websocket"
 ENTITY_ID = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+\Z")
 UNAVAILABLE = {"unknown", "unavailable"}
 INVENTORY_FIELDS = ("friendly_name", "device_class", "unit_of_measurement")
+READ_ATTRIBUTES = ("brightness", "current_position", "percentage", "current_temperature",
+                   "temperature", "current_humidity", "humidity", "hvac_action", "preset_mode",
+                   "fan_mode", "color_temp_kelvin")
 LOGGER = logging.getLogger(__name__)
+
+
+def reading_attributes(attributes):
+    values = {key: value for key in READ_ATTRIBUTES if (value := attributes.get(key)) is not None
+              and (type(value) in {int, bool} or type(value) is float and math.isfinite(value)
+                   or isinstance(value, str) and len(value) <= 100)}
+    brightness = values.get("brightness")
+    if type(brightness) in {int, float} and math.isfinite(brightness):
+        values["brightness_pct"] = round(brightness * 100 / 255, 1)
+    return tuple(values.items())
 
 
 @dataclass(frozen=True)
@@ -46,6 +61,9 @@ class Entity:
     area_id: str = ""
     area_aliases: tuple[str, ...] = ()
     actions: tuple[tuple[str, str], ...] = ()
+    device_id: str = ""
+    values: tuple = ()
+    members_truncated: bool = False
 
     @property
     def domain(self) -> str:
@@ -64,6 +82,7 @@ class Entity:
             "last_changed": self.changed,
             "ha_updated_at": self.updated,
             "observed_at": self.observed_at,
+            "attributes": dict(self.values),
         }
 
 
@@ -83,11 +102,25 @@ def entity_from_state(state: dict, registry: dict | None, devices=None, areas=No
         area = {"name": area}
     domain = entity_id.split(".", 1)[0]
     available = (services or {}).get(domain, {})
+    features = attributes.get("supported_features", 0)
+    features = features if type(features) is int else 0
     actions = []
     if {"turn_on", "turn_off"} <= available.keys():
         actions.extend((("on", "turn_on"), ("off", "turn_off")))
     if {f"open_{domain}", f"close_{domain}"} <= available.keys():
-        actions.extend((("open", f"open_{domain}"), ("closed", f"close_{domain}")))
+        if domain != "cover" or features & 1:
+            actions.append(("open", f"open_{domain}"))
+        if domain != "cover" or features & 2:
+            actions.append(("closed", f"close_{domain}"))
+    # Service existence alone is not an entity capability: inspect HA feature metadata.
+    modes = attributes.get("supported_color_modes") or []
+    if (domain == "light" and "turn_on" in available
+            and any(mode not in {"onoff", "unknown"} for mode in modes)):
+        actions.append(("brightness", "turn_on"))
+    if domain == "cover" and "set_cover_position" in available and features & 4:
+        actions.append(("position", "set_cover_position"))
+    if domain == "fan" and "set_percentage" in available and features & 1:
+        actions.append(("speed", "set_percentage"))
     options = tuple(value for value in (attributes.get("options") or []) if isinstance(value, str))[:40]
     if "select_option" in available:
         actions.extend((option, "select_option") for option in options)
@@ -114,12 +147,16 @@ def entity_from_state(state: dict, registry: dict | None, devices=None, areas=No
         area_id=area_id,
         area_aliases=tuple(value for value in (area.get("aliases") or []) if isinstance(value, str))[:20],
         actions=tuple(actions) if not registry.get("entity_category") else (),
+        device_id=registry.get("device_id") or "",
+        values=reading_attributes(attributes),
+        members_truncated=len(attributes.get("entity_id") or []) > 100,
     )
 
 
 class HomeAssistant:
     def __init__(self, token: str, inventory=None):
         self.token = token
+        self.mcp = HomeContextMCP(token)
         self.inventory = inventory
         self._states: dict[str, dict] = {}
         self._registry: dict[str, dict] = {}
@@ -266,7 +303,7 @@ class HomeAssistant:
         before = (old or {}).get("attributes", {})
         after = incoming.get("attributes", {})
         if old is None or any(before.get(field) != after.get(field)
-                              for field in (*INVENTORY_FIELDS, "options", "entity_id")):
+                              for field in (*INVENTORY_FIELDS, "options", "entity_id", "supported_features", "supported_color_modes")):
             self.schedule_inventory()
 
     def stop(self):
@@ -318,20 +355,11 @@ class HomeAssistant:
             self.publish_inventory()
         return self._profile
 
-    async def discovery_request(self, text, *, defaults=None, clarification=None):
-        profile = await self.discovery_profile()
-        selected = (profile.clarify(clarification["domain"], clarification["target"], text) if clarification
-                    else profile.resolve(text, defaults))
-        if selected:
-            current = tuple(self.current_value(item) for item in selected.entities)
-            power = self.current_value(selected.power) if selected.power else None
-            return replace(selected, entities=current, power=power, needs_power=bool(power and power.state == "off"))
-        return None
-
     def current_value(self, item):
         state = self._states.get(item.id, {})
         attrs = state.get("attributes", {})
         return replace(item, state=str(state.get("state", "unavailable"))[:160],
+                       values=reading_attributes(attrs),
                        changed=state.get("last_changed"), updated=state.get("last_updated"),
                        observed_at=next((attrs[key] for key in ("measurement_timestamp", "measured_at")
                                          if isinstance(attrs.get(key), str)), None))
@@ -627,18 +655,15 @@ class HomeAssistant:
             raise AppError("Home Assistant did not return a JPEG or PNG frame.", 502)
         return frame, mime
 
-    async def change(self, entity: Entity, desired: str, is_allowed) -> dict:
+    async def change(self, entity: Entity, desired, is_allowed) -> dict:
         current = await self.read(entity)
-        service = dict(current.actions).get(desired) if current and current.writable else None
-        if not service:
-            raise AppError("This entity does not support the requested Home Assistant action.", 403)
+        if not current or current.identity != entity.identity:
+            raise AppError("The device changed. Start a new request.", 409)
+        if ((current.area_id or current.area) != (entity.area_id or entity.area)
+                or set(current.members) != set(entity.members)):
+            raise AppError("The device scope changed. Ask for the action again.", 409)
         entity = current
-
-        def matches(state):
-            if service == "turn_on":
-                return state not in UNAVAILABLE | {"off", "standby"}
-            return state == desired
-
+        service, data = service_plan(entity, desired)
         async with self.socket() as ws:
             entry = await self.call(ws, 1, "config/entity_registry/get", entity_id=entity.id)
             if entry["id"] != entity.identity or entry.get("hidden_by") or entry.get("disabled_by"):
@@ -648,37 +673,38 @@ class HomeAssistant:
             if (not existing or existing["state"] in UNAVAILABLE or (service == "select_option"
                     and desired not in existing.get("attributes", {}).get("options", []))):
                 raise AppError("The device is unavailable. No command was sent.", 409)
+            # Re-admit capabilities from the latest state, including numeric feature flags.
+            latest = entity_from_state(existing, entry, self._devices, self._areas, self._services)
+            if latest is None or service_plan(latest, desired) != (service, data):
+                raise AppError("The device capabilities changed. Ask again.", 409)
             if not is_allowed():
                 raise AppError("Write access to this device was revoked.", 403)
-            if matches(existing["state"]):
+            if state_matches(existing, desired, service):
                 return {"outcome": "already_set", "state": existing["state"]}
-
             try:
                 await asyncio.wait_for(
                     self.call(ws, 3, "call_service", domain=entity.domain, service=service,
                               target={"entity_id": entity.id},
-                              **({"service_data": {"option": desired}} if service == "select_option" else {})),
-                    timeout=4,
+                              **({"service_data": data} if data else {})), timeout=4,
                 )
             except (AppError, OSError, TimeoutError, WebSocketException, ValueError):
-                # A missing reply does not tell us whether Core dispatched the action.
+                # A missing reply does not establish whether Core dispatched the command.
                 pass
-
         try:
             async with self.socket() as ws:
                 for attempt in range(4):
                     if attempt:
                         await asyncio.sleep(0.35)
                     rows = await self.call(ws, attempt + 1, "get_states")
-                    moving = "closing" if desired == "closed" else "opening"
-                    if any(row["entity_id"] == entity.id and (matches(row["state"]) or
-                           (desired in {"open", "closed"} and row["state"] == moving)) for row in rows):
-                        entry = await self.call(
-                            ws, 5, "config/entity_registry/get", entity_id=entity.id
-                        )
+                    row = next((row for row in rows if row["entity_id"] == entity.id), None)
+                    moving = bool(row and (desired in ("open", "closed")
+                                           or isinstance(desired, dict) and desired["action"] == "position")
+                                  and row["state"] in {"opening", "closing"})
+                    if row and (state_matches(row, desired, service) or moving):
+                        entry = await self.call(ws, 5, "config/entity_registry/get", entity_id=entity.id)
                         if entry["id"] == entity.identity:
-                            current = next(row["state"] for row in rows if row["entity_id"] == entity.id)
-                            return {"outcome": "verified" if matches(current) else "moving", "state": current}
+                            return {"outcome": "verified" if state_matches(row, desired, service) else "moving",
+                                    "state": row["state"]}
                         break
         except AppError:
             pass
