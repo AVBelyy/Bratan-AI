@@ -212,6 +212,17 @@ async def index(_: Request) -> Response:
     return FileResponse(STATIC / "index.html")
 
 
+async def mcp_prototype(request: Request) -> Response:
+    if request.method == "GET":
+        return FileResponse(STATIC / "mcp-prototype.html")
+    from .mcp_probe import run_probe
+
+    body = await json_body(request)
+    if type(body.get("models", False)) is not bool:
+        raise AppError("Choose whether to run model experiments.")
+    return JSONResponse(await run_probe(runtime(request), models=body.get("models", False)))
+
+
 async def overview(request: Request) -> Response:
     app = runtime(request)
     return JSONResponse({
@@ -792,6 +803,8 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/skills", skills, methods=["POST"]),
         Route("/api/inventory", inventory_view, methods=["GET", "POST"]),
         Route("/api/chat", chat, methods=["POST"]),
+        Route("/mcp-prototype", mcp_prototype),
+        Route("/api/mcp-prototype", mcp_prototype, methods=["POST"]),
         Route("/api/transcribe", transcribe, methods=["POST"]),
         Route("/api/speak", speak, methods=["POST"]),
         Route("/api/live-ticket", live_ticket, methods=["POST"]),

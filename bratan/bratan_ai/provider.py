@@ -178,7 +178,8 @@ class OpenAIProvider:
     def __init__(self, store: Store):
         self.store = store
 
-    async def stream(self, items: list[dict], deep: bool, allowed: set | None = None, *, debug=False):
+    async def stream(self, items: list[dict], deep: bool, allowed: set | None = None, *,
+                     debug=False, definitions: list[dict] | None = None):
         settings = self.store.settings()
         model = settings["model"]
         key = self.store.read_key() or os.getenv("OPENAI_API_KEY")
@@ -187,7 +188,8 @@ class OpenAIProvider:
         body = {
             "model": model,
             "input": [{"role": "system", "content": settings["text_prompt"]}, *items],
-            "tools": [tool for tool in TOOLS if (allowed is None or tool["name"] in allowed)
+            "tools": [tool for tool in (TOOLS if definitions is None else definitions)
+                      if (allowed is None or tool["name"] in allowed)
                       and not (allowed and "analyze_history" in allowed
                                and tool["name"] in {"read_history", "read_statistics"})],
             "tool_choice": "auto",

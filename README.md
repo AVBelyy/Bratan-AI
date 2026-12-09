@@ -42,6 +42,8 @@ Assistant replies support Markdown in streaming chat, saved threads, voice capti
 
 **Models** controls the household voice follow-up window. When household voice history is enabled, a short follow-up can resume one recent conversation across speakers. Say “new conversation” to start fresh or “resume” followed by the thread title. [Satellite setup and protocol](satellite/README.md)
 
+An isolated [HA MCP feasibility prototype](docs/mcp-prototype.md) checks native tool discovery, read-only context and model-schema compatibility. It does not replace normal conversation tools.
+
 ## Data and usage
 
 The installation stores the encrypted API key and its separate master key in the HA app data directory. Treat full backups as sensitive. Audio passes through memory during requests. Confirmed camera frames and tool observations remain in the thread's SQLite data, including after a recoverable deletion. OpenAI receives audio during Live, confirmed frames during camera analysis and visual follow-ups, and selected conversation context and tool results for model calls.
