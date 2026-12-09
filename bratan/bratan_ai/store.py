@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .errors import AppError
+from .prompts import LIVE_PROMPT, TEXT_PROMPT
 from .vault import Vault
 
 # Reserve one cent per bounded provider call, including failed or interrupted calls.
@@ -29,6 +30,10 @@ class Store:
                     name TEXT PRIMARY KEY, label TEXT NOT NULL, identity TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS write_grant (identity TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS control_permission (
+                    domain TEXT NOT NULL, area TEXT NOT NULL, mode TEXT NOT NULL,
+                    PRIMARY KEY (domain, area)
+                );
                 CREATE TABLE IF NOT EXISTS usage (
                     id INTEGER PRIMARY KEY, created TEXT NOT NULL, micro_usd INTEGER NOT NULL,
                     input_tokens INTEGER, output_tokens INTEGER, settled INTEGER NOT NULL DEFAULT 0,
@@ -42,6 +47,9 @@ class Store:
             for name in ("cache_read_tokens", "cache_write_tokens"):
                 if name not in columns:
                     db.execute(f"ALTER TABLE usage ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+            db.executemany("INSERT OR IGNORE INTO setting VALUES (?,?)",
+                           (("text_prompt", TEXT_PROMPT), ("live_prompt", LIVE_PROMPT),
+                            ("parallel_tools", "1")))
         self.path.chmod(0o600)
 
     @contextmanager
@@ -65,7 +73,10 @@ class Store:
             "deep_effort": values.get("deep_effort", "high"),
             "follow_up_minutes": int(values.get("follow_up_minutes", "10")),
             "save_household_voice": values.get("save_household_voice", "0") == "1",
-            "live_model": values.get("live_model", ""),
+            "live_model": values.get("live_model", "gpt-live-1.1"),
+            "text_prompt": values["text_prompt"],
+            "live_prompt": values["live_prompt"],
+            "parallel_tools": values["parallel_tools"] == "1",
             "daily": int(values.get("daily", DEFAULT_DAILY)),
             "monthly": int(values.get("monthly", DEFAULT_MONTHLY)),
         }
@@ -105,6 +116,29 @@ class Store:
                 db.execute("INSERT OR IGNORE INTO write_grant VALUES (?)", (identity,))
             else:
                 db.execute("DELETE FROM write_grant WHERE identity = ?", (identity,))
+
+    def control_permissions(self):
+        with self.connect() as db:
+            return {(row["domain"], row["area"]): row["mode"] for row in db.execute(
+                "SELECT domain, area, mode FROM control_permission ORDER BY domain, area"
+            )}
+
+    def save_control_permission(self, domain: str, area: str, mode: str) -> None:
+        with self.connect() as db:
+            if mode == "inherit":
+                db.execute("DELETE FROM control_permission WHERE domain=? AND area=?", (domain, area))
+            else:
+                db.execute("INSERT OR REPLACE INTO control_permission VALUES (?,?,?)", (domain, area, mode))
+
+    def default_targets(self):
+        with self.connect() as db:
+            return {row["name"].removeprefix("control_target."): row["value"] for row in db.execute(
+                "SELECT name, value FROM setting WHERE name LIKE 'control_target.%'"
+            )}
+
+    def save_default_target(self, domain: str, identity: str):
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO setting VALUES (?, ?)", (f"control_target.{domain}", identity))
 
     def read_key(self) -> str:
         return self.vault.read()

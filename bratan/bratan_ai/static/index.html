@@ -6,6 +6,8 @@
   <meta name="color-scheme" content="light dark">
   <title>Братан AI</title>
   <link rel="stylesheet" href="static/app.css">
+  <script defer src="static/vendor/markdown-it-15.0.3.min.js"></script>
+  <script defer src="static/markdown.js"></script>
   <script defer src="static/app.js"></script>
   <script defer src="static/live.js"></script>
   <script defer src="static/workspace.js"></script>
@@ -32,9 +34,8 @@
         <h2>Threads</h2>
         <div class="button-row">
           <button type="button" id="thread-new" class="primary">New thread</button>
-          <button type="button" id="reset">Private chat</button>
         </div>
-        <label class="thread-archive"><input type="checkbox" id="thread-archived"> Archived</label>
+        <label class="thread-archive"><input type="checkbox" id="thread-archived"> Deleted</label>
         <div id="thread-list" class="thread-list"></div>
         <p id="thread-status" class="status" role="status"></p>
       </aside>
@@ -42,8 +43,7 @@
         <div class="conversation-header">
           <div><strong id="thread-title">New conversation</strong><p id="model">Connecting…</p></div>
           <div id="thread-actions" class="button-row" hidden>
-            <button type="button" id="thread-rename">Rename</button>
-            <button type="button" id="thread-archive">Archive</button>
+            <button type="button" id="thread-archive">Delete</button>
           </div>
         </div>
         <button type="button" id="thread-older" hidden>Load earlier turns</button>
@@ -58,8 +58,12 @@
           <textarea id="message" rows="2" maxlength="2000" placeholder="Message Братан AI" required></textarea>
           <div class="composer-actions">
             <button type="button" id="mic">Record</button>
-            <button type="button" id="live-start" hidden>Start Live</button>
+            <select id="voice-mode" aria-label="Voice mode" hidden>
+              <option value="live">OpenAI Live</option>
+              <option value="local">Local push-to-talk</option>
+            </select>
             <label><input type="checkbox" id="deep"> Think deeper</label>
+            <label><input type="checkbox" id="debug"> Debug mode</label>
             <button type="button" id="stop" hidden>Stop reply</button>
             <button type="submit" class="primary" id="send">Send</button>
           </div>
@@ -69,6 +73,28 @@
     </section>
     <section id="home" aria-labelledby="home-title" hidden>
       <div class="panel">
+        <h2>Control permissions</h2>
+        <p>Applies to every chat and voice session. Camera requests have a separate confirmation.</p>
+        <div id="control-defaults" class="field-pair"></div>
+        <details>
+          <summary>Default devices or groups</summary>
+          <p>Used when you ask for a device type without naming a room.</p>
+          <div id="control-targets" class="field-pair"></div>
+        </details>
+        <details>
+          <summary>Room exceptions</summary>
+          <form id="control-form">
+            <label for="control-area">Room</label>
+            <select id="control-area" required></select>
+            <label for="control-domain">Device type</label>
+            <select id="control-domain"></select>
+            <label for="control-mode">Permission</label>
+            <select id="control-mode"></select>
+            <button type="submit">Save room permission</button>
+          </form>
+        </details>
+      </div>
+      <div class="panel">
         <div class="heading-row">
           <h2 id="home-title">Home Assistant inventory</h2>
           <div class="button-row">
@@ -77,19 +103,19 @@
           </div>
         </div>
         <p id="inventory-summary"></p>
-        <label for="inventory-filter">Filter by entity, device, or area</label>
-        <input type="search" id="inventory-filter">
+        <label for="inventory-filter">Search entities, devices, or rooms</label>
+        <input type="search" id="inventory-filter" placeholder="Light, battery, bedroom…">
+        <label for="inventory-scope">Show</label>
+        <select id="inventory-scope">
+          <option value="main">Home controls and readings</option>
+          <option value="edited">Edited entities</option>
+          <option value="all">All entities</option>
+        </select>
         <div id="inventory-list" class="entries"></div>
+        <button type="button" id="inventory-more" hidden>Show more</button>
       </div>
-      <div class="panel">
-        <h2>Device permissions</h2>
-        <p>Approve individual lights and switches for on/off proposals. Each change needs your confirmation in Chat.</p>
-        <label for="entity-filter">Filter by name or entity ID</label>
-        <input type="search" id="entity-filter">
-        <div id="entities" class="entries"></div>
-      </div>
-      <div id="camera-panel" class="panel" hidden>
-        <h2>Camera snapshot</h2>
+      <details id="camera-panel" class="panel" hidden>
+        <summary>Manual camera snapshot</summary>
         <form id="camera-form">
           <label for="camera-target">Camera</label>
           <select id="camera-target" required></select>
@@ -98,11 +124,10 @@
           <button type="submit" class="primary">Send one frame to OpenAI</button>
         </form>
         <p id="camera-status" class="status" role="status"></p>
-        <p id="camera-result"></p>
-      </div>
-      <div class="panel">
-        <h2>Saved aliases</h2>
-        <p>Give an entity a name you use in conversation. Aliases stay on this Home Assistant installation.</p>
+        <div id="camera-result"></div>
+      </details>
+      <details class="panel">
+        <summary>Saved aliases</summary>
         <form id="alias-form">
           <label for="alias-name">Alias</label>
           <input id="alias-name" type="text" maxlength="80" required>
@@ -112,7 +137,7 @@
           <button type="button" id="alias-new" hidden>New alias</button>
         </form>
         <div id="aliases" class="entries"></div>
-      </div>
+      </details>
       <p id="home-status" class="status" role="status"></p>
     </section>
     <section id="settings" aria-labelledby="settings-title" hidden>
@@ -150,6 +175,16 @@
               <input type="number" id="monthly" min="0" max="10" step=".01" required>
             </div>
           </div>
+          <details>
+            <summary>System prompts and tools</summary>
+            <label for="text-prompt">Text system prompt</label>
+            <textarea id="text-prompt" rows="9" maxlength="6000" required></textarea>
+            <div id="live-prompt-field">
+              <label for="live-prompt">Live system prompt</label>
+              <textarea id="live-prompt" rows="7" maxlength="6000" required></textarea>
+            </div>
+            <label><input id="parallel-tools" type="checkbox"> Allow parallel tool calls</label>
+          </details>
           <button type="submit" class="primary">Save settings</button>
         </form>
       </div>

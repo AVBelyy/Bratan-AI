@@ -43,6 +43,11 @@ CREATE TABLE IF NOT EXISTS skill (
     name TEXT PRIMARY KEY, description TEXT NOT NULL, markdown TEXT NOT NULL,
     enabled INTEGER NOT NULL, updated TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS thread_knowledge (
+    thread_id TEXT NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
+    actor TEXT NOT NULL, kind TEXT NOT NULL, reference TEXT NOT NULL, touched TEXT NOT NULL,
+    PRIMARY KEY (thread_id, actor, kind, reference)
+);
 CREATE TABLE IF NOT EXISTS tool_permission (name TEXT PRIMARY KEY, enabled INTEGER NOT NULL);
 """
 
@@ -172,34 +177,70 @@ class Knowledge:
                    and f" {phrase} " in " " + " ".join(WORD.findall(row["body"].casefold())) + " "]
         return list(dict.fromkeys(matches))
 
-    def for_turn(self, query: str, user: str) -> dict:
+    def for_turn(self, query: str, user: str, thread_id: str | None = None) -> dict:
         tokens = keywords(query)
         expression = " OR ".join(f'"{token}"*' for token in tokens)
         with self.store.connect() as db:
             matches = []
             if expression:
                 matches = db.execute("""
-                    SELECT memory.body,memory.source,memory.entity_ref
+                    SELECT memory.id,memory.body,memory.source
                     FROM memory_search JOIN memory ON memory.id=memory_search.id
                     WHERE memory_search MATCH ? AND owner IN (?,?) AND approved=1
                     ORDER BY bm25(memory_search),updated DESC LIMIT 5
                 """, (expression, user, HOUSEHOLD)).fetchall()
             recent = db.execute("""
-                SELECT body,source FROM memory WHERE owner IN (?,?) AND approved=1
+                SELECT id,body,source FROM memory WHERE owner IN (?,?) AND approved=1
                 AND entity_ref IS NULL ORDER BY updated DESC LIMIT 50
             """, (user, HOUSEHOLD)).fetchall()
-            skills = db.execute("SELECT * FROM skill WHERE enabled=1").fetchall()
-        preferences = [row for row in recent if STYLE_PREFERENCE.search(row["body"])][:2]
-        relevant = {row["body"]: row["source"] for row in [*preferences, *matches]}
-        query_words = set(tokens)
-        ranked = [
-            (len(query_words & words(row["name"] + " " + row["description"])), row)
-            for row in skills
-        ]
-        ranked.sort(key=lambda item: (-item[0], item[1]["name"]))
+            skills = db.execute("SELECT * FROM skill WHERE enabled=1 ORDER BY name").fetchall()
+            prior_memories = []
+            prior_skills = []
+            if thread_id:
+                prior_memories = db.execute("""
+                    SELECT m.id,m.body,m.source FROM thread_knowledge t JOIN memory m ON t.reference=m.id
+                    WHERE t.thread_id=? AND t.actor=? AND t.kind='memory'
+                        AND m.owner IN (?,?) AND m.approved=1 ORDER BY t.touched DESC, m.id
+                """, (thread_id, user, user, HOUSEHOLD)).fetchall()
+                prior_skills = db.execute("""
+                    SELECT s.* FROM thread_knowledge t JOIN skill s ON t.reference=s.name
+                    WHERE t.thread_id=? AND t.actor=? AND t.kind='skill' AND s.enabled=1
+                    ORDER BY t.touched DESC, s.name
+                """, (thread_id, user)).fetchall()
+            preferences = [row for row in recent if STYLE_PREFERENCE.search(row["body"])][:2]
+            query_words = set(tokens)
+            ranked = sorted(
+                ((len(query_words & words(row["name"] + " " + row["description"])), row) for row in skills),
+                key=lambda item: (-item[0], item[1]["name"]),
+            )
+            fresh_skills = [row for score, row in ranked[:2] if score]
+            if thread_id:
+                now = utcnow()
+                db.executemany("INSERT OR REPLACE INTO thread_knowledge VALUES (?,?,?,?,?)", [
+                    *((thread_id, user, "memory", row["id"], now) for row in [*preferences, *matches]),
+                    *((thread_id, user, "skill", row["name"], now) for row in fresh_skills),
+                ])
+
+        def within_budget(rows, key, field, limit, budget):
+            selected = []
+            seen = set()
+            for row in rows:
+                if row[key] in seen:
+                    continue
+                content = row[field][:limit]
+                cost = len(content.encode()) + 128
+                if cost > budget:
+                    continue
+                budget -= cost
+                seen.add(row[key])
+                selected.append((row, content))
+            return selected
+
         return {
-            "memories": [{"text": body[:550], "source": source}
-                         for body, source in list(relevant.items())[:5]],
-            "skills": [{"name": row["name"], "instructions": row["markdown"][:3500]}
-                       for score, row in ranked[:2] if score],
+            "memories": [{"text": body, "source": row["source"]} for row, body in within_budget(
+                [*preferences, *matches, *prior_memories], "id", "body", 800, 5_000,
+            )],
+            "skills": [{"name": row["name"], "instructions": body} for row, body in within_budget(
+                [*fresh_skills, *prior_skills], "name", "markdown", 3500, 7_000,
+            )],
         }

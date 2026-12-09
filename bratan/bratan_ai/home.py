@@ -1,11 +1,13 @@
 import asyncio
 import json
 import logging
+import math
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from websockets.asyncio.client import connect
@@ -15,8 +17,6 @@ from .errors import AppError
 
 CORE = "http://supervisor/core"
 CORE_SOCKET = "ws://supervisor/core/websocket"
-READ_DOMAINS = {"sensor", "binary_sensor", "light", "switch", "input_boolean"}
-WRITE_DOMAINS = {"light", "switch"}
 ENTITY_ID = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+\Z")
 UNAVAILABLE = {"unknown", "unavailable"}
 INVENTORY_FIELDS = ("friendly_name", "device_class", "unit_of_measurement")
@@ -40,6 +40,12 @@ class Entity:
     observed_at: str | None = None
     note: str = ""
     aliases: tuple[str, ...] = ()
+    dashboard: tuple[str, ...] = ()
+    options: tuple[str, ...] = ()
+    members: tuple[str, ...] = ()
+    area_id: str = ""
+    area_aliases: tuple[str, ...] = ()
+    actions: tuple[tuple[str, str], ...] = ()
 
     @property
     def domain(self) -> str:
@@ -47,7 +53,7 @@ class Entity:
 
     @property
     def writable(self) -> bool:
-        return self.domain in WRITE_DOMAINS and not self.identity.startswith("unregistered:")
+        return bool(self.actions) and not self.identity.startswith("unregistered:")
 
     def reading(self) -> dict:
         return {
@@ -61,7 +67,7 @@ class Entity:
         }
 
 
-def entity_from_state(state: dict, registry: dict | None, devices=None, areas=None) -> Entity | None:
+def entity_from_state(state: dict, registry: dict | None, devices=None, areas=None, services=None) -> Entity | None:
     entity_id = state.get("entity_id", "")
     if not ENTITY_ID.fullmatch(entity_id):
         return None
@@ -71,7 +77,20 @@ def entity_from_state(state: dict, registry: dict | None, devices=None, areas=No
     value = str(state.get("state", "unknown"))
     registry = registry or {}
     device = (devices or {}).get(registry.get("device_id"), {})
-    area = (areas or {}).get(registry.get("area_id") or device.get("area_id"), "")
+    area_id = registry.get("area_id") or device.get("area_id") or ""
+    area = (areas or {}).get(area_id, {})
+    if isinstance(area, str):
+        area = {"name": area}
+    domain = entity_id.split(".", 1)[0]
+    available = (services or {}).get(domain, {})
+    actions = []
+    if {"turn_on", "turn_off"} <= available.keys():
+        actions.extend((("on", "turn_on"), ("off", "turn_off")))
+    if {f"open_{domain}", f"close_{domain}"} <= available.keys():
+        actions.extend((("open", f"open_{domain}"), ("closed", f"close_{domain}")))
+    options = tuple(value for value in (attributes.get("options") or []) if isinstance(value, str))[:40]
+    if "select_option" in available:
+        actions.extend((option, "select_option") for option in options)
     # Keep model context bounded even when an integration exposes arbitrary state strings.
     return Entity(
         id=entity_id,
@@ -81,7 +100,7 @@ def entity_from_state(state: dict, registry: dict | None, devices=None, areas=No
         unit=(str(attributes["unit_of_measurement"])[:24]
               if attributes.get("unit_of_measurement") is not None else None),
         changed=state.get("last_changed"),
-        area=area,
+        area=area.get("name", ""),
         device=device.get("name_by_user") or device.get("name") or "",
         model=device.get("model") or "",
         integration=registry.get("platform") or "",
@@ -90,6 +109,11 @@ def entity_from_state(state: dict, registry: dict | None, devices=None, areas=No
         observed_at=next((attributes[k] for k in ("measurement_timestamp", "measured_at")
                           if isinstance(attributes.get(k), str)), None),
         aliases=tuple(str(value)[:100] for value in (registry.get("aliases") or [])[:20]),
+        options=options,
+        members=tuple(value for value in (attributes.get("entity_id") or []) if isinstance(value, str))[:100],
+        area_id=area_id,
+        area_aliases=tuple(value for value in (area.get("aliases") or []) if isinstance(value, str))[:20],
+        actions=tuple(actions) if not registry.get("entity_category") else (),
     )
 
 
@@ -100,7 +124,13 @@ class HomeAssistant:
         self._states: dict[str, dict] = {}
         self._registry: dict[str, dict] = {}
         self._devices: dict[str, dict] = {}
-        self._areas: dict[str, str] = {}
+        self._areas: dict[str, dict] = {}
+        self._services: dict[str, dict] = {}
+        self._config: dict = {}
+        self._dashboard: dict[str, set[str]] = {}
+        self._dashboard_fresh = 0.0
+        self._profile = None
+        self._catalog: list[Entity] = []
         self._fresh = 0.0
         self._watching = False
         self._snapshot_lock = asyncio.Lock()
@@ -153,26 +183,67 @@ class HomeAssistant:
                 registry = await self.call(ws, 2, "config/entity_registry/list")
                 devices = await self.call(ws, 3, "config/device_registry/list")
                 areas = await self.call(ws, 4, "config/area_registry/list")
+                try:
+                    services = await self.call(ws, 5, "get_services")
+                except AppError:
+                    services = self._services
+                try:
+                    self._config = await self.call(ws, 6, "get_config")
+                except AppError:
+                    pass
             self._states = {row["entity_id"]: row for row in states}
             self._registry = {row["entity_id"]: row for row in registry}
             self._devices = {row["id"]: row for row in devices}
-            self._areas = {row["area_id"]: row["name"] for row in areas}
+            self._areas = {row["area_id"]: row for row in areas}
+            self._services = services if isinstance(services, dict) else {}
             self._fresh = now
             if self._inventory_write:
                 self._inventory_write.cancel()
             self.publish_inventory()
 
+    async def refresh_dashboards(self):
+        from .discovery import dashboard_entities
+
+        now = asyncio.get_running_loop().time()
+        if self._dashboard_fresh and now - self._dashboard_fresh < 180:
+            return
+        self._dashboard_fresh = now
+        try:
+            async with self.socket() as ws:
+                dashboards = await self.call(ws, 1, "lovelace/dashboards/list")
+                paths = [row["url_path"] for row in dashboards if row.get("url_path")][:12]
+                discovered = {}
+                for number, path in enumerate([*paths, None], 2):
+                    try:
+                        config = await self.call(ws, number, "lovelace/config",
+                                                 **({"url_path": path} if path else {}))
+                    except AppError:
+                        continue
+                    if isinstance(config, dict):
+                        for entity_id, views in dashboard_entities(config, path or "lovelace").items():
+                            discovered.setdefault(entity_id, set()).update(views)
+                if discovered != self._dashboard:
+                    self._dashboard = discovered
+                    self.schedule_inventory()
+                    self._profile = None
+        except AppError:
+            LOGGER.info("Lovelace discovery unavailable. Using entity registry metadata.")
+
     def publish_inventory(self):
+        from .discovery import DiscoveryProfile
+
         self._inventory_write = None
+        self._catalog = self.catalog_snapshot()
+        self._profile = DiscoveryProfile(self._catalog, areas=self._areas.values())
         if self.inventory:
             try:
-                self.inventory.update(self.inventory_snapshot())
+                self.inventory.update(self.inventory_snapshot(), self._profile.export())
             except OSError:
                 LOGGER.warning("Could not update inventory export. Retrying.")
                 self.schedule_inventory()
 
     def schedule_inventory(self):
-        if self.inventory and self._inventory_write is None:
+        if self._inventory_write is None:
             self._inventory_write = asyncio.get_running_loop().call_later(2, self.publish_inventory)
 
     def apply_state_event(self, data: dict):
@@ -191,7 +262,8 @@ class HomeAssistant:
         self._states[key] = incoming
         before = (old or {}).get("attributes", {})
         after = incoming.get("attributes", {})
-        if old is None or any(before.get(field) != after.get(field) for field in INVENTORY_FIELDS):
+        if old is None or any(before.get(field) != after.get(field)
+                              for field in (*INVENTORY_FIELDS, "options", "entity_id")):
             self.schedule_inventory()
 
     def stop(self):
@@ -205,6 +277,8 @@ class HomeAssistant:
             registry = self._registry.get(key, {})
             state = self._states.get(key, {})
             device = self._devices.get(registry.get("device_id"), {})
+            area_id = registry.get("area_id") or device.get("area_id") or ""
+            area = self._areas.get(area_id, {})
             attributes = state.get("attributes", {})
             if not ENTITY_ID.fullmatch(key):
                 continue
@@ -213,7 +287,9 @@ class HomeAssistant:
                 "entity_id": key,
                 "label": attributes.get("friendly_name") or registry.get("name")
                 or registry.get("original_name") or key,
-                "area": self._areas.get(registry.get("area_id") or device.get("area_id"), ""),
+                "area": area.get("name", ""),
+                "area_id": area_id,
+                "area_aliases": list(area.get("aliases") or []),
                 "device": device.get("name_by_user") or device.get("name") or "",
                 "model": device.get("model") or "",
                 "integration": registry.get("platform") or "",
@@ -222,22 +298,60 @@ class HomeAssistant:
                 "enabled": not bool(registry.get("disabled_by")),
                 "hidden": bool(registry.get("hidden_by")),
                 "aliases": list(registry.get("aliases") or []),
+                "dashboard": sorted(self._dashboard.get(key, ())),
             })
         return rows
 
     async def catalog(self) -> list[Entity]:
+        profile = await self.discovery_profile()
+        return [self.current_value(item) for item in profile.entities if item.id in self._states]
+
+    async def discovery_profile(self):
         await self.refresh()
+        await self.refresh_dashboards()
+        if self._profile is None:
+            if self._inventory_write:
+                self._inventory_write.cancel()
+            self.publish_inventory()
+        return self._profile
+
+    async def discovery_request(self, text, *, defaults=None, clarification=None):
+        profile = await self.discovery_profile()
+        selected = (profile.clarify(clarification["domain"], clarification["target"], text) if clarification
+                    else profile.resolve(text, defaults))
+        if selected:
+            current = tuple(self.current_value(item) for item in selected.entities)
+            power = self.current_value(selected.power) if selected.power else None
+            return replace(selected, entities=current, power=power, needs_power=bool(power and power.state == "off"))
+        return None
+
+    def current_value(self, item):
+        state = self._states.get(item.id, {})
+        attrs = state.get("attributes", {})
+        return replace(item, state=str(state.get("state", "unavailable"))[:160],
+                       changed=state.get("last_changed"), updated=state.get("last_updated"),
+                       observed_at=next((attrs[key] for key in ("measurement_timestamp", "measured_at")
+                                         if isinstance(attrs.get(key), str)), None))
+
+    def clock_context(self):
+        timezone = self._config.get("time_zone", "UTC")
+        try:
+            now = datetime.now(ZoneInfo(timezone))
+        except (ZoneInfoNotFoundError, ValueError):
+            timezone, now = "UTC", datetime.now(UTC)
+        return {"now": now.isoformat(), "timezone": timezone}
+
+    def catalog_snapshot(self) -> list[Entity]:
         overrides = self.inventory.overrides() if self.inventory else {}
         items = []
         for key, state in self._states.items():
-            if key.split(".", 1)[0] not in READ_DOMAINS:
-                continue
-            item = entity_from_state(state, self._registry.get(key), self._devices, self._areas)
+            item = entity_from_state(state, self._registry.get(key), self._devices, self._areas, self._services)
             if item:
                 override = overrides.get(item.identity, {})
                 items.append(replace(item, name=override.get("label") or item.name,
                                      area=override.get("area") or item.area,
-                                     note=override.get("note") or ""))
+                                     note=override.get("note") or "",
+                                     dashboard=tuple(sorted(self._dashboard.get(key, ())))))
         return sorted(items, key=lambda entity: (entity.name.casefold(), entity.id))
 
     async def read(self, entity: Entity) -> Entity | None:
@@ -249,7 +363,7 @@ class HomeAssistant:
         state = self._states.get(reference)
         if not state:
             return None
-        current = entity_from_state(state, self._registry.get(reference), self._devices, self._areas)
+        current = entity_from_state(state, self._registry.get(reference), self._devices, self._areas, self._services)
         if not current or current.identity != entity.identity:
             return None
         override = self.inventory.overrides().get(entity.identity, {}) if self.inventory else {}
@@ -258,7 +372,7 @@ class HomeAssistant:
 
     async def watch(self) -> None:
         events = ("state_changed", "entity_registry_updated", "device_registry_updated",
-                  "area_registry_updated")
+                  "area_registry_updated", "service_registered", "service_removed")
         while True:
             try:
                 async with self.socket(timeout=None) as ws:
@@ -266,6 +380,7 @@ class HomeAssistant:
                         async with asyncio.timeout(5):
                             await self.call(ws, number, "subscribe_events", event_type=event)
                     await self.refresh(force=True)
+                    await self.refresh_dashboards()
                     self._watching = True
                     async for raw in ws:
                         event = json.loads(raw).get("event")
@@ -301,24 +416,48 @@ class HomeAssistant:
         except requests.RequestException as error:
             raise AppError("Home Assistant could not provide this reading.", 503) from error
 
-    async def history(self, entity: Entity, hours: int) -> dict:
+    async def history(self, entity: Entity, hours: int, *, start=None, end=None) -> dict:
         current = await self.read(entity)
         if not current:
             raise AppError("This entity is unavailable.", 404)
-        end = datetime.now(UTC)
-        start = end - timedelta(hours=hours)
+        now = datetime.now(UTC)
+        try:
+            end = datetime.fromisoformat(end) if end else now
+            start = datetime.fromisoformat(start) if start else end - timedelta(hours=hours)
+            if (not start.tzinfo or not end.tzinfo or start >= end
+                    or end - start > timedelta(hours=168) or end > now + timedelta(minutes=1)):
+                raise ValueError
+        except (ValueError, TypeError) as error:
+            raise AppError("Use timezone-aware dates covering at most seven days, ending no later than now.") from error
         body, _ = await asyncio.to_thread(self.fetch_core, "history/period/" + start.isoformat(),
-            maximum=256_000, params={"filter_entity_id": current.id, "end_time": end.isoformat(),
+            maximum=1_000_000, params={"filter_entity_id": current.id, "end_time": end.isoformat(),
                                       "minimal_response": "", "no_attributes": ""})
         try:
             groups = json.loads(body)
             readings = groups[0] if groups else []
-            samples = [{"state": str(row["state"])[:100], "time": row["last_changed"]}
-                       for row in readings[-24:]]
+            if len(readings) > 24:
+                sample = [readings[index * (len(readings) - 1) // 23] for index in range(24)]
+            else:
+                sample = readings
+            samples = [{"state": str(row["state"])[:100], "time": row["last_changed"]} for row in sample]
+            numeric = []
+            for row in readings:
+                try:
+                    value = float(row["state"])
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(value):
+                    numeric.append(value)
+            summary = {"first": {"state": str(readings[0]["state"]), "time": readings[0]["last_changed"]}
+                       if readings else None,
+                       "last": {"state": str(readings[-1]["state"]), "time": readings[-1]["last_changed"]}
+                       if readings else None,
+                       "min": min(numeric) if numeric else None, "max": max(numeric) if numeric else None}
         except (ValueError, TypeError, KeyError, IndexError) as error:
             raise AppError("Home Assistant returned an invalid history response.", 502) from error
         return {"name": current.name, "unit": current.unit, "samples": samples,
-                "truncated": len(readings) > 24}
+                "entity_id": current.id, "start": start.isoformat(), "end": end.isoformat(),
+                "total_samples": len(readings), "summary": summary, "truncated": len(readings) > 24}
 
     async def snapshot(self, identity: str) -> tuple[bytes, str]:
         await self.refresh(force=True)
@@ -336,8 +475,16 @@ class HomeAssistant:
         return frame, mime
 
     async def change(self, entity: Entity, desired: str, is_allowed) -> dict:
-        if not entity.writable or desired not in {"on", "off"}:
-            raise AppError("Only registered lights and switches support on/off.", 403)
+        current = await self.read(entity)
+        service = dict(current.actions).get(desired) if current and current.writable else None
+        if not service:
+            raise AppError("This entity does not support the requested Home Assistant action.", 403)
+        entity = current
+
+        def matches(state):
+            if service == "turn_on":
+                return state not in UNAVAILABLE | {"off", "standby"}
+            return state == desired
 
         async with self.socket() as ws:
             entry = await self.call(ws, 1, "config/entity_registry/get", entity_id=entity.id)
@@ -345,17 +492,20 @@ class HomeAssistant:
                 raise AppError("The device changed. Start a new request.", 409)
             states = await self.call(ws, 2, "get_states")
             existing = next((row for row in states if row["entity_id"] == entity.id), None)
-            if not existing or existing["state"] not in {"on", "off"}:
+            if (not existing or existing["state"] in UNAVAILABLE or (service == "select_option"
+                    and desired not in existing.get("attributes", {}).get("options", []))):
                 raise AppError("The device is unavailable. No command was sent.", 409)
             if not is_allowed():
                 raise AppError("Write access to this device was revoked.", 403)
-            if existing["state"] == desired:
-                return {"outcome": "already_set", "state": desired}
+            if matches(existing["state"]):
+                return {"outcome": "already_set", "state": existing["state"]}
 
             try:
                 await asyncio.wait_for(
-                    self.call(ws, 3, "call_service", domain=entity.domain, service=f"turn_{desired}",
-                              target={"entity_id": entity.id}), timeout=4,
+                    self.call(ws, 3, "call_service", domain=entity.domain, service=service,
+                              target={"entity_id": entity.id},
+                              **({"service_data": {"option": desired}} if service == "select_option" else {})),
+                    timeout=4,
                 )
             except (AppError, OSError, TimeoutError, WebSocketException, ValueError):
                 # A missing reply does not tell us whether Core dispatched the action.
@@ -367,12 +517,15 @@ class HomeAssistant:
                     if attempt:
                         await asyncio.sleep(0.35)
                     rows = await self.call(ws, attempt + 1, "get_states")
-                    if any(row["entity_id"] == entity.id and row["state"] == desired for row in rows):
+                    moving = "closing" if desired == "closed" else "opening"
+                    if any(row["entity_id"] == entity.id and (matches(row["state"]) or
+                           (desired in {"open", "closed"} and row["state"] == moving)) for row in rows):
                         entry = await self.call(
                             ws, 5, "config/entity_registry/get", entity_id=entity.id
                         )
                         if entry["id"] == entity.identity:
-                            return {"outcome": "verified", "state": desired}
+                            current = next(row["state"] for row in rows if row["entity_id"] == entity.id)
+                            return {"outcome": "verified" if matches(current) else "moving", "state": current}
                         break
         except AppError:
             pass

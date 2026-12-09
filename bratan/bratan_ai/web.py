@@ -21,7 +21,8 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from .assistant import DEEP_PHRASE, DemoProvider, HomeTools, reply
+from .assistant import DEEP_PHRASE, DemoProvider, HomeTools, change_batch, reply
+from .discovery import control_domain
 from .errors import AppError
 from .home import Entity, HomeAssistant
 from .inventory import Inventory
@@ -59,7 +60,8 @@ class DemoHome:
     def __init__(self):
         self.temperature = Entity("sensor.example_temperature", "demo-1",
                                   "Example temperature", "22.5", "°C")
-        self.lamp = Entity("light.example_lamp", "demo-2", "Example lamp", "off")
+        self.lamp = Entity("light.example_lamp", "demo-2", "Example lamp", "off",
+                           actions=(("on", "turn_on"), ("off", "turn_off")))
 
     async def catalog(self):
         return [self.temperature, self.lamp]
@@ -223,29 +225,37 @@ async def overview(request: Request) -> Response:
 
 async def settings(request: Request) -> Response:
     app = runtime(request)
-    body = await json_body(request)
-    pipeline = body.get("pipeline", "")
-    live_model = body.get("live_model", "")
+    body = await json_body(request, maximum=64_000)
+    prior = app.store.settings()
+    pipeline = body.get("pipeline", prior["pipeline"])
+    live_model = body.get("live_model", prior["live_model"])
     if not isinstance(pipeline, str) or len(pipeline) > 128:
         raise AppError("Select a valid local pipeline.")
     if live_model not in ("", *LIVE_MODELS) or (app.demo and live_model):
         raise AppError("Select a supported Live voice model.")
     if pipeline and not any(pipeline == row["id"] for row in await app.home.local_pipelines()):
         raise AppError("Select an Assist pipeline that uses local Wyoming speech engines.")
-    prior = app.store.settings()
     model = body.get("model", prior["model"])
     effort = body.get("effort", prior["effort"])
     deep_effort = body.get("deep_effort", prior["deep_effort"])
     minutes = body.get("follow_up_minutes", prior["follow_up_minutes"])
     save_voice = body.get("save_household_voice", prior["save_household_voice"])
+    parallel = body.get("parallel_tools", prior["parallel_tools"])
+    prompts = {name: body.get(name, prior[name]) for name in ("text_prompt", "live_prompt")}
+    if any(not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 6000 for prompt in prompts.values()):
+        raise AppError("Each system prompt must contain 1–6,000 characters.")
+    if type(parallel) is not bool:
+        raise AppError("Choose whether to enable parallel read tools.")
     if model not in MODELS or effort not in EFFORTS or deep_effort not in EFFORTS:
         raise AppError("Choose a supported model and reasoning effort.")
     if type(minutes) is not int or not 0 <= minutes <= 30 or type(save_voice) is not bool:
         raise AppError("Choose a follow-up window from zero to 30 minutes.")
-    app.store.save_settings(pipeline, to_micro_dollars(body.get("daily")),
-                            to_micro_dollars(body.get("monthly")), live_model,
+    app.store.save_settings(pipeline,
+                            to_micro_dollars(body["daily"]) if "daily" in body else prior["daily"],
+                            to_micro_dollars(body["monthly"]) if "monthly" in body else prior["monthly"], live_model,
                             model=model, effort=effort, deep_effort=deep_effort,
-                            follow_up_minutes=minutes, save_household_voice=int(save_voice))
+                            follow_up_minutes=minutes, save_household_voice=int(save_voice),
+                            parallel_tools=int(parallel), **prompts)
     return await overview(request)
 
 
@@ -273,7 +283,8 @@ async def home_view(request: Request) -> Response:
     grants = app.store.grants()
     return JSONResponse({
         "aliases": app.store.aliases(),
-        "entities": [{**asdict(item), "writable": item.writable, "approved": item.identity in grants}
+        "entities": [{**asdict(item), "writable": item.writable, "approved": item.identity in grants,
+                      "supports_on_off": bool(control_domain(item) and {"on", "off"} <= dict(item.actions).keys())}
                      for item in available],
     })
 
@@ -304,11 +315,48 @@ async def grant(request: Request) -> Response:
     if not isinstance(identity, str) or not isinstance(enabled, bool):
         raise AppError("Choose a device and grant state.")
     if enabled and not any(
-        item.identity == identity and item.writable for item in await app.home.catalog()
+        item.identity == identity and control_domain(item) and {"on", "off"} <= dict(item.actions).keys()
+        for item in await app.home.catalog()
     ):
-        raise AppError("Only registered switches and lights support write grants.")
+        raise AppError("Choose a registered entity with on/off actions.")
     app.store.save_grant(identity, enabled)
     return Response(status_code=204)
+
+
+async def control_permissions(request: Request) -> Response:
+    app = runtime(request)
+    catalog = await app.home.catalog()
+    types = {kind for entity in catalog if (kind := control_domain(entity))}
+    if request.method == "POST":
+        body = await json_body(request)
+        if "default_target" in body:
+            target, domain = body["default_target"], body.get("domain")
+            if (not isinstance(domain, str) or domain not in types
+                    or not isinstance(target, str) or len(target) > 150
+                    or (target and not any(
+                e.identity == target and control_domain(e) == domain for e in catalog
+            ))):
+                raise AppError("Choose a discovered device or group of the same type.")
+            app.store.save_default_target(domain, target)
+            return Response(status_code=204)
+        domain, area, mode = (body.get(key) for key in ("domain", "area", "mode"))
+        if (not isinstance(domain, str) or domain not in types or not isinstance(area, str) or len(area) > 120
+                or mode not in ("inherit", "confirm", "allow", "block")):
+            raise AppError("Choose a device type, room and permission.")
+        if area and mode != "inherit" and not any(
+            (e.area_id or e.area) == area for e in catalog
+        ):
+            raise AppError("Choose a discovered Home Assistant room.")
+        app.store.save_control_permission(domain, area, mode)
+        return Response(status_code=204)
+    return JSONResponse({
+        "rules": [{"domain": domain, "area": area, "mode": mode}
+                  for (domain, area), mode in app.store.control_permissions().items()],
+        "defaults": app.store.default_targets(),
+        "types": sorted(types),
+        "targets": [{"identity": e.identity, "domain": control_domain(e), "name": e.name, "area": e.area}
+                    for e in catalog if control_domain(e)],
+    })
 
 
 async def review(request: Request) -> Response:
@@ -322,19 +370,60 @@ async def review(request: Request) -> Response:
     receipt = app.journal.claim_review(key, request.state.user, body["confirm"])
     if not body["confirm"]:
         return JSONResponse({"outcome": "declined"})
-    entity = Entity(**json.loads(receipt["entity"]))
+    payload = json.loads(receipt["entity"])
+    batch = payload.pop("_batch", ())
+    question = payload.pop("_camera", None)
+    power = payload.pop("_power", None)
+    entity = Entity(**payload)
     try:
-        result = await app.home.change(
-            entity, receipt["target"], lambda: entity.identity in app.store.grants(),
-        )
+        if question:
+            result = await review_camera(app, entity, Entity(**power) if power else None, question,
+                                         turn_id=receipt["turn_id"], debug=body.get("debug") is True)
+        elif batch:
+            result = {"outcome": "batch", "changes": await change_batch(
+                app.home, app.store, tuple((Entity(**data), target) for data, target in batch), confirmed=True,
+            )}
+        else:
+            result = await app.home.change(
+                entity, receipt["target"], lambda: entity.identity in app.store.grants(),
+            )
     except AppError as error:
         app.journal.settle_review(key, {"outcome": "blocked", "reason": str(error)})
         raise
     except BaseException:
         app.journal.settle_review(key, {"outcome": "uncertain"})
         raise
-    app.journal.settle_review(key, result)
+    app.journal.settle_review(key, {name: value for name, value in result.items() if name != "debug"})
     return JSONResponse(result)
+
+
+async def review_camera(app, camera, power, question, *, turn_id=None, debug=False):
+    if not (app.store.read_key() or os.getenv("OPENAI_API_KEY")):
+        raise AppError("Add an OpenAI API key in Secrets first.")
+    if app.text_slots.locked():
+        raise AppError("The assistant is busy. Try the camera request again.", 429)
+    try:
+        async with app.text_slots, asyncio.timeout(32):
+            if power:
+                state = await app.home.change(power, "on", lambda: True)
+                if state["outcome"] not in {"verified", "already_set"}:
+                    raise AppError("Home Assistant could not verify that the camera turned on.", 409)
+            frame = None
+            for attempt in range(3 if power else 1):
+                if attempt:
+                    await asyncio.sleep(1.5)
+                try:
+                    frame = await app.home.snapshot(camera.identity)
+                    break
+                except AppError:
+                    if not power or attempt == 2:
+                        raise
+            return {"outcome": "camera", **await describe_frame(
+                app, frame, question, debug=debug, turn_id=turn_id,
+                camera={"name": camera.name, "entity_id": camera.id},
+            )}
+    except TimeoutError as error:
+        raise AppError("Camera analysis timed out.", 504) from error
 
 
 async def threads(request: Request) -> Response:
@@ -356,8 +445,14 @@ async def thread_view(request: Request) -> Response:
             raise AppError("Choose a valid page cursor.")
         return JSONResponse(app.journal.page(identifier, actor, int(before) if before else None))
     body = await json_body(request)
-    app.journal.edit(identifier, actor, body.get("operation"), body.get("title"))
+    app.journal.edit(identifier, actor, body.get("operation"))
     return Response(status_code=204)
+
+
+async def thread_trace(request: Request) -> Response:
+    return JSONResponse(runtime(request).journal.trace(
+        request.path_params["thread_id"], request.path_params["turn_id"], request.state.user,
+    ))
 
 
 async def knowledge_view(request: Request) -> Response:
@@ -399,17 +494,18 @@ async def inventory_view(request: Request) -> Response:
     if request.method == "POST":
         body = await json_body(request)
         app.inventory.set_override(body.get("identity"), body)
+        if not app.demo:
+            app.home.publish_inventory()
         return Response(status_code=204)
     if request.query_params.get("format") == "toml":
         return FileResponse(app.inventory.export_path, filename="inventory.toml")
     return JSONResponse(app.inventory.view())
 
 
-def turn_context(app, messages, actor):
-    text = messages[-1]["content"]
+def turn_context(app, messages, actor, thread_id=None):
     matched = app.knowledge.for_turn(" ".join(
-        m["content"] for m in messages[-3:] if m["role"] == "user"
-    ), actor)
+        m["content"] for m in messages if m.get("role") == "user" and isinstance(m.get("content"), str)
+    ), actor, thread_id)
     context = list(messages)
     if any(matched.values()):
         context.append({"role": "developer",
@@ -436,7 +532,8 @@ async def chat(request: Request) -> Response:
     match = DEEP_PHRASE.match(text)
     deeper = bool(match) or body.get("deep") is True
     tools = HomeTools(app.home, app.store, actor, reconsidering=bool(match),
-                      knowledge=app.knowledge, request_text=text, allow_memory=thread_id is not None)
+                      knowledge=app.knowledge, request_text=text, allow_memory=thread_id is not None,
+                      journal=app.journal, thread_id=thread_id)
     if app.text_slots.locked():
         raise AppError("The assistant is busy. Try again once a reply finishes.", 429)
 
@@ -450,16 +547,27 @@ async def chat(request: Request) -> Response:
                 if thread_id:
                     channel = "local_voice" if body.get("channel") == "local_voice" else "text"
                     turn_id, context = app.journal.start(thread_id, actor, channel, text, request_id)
-                async for kind, value in reply(app.provider, tools, turn_context(app, context, actor), deeper):
-                    answer += value
-                    yield packet(kind, value)
+                    tools.pending_clarification = app.journal.pending_home_clarification(turn_id, actor)
+                show_trace = body.get("debug") is True
+                async for kind, value in reply(app.provider, tools, turn_context(app, context, actor, thread_id), deeper,
+                                               debug=show_trace or turn_id is not None):
+                    if kind == "delta":
+                        answer += value
+                    elif kind == "debug" and turn_id is not None:
+                        app.journal.append_trace(turn_id, value)
+                    if kind != "debug" or show_trace:
+                        yield packet(kind, value)
                 if tools.proposal:
                     yield packet("review", app.journal.add_review(tools.proposal, turn_id))
                 completed = True
                 if turn_id is not None:
-                    app.journal.finish(turn_id, answer, completed=True)
+                    app.journal.finish(turn_id, answer, completed=True,
+                                       clarification=(actor, tools.clarification) if tools.clarification else None,
+                                       observations=tools.observations)
                 yield packet("done", {"turn_id": turn_id})
         except AppError as error:
+            if turn_id is not None:
+                app.journal.append_trace(turn_id, {"label": "Request error", "data": {"error": str(error)}})
             yield packet("error", str(error))
         except TimeoutError:
             yield packet("error", "The assistant timed out. You can send a shorter request.")
@@ -468,7 +576,7 @@ async def chat(request: Request) -> Response:
             yield packet("error", "The assistant could not complete the request.")
         finally:
             if turn_id is not None and not completed:
-                app.journal.finish(turn_id, answer, completed=False)
+                app.journal.finish(turn_id, answer, completed=False, observations=tools.observations)
 
     return StreamingResponse(
         stream(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"},
@@ -531,17 +639,36 @@ async def camera_frame(request: Request) -> Response:
         raise AppError("The assistant is busy. Try again once a reply finishes.", 429)
     try:
         async with app.text_slots, asyncio.timeout(30):
-            image, mime = await app.home.snapshot(identity)
-            content = [
-                {"type": "input_text", "text": question.strip()},
-                {"type": "input_image", "detail": "low",
-                 "image_url": f"data:{mime};base64," + base64.b64encode(image).decode("ascii")},
-            ]
-            answer = "".join([item async for item in app.provider.stream(
-                [{"role": "user", "content": content}], False, set()) if isinstance(item, str)])
+            answer = await describe_frame(app, await app.home.snapshot(identity), question)
     except TimeoutError as error:
         raise AppError("Camera analysis timed out.", 504) from error
-    return JSONResponse({"text": answer})
+    return JSONResponse(answer)
+
+
+async def describe_frame(app, frame, question, *, debug=False, turn_id=None, camera=None):
+    image, mime = frame
+    content = [
+        {"type": "input_text", "text": question.strip()},
+        {"type": "input_image", "detail": "low",
+         "image_url": f"data:{mime};base64," + base64.b64encode(image).decode("ascii")},
+    ]
+    if turn_id is not None:
+        app.journal.append_observation(turn_id, "camera_frame", {
+            "result": {"camera": camera, "question": question.strip(), "historical_frame": True},
+            "content": content[1:],
+        })
+    answer, trace = [], []
+    async for item in app.provider.stream([{"role": "user", "content": content}], False, set(),
+                                          debug=debug or turn_id is not None):
+        if isinstance(item, str):
+            answer.append(item)
+        elif hasattr(item, "view"):
+            event = item.view()
+            if turn_id is not None:
+                app.journal.append_trace(turn_id, event)
+            if debug:
+                trace.append(event)
+    return {"text": "".join(answer), **({"debug": trace} if debug else {})}
 
 
 async def live_ticket(request: Request) -> Response:
@@ -558,7 +685,8 @@ async def live_ticket(request: Request) -> Response:
             raise AppError("Invalid conversation.")
         with app.store.connect() as db:
             app.journal.access(db, thread_id, request.state.user, active=True)
-    return JSONResponse({"ticket": app.tickets.issue(request.state.user, model, thread_id)})
+    return JSONResponse({"ticket": app.tickets.issue(request.state.user, model, thread_id,
+                                                     debug=body.get("debug") is True)})
 
 
 async def live_audio(socket: WebSocket) -> None:
@@ -580,7 +708,7 @@ async def live_audio(socket: WebSocket) -> None:
         return
 
     await socket.accept(subprotocol=PROTOCOL)
-    session = LiveSession(socket, app, user, thread_id=ticket.thread_id)
+    session = LiveSession(socket, app, user, thread_id=ticket.thread_id, debug=ticket.debug)
     try:
         await run_live(session, ticket.model)
     finally:
@@ -653,10 +781,12 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/home", home_view),
         Route("/api/alias", alias, methods=["POST"]),
         Route("/api/grant", grant, methods=["POST"]),
+        Route("/api/control-permissions", control_permissions, methods=["GET", "POST"]),
         Route("/api/review", review, methods=["GET", "POST"]),
         Route("/api/camera", camera_frame, methods=["POST"]),
         Route("/api/threads", threads, methods=["GET", "POST"]),
         Route("/api/threads/{thread_id}", thread_view, methods=["GET", "POST"]),
+        Route("/api/threads/{thread_id}/trace/{turn_id:int}", thread_trace),
         Route("/api/knowledge", knowledge_view),
         Route("/api/memory", memory, methods=["POST"]),
         Route("/api/skills", skills, methods=["POST"]),

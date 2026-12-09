@@ -1,9 +1,36 @@
 "use strict";
 
-let privateChat = false;
 let threadData;
 let inventoryData = { discovered: [], overrides: [] };
 let editedMemory;
+let inventoryLimit = 24;
+let controlRules = [];
+let defaultTargets = {};
+let controlCandidates = [];
+let controlTypes = [];
+const CONTROL_MODES = [["allow", "Run immediately"], ["confirm", "Ask first"], ["block", "Disabled"]];
+
+function relativeTime(value, now = new Date()) {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "";
+  const seconds = Math.max(0, Math.floor((now - date) / 1000));
+  if (seconds < 10) return "now";
+  if (seconds < 60) return "less than a minute ago";
+  if (seconds < 3600) return new Intl.RelativeTimeFormat("en").format(-Math.floor(seconds / 60), "minute");
+  if (seconds < 86400) return new Intl.RelativeTimeFormat("en").format(-Math.floor(seconds / 3600), "hour");
+  const days = Math.floor(seconds / 86400);
+  if (days === 1) return "yesterday";
+  const [amount, unit] = days < 7 ? [days, "day"] : days < 30 ? [Math.floor(days / 7), "week"] :
+    days < 365 ? [Math.floor(days / 30), "month"] : [Math.floor(days / 365), "year"];
+  return new Intl.RelativeTimeFormat("en").format(-amount, unit);
+}
+
+function updateThreadTimes() {
+  for (const time of document.querySelectorAll("#thread-list time")) {
+    time.textContent = relativeTime(time.dateTime);
+  }
+}
+setInterval(updateThreadTimes, 30_000);
 
 function paragraph(text) {
   const node = document.createElement("p");
@@ -32,9 +59,13 @@ async function refreshThreads() {
   if (archived !== el("thread-archived").checked) return;
   const buttons = rows.map((thread) => {
     const button = makeButton(thread.title, () => threadAction(() => openThread(thread.id)));
-    const scope = document.createElement("small");
-    scope.textContent = thread.owner === "household" ? "Household" : "Personal";
-    button.append(scope);
+    const metadata = document.createElement("small");
+    const time = document.createElement("time");
+    time.dateTime = thread.updated;
+    time.textContent = relativeTime(thread.updated);
+    time.title = new Date(thread.updated).toLocaleString(undefined, { dateStyle: "full", timeStyle: "long" });
+    metadata.append(time);
+    button.append(metadata);
     if (thread.id === activeThreadId) button.setAttribute("aria-current", "true");
     return button;
   });
@@ -50,12 +81,13 @@ async function refreshThreads() {
 function renderThread() {
   clearConversation();
   const thread = threadData?.thread;
-  el("thread-title").textContent = thread?.title ?? (privateChat ? "Private chat" : "New conversation");
+  el("thread-title").textContent = thread?.title ?? "New conversation";
   el("thread-actions").hidden = !thread;
   el("thread-older").hidden = !threadData?.before;
-  el("thread-archive").textContent = threadArchived ? "Restore" : "Archive";
+  el("thread-archive").textContent = threadArchived ? "Restore" : "Delete";
   for (const turn of threadData?.turns ?? []) {
     addMessage("user", turn.user_text);
+    renderSavedTrace(thread.id, turn);
     if (turn.response) {
       const output = addMessage("assistant", turn.response);
       if (configuration?.settings.pipeline) {
@@ -67,7 +99,11 @@ function renderThread() {
   for (const review of [...(threadData?.reviews ?? [])].reverse()) {
     if (review.status === "pending") addReview(review);
     else {
-      const line = paragraph(review.name + " · " + review.target + " · " + (review.result?.outcome ?? review.status));
+      const result = review.result;
+      const line = document.createElement("div");
+      if (result?.outcome === "camera") renderMarkdown(line, result.text);
+      else line.textContent = result?.outcome === "batch" ? batchResult(result.changes) :
+        review.name + " · " + review.target + " · " + (result?.outcome ?? review.status);
       line.className = "receipt";
       el("messages").append(line);
     }
@@ -75,11 +111,36 @@ function renderThread() {
   syncComposer();
 }
 
+function renderSavedTrace(threadId, turn) {
+  if (!turn.debug_events) {
+    const note = paragraph("No saved debug trace for this turn.");
+    note.className = "debug-frame";
+    el("messages").append(note);
+    return;
+  }
+  const section = document.createElement("details");
+  const heading = document.createElement("summary");
+  section.className = "debug-frame";
+  heading.textContent = "Saved debug trace · " + turn.debug_events;
+  section.append(heading);
+  section.addEventListener("toggle", async () => {
+    if (!section.open || section.dataset.loading) return;
+    section.dataset.loading = "true";
+    try {
+      const events = await (await api("threads/" + threadId + "/trace/" + turn.id)).json();
+      for (const event of events) addDebug(event, null, section);
+    } catch (error) {
+      section.append(paragraph(error.message));
+      delete section.dataset.loading;
+    }
+  });
+  el("messages").append(section);
+}
+
 async function openThread(id) {
   threadData = await (await api("threads/" + id)).json();
   activeThreadId = id;
   threadArchived = Boolean(threadData.thread.archived);
-  privateChat = false;
   renderThread();
   await refreshThreads();
 }
@@ -100,23 +161,8 @@ function initializeThreads() {
 
 el("thread-new").addEventListener("click", () => threadAction(createThread));
 el("thread-archived").addEventListener("change", () => threadAction(refreshThreads));
-el("reset").addEventListener("click", () => threadAction(async () => {
-  threadData = undefined;
-  activeThreadId = null;
-  threadArchived = false;
-  privateChat = true;
-  renderThread();
-  await refreshThreads();
-  el("message").focus();
-}));
-el("thread-rename").addEventListener("click", () => threadAction(async () => {
-  const title = window.prompt("Thread title", el("thread-title").textContent)?.trim();
-  if (!title) return;
-  await post("threads/" + activeThreadId, { operation: "rename", title });
-  await openThread(activeThreadId);
-}));
 el("thread-archive").addEventListener("click", () => threadAction(async () => {
-  await post("threads/" + activeThreadId, { operation: threadArchived ? "restore" : "archive" });
+  await post("threads/" + activeThreadId, { operation: threadArchived ? "restore" : "delete" });
   el("thread-archived").checked = !threadArchived;
   await openThread(activeThreadId);
 }));
@@ -147,15 +193,27 @@ function renderInventory() {
   const filter = el("inventory-filter").value.trim().toLocaleLowerCase();
   const overrides = new Map(inventoryData.overrides.map((entry) => [entry.identity, entry]));
   const present = new Set(inventoryData.discovered.map((entry) => entry.identity));
-  const rows = [...inventoryData.discovered, ...inventoryData.overrides
+  const scope = el("inventory-scope").value;
+  const live = new Map(homeData.entities.map((entry) => [entry.identity, entry]));
+  const profiled = new Set(inventoryData.profile.flatMap((entry) => [...entry.entities, entry.power]));
+  const relevant = (entry) => (profiled.has(entry.identity) || entry.dashboard?.length ||
+    (live.get(entry.identity)?.writable && entry.area)) && entry.enabled && !entry.hidden;
+  const rows = [...inventoryData.discovered,  ...inventoryData.overrides
     .filter((entry) => !present.has(entry.identity))
     .map((entry) => ({ identity: entry.identity, label: "Removed from Home Assistant" }))];
-  el("inventory-summary").textContent = present.size + " discovered · " + overrides.size + " edited";
-  const items = rows.filter((item) => {
+  const matches = rows.filter((item) => {
     const override = overrides.get(item.identity);
+    if (scope === "edited" && !override) return false;
+    if (scope === "main" && !filter && !relevant(item) && !override) return false;
     return [item.label, item.entity_id, item.area, item.device, item.integration,
-      override?.label, override?.area, override?.note, ...(item.aliases ?? [])].join(" ").toLocaleLowerCase().includes(filter);
-  }).map((item, index) => {
+      item.device_class, override?.label, override?.area, override?.note, ...(item.aliases ?? [])]
+      .join(" ").toLocaleLowerCase().includes(filter);
+  }).sort((left, right) => {
+    if (scope === "main" && relevant(left) !== relevant(right)) return relevant(left) ? -1 : 1;
+    return (left.area ?? "").localeCompare(right.area ?? "") || left.label.localeCompare(right.label);
+  });
+  el("inventory-summary").textContent = matches.length + " shown in filter · " + present.size + " discovered";
+  const items = matches.slice(0, inventoryLimit).map((item, index) => {
     const current = overrides.get(item.identity);
     const row = document.createElement("details");
     const summary = document.createElement("summary");
@@ -166,6 +224,10 @@ function renderInventory() {
       .filter(Boolean).join(" · ");
     summary.append(metadata);
     row.append(summary);
+    const currentState = live.get(item.identity);
+    if (currentState) {
+      row.append(paragraph([currentState.state, currentState.unit].filter(Boolean).join(" ")));
+    }
     if (item.entity_id) {
       const form = document.createElement("form");
       const label = editField(form, "inventory-label-" + index, "Label override", current?.label, 120);
@@ -192,11 +254,22 @@ function renderInventory() {
     return row;
   });
   el("inventory-list").replaceChildren(...(items.length ? items : [paragraph("No matching inventory entries.")]));
+  el("inventory-more").hidden = matches.length <= inventoryLimit;
 }
 
 async function loadInventory() {
-  inventoryData = await (await api("inventory")).json();
+  await loadHome();
+  const [inventory, controls] = await Promise.all([
+    api("inventory").then((response) => response.json()),
+    api("control-permissions").then((response) => response.json()),
+  ]);
+  inventoryData = inventory;
+  controlRules = controls.rules;
+  defaultTargets = controls.defaults;
+  controlCandidates = controls.targets;
+  controlTypes = controls.types;
   renderInventory();
+  renderControlPermissions();
   const cameras = inventoryData.discovered.filter((entry) => entry.entity_id.startsWith("camera.")
     && entry.enabled && !entry.hidden && !entry.identity.startsWith("unregistered:"));
   const current = el("camera-target").value;
@@ -205,7 +278,105 @@ async function loadInventory() {
     ...cameras.map((item) => option(item.identity, item.label)));
   if (cameras.some((item) => item.identity === current)) el("camera-target").value = current;
 }
-el("inventory-filter").addEventListener("input", renderInventory);
+
+function selectedControlValue(domain, area) {
+  return controlRules.find((rule) => rule.domain === domain && rule.area === area)?.mode ??
+    (area ? "inherit" : "allow");
+}
+
+function controlOptions(withInherit = false) {
+  const choices = withInherit ? [["inherit", "Use home default"], ...CONTROL_MODES] : CONTROL_MODES;
+  return choices.map(([value, label]) => option(value, label));
+}
+
+function syncControlException() {
+  el("control-mode").value = selectedControlValue(el("control-domain").value, el("control-area").value);
+}
+
+async function saveControlPermission(domain, area, mode, control) {
+  control.disabled = true;
+  try {
+    await post("control-permissions", { domain, area, mode });
+    controlRules = controlRules.filter((rule) => rule.domain !== domain || rule.area !== area);
+    if (mode !== "inherit") controlRules.push({ domain, area, mode });
+    showStatus("home", "Control permission saved.");
+  } catch (error) {
+    renderControlPermissions();
+    showStatus("home", error.message);
+  } finally {
+    control.disabled = false;
+  }
+}
+
+function renderControlPermissions() {
+  const labelFor = (domain) => domain[0].toUpperCase() + domain.slice(1).replaceAll("_", " ");
+  const defaults = controlTypes.map((domain) => {
+    const label = document.createElement("label");
+    const select = document.createElement("select");
+    label.textContent = labelFor(domain);
+    select.replaceChildren(...controlOptions());
+    select.value = selectedControlValue(domain, "");
+    select.addEventListener("change", () => saveControlPermission(domain, "", select.value, select));
+    label.append(select);
+    return label;
+  });
+  el("control-defaults").replaceChildren(...defaults);
+  const targets = controlTypes.map((domain) => {
+    const label = document.createElement("label");
+    const select = document.createElement("select");
+    const candidates = controlCandidates.filter((item) => item.domain === domain);
+    label.textContent = labelFor(domain);
+    select.replaceChildren(option("", "Use automatic discovery"),
+      ...candidates.map((item) => option(item.identity, [item.name, item.area].filter(Boolean).join(" · "))));
+    select.value = candidates.some((item) => item.identity === defaultTargets[domain]) ? defaultTargets[domain] : "";
+    select.addEventListener("change", async () => {
+      select.disabled = true;
+      try {
+        await post("control-permissions", { domain, default_target: select.value });
+        defaultTargets[domain] = select.value;
+        showStatus("home", "Default target saved.");
+      } catch (error) {
+        select.value = defaultTargets[domain] ?? "";
+        showStatus("home", error.message);
+      } finally {
+        select.disabled = false;
+      }
+    });
+    label.append(select);
+    return label;
+  });
+  el("control-targets").replaceChildren(...targets);
+  const rooms = new Map(homeData.entities.filter((item) => item.area)
+    .map((item) => [item.area_id || item.area, item.area]));
+  const area = el("control-area").value;
+  const domain = el("control-domain").value;
+  el("control-area").replaceChildren(...[...rooms].sort((a, b) => a[1].localeCompare(b[1]))
+    .map(([id, name]) => option(id, name)));
+  if (rooms.has(area)) el("control-area").value = area;
+  el("control-domain").replaceChildren(...controlTypes.map((value) => option(value, labelFor(value))));
+  if (controlTypes.includes(domain)) el("control-domain").value = domain;
+  el("control-mode").replaceChildren(...controlOptions(true));
+  syncControlException();
+}
+
+for (const id of ["control-area", "control-domain"]) {
+  el(id).addEventListener("change", syncControlException);
+}
+el("control-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveControlPermission(el("control-domain").value, el("control-area").value,
+    el("control-mode").value, event.submitter);
+});
+for (const id of ["inventory-filter", "inventory-scope"]) {
+  el(id).addEventListener("input", () => {
+    inventoryLimit = 24;
+    renderInventory();
+  });
+}
+el("inventory-more").addEventListener("click", () => {
+  inventoryLimit += 24;
+  renderInventory();
+});
 el("inventory-refresh").addEventListener("click", () => loadInventory().catch((error) => showStatus("home", error.message)));
 
 function endMemoryEdit() {
@@ -315,7 +486,7 @@ el("camera-form").addEventListener("submit", async (event) => {
       identity: el("camera-target").value, question: el("camera-question").value, confirm: true,
     })).json();
     showStatus("camera");
-    el("camera-result").textContent = response.text || "The model returned no description.";
+    renderMarkdown(el("camera-result"), response.text || "The model returned no description.");
   } catch (error) {
     showStatus("camera", error.message);
   } finally {

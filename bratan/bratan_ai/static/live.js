@@ -5,8 +5,8 @@ let liveCall;
 
 function appendLiveCaption(call, role, text, fresh = false) {
   if (!text) return;
-  if (!call.caption[role] || fresh) call.caption[role] = addMessage(role, "").paragraph;
-  call.caption[role].textContent += text;
+  if (!call.caption[role] || fresh) call.caption[role] = addMessage(role, "");
+  call.caption[role].appendText(text);
   scrollConversation();
 }
 
@@ -48,7 +48,6 @@ async function clearLive(call, message) {
   call.node?.disconnect();
   if (call.socket && call.socket.readyState < WebSocket.CLOSING) call.socket.close();
   await call.context?.close().catch(() => {});
-  el("live-start").textContent = "Start Live";
   syncComposer();
   showStatus("chat", message);
   refreshStatus().catch(() => {});
@@ -81,26 +80,40 @@ async function startLive() {
   };
   liveCall = call;
   liveActive = true;
-  el("live-start").textContent = "End Live";
   syncComposer();
-  showStatus("chat", "Connecting to OpenAI Live…");
+  showStatus("chat", "Waiting for microphone permission…");
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-    });
-    if (liveCall !== call) {
-      stream.getTracks().forEach((track) => track.stop());
-      return;
-    }
-    call.stream = stream;
     const Audio = window.AudioContext || window.webkitAudioContext;
-    const context = new Audio({ sampleRate: LIVE_RATE });
+    let context;
+    try { context = new Audio({ sampleRate: LIVE_RATE }); }
+    catch { context = new Audio(); }
     call.context = context;
-    if (context.sampleRate !== LIVE_RATE) throw new Error("This browser cannot capture 24 kHz audio.");
-    await context.resume();
+    const started = context.resume();
+    started.catch(() => {});
+    const microphone = navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    }).then((stream) => {
+      if (liveCall === call) call.stream = stream;
+      else stream.getTracks().forEach((track) => track.stop());
+      return stream;
+    });
+    let permissionTimer;
+    let stream;
+    try {
+      stream = await Promise.race([microphone, new Promise((_, reject) => {
+        permissionTimer = setTimeout(() => reject(new Error(
+          "Microphone permission timed out. Allow microphone access for this site and try Record again.",
+        )), 20000);
+      })]);
+    } finally {
+      clearTimeout(permissionTimer);
+    }
+    if (liveCall !== call) return;
+    showStatus("chat", "Connecting to OpenAI Live…");
+    await started;
     await context.audioWorklet.addModule("static/recorder.js");
     if (liveCall !== call) return;
-    const { ticket } = await (await post("live-ticket", { thread_id: activeThreadId })).json();
+    const { ticket } = await (await post("live-ticket", { thread_id: activeThreadId, debug: el("debug").checked })).json();
     if (liveCall !== call) return;
 
     const url = new URL("api/live-audio", document.baseURI);
@@ -110,6 +123,7 @@ async function startLive() {
     socket.binaryType = "arraybuffer";
     call.node = new AudioWorkletNode(context, "bratan-recorder", {
       channelCount: 1, channelCountMode: "explicit", numberOfOutputs: 0,
+      processorOptions: { targetRate: LIVE_RATE },
     });
     call.node.port.onmessage = (event) => {
       if (!call.ready || call.stopping || socket.readyState !== WebSocket.OPEN) return;
@@ -151,6 +165,8 @@ async function startLive() {
         for (const source of call.sources) source.stop();
         call.sources.clear();
         call.nextAudio = call.context.currentTime;
+      } else if (data.type === "debug") {
+        addDebug(data.value);
       } else if (data.type === "review") {
         addReview(data.value);
       } else if (data.type === "error") {
@@ -167,7 +183,6 @@ async function startLive() {
   }
 }
 
-el("live-start").addEventListener("click", () => liveCall ? stopLive() : startLive());
 window.addEventListener("pagehide", () => {
   if (liveCall) stopLive();
 });

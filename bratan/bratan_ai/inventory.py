@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS inventory_override (
     identity TEXT PRIMARY KEY, label TEXT NOT NULL, area TEXT NOT NULL,
     note TEXT NOT NULL, updated TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS discovery_profile (
+    id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL
+);
 """
 
 
@@ -28,7 +31,7 @@ class Inventory:
         self.export_current = False
         self.export()
 
-    def update(self, entities: list[dict]) -> None:
+    def update(self, entities: list[dict], profile=None) -> None:
         rows = [(item["identity"], item["entity_id"], json.dumps(item, sort_keys=True, ensure_ascii=False))
                 for item in entities]
         with self.store.connect() as db:
@@ -39,6 +42,10 @@ class Inventory:
                 db.execute("DELETE FROM inventory")
                 db.executemany("INSERT INTO inventory VALUES (?,?,?)", rows)
                 self.export_current = False
+            if profile is not None:
+                db.execute("""INSERT INTO discovery_profile VALUES (1, ?)
+                    ON CONFLICT(id) DO UPDATE SET payload=excluded.payload
+                    WHERE payload != excluded.payload""", (json.dumps(profile, ensure_ascii=False),))
         if not self.export_current or not self.export_path.exists():
             self.export()
 
@@ -48,8 +55,10 @@ class Inventory:
             overrides = [dict(row) for row in db.execute(
                 "SELECT * FROM inventory_override ORDER BY identity"
             )]
+            profile = db.execute("SELECT payload FROM discovery_profile WHERE id=1").fetchone()
         entities = [json.loads(row["payload"]) for row in rows]
-        return {"discovered": entities, "overrides": overrides}
+        return {"discovered": entities, "overrides": overrides,
+                "profile": json.loads(profile["payload"]) if profile else []}
 
     def set_override(self, identity: str, values: dict):
         if not isinstance(identity, str) or len(identity) > 150:

@@ -1,7 +1,6 @@
 "use strict";
 
 const el = (id) => document.getElementById(id);
-const modelHistory = [];
 let configuration;
 let activeThreadId = null;
 let threadArchived = false;
@@ -48,12 +47,17 @@ function syncComposer() {
     button.disabled = busy;
   }
   el("composer").hidden = threadArchived;
-  el("send").disabled = busy;
+  el("send").disabled = busy || !activeThreadId;
   el("stop").hidden = !requestController;
-  el("mic").disabled = !recording && (voiceBusy || Boolean(requestController) || liveActive ||
-    !configuration?.settings.pipeline);
-  el("live-start").disabled = !liveActive && (voiceBusy || Boolean(requestController) || Boolean(recording));
-  el("live-start").hidden = !configuration?.settings.live_model && !liveActive;
+  const voiceMode = el("voice-mode");
+  const hasLive = Boolean(configuration?.settings.live_model && !configuration?.demo);
+  const hasLocal = Boolean(configuration?.settings.pipeline);
+  voiceMode.hidden = !(hasLive && hasLocal);
+  voiceMode.disabled = busy;
+  el("mic").disabled = !(recording || liveActive) && (busy || !activeThreadId);
+  el("mic").textContent = liveActive ? "End Live" : recording ? "Stop recording" : "Record";
+  el("mic").title = hasLive && (!hasLocal || voiceMode.value === "live")
+    ? "Start an OpenAI Live call" : "Record with the local Assist pipeline";
 }
 
 async function refreshStatus() {
@@ -65,6 +69,7 @@ async function refreshStatus() {
   el("key-panel").hidden = demo;
   el("demo-key-note").hidden = !demo;
   el("live-settings").hidden = demo;
+  el("live-prompt-field").hidden = demo;
   el("key-status").textContent = hasKey ? "A key is configured." : "Add your project service-account key.";
   el("key-clear").disabled = !hasKey;
   el("budget").textContent = "Today " + money(usage.daily, 4) + " of " + money(settings.daily) +
@@ -121,6 +126,9 @@ async function loadSettings() {
   el("daily").value = (settings.daily / 1e6).toFixed(2);
   el("monthly").value = (settings.monthly / 1e6).toFixed(2);
   el("live-model").value = settings.live_model;
+  el("text-prompt").value = settings.text_prompt;
+  el("live-prompt").value = settings.live_prompt;
+  el("parallel-tools").checked = settings.parallel_tools;
   const choices = await (await api("pipelines")).json();
   el("pipeline").replaceChildren(
     option("", "Voice disabled"),
@@ -169,29 +177,6 @@ async function homeMutation(path, body, button, success, reload = loadHome) {
   }
 }
 
-function renderEntities() {
-  const filter = el("entity-filter").value.trim().toLowerCase();
-  const rows = homeData.entities
-    .filter((entity) => (entity.name + " " + entity.id).toLowerCase().includes(filter))
-    .map((entity) => {
-      const entry = makeEntry(entity.name, entity.id + " · " + entity.state +
-        (entity.unit ? " " + entity.unit : ""));
-      if (entity.writable) {
-        const label = entity.approved ? "Revoke on/off" : "Allow on/off";
-        const button = makeButton(label, () => homeMutation(
-          "grant", { identity: entity.identity, enabled: !entity.approved }, button,
-          entity.approved ? "On/off permission revoked." : "On/off proposals enabled.",
-        ));
-        button.setAttribute("aria-label", label + " for " + entity.name);
-        entry.actions.append(button);
-      }
-      return entry.row;
-    });
-  const empty = document.createElement("p");
-  empty.textContent = "No matching entities.";
-  el("entities").replaceChildren(...(rows.length ? rows : [empty]));
-}
-
 function renderAliases() {
   const rows = homeData.aliases.map((alias) => {
     const entity = homeData.entities.find((entry) => entry.identity === alias.identity);
@@ -215,7 +200,6 @@ function renderAliases() {
 
 async function loadHome() {
   homeData = await (await api("home")).json();
-  renderEntities();
   renderAliases();
   el("alias-target").replaceChildren(
     option("", "Choose an entity"),
@@ -232,40 +216,95 @@ function addMessage(role, text) {
   const container = document.createElement("article");
   container.className = "message " + role;
   container.setAttribute("aria-label", role === "user" ? "You" : "Братан AI");
-  const paragraph = document.createElement("p");
-  paragraph.textContent = text;
-  container.append(paragraph);
+  const body = document.createElement("div");
+  let source = "";
+  function setText(value) {
+    source = value;
+    if (role === "assistant") renderMarkdown(body, source);
+    else body.textContent = source;
+    container.hidden = !source.trim();
+  }
+  setText(text);
+  container.append(body);
   el("messages").append(container);
   scrollConversation();
-  return { container, paragraph };
+  return { container, setText, appendText: (delta) => setText(source + delta) };
+}
+
+function addDebug(frame, anchor, target = el("messages")) {
+  const entry = document.createElement("details");
+  entry.className = "debug-frame";
+  const title = document.createElement("summary");
+  title.textContent = frame.label;
+  const payload = document.createElement("pre");
+  payload.textContent = JSON.stringify(frame.data, (key, value) => {
+    if (["arguments", "output"].includes(key) && typeof value === "string") {
+      try { return JSON.parse(value); } catch { return value; }
+    }
+    return value;
+  }, 2);
+  entry.append(title, payload);
+  if (anchor) anchor.before(entry);
+  else target.append(entry);
+}
+
+function describeChange(change) {
+  const label = [change.area, change.name].filter(Boolean).join(" · ");
+  return label + " → " + change.target;
+}
+
+function batchResult(changes) {
+  const counts = changes.filter((item) => ["verified", "already_set", "moving"].includes(item.outcome)).length;
+  return counts + " of " + changes.length + " devices acknowledged. " +
+    changes.filter((item) => !["verified", "already_set", "moving"].includes(item.outcome))
+      .map((item) => describeChange(item) + " (" + (item.reason ?? "unverified") + ")").join("; ");
 }
 
 function addReview(review, target = el("messages")) {
   const card = document.createElement("div");
   card.className = "review";
   card.dataset.reviewId = review.id;
-  const summary = document.createElement("p");
-  summary.textContent = "Turn " + review.target + " " + review.name + "?";
+  const summary = document.createElement("div");
+  summary.textContent = review.camera
+    ? (review.will_enable_camera ? "Turn on " + review.name + " and send one frame to OpenAI?" :
+      "Send one frame from " + review.name + " to OpenAI?")
+    : review.changes ? "Confirm " + review.changes.length + " " +
+      (review.changes.length === 1 ? "change?" : "changes?")
+      : "Turn " + review.target + " " + review.name + "?";
+  card.append(summary);
+  if (review.changes) {
+    const list = document.createElement("ul");
+    for (const change of review.changes) {
+      const item = document.createElement("li");
+      item.textContent = describeChange(change);
+      list.append(item);
+    }
+    card.append(list);
+  }
   const respond = async (confirm) => {
     confirmButton.disabled = true;
     cancelButton.disabled = true;
     try {
-      const response = await (await post("review", { id: review.id, confirm })).json();
-      summary.textContent = {
+      const response = await (await post("review", { id: review.id, confirm, debug: el("debug").checked })).json();
+      if (response.outcome === "batch") summary.textContent = batchResult(response.changes);
+      else if (response.outcome === "camera") {
+        renderMarkdown(summary, response.text);
+        for (const frame of response.debug ?? []) addDebug(frame, card);
+      } else summary.textContent = {
         declined: "Change declined.",
         verified: review.name + " is " + review.target + ".",
         already_set: review.name + " was already " + review.target + ".",
-        unknown: "The command may have run. Home Assistant could not verify the result.",
-      }[response.outcome];
+        unknown: "Home Assistant could not verify the command.",
+      }[response.outcome] ?? response.outcome;
     } catch (error) {
       summary.textContent = error.message;
     }
     confirmButton.remove();
     cancelButton.remove();
   };
-  const confirmButton = makeButton("Confirm change", () => respond(true), true);
+  const confirmButton = makeButton(review.camera ? "Confirm and analyze" : "Confirm change", () => respond(true), true);
   const cancelButton = makeButton("Decline", () => respond(false));
-  card.append(summary, confirmButton, cancelButton);
+  card.append(confirmButton, cancelButton);
   target.append(card);
   if (target === el("messages")) scrollConversation();
 }
@@ -292,7 +331,7 @@ async function playSpeech(text) {
 }
 
 async function sendMessage(text, spoken = false) {
-  if (!text || requestController || workspaceBusy || threadArchived) return;
+  if (!text || !activeThreadId || requestController || workspaceBusy || threadArchived) return;
   const controller = new AbortController();
   requestController = controller;
   const deeper = el("deep").checked;
@@ -309,9 +348,11 @@ async function sendMessage(text, spoken = false) {
     const event = JSON.parse(line);
     if (event.type === "delta") {
       finalText += event.value;
-      output.paragraph.textContent = finalText;
+      output.setText(finalText);
       showStatus("chat");
       scrollConversation();
+    } else if (event.type === "debug") {
+      addDebug(event.value, output.container);
     } else if (event.type === "review") {
       addReview(event.value);
     } else if (event.type === "done") {
@@ -323,11 +364,10 @@ async function sendMessage(text, spoken = false) {
 
   try {
     const response = await post("chat", {
-      ...(activeThreadId
-        ? { thread_id: activeThreadId, text, request_id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join(""),
-            channel: spoken ? "local_voice" : "text" }
-        : { messages: [...modelHistory.slice(-4), { role: "user", content: text }] }),
-      deep: deeper,
+      thread_id: activeThreadId, text,
+      request_id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+        byte.toString(16).padStart(2, "0")).join(""),
+      channel: spoken ? "local_voice" : "text", deep: deeper, debug: el("debug").checked,
     }, controller.signal);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
@@ -345,9 +385,7 @@ async function sendMessage(text, spoken = false) {
       await reader.cancel().catch(() => {});
     }
     if (!completed) throw new Error("The reply ended before it was complete.");
-    modelHistory.push({ role: "user", content: text });
     if (finalText.trim()) {
-      modelHistory.push({ role: "assistant", content: finalText.slice(0, 2000) });
       if (configuration?.settings.pipeline) {
         output.container.append(makeButton("Play reply", () => playSpeech(finalText)));
         if (spoken) await playSpeech(finalText);
@@ -355,7 +393,6 @@ async function sendMessage(text, spoken = false) {
     } else {
       showStatus("chat", "The assistant returned no text.");
     }
-    if (modelHistory.length > 8) modelHistory.splice(0, modelHistory.length - 8);
   } catch (error) {
     showStatus("chat", error.name === "AbortError" ? "Reply stopped." : error.message);
   } finally {
@@ -448,13 +485,13 @@ document.querySelectorAll("[data-view]").forEach((button) => {
       el(item.dataset.view).hidden = item !== button;
     }
     try {
-      if (view === "home") await Promise.all([loadHome(), loadInventory()]);
+      if (view === "home") await loadInventory();
       if (view === "settings") await loadSettings();
       if (view === "secrets") await Promise.all([refreshStatus(), loadSatellites()]);
       if (view === "spending") await refreshStatus();
       if (view !== "secrets") dismissPairing();
       if (view === "knowledge") await loadKnowledge();
-      if (view === "chat" && !activeThreadId && !privateChat) await initializeThreads();
+      if (view === "chat" && !activeThreadId) await initializeThreads();
     } catch (error) { showStatus(view, error.message); }
   });
 });
@@ -473,17 +510,28 @@ el("message").addEventListener("keydown", (event) => {
     el("composer").requestSubmit();
   }
 });
-el("mic").addEventListener("click", () => recording ? endRecording() : beginRecording());
+el("voice-mode").addEventListener("change", syncComposer);
+el("debug").addEventListener("change", () => {
+  el("messages").classList.toggle("debug-visible", el("debug").checked);
+});
+el("mic").addEventListener("click", () => {
+  if (liveActive) return stopLive();
+  if (recording) return endRecording();
+  const { settings, demo } = configuration ?? {};
+  if (settings?.live_model && !demo && (!settings.pipeline || el("voice-mode").value === "live")) {
+    return startLive();
+  }
+  if (settings?.pipeline) return beginRecording();
+  showStatus("chat", "Choose OpenAI Live or a local Assist pipeline in Models.");
+});
 el("stop").addEventListener("click", () => requestController?.abort());
 function clearConversation() {
   el("playback").pause();
   el("playback").hidden = true;
-  modelHistory.length = 0;
   el("messages").replaceChildren(el("empty"));
   el("empty").hidden = false;
   showStatus("chat");
 }
-el("entity-filter").addEventListener("input", renderEntities);
 el("alias-new").addEventListener("click", () => {
   editedAlias = undefined;
   el("alias-form").reset();
@@ -513,6 +561,8 @@ el("settings-form").addEventListener("submit", async (event) => {
       effort: el("effort").value, deep_effort: el("deep-effort").value,
       follow_up_minutes: Number(el("follow-up").value),
       save_household_voice: el("save-household").checked,
+      text_prompt: el("text-prompt").value, live_prompt: el("live-prompt").value,
+      parallel_tools: el("parallel-tools").checked,
     });
     await refreshStatus();
     showStatus("settings", "Settings saved.");

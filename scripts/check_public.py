@@ -2,9 +2,12 @@
 """Catch common installation artifacts and credentials before they enter Git."""
 
 import argparse
+import ast
+import io
 import re
 import subprocess
 import sys
+import tokenize
 from pathlib import PurePosixPath
 
 RUNTIME_NAMES = {"options.json", "configuration.yaml", "secrets.yaml",
@@ -23,7 +26,7 @@ RULES = {message: re.compile(pattern) for message, pattern in CONTENT_RULES.item
 ENTITY_ID = re.compile(
     r"\b(?:sensor|binary_sensor|light|switch|camera|lock|input_boolean|media_player)\.[a-z0-9_]+\b"
 )
-FIXTURE_ENTITIES = {"sensor.example_temperature", "light.example_lamp"}
+FIXTURE_ENTITY = re.compile(r"[a-z_]+\.example(?:_[a-z0-9_]+)?\Z")
 
 
 def git(*args: str) -> bytes:
@@ -48,7 +51,23 @@ def source_errors(path: str, source: bytes) -> set[str]:
         ingress_peer = ".".join(("172", "30", "32", "2"))
         contents = contents.replace(f'SUPERVISOR_PEER = "{ingress_peer}"', "")
     violations = {message for message, pattern in RULES.items() if pattern.search(contents)}
-    if any(value not in FIXTURE_ENTITIES for value in ENTITY_ID.findall(contents)):
+    literal_contents = contents
+    if entry.suffix == ".py":
+        try:
+            # Attribute access is code, not a literal HA identifier.
+            tree = ast.parse(contents)
+        except SyntaxError:
+            violations.add("invalid Python source requires review")
+        else:
+            literal_contents = "\n".join(
+                node.value.decode("utf-8", errors="replace") if isinstance(node.value, bytes) else node.value
+                for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                and isinstance(node.value, (str, bytes))
+            )
+            comments = (token.string for token in tokenize.generate_tokens(io.StringIO(contents).readline)
+                        if token.type == tokenize.COMMENT)
+            literal_contents += "\n" + "\n".join(comments)
+    if any(not FIXTURE_ENTITY.fullmatch(value) for value in ENTITY_ID.findall(literal_contents)):
         violations.add("literal HA entity ID")
     return violations
 

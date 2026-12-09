@@ -15,21 +15,14 @@ from websockets.exceptions import WebSocketException
 
 from .assistant import DEEP_PHRASE, HomeTools, reply
 from .errors import AppError
-from .journal import HOUSEHOLD
+from .prompts import LIVE_PROMPT
+from .provider import DebugFrame
 
 LIVE_SOCKET = "wss://api.openai.com/v1/live/sessions"
 LIVE_MODELS = ("gpt-live-1.1", "gpt-live-1")
 LIVE_SECONDS = 45
 LIVE_RESERVATION = 55_000
 PROTOCOL = "bratan-audio"
-INSTRUCTIONS = (
-    "You are Братан AI, a friendly assistant for this home. Speak briefly in the user's language. "
-    "Listen while you speak and yield when the user wants to interrupt. Delegate any question "
-    "about a specific home device, sensor, alias, or action to the backend. Wait for verified "
-    "facts about the home and never invent them. Delegate requests to open, resume, or refer back "
-    "to a previous conversation, and requests to remember something. An on/off proposal needs "
-    "confirmation in the dashboard. Never claim a device changed because a proposal was created."
-)
 
 
 @dataclass(frozen=True)
@@ -38,19 +31,20 @@ class LiveTicket:
     model: str
     expires: float
     thread_id: str | None = None
+    debug: bool = False
 
 
 class LiveTickets:
     def __init__(self):
         self.pending: dict[str, LiveTicket] = {}
 
-    def issue(self, user: str, model: str, thread_id: str | None = None) -> str:
+    def issue(self, user: str, model: str, thread_id: str | None = None, *, debug=False) -> str:
         now = monotonic()
         self.pending = {key: value for key, value in self.pending.items() if value.expires > now}
         if len(self.pending) >= 20:
             raise AppError("Too many Live sessions are waiting to connect.", 429)
         key = secrets.token_urlsafe(24)
-        self.pending[key] = LiveTicket(user, model, now + 25, thread_id)
+        self.pending[key] = LiveTicket(user, model, now + 25, thread_id, debug)
         return key
 
     def consume(self, key: str, user: str) -> LiveTicket | None:
@@ -62,12 +56,13 @@ class LiveTickets:
 
 
 class LiveSession:
-    def __init__(self, browser, app, user: str, *, thread_id=None, satellite=False):
+    def __init__(self, browser, app, user: str, *, thread_id=None, satellite=False, debug=False):
         self.browser = browser
         self.app = app
         self.user = user
         self.thread_id = thread_id
         self.satellite = satellite
+        self.debug = debug
         self.spoken = ""
         self.journaled = False
         self.last_activity = monotonic()
@@ -75,6 +70,9 @@ class LiveSession:
         self.current = ""
         self.latest_end: int | None = None
         self.delegation: asyncio.Task | None = None
+        self.session_trace = []
+        self.turn_trace = []
+        self.trace_turn = None
 
     async def send(self, kind: str, value=None) -> None:
         if self.browser.client_state == WebSocketState.CONNECTED:
@@ -94,6 +92,30 @@ class LiveSession:
                 "audio": base64.b64encode(audio).decode("ascii"),
             }))
 
+    def attach_trace(self, turn_id):
+        self.trace_turn = turn_id
+        for frame in (*self.session_trace, *self.turn_trace):
+            self.app.journal.append_trace(turn_id, frame)
+        self.turn_trace.clear()
+
+    async def capture_trace(self, frame, *, session=False):
+        if session:
+            self.session_trace.append(frame)
+        elif self.trace_turn is not None:
+            self.app.journal.append_trace(self.trace_turn, frame)
+        else:
+            self.turn_trace.append(frame)
+        if self.debug:
+            await self.send("debug", frame)
+
+    async def debug_event(self, label, event):
+        await self.capture_trace(DebugFrame(label, event).view(),
+                                 session=event.get("type") in {"session.start", "session.started"})
+
+    async def send_event(self, upstream, event):
+        await upstream.send(json.dumps(event))
+        await self.debug_event("OpenAI Live request", event)
+
     def choose_thread(self, text: str):
         if not self.satellite or not self.app.store.settings()["save_household_voice"]:
             return
@@ -107,13 +129,16 @@ class LiveSession:
         if self.thread_id:
             turn, _ = self.app.journal.start(self.thread_id, self.user, "live",
                                              self.current.strip(), uuid4().hex)
+            self.attach_trace(turn)
             self.app.journal.finish(turn, self.spoken.strip(), completed=True)
             self.journaled = True
 
     async def delegate(self, upstream, identifier: str, messages: list[dict]) -> None:
         turn_id = None
+        clarification = None
         result = ""
         complete = False
+        tools = None
         try:
             if not messages or not messages[-1]["content"]:
                 result = "I didn't catch which home device you meant. Please ask again."
@@ -123,39 +148,52 @@ class LiveSession:
                 deep = bool(DEEP_PHRASE.match(text))
                 tools = HomeTools(self.app.home, self.app.store, self.user, reconsidering=deep,
                                   knowledge=self.app.knowledge, request_text=text,
-                                  allow_memory=self.thread_id is not None)
+                                  allow_memory=self.thread_id is not None,
+                                  journal=self.app.journal, thread_id=self.thread_id)
                 async with self.app.text_slots, asyncio.timeout(25):
                     if self.thread_id:
                         turn_id, messages = self.app.journal.start(
                             self.thread_id, self.user, "live", text, uuid4().hex,
                         )
+                        tools.pending_clarification = self.app.journal.pending_home_clarification(turn_id, self.user)
+                        self.attach_trace(turn_id)
                         self.journaled = True
-                    context = self.app.knowledge.for_turn(text, self.user)
+                    context = self.app.knowledge.for_turn(" ".join(
+                        message["content"] for message in messages if message.get("role") == "user"
+                        and isinstance(message.get("content"), str)
+                    ), self.user, self.thread_id)
                     if any(context.values()):
                         messages = [*messages, {"role": "developer", "content":
                                     "Scoped user context: " + json.dumps(context, ensure_ascii=False)}]
-                    async for _, value in reply(self.app.provider, tools, messages, deep):
-                        result += value
+                    async for kind, value in reply(self.app.provider, tools, messages, deep,
+                                                   debug=self.debug or turn_id is not None):
+                        if kind == "delta":
+                            result += value
+                        else:
+                            await self.capture_trace(value)
                     if tools.proposal:
                         await self.send("review", self.app.journal.add_review(tools.proposal, turn_id))
-            await upstream.send(json.dumps({
+                    if tools.clarification:
+                        clarification = (self.user, tools.clarification)
+            await self.send_event(upstream, {
                 "type": "session.commentary.append",
                 "delegation_id": identifier,
                 "content": result[:1200] or "Please clarify which home device you meant.",
-            }))
+            })
             complete = True
         except (AppError, TimeoutError) as error:
             with suppress(WebSocketException):
-                await upstream.send(json.dumps({
+                await self.send_event(upstream, {
                     "type": "session.commentary.append",
                     "delegation_id": identifier,
                     "content": str(error) if isinstance(error, AppError) else "The request timed out.",
-                }))
+                })
         except WebSocketException:
             return
         finally:
             if turn_id is not None:
-                self.app.journal.finish(turn_id, result, completed=complete)
+                self.app.journal.finish(turn_id, result, completed=complete, clarification=clarification,
+                                        observations=tools.observations if tools else ())
 
     async def idle(self):
         while monotonic() - self.last_activity < 20:
@@ -165,6 +203,9 @@ class LiveSession:
         async for raw in upstream:
             event = json.loads(raw)
             kind = event.get("type")
+            if kind not in {"session.output_audio.delta", "session.input_transcript.delta",
+                            "session.output_transcript.delta"}:
+                await self.debug_event("OpenAI Live event", event)
             if kind == "session.closed":
                 seconds = event.get("usage", {}).get("seconds")
                 return seconds if type(seconds) is int and seconds >= 0 else None
@@ -187,6 +228,8 @@ class LiveSession:
                     self.current = ""
                     self.spoken = ""
                     self.journaled = False
+                    self.trace_turn = None
+                    self.turn_trace.clear()
                     await self.send("interrupt")
                 self.last_activity = monotonic()
                 self.latest_end = end
@@ -219,18 +262,21 @@ class LiveSession:
             open_timeout=5, close_timeout=1, max_size=512 * 1024, max_queue=8,
         ) as upstream:
             async with asyncio.timeout(8):
-                await upstream.send(json.dumps({
+                await self.send_event(upstream, {
                     "type": "session.start",
                     "session": {
-                        "model": model, "instructions": INSTRUCTIONS, "store": False,
+                        "model": model,
+                        "instructions": self.app.store.settings()["live_prompt"] if self.app else LIVE_PROMPT,
+                        "store": False,
                         "input": self.app.journal.recent_context(self.thread_id, self.user)
                         if self.thread_id else [],
                         "audio": {"format": {"type": "audio/pcm", "rate": 24000}},
                         "delegation": {"type": "client"},
                     },
-                }))
+                })
                 while True:
                     message = json.loads(await upstream.recv())
+                    await self.debug_event("OpenAI Live event", message)
                     if message.get("type") == "session.started":
                         break
                     if message.get("type") in {"error", "session.closed"}:
@@ -254,7 +300,7 @@ class LiveSession:
                 closing.set()
                 if self.delegation:
                     self.delegation.cancel()
-                await upstream.send(json.dumps({"type": "session.close"}))
+                await self.send_event(upstream, {"type": "session.close"})
                 try:
                     return await asyncio.wait_for(output_task, timeout=4)
                 except TimeoutError:
