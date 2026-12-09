@@ -289,13 +289,7 @@ async function loadInventory() {
   controlTypes = controls.types;
   renderInventory();
   renderControlPermissions();
-  const cameras = inventoryData.discovered.filter((entry) => entry.entity_id.startsWith("camera.")
-    && entry.enabled && !entry.hidden && !entry.identity.startsWith("unregistered:"));
-  const current = el("camera-target").value;
-  el("camera-panel").hidden = !cameras.length;
-  el("camera-target").replaceChildren(option("", "Choose a camera"),
-    ...cameras.map((item) => option(item.identity, item.label)));
-  if (cameras.some((item) => item.identity === current)) el("camera-target").value = current;
+
 }
 
 function selectedControlValue(domain, area) {
@@ -403,7 +397,6 @@ el("inventory-refresh").addEventListener("click", () => loadInventory().catch((e
 function endMemoryEdit() {
   editedMemory = undefined;
   el("memory-form").reset();
-  el("memory-shared").disabled = false;
   el("memory-cancel").hidden = true;
 }
 
@@ -421,13 +414,11 @@ async function knowledgeMutation(path, data, success, after = () => {}) {
 async function loadKnowledge() {
   const data = await (await api("knowledge")).json();
   const memories = data.memories.map((memory) => {
-    const scope = memory.owner === "household" ? "Household" : "Personal";
-    const entry = makeEntry(memory.body, [scope, memory.source, memory.approved ? "Active" : "Pending"].join(" · "));
+    const entry = makeEntry(memory.body, [memory.source, memory.approved ? "Active" : "Pending",
+      memory.entity_name ? "Device: " + memory.entity_name : ""].filter(Boolean).join(" · "));
     entry.actions.append(makeButton("Edit", () => {
       editedMemory = memory.id;
       el("memory-text").value = memory.body;
-      el("memory-shared").checked = memory.owner === "household";
-      el("memory-shared").disabled = true;
       el("memory-cancel").hidden = false;
       el("memory-text").focus();
     }));
@@ -440,28 +431,13 @@ async function loadKnowledge() {
     return entry.row;
   });
   el("memory-list").replaceChildren(...(memories.length ? memories : [paragraph("No memories yet.")]));
-  const skills = data.skills.map((skill) => {
-    const entry = makeEntry(skill.name, skill.description);
-    const details = document.createElement("details");
-    const summary = document.createElement("summary");
-    const body = document.createElement("pre");
-    summary.textContent = "View SKILL.md";
-    body.textContent = skill.markdown;
-    details.append(summary, body);
-    entry.row.firstElementChild.append(details);
-    entry.actions.append(makeButton(skill.enabled ? "Disable" : "Enable", () => knowledgeMutation(
-      "skills", { kind: "skill", name: skill.name, enabled: !skill.enabled }, "Skill updated.",
-    )));
-    return entry.row;
-  });
-  el("skill-list").replaceChildren(...(skills.length ? skills : [paragraph("No skills imported.")]));
   el("tool-list").replaceChildren(...data.tools.map((tool) => {
     const details = document.createElement("details");
     const summary = document.createElement("summary");
     summary.textContent = tool.name;
     const enabled = data.permissions[tool.name] !== 0;
     details.append(summary, paragraph(tool.description), makeButton(enabled ? "Disable" : "Enable",
-      () => knowledgeMutation("skills", { kind: "tool", name: tool.name, enabled: !enabled }, "Tool updated.")));
+      () => knowledgeMutation("tools", { name: tool.name, enabled: !enabled }, "Tool updated.")));
     for (const key of ["input", "output"]) {
       const title = document.createElement("h3");
       const schema = document.createElement("pre");
@@ -478,43 +454,9 @@ el("memory-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const text = el("memory-text").value;
   const request = editedMemory ? { id: editedMemory, operation: "edit", text }
-    : { text, household: el("memory-shared").checked };
+    : { text };
   knowledgeMutation("memory", request, "Memory saved.", endMemoryEdit);
 });
-el("skill-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const file = el("skill-file").files[0];
-  if (file.size > 48_000) {
-    showStatus("knowledge", "Select a SKILL.md under 48 KB.");
-    return;
-  }
-  try {
-    await knowledgeMutation("skills", { markdown: await file.text() }, "Skill imported.",
-      () => el("skill-form").reset());
-  } catch (error) {
-    showStatus("knowledge", error.message);
-  }
-});
-
-el("camera-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const button = event.submitter;
-  button.disabled = true;
-  el("camera-result").textContent = "";
-  showStatus("camera", "Requesting one frame…");
-  try {
-    const response = await (await post("camera", {
-      identity: el("camera-target").value, question: el("camera-question").value, confirm: true,
-    })).json();
-    showStatus("camera");
-    renderMarkdown(el("camera-result"), response.text || "The model returned no description.");
-  } catch (error) {
-    showStatus("camera", error.message);
-  } finally {
-    button.disabled = false;
-  }
-});
-
 function dismissPairing() {
   el("pairing-secret").value = "";
   el("satellite-token").hidden = true;

@@ -75,8 +75,7 @@ TOOLS = [
         "A generic singular device kind without an identifying detail needs targets=null when "
         "multiple eligible devices exist and no explicit default is configured. A use-case memory "
         "is not a default. Do not prefer a device merely because its label matches a generic noun. "
-        "Do not choose a group for a single-device request. Load applicable skill "
-        "instructions first.",
+        "Do not choose a group for a single-device request.",
         {
             "changes": {
                 "type": "array",
@@ -114,12 +113,9 @@ TOOLS = [
     ),
     function(
         "read_knowledge",
-        "Read an enabled skill's full instructions or approved scoped memories. "
-        "reference=null lists items. For a skill reference, offset pages instruction characters; "
-        "follow next_offset until complete before applying the procedure. For "
-        "lists, offset pages rows.",
+        "Read approved memories shared across text, Live and home speakers. "
+        "reference=null lists memories; offset pages rows. Follow next_offset for more.",
         {
-            "kind": {"type": "string", "enum": ["skill", "memory"]},
             "reference": NULL_STRING,
             "offset": {"type": ["integer", "null"], "minimum": 0},
         },

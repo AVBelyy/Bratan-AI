@@ -280,3 +280,17 @@ def test_history_preserves_exact_summary_and_calendar_boundaries(tmp_path):
             await home.history(item, start="2020-01-01T00:00:00", end=end.isoformat())
 
     run(scenario())
+
+
+def test_interrupted_live_request_and_evidence_survive_followup_and_restart(tmp_path):
+    store = Store(tmp_path)
+    journal = Journal(store)
+    thread = journal.create("reader")["id"]
+    turn, _ = journal.start(thread, "reader", "live", "Remember the office sensor", "one")
+    journal.finish(turn, "Backend timed out after saving the preference.", completed=False,
+                   observations=[{"source": "memory", "data": {"result": {"status": "saved"}}}])
+    journal = Journal(Store(tmp_path))
+    _, context = journal.start(thread, "reader", "live", "Did you save it?", "two")
+    assert any(m.get("content") == "Remember the office sensor" for m in context)
+    assert any("[Request interrupted;" in str(m.get("content")) for m in context)
+    assert '"status": "saved"' in json.dumps(context, ensure_ascii=False).replace('\\"', '"')

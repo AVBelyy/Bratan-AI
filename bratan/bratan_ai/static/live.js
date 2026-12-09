@@ -10,6 +10,15 @@ function appendLiveCaption(call, role, text, fresh = false) {
   scrollConversation();
 }
 
+function showLiveResult(call, { id, text }) {
+  if (!call.results.has(id)) {
+    const message = addMessage("assistant", text);
+    call.results.set(id, message);
+    call.inputs.get(id)?.container.after(message.container);
+  } else call.results.get(id).setText(text);
+  scrollConversation();
+}
+
 function playLiveAudio(call, bytes) {
   const context = call.context;
   const pcm = new DataView(bytes);
@@ -81,7 +90,7 @@ async function startLive() {
   el("playback").hidden = true;
   const call = {
     sources: new Set(), nextAudio: 0, caption: {}, chunks: [], captured: 0, ready: false,
-    trace: createDebugTrace(),
+    trace: createDebugTrace(), results: new Map(), inputs: new Map(),
   };
   liveCall = call;
   liveActive = true;
@@ -164,11 +173,17 @@ async function startLive() {
           + " seconds silence · " + data.value.max_seconds / 60 + " minute call limit");
       } else if (data.type === "input") {
         appendLiveCaption(call, "user", data.value.text, data.value.new);
+        call.inputs.set(data.value.id, call.caption.user);
         if (data.value.new) call.caption.assistant = undefined;
       } else if (data.type === "output") {
         appendLiveCaption(call, "assistant", data.value);
       } else if (data.type === "result") {
         appendLiveCaption(call, "assistant", data.value, true);
+      } else if (data.type === "turn_result") {
+        showLiveResult(call, data.value);
+        showStatus("chat", "Live · listening");
+      } else if (data.type === "work") {
+        showStatus("chat", "Live · processing your request…");
       } else if (data.type === "interrupt") {
         for (const source of call.sources) source.stop();
         call.sources.clear();

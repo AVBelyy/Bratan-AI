@@ -136,7 +136,7 @@ def test_pending_home_action_survives_a_restart(tmp_path):
 def test_catalog_has_all_small_home_entities_and_no_live_values(tmp_path):
     store = Store(tmp_path)
     desk, ceiling = lamp(), lamp("ceiling", "Ceiling light")
-    store.save_alias("Reading light", desk.identity)
+    desk = replace(desk, aliases=("Reading light",))
     store.save_default_target("light", ceiling.identity)
     data = catalog_context([desk, ceiling], store)
     assert data["complete"] and data["included"] == data["total"] == 2
@@ -316,28 +316,18 @@ def test_capabilities_follow_native_features_and_no_room_is_inferred_from_names(
     assert profile.control_types()["select"] == ["select"]
 
 
-def test_knowledge_is_language_independent_scoped_and_loaded_explicitly(tmp_path):
+def test_shared_memory_is_language_independent_but_threads_stay_scoped(tmp_path):
     store, owner = Store(tmp_path), "reader"
     journal = Journal(store)
     thread = journal.create(owner)["id"]
     knowledge = Knowledge(store)
     knowledge.save("We use the desk lamp for reading.", owner, "requested")
-    knowledge.save("A private fact.", "other", "requested")
+    knowledge.save("A fact from another user.", "other", "requested")
     knowledge.save("An unapproved fact.", owner, "imported", approved=False)
-    knowledge.import_skill(
-        "---\nname: bedtime\ndescription: Prepare the room for sleep\n---\n"
-        "Use the selected room's lamp."
-    )
     first = knowledge.for_turn("Подготовь ко сну", owner, thread)
-    assert len(first["memories"]) == 1 and first["skills"][0]["name"] == "bedtime"
-    assert "instructions" not in first["skills"][0] and not first["loaded_skills"]
+    assert len(first["memories"]) == 2
+    assert set(first) == {"memories", "memories_total", "memories_complete"}
     assert knowledge.for_turn("anything else", owner, thread) == first
-    loaded = knowledge.read(owner, "skill", "bedtime", thread_id=thread)
-    assert loaded["complete"] and "selected room" in loaded["instructions"]
-    assert Knowledge(Store(tmp_path)).for_turn("ладно", owner, thread)["loaded_skills"]
+    assert Knowledge(Store(tmp_path)).for_turn("ладно", "household") == first
     with pytest.raises(AppError):
         knowledge.for_turn("hello", "other", thread)
-    knowledge.toggle("skill", "bedtime", False)
-    assert not knowledge.for_turn("sleep", owner, thread)["skills"]
-    with pytest.raises(AppError):
-        knowledge.read(owner, "skill", "bedtime", thread_id=thread)

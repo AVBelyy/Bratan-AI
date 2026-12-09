@@ -116,30 +116,6 @@
         <div id="inventory-list" class="entries"></div>
         <button type="button" id="inventory-more" hidden>Show more</button>
       </div>
-      <details id="camera-panel" class="panel" hidden>
-        <summary>Manual camera snapshot</summary>
-        <form id="camera-form">
-          <label for="camera-target">Camera</label>
-          <select id="camera-target" required></select>
-          <label for="camera-question">Question about the frame</label>
-          <textarea id="camera-question" rows="2" maxlength="500" required></textarea>
-          <button type="submit" class="primary">Send one frame to OpenAI</button>
-        </form>
-        <p id="camera-status" class="status" role="status"></p>
-        <div id="camera-result"></div>
-      </details>
-      <details class="panel">
-        <summary>Saved aliases</summary>
-        <form id="alias-form">
-          <label for="alias-name">Alias</label>
-          <input id="alias-name" type="text" maxlength="80" required>
-          <label for="alias-target">Entity</label>
-          <select id="alias-target" required></select>
-          <button type="submit" class="primary">Save alias</button>
-          <button type="button" id="alias-new" hidden>New alias</button>
-        </form>
-        <div id="aliases" class="entries"></div>
-      </details>
       <p id="home-status" class="status" role="status"></p>
     </section>
     <section id="settings" aria-labelledby="settings-title" hidden>
@@ -152,9 +128,12 @@
             <div><label for="effort">Reasoning effort</label><select id="effort"></select></div>
             <div><label for="deep-effort">Think deeper</label><select id="deep-effort"></select></div>
           </div>
-          <label for="follow-up">Household voice follow-up window (minutes)</label>
+          <label for="follow-up">Speaker conversation follow-up window (minutes)</label>
           <input id="follow-up" type="number" min="0" max="30" required>
-          <label><input id="save-household" type="checkbox"> Save household satellite conversations</label>
+          <label><input id="save-household" type="checkbox" aria-describedby="save-household-note"> Save conversations from home speakers</label>
+          <p id="save-household-note">Applies to paired speakers activated by a wake word.
+            When off, their conversations are not saved in Chat. Memories remain available
+            in text chat, Live and home speakers. Dashboard conversations are saved separately.</p>
           <label for="pipeline">Local voice pipeline</label>
           <select id="pipeline"></select>
           <p id="pipeline-note">Choose an Assist pipeline with Whisper and Piper to enable local voice.</p>
@@ -165,6 +144,10 @@
               <option value="gpt-live-1.1">GPT-Live 1.1</option>
               <option value="gpt-live-1">GPT-Live 1</option>
             </select>
+            <label for="live-pause">Wait through speech pauses (seconds)</label>
+            <input id="live-pause" type="number" min="0.5" max="15" step="0.5" required>
+            <p>Wait this long after speech and transcript activity before processing a request.
+              You can still interrupt a reply immediately.</p>
             <div class="field-pair">
               <div><label for="live-idle">End after silence (seconds)</label>
                 <input id="live-idle" type="number" min="5" max="300" required></div>
@@ -213,7 +196,7 @@
         </form>
       </div>
       <div id="satellite-panel" class="panel">
-        <h2>Voice satellites</h2>
+        <h2>Home speakers</h2>
         <p id="satellite-disabled">Enable the TLS listener in the Home Assistant app configuration to pair a speaker.</p>
         <form id="satellite-form" hidden>
           <label for="satellite-name">Speaker name</label>
@@ -230,28 +213,19 @@
       </div>
       <p id="secrets-status" class="status" role="status"></p>
     </section>
-    <section id="knowledge" aria-label="Memories, skills and tools" hidden>
+    <section id="knowledge" aria-label="Memories and tools" hidden>
       <div class="panel">
         <h2>Memories</h2>
+        <p>Shared across text chat, Live and home speakers.</p>
         <form id="memory-form">
           <label for="memory-text">Memory</label>
           <textarea id="memory-text" maxlength="2000" rows="3" required></textarea>
-          <label><input type="checkbox" id="memory-shared"> Share with household voice</label>
           <div class="button-row">
             <button type="submit" class="primary">Save memory</button>
             <button type="button" id="memory-cancel" hidden>Cancel edit</button>
           </div>
         </form>
         <div id="memory-list" class="entries"></div>
-      </div>
-      <div class="panel">
-        <h2>Skills</h2>
-        <form id="skill-form">
-          <label for="skill-file">Import SKILL.md</label>
-          <input id="skill-file" type="file" accept=".md,text/markdown,text/plain" required>
-          <button type="submit" class="primary">Import</button>
-        </form>
-        <div id="skill-list" class="entries"></div>
       </div>
       <div class="panel">
         <h2>Tools</h2>

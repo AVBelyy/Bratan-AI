@@ -2,14 +2,14 @@
 
 Text, local voice and Live delegation use the same backend agent. The model
 resolves language, aliases, names and ambiguity. There is no keyword-based
-preselection of entities, skills or memories, and no local command parser that
+preselection of entities or memories, and no local command parser that
 can expand a specific device into a room-wide action before the model runs.
 
 ```mermaid
 flowchart TD
     Input["Text or voice delegation"] --> Context["Turn context"]
     Catalog["Prompts and discovered catalog"] --> Context
-    Local["SQLite: threads, memory, skills"] --> Context
+    Local["SQLite: threads and memories"] --> Context
     Context --> Model["LLM"]
     Model -->|Tool call| Gate["Dispatcher and validation"]
     Gate --> Read["States and bounded history"]
@@ -36,11 +36,9 @@ Camera capture always waits for its review; ordinary controls follow allow/confi
 |---|---|
 | Configured system prompt and tool-use rules | Fresh states from `read_home` |
 | Registry rooms and their registered aliases | More catalog rows through `find_entities` |
-| Compact entity metadata, stable handles and supported actions | Full enabled skill through `read_knowledge` |
-| Configured default targets | Additional memory/skill index pages |
-| Approved personal and household memories within budget | Historical analysis and result pages |
-| Enabled skills' names and descriptions | Older observations or confirmed camera frames |
-| Previously loaded skills within budget | A new camera frame after confirmation |
+| Compact entity metadata, stable handles and supported actions | More memories through `read_knowledge` |
+| Configured default targets | Historical analysis and result pages |
+| Approved shared memories within budget | Older observations or confirmed camera frames |
 | Bounded thread history, recent evidence and pending clarification | Action results and review cards |
 | HA clock/timezone | |
 
@@ -61,17 +59,22 @@ room/type/class/device/name filters and offset pagination. Filters do not infer
 translations, rank a keyword subset or authorize a write. The model can broaden
 or remove filters when needed. An exact ID/handle is revalidated against discovery.
 
-Approved memories receive 24 KB, the enabled skill index 16 KB and already-loaded
-skill instructions 32 KB. Partial catalogs are labeled; `read_knowledge` provides
-the omitted items. A selected skill returns full instructions in character pages
-with `next_offset`; instructions are not silently cut off. Loaded skills remain
-associated with their thread and actor and reload their current enabled version.
-Memories and instructions are not authority to perform unrequested actions.
+Approved memories receive 24 KB on every turn. Partial context is labeled;
+`read_knowledge(reference=null, offset)` provides omitted items in pages of eight.
+A memory can also be read by its stable ID. Memories are data, not authority to
+perform unrequested actions.
 
-Knowledge is scoped to the current user plus household. Unapproved memories,
-other users' private entries and disabled skills are excluded. Unrecorded Live
-sessions do not gain personal user context or persisted private history.
-There is no automatic language-specific creation of entity bindings or memories.
+All approved memories are shared across text chat, browser Live and paired home
+speakers, including entries saved under the older personal/household model.
+Unapproved memories still require approval. Conversation history and action
+receipts retain their thread/user access checks; sharing memory does not expose
+another user's conversations. Speaker history saving controls only whether those
+conversations appear in Chat, independently of access to shared memories.
+
+Old Bratan aliases migrate once to editable memories with stable entity bindings.
+Forgetting a migrated entry does not recreate it on restart. Aliases registered in
+Home Assistant remain catalog metadata. Skills are no longer imported, loaded or
+executed; legacy database tables are retained without being used.
 
 ## Tool interface
 
@@ -80,7 +83,7 @@ There is no automatic language-specific creation of entity bindings or memories.
 | `find_entities` | Browse registry metadata, including unexposed entities |
 | `read_home` | Exact timestamped readings, or exposed-context summary through MCP |
 | `control_home` | One validated plan with up to eight changes and 32 resolved devices |
-| `read_knowledge` | Load a skill or read more scoped knowledge |
+| `read_knowledge` | Read more approved shared memories |
 | `analyze_history` / `read_history_result` | Bounded analysis and durable follow-ups |
 | `recall_context` | Retrieve older evidence from this thread |
 | `request_camera` | Request one new frame through a confirmation card |
@@ -155,7 +158,7 @@ Existing saved observations and the read-only `read_state`, `read_history` and
 tools; new requests use `read_home` and `analyze_history`. Existing opt-outs for old
 control tools or `read_state` migrate conservatively to the corresponding facade.
 An exact shipped system prompt upgrades automatically; edited prompts are retained.
-Data, aliases, notes, default targets and household details remain installation-local.
+Data, notes, default targets and household details remain installation-local.
 
 Debug traces include the actual model input, active tools, catalog count and
 context bytes. This makes the default and conditionally loaded context inspectable

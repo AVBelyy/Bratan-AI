@@ -62,9 +62,6 @@ def entity_summary(entity):
 def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
     """Pack metadata without states, keyword ranking or silently omitted rows."""
     by_id = {entity.id: entity_handle(entity) for entity in entities}
-    aliases = {}
-    for row in store.aliases():
-        aliases.setdefault(row["identity"], []).append(row["label"])
     room_names = {row["name"]: set(row.get("aliases") or ()) for row in rooms}
     for entity in entities:
         if entity.area:
@@ -86,9 +83,7 @@ def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
         extra = {
             key: value
             for key, value in {
-                "aliases": list(
-                    dict.fromkeys([*entity.aliases, *aliases.get(entity.identity, [])])
-                ),
+                "aliases": list(entity.aliases),
                 "note": entity.note,
                 "model": entity.model,
                 "integration": entity.integration,

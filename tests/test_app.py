@@ -103,19 +103,26 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(audio[:4], b"RIFF")
 
-    async def test_alias_is_editable_and_persists_across_app_restart(self):
-        status, _ = await self.http.post("/api/alias", {"label": "Room temp", "identity": "demo-1"})
-        self.assertEqual(status, 204)
-        status, _ = await self.http.post("/api/alias", {
-            "label": "Indoor reading", "previous": "Room temp", "identity": "demo-1",
-        })
-        self.assertEqual(status, 204)
+    async def test_memory_is_editable_and_persists_across_app_restart(self):
+        self.assertEqual((await self.http.post("/api/memory", {"text": "Room reading"}))[0], 204)
+        _, raw = await self.http.request("/api/knowledge")
+        entry = json.loads(raw)["memories"][0]
+        self.assertEqual(entry["owner"], "household")
+        self.assertEqual((await self.http.post("/api/memory", {
+            "id": entry["id"], "operation": "edit", "text": "Indoor reading",
+        }))[0], 204)
         second = create_app(Path(self.directory), demo=True)
         async with second.router.lifespan_context(second):
-            status, content = await HTTP(second).request("/api/home")
+            status, content = await HTTP(second).request("/api/knowledge")
         self.assertEqual(status, 200)
-        self.assertEqual([row["label"] for row in json.loads(content)["aliases"]],
+        self.assertEqual([row["body"] for row in json.loads(content)["memories"]],
                          ["Indoor reading"])
+        for path in ("/api/alias", "/api/skills", "/api/camera"):
+            self.assertEqual((await self.http.post(path, {}))[0], 404)
+        self.assertEqual((await self.http.post("/api/tools", {
+            "name": "read_home", "enabled": False,
+        }))[0], 204)
+        self.assertFalse(self.app.state.runtime.knowledge.enabled("read_home"))
 
     async def test_settings_and_key_guard(self):
         status, _ = await self.http.request("/api/settings", {"daily": "0", "monthly": "0"})

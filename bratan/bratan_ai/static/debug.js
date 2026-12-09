@@ -112,7 +112,7 @@ const BratanDebug = (() => {
       const parsed = parse(content);
       if (parsed !== content) parent.append(tree(parsed));
       else {
-        // Catalogs, memories and skills use a descriptive prefix before JSON.
+        // Catalogs and memories use a descriptive prefix before JSON.
         const start = content.search(/[\[{]/);
         const embedded = start >= 0 ? parse(content.slice(start)) : null;
         if (embedded && typeof embedded === "object") {

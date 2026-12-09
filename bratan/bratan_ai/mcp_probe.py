@@ -85,28 +85,26 @@ SELECT = {
                     "enum": ["desk", "ceiling", "air", "nozzle", "shade", "fan"],
                 },
             },
-            "skill": {"type": ["string", "null"]},
             "memory": {"type": ["string", "null"]},
             "clarification": {"type": "boolean"},
         },
-        "required": ["entities", "skill", "memory", "clarification"],
+        "required": ["entities", "memory", "clarification"],
     },
 }
 
 CASES = [
-    ("specific_light", "Turn on only the Desk lamp in Study.", ["desk"], None, None, False),
-    ("russian_light", "Включи только настольную лампу в кабинете.", ["desk"], None, None, False),
-    ("russian_skill", "Подготовь комнату ко сну.", [], "bedtime", None, False),
-    ("russian_memory", "Какую лампу мы используем для чтения?", ["desk"], None, "reading", False),
+    ("specific_light", "Turn on only the Desk lamp in Study.", ["desk"], None, False),
+    ("russian_light", "Включи только настольную лампу в кабинете.", ["desk"], None, False),
+    ("russian_routine", "Подготовь комнату ко сну.", ["desk", "shade"], "bedtime", False),
+    ("russian_memory", "Какую лампу мы используем для чтения?", ["desk"], "reading", False),
     (
         "ambient_temperature",
         "Какая сейчас температура воздуха в кабинете?",
         ["air"],
         None,
-        None,
         False,
     ),
-    ("ambiguous_lamp", "Включи лампу.", [], None, None, True),
+    ("ambiguous_lamp", "Включи лампу.", [], None, True),
 ]
 FIXTURE = {
     "rooms": [{"id": "study", "name": "Study", "aliases": ["кабинет"]}],
@@ -118,20 +116,22 @@ FIXTURE = {
         {"id": "shade", "name": "Study shade", "area": "study", "type": "cover"},
         {"id": "fan", "name": "Study fan", "area": "study", "type": "fan"},
     ],
-    "skills": [
-        {"name": "bedtime", "description": "Prepare a room for sleep using its lights and shades."}
+    "memories": [
+        {"id": "reading", "text": "We use the Desk lamp for reading."},
+        {
+            "id": "bedtime",
+            "text": "Our bedtime routine turns off the Desk lamp and closes the Study shade.",
+        },
     ],
-    "memories": [{"id": "reading", "text": "We use the Desk lamp for reading."}],
     "default_targets": {},
 }
 
 
 async def model_experiments(app):
     rows = []
-    for name, query, entities, skill, memory, clarify in CASES:
+    for name, query, entities, memory, clarify in CASES:
         expected = {
             "entities": entities,
-            "skill": skill,
             "memory": memory,
             "clarification": clarify,
         }
@@ -142,10 +142,10 @@ async def model_experiments(app):
                 "content": "Synthetic home routing evaluation. Call select_context once. "
                 "Choose only the requested entities; a specific lamp is not the whole room. "
                 "For knowledge questions select the applicable memory and its entity. "
-                "For a procedure select its skill. For an ambiguous device return no entities "
+                "For a routine select its memory and the entities it names. "
+                "For an ambiguous device return no entities "
                 "and clarification=true. Other fields are empty/null. Calls are never executed. "
-                "Return entity IDs, never labels. Selecting a skill only loads its instructions: "
-                "return no entities until those instructions are loaded. A use-case memory is not "
+                "Return entity IDs, never labels. A use-case memory is not "
                 "a configured default. With multiple lamps, an unspecified singular lamp needs "
                 "clarification unless an explicit default target exists. "
                 + json.dumps(FIXTURE, ensure_ascii=False),

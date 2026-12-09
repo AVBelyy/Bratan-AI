@@ -10,7 +10,7 @@ See [Live voice lifecycle](live.md) for missed-delegation recovery, timeouts and
 
 `Accept explicit consent` runs a separate bounded model call with only the current user message,
 the exact validated action plan and, when applicable, one recent pending plan's original user
-request. It receives no memories, skills, tool outputs or conversation prefix. Labels in the plan
+request. It receives no memories, tool outputs or conversation prefix. Labels in the plan
 are data. A direct request may authorize an action; a hypothetical, quotation or partial approval
 does not authorize the entire plan. Ambiguity, malformed output, missing verbatim evidence,
 provider errors and timeouts leave a review card. The checker adds one model call and uses the

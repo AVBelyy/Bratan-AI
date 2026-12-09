@@ -5,13 +5,12 @@ let configuration;
 let activeThreadId = null;
 let threadArchived = false;
 let workspaceBusy = false;
-let homeData = { entities: [], aliases: [] };
+let homeData = { entities: [] };
 let requestController;
 let recording;
 let voiceBusy = false;
 let liveActive = false;
 let playbackUrl;
-let editedAlias;
 
 function showStatus(section, message = "") {
   el(section + "-status").textContent = message;
@@ -127,6 +126,7 @@ async function loadSettings() {
   el("monthly").value = (settings.monthly / 1e6).toFixed(2);
   el("live-model").value = settings.live_model;
   el("live-idle").value = settings.live_idle_seconds;
+  el("live-pause").value = settings.live_pause_ms / 1000;
   el("live-max").value = settings.live_max_seconds / 60;
   el("text-prompt").value = settings.text_prompt;
   el("live-prompt").value = settings.live_prompt;
@@ -179,34 +179,8 @@ async function homeMutation(path, body, button, success, reload = loadHome) {
   }
 }
 
-function renderAliases() {
-  const rows = homeData.aliases.map((alias) => {
-    const entity = homeData.entities.find((entry) => entry.identity === alias.identity);
-    const entry = makeEntry(alias.label, entity?.name || "Entity unavailable");
-    entry.actions.append(makeButton("Edit", () => {
-      editedAlias = alias.label;
-      el("alias-name").value = alias.label;
-      el("alias-target").value = alias.identity;
-      el("alias-new").hidden = false;
-      el("alias-name").focus();
-    }));
-    const remove = makeButton("Remove", () => homeMutation(
-      "alias", { label: alias.label, delete: true }, remove, "Alias removed.",
-    ));
-    remove.setAttribute("aria-label", "Remove " + alias.label);
-    entry.actions.append(remove);
-    return entry.row;
-  });
-  el("aliases").replaceChildren(...rows);
-}
-
 async function loadHome() {
   homeData = await (await api("home")).json();
-  renderAliases();
-  el("alias-target").replaceChildren(
-    option("", "Choose an entity"),
-    ...homeData.entities.map((entity) => option(entity.identity, entity.name + " · " + entity.id)),
-  );
 }
 
 function scrollConversation() {
@@ -537,26 +511,6 @@ function clearConversation() {
   el("empty").hidden = false;
   showStatus("chat");
 }
-el("alias-new").addEventListener("click", () => {
-  editedAlias = undefined;
-  el("alias-form").reset();
-  el("alias-new").hidden = true;
-});
-el("alias-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const submit = event.submitter;
-  submit.disabled = true;
-  try {
-    await post("alias", {
-      label: el("alias-name").value, identity: el("alias-target").value,
-      previous: editedAlias,
-    });
-    el("alias-new").click();
-    await loadHome();
-    showStatus("home", "Alias saved.");
-  } catch (error) { showStatus("home", error.message); }
-  finally { submit.disabled = false; }
-});
 el("settings-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
@@ -564,6 +518,7 @@ el("settings-form").addEventListener("submit", async (event) => {
       pipeline: el("pipeline").value, daily: el("daily").value, monthly: el("monthly").value,
       live_model: el("live-model").value, model: el("text-model").value,
       live_idle_seconds: Number(el("live-idle").value),
+      live_pause_ms: Math.round(Number(el("live-pause").value) * 1000),
       live_max_seconds: Number(el("live-max").value) * 60,
       effort: el("effort").value, deep_effort: el("deep-effort").value,
       follow_up_minutes: Number(el("follow-up").value),

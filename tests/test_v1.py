@@ -117,22 +117,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(journal.voice_thread("What about yesterday?", 10)["id"], room["id"])
             self.assertNotEqual(journal.voice_thread("New conversation", 10)["id"], room["id"])
 
-    async def test_memory_and_skills_retrieve_only_applicable_scopes(self):
+    async def test_memory_is_shared_across_text_live_and_speakers(self):
         knowledge = Knowledge(self.store)
         personal = knowledge.save("I prefer concise replies.", "reader", "requested")
         knowledge.save("Office temperature comes from the wall thermometer.", HOUSEHOLD, "requested")
-        knowledge.import_skill("---\nname: office-temperature\ndescription: Office thermometer guidance"
-                               "\n---\nReport the reading with units.")
         context = knowledge.for_turn("office temperature", "reader")
         self.assertEqual(len(context["memories"]), 2)
-        self.assertEqual(context["skills"][0]["name"], "office-temperature")
-        self.assertEqual(len(knowledge.for_turn("office temperature", HOUSEHOLD)["memories"]), 1)
+        self.assertEqual(knowledge.for_turn("office temperature", HOUSEHOLD), context)
+        self.assertEqual(knowledge.for_turn("anything", "other"), context)
         self.assertIn("I prefer concise replies.",
                       [m["text"] for m in knowledge.for_turn("What time is it?", "reader")["memories"]])
         knowledge.update(personal, "reader", "edit", "I prefer replies in Spanish.")
         self.assertTrue(knowledge.for_turn("hello", "reader")["memories"])
-        with self.assertRaises(AppError):
-            knowledge.update(personal, "other", "forget")
+        knowledge.update(personal, "other", "forget")
+        self.assertEqual(len(knowledge.for_turn("hello", HOUSEHOLD)["memories"]), 1)
 
     async def test_satellite_election_is_household_wide_and_tokens_are_revocable(self):
         satellites = Satellites(self.store, enabled=True)
@@ -145,7 +143,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await satellites.revoke(two["id"])
         self.assertIsNone(satellites.authenticate("Bearer " + two["token"]))
 
-    async def test_camera_consumes_only_explicitly_confirmed_requests(self):
+    async def test_removed_manual_camera_endpoint_cannot_capture_frames(self):
         app = create_app(self.path, token="supervisor")
         from bratan_ai.web import SUPERVISOR_PEER
 
@@ -158,7 +156,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             status, _ = await request.request("/api/camera", {
                 "identity": "camera-id", "question": "Describe the frame",
             }, headers)
-            self.assertEqual(status, 400)
+            self.assertEqual(status, 404)
             runtime.home.snapshot.assert_not_awaited()
 
     async def test_review_interrupted_during_dispatch_cannot_replay(self):

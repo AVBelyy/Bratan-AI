@@ -83,34 +83,26 @@ def test_mcp_failures_use_cooldown_without_repeated_connections(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_large_knowledge_is_paginated_and_private_entries_stay_private(tmp_path):
+def test_large_shared_memory_is_paginated_and_unapproved_entries_are_excluded(tmp_path):
     store = Store(tmp_path)
     knowledge = Knowledge(store)
     for index in range(35):
         knowledge.save(str(index) + "x" * 1900, "reader", "requested")
-    hidden = knowledge.save("Private", "other", "requested")
+    shared = knowledge.save("A fact from another user", "other", "requested")
+    pending = knowledge.save("Unapproved", "other", "imported", approved=False)
     context = knowledge.for_turn("anything", "reader")
-    assert not context["memories_complete"] and context["memories_total"] == 35
+    assert not context["memories_complete"] and context["memories_total"] == 36
     found, offset = [], 0
     while True:
-        result = knowledge.read("reader", "memory", offset=offset)
+        result = knowledge.read("household", offset=offset)
         found.extend(row["id"] for row in result["items"])
         if result["next_offset"] is None:
             break
         offset = result["next_offset"]
-    assert len(set(found)) == 35 and hidden not in found
+    assert len(set(found)) == 36 and shared in found and pending not in found
+    assert knowledge.read("reader", shared)["text"] == "A fact from another user"
     with pytest.raises(AppError):
-        knowledge.read("reader", "memory", hidden)
-    text = "---\nname: large-skill\ndescription: Long procedure\n---\n" + "A" * 33_000
-    knowledge.import_skill(text)
-    loaded, offset = "", 0
-    while True:
-        result = knowledge.read("reader", "skill", "large-skill", offset)
-        loaded += result["instructions"]
-        if result["next_offset"] is None:
-            break
-        offset = result["next_offset"]
-    assert loaded == text
+        knowledge.read("reader", pending)
 
 
 def test_upgrade_preserves_custom_prompts_and_existing_tool_optouts(tmp_path):
@@ -121,7 +113,7 @@ def test_upgrade_preserves_custom_prompts_and_existing_tool_optouts(tmp_path):
     with store.connect() as db:
         db.execute("UPDATE setting SET value='Custom instructions' WHERE name='text_prompt'")
     assert Store(tmp_path).settings()["text_prompt"] == "Custom instructions"
-    Knowledge(store).toggle("tool", "home_request", False)
+    Knowledge(store).set_tool("home_request", False)
     knowledge = Knowledge(Store(tmp_path))
     assert not knowledge.enabled("control_home")
 

@@ -26,22 +26,21 @@ test this route using its own token.
   API. Administrative tools are discovered, not executed.
 - Explicitly read-only live context, filters, resource snapshots and timings.
 - A real model → native date/time tool → model round trip.
-- Six synthetic routing cases for exact targets, Russian/English, skills,
+- Six synthetic routing cases for exact targets, Russian/English, saved routines,
   memories, ambient versus equipment temperature, and ambiguity.
 - Four dry runs using real native control schemas and synthetic targets. Their
   generated calls are inspected and never dispatched.
 - The same four requests using one strict `control_home` contract, with stable
   synthetic target IDs and separate power, brightness, position and speed actions.
 - A separate synthetic home exercised through the production agent loop, including
-  explicit skill loading, scoped memory, ambiguity and a clarification follow-up.
+  shared memories, saved routines, ambiguity and a clarification follow-up.
   Its executor has no HA connection; changes affect fixture objects only.
 
 The routing experiment's second revision constrains entity IDs with a JSON Schema
-enum and explicitly distinguishes skill loading, memory facts and configured
-default targets. The initial looser contract is not evidence of release quality;
+enum and distinguishes saved routines, memory facts and configured default targets. The initial looser contract is not evidence of release quality;
 the updated cases are development cases too, not an independent held-out suite.
 
-In the development runs, the revised selector passed six of six cases. Native
+In the original development runs (before the memory-only simplification), the revised selector passed six of six cases. Native
 control schemas passed three of four: a request to turn on one lamp generated a
 brightness change to 100%. The unified contract passed all four in one run. This
 supports keeping an explicit action contract in front of native tools; it is not

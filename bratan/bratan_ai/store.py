@@ -4,17 +4,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .errors import AppError
-from .prompts import LIVE_PROMPT, PREVIOUS_TEXT_PROMPT, TEXT_PROMPT
+from .prompts import LIVE_PROMPT, PREVIOUS_AGENT_PROMPT, PREVIOUS_TEXT_PROMPT, TEXT_PROMPT
 from .vault import Vault
 
 # Reserve one cent per bounded provider call, including failed or interrupted calls.
 RESERVATION = 10_000
 DEFAULT_DAILY = 1_000_000
 DEFAULT_MONTHLY = 10_000_000
-
-
-def normalize_alias(value: str) -> str:
-    return " ".join(value.casefold().split())
 
 
 class Store:
@@ -26,9 +22,6 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS setting (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS alias (
-                    name TEXT PRIMARY KEY, label TEXT NOT NULL, identity TEXT NOT NULL
-                );
                 CREATE TABLE IF NOT EXISTS write_grant (identity TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS control_permission (
                     domain TEXT NOT NULL, area TEXT NOT NULL, mode TEXT NOT NULL,
@@ -50,8 +43,8 @@ class Store:
             db.executemany("INSERT OR IGNORE INTO setting VALUES (?,?)",
                            (("text_prompt", TEXT_PROMPT), ("live_prompt", LIVE_PROMPT),
                             ("parallel_tools", "1")))
-            db.execute("UPDATE setting SET value=? WHERE name='text_prompt' AND value=?",
-                       (TEXT_PROMPT, PREVIOUS_TEXT_PROMPT))
+            db.execute("UPDATE setting SET value=? WHERE name='text_prompt' AND value IN (?,?)",
+                       (TEXT_PROMPT, PREVIOUS_TEXT_PROMPT, PREVIOUS_AGENT_PROMPT))
         self.path.chmod(0o600)
 
     @contextmanager
@@ -78,6 +71,7 @@ class Store:
             "live_model": values.get("live_model", "gpt-live-1.1"),
             "live_idle_seconds": int(values.get("live_idle_seconds", "15")),
             "live_max_seconds": int(values.get("live_max_seconds", "600")),
+            "live_pause_ms": int(values.get("live_pause_ms", "3000")),
             "text_prompt": values["text_prompt"],
             "live_prompt": values["live_prompt"],
             "parallel_tools": values["parallel_tools"] == "1",
@@ -92,23 +86,6 @@ class Store:
                 (("pipeline", pipeline), ("daily", str(daily)), ("monthly", str(monthly)),
                  ("live_model", live_model), *((name, str(value)) for name, value in extra.items())),
             )
-
-    def aliases(self) -> list[dict]:
-        with self.connect() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM alias ORDER BY name")]
-
-    def save_alias(self, label: str, identity: str, previous: str | None = None) -> None:
-        name = normalize_alias(label)
-        if not 1 <= len(name) <= 80:
-            raise AppError("Enter an alias between 1 and 80 characters.")
-        with self.connect() as db:
-            if previous and normalize_alias(previous) != name:
-                db.execute("DELETE FROM alias WHERE name = ?", (normalize_alias(previous),))
-            db.execute("INSERT OR REPLACE INTO alias VALUES (?, ?, ?)", (name, label, identity))
-
-    def delete_alias(self, label: str) -> None:
-        with self.connect() as db:
-            db.execute("DELETE FROM alias WHERE name = ?", (normalize_alias(label),))
 
     def grants(self) -> set[str]:
         with self.connect() as db:

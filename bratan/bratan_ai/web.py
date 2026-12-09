@@ -262,6 +262,9 @@ async def settings(request: Request) -> Response:
     parallel = body.get("parallel_tools", prior["parallel_tools"])
     live_idle = body.get("live_idle_seconds", prior["live_idle_seconds"])
     live_max = body.get("live_max_seconds", prior["live_max_seconds"])
+    live_pause = body.get("live_pause_ms", prior["live_pause_ms"])
+    if type(live_pause) is not int or not 500 <= live_pause <= 15000:
+        raise AppError("Choose a Live speech pause from 0.5 to 15 seconds.")
     if type(live_idle) is not int or not 5 <= live_idle <= 300:
         raise AppError("Choose a Live inactivity timeout from 5 to 300 seconds.")
     if type(live_max) is not int or live_max % 60 or not 60 <= live_max <= 1800:
@@ -281,6 +284,7 @@ async def settings(request: Request) -> Response:
                             model=model, effort=effort, deep_effort=deep_effort,
                             follow_up_minutes=minutes, save_household_voice=int(save_voice),
                             live_idle_seconds=live_idle, live_max_seconds=live_max,
+                            live_pause_ms=live_pause,
                             parallel_tools=int(parallel), **prompts)
     return await overview(request)
 
@@ -308,29 +312,10 @@ async def home_view(request: Request) -> Response:
     available = await app.home.catalog()
     grants = app.store.grants()
     return JSONResponse({
-        "aliases": app.store.aliases(),
         "entities": [{**asdict(item), "writable": item.writable, "approved": item.identity in grants,
                       "supports_on_off": bool(control_domain(item) and {"on", "off"} <= dict(item.actions).keys())}
                      for item in available],
     })
-
-
-async def alias(request: Request) -> Response:
-    app = runtime(request)
-    body = await json_body(request)
-    label = body.get("label")
-    if not isinstance(label, str) or not 1 <= len(label.strip()) <= 80:
-        raise AppError("Enter an alias between 1 and 80 characters.")
-    if body.get("delete") is True:
-        app.store.delete_alias(label)
-    else:
-        if not any(item.identity == body.get("identity") for item in await app.home.catalog()):
-            raise AppError("Choose a currently discovered entity.")
-        previous = body.get("previous")
-        if previous is not None and (not isinstance(previous, str) or len(previous) > 80):
-            raise AppError("Invalid previous alias.")
-        app.store.save_alias(label.strip(), body["identity"], previous)
-    return Response(status_code=204)
 
 
 async def grant(request: Request) -> Response:
@@ -474,6 +459,12 @@ async def thread_trace(request: Request) -> Response:
 async def knowledge_view(request: Request) -> Response:
     app = runtime(request)
     data = app.knowledge.view(request.state.user)
+    if any(row["entity_ref"] for row in data["memories"]):
+        entities = {entity.identity: entity for entity in await app.home.catalog()}
+        for row in data["memories"]:
+            if row["entity_ref"]:
+                entity = entities.get(row["entity_ref"])
+                row["entity_name"] = entity.name if entity else "Unavailable entity"
     data["tools"] = tool_definitions()
     return JSONResponse(data)
 
@@ -485,23 +476,18 @@ async def memory(request: Request) -> Response:
     if identifier := body.get("id"):
         app.knowledge.update(identifier, actor, body.get("operation"), body.get("text"))
     else:
-        owner = HOUSEHOLD if body.get("household") is True else actor
-        app.knowledge.save(body.get("text"), owner, "requested")
+        app.knowledge.save(body.get("text"), HOUSEHOLD, "requested")
     return Response(status_code=204)
 
 
-async def skills(request: Request) -> Response:
+async def tool_permission(request: Request) -> Response:
     app = runtime(request)
-    body = await json_body(request, 80_000)
-    if "markdown" in body:
-        return JSONResponse({"name": app.knowledge.import_skill(body["markdown"])})
+    body = await json_body(request)
     name, enabled = body.get("name"), body.get("enabled")
-    kind = body.get("kind")
-    if not isinstance(name, str) or len(name) > 64 or type(enabled) is not bool:
-        raise AppError("Select a valid skill or tool.")
-    if kind == "tool" and name not in {item["name"] for item in tool_definitions()}:
-        raise AppError("Unknown tool.")
-    app.knowledge.toggle(kind, name, enabled)
+    if (not isinstance(name, str) or type(enabled) is not bool
+            or name not in {item["name"] for item in tool_definitions()}):
+        raise AppError("Choose a valid tool and enabled state.")
+    app.knowledge.set_tool(name, enabled)
     return Response(status_code=204)
 
 
@@ -628,33 +614,6 @@ async def speak(request: Request) -> Response:
     async with app.audio_slot:
         audio, mime = await app.home.speech_audio(pipeline, text)
         return Response(audio, media_type=mime)
-
-
-async def camera_frame(request: Request) -> Response:
-    app = runtime(request)
-    if app.demo:
-        raise AppError("Camera analysis requires Home Assistant.")
-    body = await json_body(request)
-    identity, question = body.get("identity"), body.get("question")
-    if (body.get("confirm") is not True or not isinstance(identity, str)
-            or not 1 <= len(identity) <= 150 or not isinstance(question, str)
-            or not 1 <= len(question.strip()) <= 500):
-        raise AppError("Choose a camera and confirm sending one frame to OpenAI.")
-    if not (app.store.read_key() or os.getenv("OPENAI_API_KEY")):
-        raise AppError("Add an OpenAI API key in Secrets first.")
-    if app.text_slots.locked():
-        raise AppError("The assistant is busy. Try again once a reply finishes.", 429)
-    try:
-        async with app.text_slots, asyncio.timeout(30):
-            camera = next((entity for entity in await app.home.catalog()
-                           if entity.identity == identity and entity.domain == "camera"), None)
-            if camera is None:
-                raise AppError("Choose an enabled camera from Inventory.", 404)
-            answer = await describe_frame(app, await capture_camera_frame(
-                app.home, app.store, camera, None), question)
-    except TimeoutError as error:
-        raise AppError("Camera analysis timed out.", 504) from error
-    return JSONResponse(answer)
 
 
 async def describe_frame(app, frame, question, *, debug=False, turn_id=None, camera=None):
@@ -791,17 +750,15 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/key", api_key, methods=["POST"]),
         Route("/api/pipelines", pipelines),
         Route("/api/home", home_view),
-        Route("/api/alias", alias, methods=["POST"]),
         Route("/api/grant", grant, methods=["POST"]),
         Route("/api/control-permissions", control_permissions, methods=["GET", "POST"]),
         Route("/api/review", review, methods=["GET", "POST"]),
-        Route("/api/camera", camera_frame, methods=["POST"]),
         Route("/api/threads", threads, methods=["GET", "POST"]),
         Route("/api/threads/{thread_id}", thread_view, methods=["GET", "POST"]),
         Route("/api/threads/{thread_id}/trace/{turn_id:int}", thread_trace),
         Route("/api/knowledge", knowledge_view),
         Route("/api/memory", memory, methods=["POST"]),
-        Route("/api/skills", skills, methods=["POST"]),
+        Route("/api/tools", tool_permission, methods=["POST"]),
         Route("/api/inventory", inventory_view, methods=["GET", "POST"]),
         Route("/api/chat", chat, methods=["POST"]),
         Route("/mcp-prototype", mcp_prototype),

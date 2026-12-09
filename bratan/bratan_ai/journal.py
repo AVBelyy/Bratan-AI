@@ -318,8 +318,13 @@ class Journal:
     def _context(self, db, thread_id, *, reserved=0, images=True):
         """Replay bounded evidence independently of debug traces and model wording."""
         turns, remaining = [], CONTEXT_BYTES - reserved
-        for row in db.execute("""SELECT id,user_text,response FROM turn
-                WHERE thread_id=? AND status='complete' ORDER BY id DESC LIMIT 100""", (thread_id,)):
+        for row in db.execute("""SELECT id,user_text,response,status FROM turn
+                WHERE thread_id=? AND status IN ('complete','interrupted')
+                ORDER BY id DESC LIMIT 100""", (thread_id,)):
+            row = dict(row)
+            if row["status"] == "interrupted":
+                row["response"] = ("[Request interrupted; do not assume actions failed or completed.] "
+                                   + row["response"])
             size = len((row["user_text"] + row["response"]).encode())
             if size > remaining:
                 break

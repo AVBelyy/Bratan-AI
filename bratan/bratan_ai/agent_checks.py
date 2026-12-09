@@ -83,36 +83,35 @@ class SyntheticHome:
 
 async def run_agent_checks(app):
     cases = [
-        ("english_exact", "Turn on only the Desk lamp in Study.", [("desk", "on")], [], None),
-        ("russian_exact", "Включи только настольную лампу в кабинете.", [("desk", "on")], [], None),
+        ("english_exact", "Turn on only the Desk lamp in Study.", [("desk", "on")], []),
+        ("russian_exact", "Включи только настольную лампу в кабинете.", [("desk", "on")], []),
         (
             "brightness",
             "Установи настольной лампе в кабинете яркость 40%.",
             [("desk", {"action": "brightness", "value": 40})],
             [],
-            None,
         ),
-        ("russian_skill", "Подготовь кабинет ко сну.", [("desk", "off")], [], "bedtime"),
+        ("russian_routine", "Подготовь кабинет ко сну.", [("desk", "off")], []),
         (
             "russian_memory",
             "Узнай текущее состояние лампы, которую мы используем для чтения.",
             [],
             ["desk"],
-            None,
         ),
-        ("ambient_temperature", "Какая сейчас температура воздуха в кабинете?", [], ["air"], None),
-        ("ambiguous_lamp", "Включи лампу.", [], [], None),
+        ("ambient_temperature", "Какая сейчас температура воздуха в кабинете?", [], ["air"]),
+        ("ambiguous_lamp", "Включи лампу.", [], []),
     ]
     results = []
-    for name, question, expected_changes, expected_reads, skill in cases:
+    for name, question, expected_changes, expected_reads in cases:
         with tempfile.TemporaryDirectory(prefix="bratan-agent-check-") as directory:
             store, home = Store(Path(directory)), SyntheticHome()
             journal, knowledge = Journal(store), Knowledge(store)
             knowledge.save("We use the Desk lamp for reading.", "fixture", "requested")
-            knowledge.import_skill(
-                "---\nname: bedtime\ndescription: Prepare a room for sleep\n---\n"
-                "For the requested room, turn off only the Desk lamp. "
-                "Leave the Ceiling light unchanged."
+            knowledge.save(
+                "Our bedtime routine: for the requested room, turn off only the Desk lamp. "
+                "Leave the Ceiling light unchanged.",
+                "fixture",
+                "requested",
             )
             thread = journal.create("fixture")["id"]
             turn, messages = journal.start(thread, "fixture", "text", question, name)
@@ -135,16 +134,8 @@ async def run_agent_checks(app):
                             answer += value
             except Exception as failure:
                 error = type(failure).__name__
-            loaded = [
-                o["data"]["arguments"].get("reference")
-                for o in tools.observations
-                if o["source"] == "read_knowledge"
-            ]
             passed = (
-                error is None
-                and home.changes == expected_changes
-                and home.reads == expected_reads
-                and (skill is None or skill in loaded)
+                error is None and home.changes == expected_changes and home.reads == expected_reads
             )
             if name == "ambiguous_lamp":
                 passed = passed and tools.clarification is not None
@@ -153,7 +144,6 @@ async def run_agent_checks(app):
                 "pass": passed,
                 "changes": deepcopy(home.changes),
                 "reads": list(home.reads),
-                "loaded_skills": loaded,
                 "answer": answer,
                 "error": error,
                 "elapsed_ms": round((time.monotonic() - started) * 1000, 2),
