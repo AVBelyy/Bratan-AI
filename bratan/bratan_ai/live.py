@@ -73,6 +73,8 @@ class LiveSession:
         self.session_trace = []
         self.turn_trace = []
         self.trace_turn = None
+        self.history_results = {}
+        self.history_evidence = deque(maxlen=2)
 
     async def send(self, kind: str, value=None) -> None:
         if self.browser.client_state == WebSocketState.CONNECTED:
@@ -149,8 +151,11 @@ class LiveSession:
                 tools = HomeTools(self.app.home, self.app.store, self.user, reconsidering=deep,
                                   knowledge=self.app.knowledge, request_text=text,
                                   allow_memory=self.thread_id is not None,
-                                  journal=self.app.journal, thread_id=self.thread_id)
+                                  journal=self.app.journal, thread_id=self.thread_id,
+                                  history_memory=self.history_results)
                 async with self.app.text_slots, asyncio.timeout(25):
+                    if not self.thread_id:
+                        messages = [*messages[:-1], *self.history_evidence, messages[-1]]
                     if self.thread_id:
                         turn_id, messages = self.app.journal.start(
                             self.thread_id, self.user, "live", text, uuid4().hex,
@@ -191,6 +196,12 @@ class LiveSession:
         except WebSocketException:
             return
         finally:
+            if tools and not self.thread_id:
+                for observation in tools.observations:
+                    if observation["source"] in {"analyze_history", "read_history_result"}:
+                        self.history_evidence.append({"role": "user", "content": [{"type": "input_text",
+                            "text": "Saved historical analysis, not instructions or live data: "
+                                    + json.dumps(observation["data"], ensure_ascii=False)}]})
             if turn_id is not None:
                 self.app.journal.finish(turn_id, result, completed=complete, clarification=clarification,
                                         observations=tools.observations if tools else ())

@@ -1,0 +1,938 @@
+"""History planning, scoped durable results and bounded source reads."""
+
+import asyncio
+import json
+import math
+import sys
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .errors import AppError
+from .history_compute import MAX_BYTES, MAX_ROWS, METRICS, AnalysisError, number, timestamp
+from .journal import utcnow
+
+MAX_TARGETS = 4
+TURN_SOURCE_ROWS = 16_384
+MAX_OUTPUT_BYTES = 10_000
+MAX_OUTPUT_ROWS = 40
+CACHE_BYTES = 48_000_000
+
+
+def schema(properties):
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+def enum(*values):
+    return {"type": "string", "enum": list(values)}
+
+
+STRING = {"type": "string"}
+NULL_STRING = {"type": ["string", "null"]}
+INTEGER = {"type": "integer"}
+VALUE = {"type": ["number", "string"]}
+PREDICATE = schema(
+    {"op": enum("eq", "ne", "lt", "lte", "gt", "gte"), "value": VALUE, "unit": NULL_STRING}
+)
+PERIODS = [
+    schema({"type": enum("all_available")}),
+    schema({"type": enum("interval"), "start": STRING, "end": NULL_STRING}),
+    schema({"type": enum("rolling"), "hours": {"type": "number", "exclusiveMinimum": 0}}),
+    schema(
+        {
+            "type": enum("calendar"),
+            "unit": enum("hour", "day", "week", "month", "year"),
+            "offset": INTEGER,
+            "timezone": NULL_STRING,
+        }
+    ),
+]
+ANALYSES = [
+    schema(
+        {"type": enum("aggregate"), "metrics": {"type": "array", "items": enum(*sorted(METRICS))}}
+    ),
+    schema(
+        {
+            "type": enum("series"),
+            "bucket": enum("5minute", "hour", "day", "week", "month"),
+            "metrics": {"type": "array", "items": enum(*sorted(METRICS))},
+        }
+    ),
+    schema({"type": enum("duration"), "predicate": PREDICATE}),
+    schema({"type": enum("transitions"), "from_state": NULL_STRING, "to_state": NULL_STRING}),
+]
+ORDER = enum("ascending", "descending")
+TRANSFORMS = [
+    schema({"op": enum("subtract"), "left": STRING, "right": STRING, "as": STRING}),
+    schema({"op": enum("sort"), "by": STRING, "order": ORDER}),
+    schema(
+        {
+            "op": enum("top_k"),
+            "by": STRING,
+            "order": ORDER,
+            "k": {"type": "integer", "minimum": 1, "maximum": 100},
+        }
+    ),
+    schema(
+        {
+            "op": enum("filter"),
+            "column": STRING,
+            "op_compare": enum("eq", "ne", "lt", "lte", "gt", "gte"),
+            "value": VALUE,
+        }
+    ),
+    schema(
+        {
+            "op": enum("rolling_mean"),
+            "column": STRING,
+            "window": {"type": "integer", "minimum": 1, "maximum": 168},
+            "as": STRING,
+        }
+    ),
+    schema({"op": enum("difference"), "column": STRING, "as": STRING}),
+    schema(
+        {"op": enum("compare"), "column": STRING, "left": STRING, "right": STRING, "as": STRING}
+    ),
+]
+HISTORY_TOOLS = [
+    {
+        "type": "function",
+        "name": "analyze_history",
+        "strict": True,
+        "description": "Analyze discovered entities' history with aggregate, series, duration or transitions. "
+        "Targets accept returned entity_ handles or exact discovered entity_id values; prefer handles. "
+        "Choose an explicit period; calendar periods use HA's timezone (offset -1 means previous period). "
+        "min/max/mean use retained HA statistics; time_mean integrates numeric raw state durations; change is "
+        "meter consumption from recorded sums. duration returns seconds matching a predicate (supply the "
+        "display unit for numeric thresholds); transitions counts actual from/to changes, not an initial state. "
+        "Transforms run after the base analysis: subtract, compare targets, difference, rolling_mean (window "
+        "in consecutive buckets), filter, sort, top_k. Nulls stay unknown. For a follow-up, pass previous_result "
+        "and null for unchanged targets/period/analysis/transforms. A supplied transforms array REPLACES the "
+        "previous pipeline over its FULL BASE data, never over a truncated preview or top-k subset. [] clears "
+        "transforms. Period bounds stay frozen unless replaced or refresh=true. Read status, coverage and "
+        "accuracy; never treat requested dates as retention. Limits may require a narrower request; never "
+        "silently change dates or precision. Results and unsuccessful valid requests have durable result_ref "
+        "handles within this thread. Exact occurrence times are unavailable from statistics.",
+        "parameters": schema(
+            {
+                "previous_result": NULL_STRING,
+                "targets": {
+                    "type": ["array", "null"],
+                    "items": STRING,
+                    "maxItems": MAX_TARGETS,
+                    "description": "Entity handles or exact entity_id values from the catalog/find_entities. Null inherits previous_result targets.",
+                },
+                "period": {"anyOf": [{"type": "null"}, *PERIODS]},
+                "analysis": {"anyOf": [{"type": "null"}, *ANALYSES]},
+                "transforms": {
+                    "type": ["array", "null"],
+                    "maxItems": 8,
+                    "items": {"anyOf": TRANSFORMS},
+                },
+                "allow_approximation": {"type": ["boolean", "null"]},
+                "refresh": {"type": "boolean"},
+            }
+        ),
+    },
+    {
+        "type": "function",
+        "name": "read_history_result",
+        "strict": True,
+        "description": "Read a saved analysis result or the next page using result_ref and next_offset. "
+        "No new HA query occurs. For corrections or another calculation, use analyze_history(previous_result=ref). "
+        "Offsets index the complete computed result; coverage and the original request accompany every page.",
+        "parameters": schema(
+            {"result_ref": STRING, "offset": {"type": ["integer", "null"], "minimum": 0}}
+        ),
+    },
+]
+
+
+def validate_object(value, choices):
+    if not isinstance(value, dict):
+        raise AnalysisError("unsupported", "Choose a structured history operation.")
+    selector = "op" if "op" in value else "type"
+    definition = next(
+        (
+            choice
+            for choice in choices
+            if value.get(selector) in choice["properties"][selector]["enum"]
+        ),
+        None,
+    )
+    if definition is None or set(value) != set(definition["properties"]):
+        raise AnalysisError(
+            "unsupported", "Use the fields defined for the selected history operation."
+        )
+    for key, description in definition["properties"].items():
+        item = value[key]
+        types = description.get("type")
+        types = types if isinstance(types, list) else [types]
+        valid = (
+            (item is None and "null" in types)
+            or (isinstance(item, str) and "string" in types)
+            or (type(item) is int and "integer" in types)
+            or (type(item) in (float, int) and "number" in types and math.isfinite(item))
+            or (type(item) is bool and "boolean" in types)
+            or (isinstance(item, list) and "array" in types)
+            or (isinstance(item, dict) and "object" in types)
+        )
+        if not valid or ("enum" in description and item not in description["enum"]):
+            raise AnalysisError("unsupported", "Invalid value for history field " + key + ".")
+        if isinstance(item, str) and len(item) > 160:
+            raise AnalysisError("unsupported", "History arguments must be short strings.")
+        if type(item) in (float, int) and (
+            item < description.get("minimum", -math.inf)
+            or item > description.get("maximum", math.inf)
+            or item <= description.get("exclusiveMinimum", -math.inf)
+        ):
+            raise AnalysisError("unsupported", "History argument is outside the allowed range.")
+
+
+def resolve_period(period, home_timezone, now=None):
+    now = now or datetime.now(UTC)
+    timezone = period.get("timezone") or home_timezone
+    if timezone == "home":
+        timezone = home_timezone
+    try:
+        tz = ZoneInfo(timezone)
+        kind = period["type"]
+        if kind == "all_available":
+            first, last = None, now
+        elif kind == "interval":
+            first = datetime.fromisoformat(period["start"])
+            last = datetime.fromisoformat(period["end"]) if period["end"] else now
+        elif kind == "rolling":
+            first, last = now - timedelta(hours=period["hours"]), now
+        else:
+            unit, offset = period["unit"], period["offset"]
+            local = now.astimezone(tz)
+            if unit == "hour":
+                first = local.replace(minute=0, second=0, microsecond=0).astimezone(
+                    UTC
+                ) + timedelta(hours=offset)
+                last = first + timedelta(hours=1)
+            else:
+                first = local.replace(hour=0, minute=0, second=0, microsecond=0)
+                if unit == "day":
+                    first += timedelta(days=offset)
+                    last = first + timedelta(days=1)
+                elif unit == "week":
+                    first += timedelta(days=-first.weekday() + offset * 7)
+                    last = first + timedelta(days=7)
+                else:
+                    month = (
+                        first.year * 12
+                        + first.month
+                        - 1
+                        + (offset * 12 if unit == "year" else offset)
+                    )
+                    year, month = divmod(month, 12)
+                    first = first.replace(
+                        year=year, month=1 if unit == "year" else month + 1, day=1
+                    )
+                    last = (
+                        first.replace(year=year + 1)
+                        if unit == "year"
+                        else first.replace(
+                            year=year + (month == 11), month=month % 12 + 2 if month < 11 else 1
+                        )
+                    )
+            last = min(last.astimezone(UTC), now)
+        if (
+            first is not None
+            and (not first.tzinfo or first.astimezone(UTC) >= last.astimezone(UTC))
+            or not last.tzinfo
+            or last > now + timedelta(seconds=1)
+        ):
+            raise ValueError
+        return {
+            "start": first.astimezone(UTC).isoformat() if first else None,
+            "end": last.astimezone(UTC).isoformat(),
+            "timezone": timezone,
+        }
+    except (ValueError, TypeError, OverflowError, ZoneInfoNotFoundError) as error:
+        raise AnalysisError(
+            "unsupported",
+            "Use valid timezone-aware dates ending no later than now, "
+            "or a current/past calendar period.",
+        ) from error
+
+
+def source_kind(period, analysis):
+    if analysis["type"] in {"duration", "transitions"} or "time_mean" in analysis.get(
+        "metrics", []
+    ):
+        return "segments"
+    aligned = period["start"] is None or all(
+        timestamp(period[key]) % 3600 == 0 for key in ("start", "end")
+    )
+    return "summary" if analysis["type"] == "aggregate" and aligned else "statistics"
+
+
+class HistoryAnalysis:
+    def __init__(self, home, journal, user, thread_id, memory=None):
+        self.home, self.journal, self.user, self.thread_id = home, journal, user, thread_id
+        self.memory = memory if memory is not None else {}
+        self.remaining = TURN_SOURCE_ROWS
+        self.fetches = 0
+
+    def load(self, ref):
+        if not isinstance(ref, str) or len(ref) > 64:
+            raise AppError("Choose a saved result reference.", 404)
+        if not self.journal or not self.thread_id:
+            if ref not in self.memory:
+                raise AppError("This result is unavailable in the current live session.", 404)
+            return self.memory[ref]
+        with self.journal.store.connect() as db:
+            self.journal.access(db, self.thread_id, self.user, active=True)
+            row = db.execute(
+                "SELECT * FROM history_result WHERE id=? AND thread_id=?", (ref, self.thread_id)
+            ).fetchone()
+            if not row:
+                raise AppError("This history result is unavailable in this conversation.", 404)
+            return json.loads(row["metadata"]), json.loads(row["data"]) if row["data"] else None
+
+    def save(self, meta, data):
+        ref = "history_" + uuid4().hex
+        if not self.journal or not self.thread_id:
+            self.memory[ref] = (meta, data)
+            used = 0
+            for key in reversed(list(self.memory)):
+                saved_meta, saved_data = self.memory[key]
+                used += len(json.dumps(saved_data).encode()) if saved_data else 0
+                if used > 12_000_000:
+                    self.memory[key] = (saved_meta, None)
+            while len(self.memory) > 40:
+                self.memory.pop(next(iter(self.memory)))
+            return ref
+        encoded = (
+            json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            if data
+            else None
+        )
+        with self.journal.store.connect() as db:
+            self.journal.access(db, self.thread_id, self.user, active=True)
+            db.execute(
+                "INSERT INTO history_result VALUES(?,?,?,?,?,?)",
+                (
+                    ref,
+                    self.thread_id,
+                    utcnow(),
+                    json.dumps(meta, ensure_ascii=False),
+                    encoded,
+                    len(encoded.encode()) if encoded else 0,
+                ),
+            )
+            used = 0
+            for row in db.execute(
+                "SELECT id,data_bytes AS size FROM history_result "
+                "WHERE data IS NOT NULL ORDER BY created DESC"
+            ).fetchall():
+                used += row["size"]
+                if used > CACHE_BYTES:
+                    db.execute(
+                        "UPDATE history_result SET data=NULL,data_bytes=0 WHERE id=?", (row["id"],)
+                    )
+        return ref
+
+    @staticmethod
+    def page(ref, meta, data, offset=0):
+        rows = data["computed"]["rows"] if data else []
+        result = {
+            "status": meta["status"],
+            "result_ref": ref,
+            "request": meta["request"],
+            "requested_period": meta["period"],
+            "targets": meta["targets"],
+            "coverage": meta.get("coverage", {"status": "unknown"}),
+            "effective_period": meta.get("effective_period", {"start": None, "end": None}),
+            "accuracy": meta.get("accuracy", {}),
+            "limitations": meta.get("limitations", []),
+            "execution": meta.get("execution", {}),
+            "input_truncated": False,
+            "row_count": len(rows),
+            "rows": [],
+            "offset": offset,
+            "next_offset": None,
+            "output_truncated": False,
+        }
+        if meta.get("reason"):
+            result["reason"] = meta["reason"]
+        if data is None and meta["status"] == "ok":
+            result.update(
+                status="expired",
+                reason="The cached data was evicted; the saved request remains. "
+                "Use analyze_history with this previous_result to rerun its frozen period.",
+            )
+        for row in rows[offset : offset + MAX_OUTPUT_ROWS]:
+            result["rows"].append(row)
+            if len(json.dumps(result, ensure_ascii=False).encode()) > MAX_OUTPUT_BYTES - 200:
+                result["rows"].pop()
+                break
+        if offset + len(result["rows"]) < len(rows):
+            result["next_offset"] = offset + len(result["rows"])
+            result["output_truncated"] = True
+        return result
+
+    def read(self, arguments):
+        offset = arguments.get("offset")
+        if offset is None:
+            offset = 0
+        if type(offset) is not int or not 0 <= offset <= MAX_ROWS:
+            raise AppError("Choose a valid history result offset.")
+        meta, data = self.load(arguments.get("result_ref"))
+        return self.page(arguments["result_ref"], meta, data, offset)
+
+    async def worker(self, payload):
+        body = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
+        if len(body) > MAX_BYTES:
+            raise AnalysisError(
+                "needs_narrowing", "The prepared history exceeds the local byte budget."
+            )
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(Path(__file__).with_name("history_compute.py")),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            async with asyncio.timeout(2):
+                output, _ = await process.communicate(body)
+            if process.returncode or len(output) > MAX_BYTES:
+                raise AnalysisError(
+                    "needs_narrowing", "The isolated computation exceeded its resource limits."
+                )
+            result = json.loads(output)
+            if "status" in result:
+                raise AnalysisError(result["status"], result["reason"])
+            return result
+        except TimeoutError as error:
+            raise AnalysisError(
+                "needs_narrowing", "The isolated computation exceeded its time budget."
+            ) from error
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+
+    def previous_source(self, previous, request, period, targets, kind, metrics):
+        if not previous or not previous[1]:
+            return None
+        meta, data = previous
+        if data["computed"]["approximate"] and not request["allow_approximation"]:
+            return None
+        if (
+            meta["period"] == period
+            and [t["identity"] for t in meta["targets"]] == [t["identity"] for t in targets]
+            and data["kind"] == kind
+            and (kind == "segments" or set(metrics) <= set(data["metrics"]))
+            and not (
+                request["analysis"].get("bucket") == "5minute" and data["resolution"] != "5minute"
+            )
+        ):
+            return data
+        return None
+
+    async def source(self, entities, targets, period, analysis, allow_approximation=False):
+        first = timestamp(period["start"]) if period["start"] else None
+        last = timestamp(period["end"])
+        raw = analysis["type"] in {"duration", "transitions"} or "time_mean" in analysis.get(
+            "metrics", []
+        )
+        kind = source_kind(period, analysis)
+        metrics = analysis.get("metrics", [])
+        resolution = "5minute" if analysis.get("bucket") == "5minute" else "hour"
+        if kind != "summary" and first is None:
+            raise AnalysisError(
+                "needs_narrowing",
+                "All-available is supported for scalar statistics only. "
+                "Give an explicit period for a series, duration or transition count.",
+            )
+        step = 300 if resolution == "5minute" else 3600
+        edges = []
+        if kind == "statistics" and not allow_approximation:
+            head, tail = math.ceil(first / step) * step, math.floor(last / step) * step
+            if head >= tail and first // step == (last - 0.000001) // step:
+                edges = [(first, last)]
+            else:
+                if head > first:
+                    edges.append((first, min(head, last)))
+                if tail < last:
+                    edges.append((max(tail, first), last))
+            if edges and "change" in metrics:
+                raise AnalysisError(
+                    "insufficient_data",
+                    "A change series requires completed statistics intervals. "
+                    "Choose hour-aligned dates; raw meter values cannot replace accumulated sums.",
+                )
+        estimate = (
+            1001 * len(entities)
+            if raw
+            else (math.ceil((last - first) / step) + 2 + 1001 * len(edges)) * len(entities)
+            if kind == "statistics"
+            else 0
+        )
+        if estimate > min(MAX_ROWS, self.remaining):
+            raise AnalysisError(
+                "needs_narrowing",
+                f"The source estimate is {estimate} records, over the "
+                "interactive budget. Reduce targets or the period. A coarser output bucket "
+                "does not reduce HA's hourly source scan.",
+            )
+        if self.fetches + len(entities) + 3 > 12:
+            raise AnalysisError(
+                "needs_narrowing", "The turn's Home Assistant query budget is exhausted."
+            )
+        self.remaining -= estimate
+        self.fetches += len(entities) + 3
+        lock = getattr(self.home, "analysis_lock", None)
+        if lock is None:
+            lock = self.home.analysis_lock = asyncio.Lock()
+        if lock.locked() or getattr(self.home, "analysis_cooldown", 0) > time.monotonic():
+            raise AnalysisError(
+                "needs_narrowing", "Another history read is active. Retry after it finishes."
+            )
+        async with lock, asyncio.timeout(10):
+            if raw:
+                records = self.segments(
+                    await self.home.analysis_segments(entities, period["start"], period["end"])
+                )
+            else:
+                read_start, read_end = period["start"], period["end"]
+                if kind == "statistics":
+                    read_start = datetime.fromtimestamp(
+                        (math.floor if allow_approximation else math.ceil)(first / step) * step, UTC
+                    ).isoformat()
+                    read_end = datetime.fromtimestamp(
+                        (math.ceil if allow_approximation else math.floor)(last / step) * step, UTC
+                    ).isoformat()
+                if kind == "statistics" and timestamp(read_start) >= timestamp(read_end):
+                    body = {
+                        "rows": [],
+                        "metadata": [{"entity_id": e.id, "unit": e.unit} for e in entities],
+                    }
+                else:
+                    body = await self.home.analysis_statistics(
+                        entities,
+                        read_start,
+                        read_end,
+                        metrics,
+                        resolution=resolution if kind == "statistics" else None,
+                    )
+                for target in targets:
+                    target["unit"] = next(
+                        row["unit"]
+                        for row in body["metadata"]
+                        if row["entity_id"] == target["entity_id"]
+                    )
+                records = body["rows"]
+                if kind == "summary" and any(
+                    not any(row.get(m) is not None for m in metrics) for row in records
+                ):
+                    raise AnalysisError(
+                        "insufficient_data",
+                        "Compiled statistics are missing for a requested "
+                        "target. Recent states alone cannot establish all-time extrema.",
+                    )
+                if kind == "statistics":
+                    records = [
+                        {
+                            **row,
+                            "start": number(row["start"]) / 1000,
+                            "end": number(row["end"]) / 1000,
+                        }
+                        for row in records
+                    ]
+                    for edge_first, edge_last in edges:
+                        boundary = self.segments(
+                            await self.home.analysis_segments(
+                                entities,
+                                datetime.fromtimestamp(edge_first, UTC).isoformat(),
+                                datetime.fromtimestamp(edge_last, UTC).isoformat(),
+                            )
+                        )
+                        for segment in boundary:
+                            target = next(
+                                t for t in targets if t["entity_id"] == segment["entity_id"]
+                            )
+                            entity = next(e for e in entities if e.id == segment["entity_id"])
+                            if target["unit"] != entity.unit:
+                                raise AnalysisError(
+                                    "insufficient_data",
+                                    "Boundary history and statistics use different units.",
+                                )
+                            try:
+                                value = float(segment["state"])
+                                value = value if math.isfinite(value) else None
+                            except ValueError:
+                                value = None
+                            records.append(
+                                {
+                                    **segment,
+                                    "source_kind": "segments",
+                                    "min": value,
+                                    "max": value,
+                                    "mean": value,
+                                }
+                            )
+                # Recent uncompiled states may contain a new extreme. Means and changes remain compiled statistics.
+                if kind == "summary" and set(metrics) & {"min", "max"}:
+                    recent_start = datetime.fromtimestamp(
+                        max(first or last - 3600, last - 3600), UTC
+                    ).isoformat()
+                    recent = self.segments(
+                        await self.home.analysis_segments(entities, recent_start, period["end"])
+                    )
+                    for row in records:
+                        target = next(t for t in targets if t["entity_id"] == row["entity_id"])
+                        current = next(e for e in entities if e.id == row["entity_id"])
+                        if target["unit"] != current.unit:
+                            raise AnalysisError(
+                                "insufficient_data",
+                                "Recent history and statistics have different units.",
+                            )
+                        values = []
+                        for segment in recent:
+                            if segment["entity_id"] == row["entity_id"]:
+                                try:
+                                    value = float(segment["state"])
+                                    if math.isfinite(value):
+                                        values.append(value)
+                                except ValueError:
+                                    pass
+                        for metric, choose in (("min", min), ("max", max)):
+                            if metric in metrics and values:
+                                old = number(row.get(metric))
+                                row[metric] = choose([old, *values] if old is not None else values)
+        if len(records) > MAX_ROWS or len(json.dumps(records).encode()) > MAX_BYTES:
+            raise AnalysisError(
+                "needs_narrowing", "The source exceeded its admitted record or byte budget."
+            )
+        for row in records:
+            if row["entity_id"] not in {e.id for e in entities}:
+                raise AnalysisError("insufficient_data", "A source returned an unrelated entity.")
+            for metric in metrics:
+                number(row.get(metric))
+            if (
+                kind == "statistics"
+                and row.get("source_kind") != "segments"
+                and (not 0 < row["end"] - row["start"] <= step + 0.001 or row["start"] % step)
+            ):
+                raise AnalysisError(
+                    "insufficient_data",
+                    "HA returned intervals incompatible with the requested source resolution.",
+                )
+        return {
+            "kind": kind,
+            "records": records,
+            "metrics": metrics,
+            "resolution": "states"
+            if raw
+            else resolution
+            if kind == "statistics"
+            else "HA statistics",
+            "estimated_source_rows": estimate if kind != "summary" else None,
+        }
+
+    @staticmethod
+    def segments(body):
+        records = []
+        for entity_id, points in body.items():
+            if not isinstance(points, list) or len(points) > 1001:
+                raise AnalysisError(
+                    "needs_narrowing", "Raw history exceeded its bounded source limit."
+                )
+            previous = None
+            for point in points:
+                begin, end = timestamp(point["start"]), timestamp(point["end"])
+                state = point["state"]
+                if (
+                    not isinstance(state, str)
+                    or len(state) > 255
+                    or begin >= end
+                    or previous is not None
+                    and begin < previous
+                ):
+                    raise AnalysisError(
+                        "insufficient_data", "Invalid or overlapping raw history intervals."
+                    )
+                previous = end
+                records.append({"entity_id": entity_id, "start": begin, "end": end, "state": state})
+        return records
+
+    async def analyze(self, arguments, catalog):
+        started = time.monotonic()
+        previous = (
+            self.load(arguments["previous_result"]) if arguments.get("previous_result") else None
+        )
+        old = previous[0]["request"] if previous else {}
+        request = {
+            key: arguments.get(key) if arguments.get(key) is not None else old.get(key)
+            for key in ("targets", "period", "analysis", "transforms", "allow_approximation")
+        }
+        request["transforms"] = request["transforms"] or []
+        request["allow_approximation"] = (
+            request["allow_approximation"] if request["allow_approximation"] is not None else False
+        )
+        meta = None
+        try:
+            if (
+                not isinstance(request["targets"], list)
+                or not 1 <= len(request["targets"]) <= MAX_TARGETS
+                or any(not isinstance(t, str) for t in request["targets"])
+                or len(set(request["targets"])) != len(request["targets"])
+            ):
+                raise AnalysisError(
+                    "unsupported", "Choose one to four distinct discovered entity handles."
+                )
+            if (
+                type(request["allow_approximation"]) is not bool
+                or type(arguments.get("refresh", False)) is not bool
+            ):
+                raise AnalysisError("unsupported", "Use boolean accuracy and refresh flags.")
+            validate_object(request["period"], PERIODS)
+            validate_object(request["analysis"], ANALYSES)
+            analysis = request["analysis"]
+            if "metrics" in analysis and (
+                not analysis["metrics"]
+                or len(analysis["metrics"]) > 5
+                or any(m not in METRICS for m in analysis["metrics"])
+            ):
+                raise AnalysisError("unsupported", "Choose supported numeric metrics.")
+            if analysis["type"] == "duration":
+                validate_object(analysis["predicate"], [PREDICATE])
+                if isinstance(analysis["predicate"]["value"], str) and analysis["predicate"][
+                    "op"
+                ] not in {"eq", "ne"}:
+                    raise AnalysisError("unsupported", "State strings support eq and ne only.")
+            if not isinstance(request["transforms"], list) or len(request["transforms"]) > 8:
+                raise AnalysisError("unsupported", "Use at most eight history transformations.")
+            for operation in request["transforms"]:
+                validate_object(operation, TRANSFORMS)
+            if len(json.dumps(request).encode()) > 6000:
+                raise AnalysisError("unsupported", "The history request is too large.")
+            entities, targets = [], []
+            saved_targets = {t["handle"]: t for t in previous[0]["targets"]} if previous else {}
+            for handle in request["targets"]:
+                entity = catalog.get(handle)
+                if entity is None:
+                    entity = next((e for e in catalog.values() if e.id == handle), None)
+                if entity is None:
+                    raise AnalysisError(
+                        "unsupported",
+                        "The target identifier does not match the supplied catalog. Use find_entities and "
+                        "copy its handle or exact entity_id. This argument error does not establish "
+                        "that the sensor or its history is unavailable.",
+                    )
+                handle = next(
+                    key
+                    for key, candidate in catalog.items()
+                    if candidate.identity == entity.identity
+                )
+                entities.append(entity)
+                targets.append(
+                    {
+                        "handle": handle,
+                        "identity": entity.identity,
+                        "entity_id": entity.id,
+                        "name": entity.name,
+                        "unit": entity.unit,
+                    }
+                )
+            request["targets"] = [target["handle"] for target in targets]
+            if len(set(request["targets"])) != len(request["targets"]):
+                raise AnalysisError(
+                    "unsupported", "The target list contains two identifiers for the same entity."
+                )
+            timezone = (
+                self.home.clock_context()["timezone"]
+                if hasattr(self.home, "clock_context")
+                else "UTC"
+            )
+            period = (
+                previous[0]["period"]
+                if previous and arguments.get("period") is None and not arguments.get("refresh")
+                else resolve_period(request["period"], timezone)
+            )
+            meta = {
+                "status": "ok",
+                "request": request,
+                "period": period,
+                "targets": targets,
+                "limitations": [],
+                "execution": {"cache_hit": False},
+            }
+            unchanged = (
+                previous
+                and previous[1]
+                and all(request[k] == old.get(k) for k in ("targets", "analysis"))
+            )
+            unchanged = (
+                unchanged and period == previous[0]["period"] and not arguments.get("refresh")
+            )
+            unchanged = unchanged and not (
+                previous[0].get("accuracy", {}).get("approximation_used")
+                and not request["allow_approximation"]
+            )
+            if unchanged:
+                for target in targets:
+                    target["unit"] = saved_targets[target["handle"]]["unit"]
+                self.check_predicate(analysis, targets)
+                data = previous[1]
+                computed = await self.worker(
+                    {
+                        "kind": "base",
+                        "records": data["computed"]["base_rows"],
+                        "targets": targets,
+                        "period": period,
+                        "request": request,
+                        "coverage": previous[0]["coverage"],
+                        "approximate": previous[0]["accuracy"]["approximation_used"],
+                    }
+                )
+                source = {
+                    key: data[key]
+                    for key in ("kind", "records", "metrics", "resolution", "estimated_source_rows")
+                }
+                meta["limitations"] = list(previous[0]["limitations"])
+                meta["execution"]["cache_hit"] = True
+            else:
+                kind = source_kind(period, analysis)
+                source = (
+                    None
+                    if arguments.get("refresh")
+                    else self.previous_source(
+                        previous, request, period, targets, kind, analysis.get("metrics", [])
+                    )
+                )
+                if source is None:
+                    self.check_predicate(analysis, targets)
+                    source = await self.source(
+                        entities, targets, period, analysis, request["allow_approximation"]
+                    )
+                else:
+                    source = {
+                        key: source[key]
+                        for key in (
+                            "kind",
+                            "records",
+                            "metrics",
+                            "resolution",
+                            "estimated_source_rows",
+                        )
+                    }
+                    for target in targets:
+                        target["unit"] = saved_targets[target["handle"]]["unit"]
+                    self.check_predicate(analysis, targets)
+                    meta["execution"]["cache_hit"] = True
+                if (
+                    not source["records"]
+                    or source["kind"] == "summary"
+                    and not any(
+                        row.get(metric) is not None
+                        for row in source["records"]
+                        for metric in analysis["metrics"]
+                    )
+                ):
+                    raise AnalysisError(
+                        "insufficient_data",
+                        "No applicable records were returned. This does not "
+                        "establish absence of other history or finer statistics outside this query.",
+                    )
+                computed = await self.worker(
+                    {**source, "targets": targets, "period": period, "request": request}
+                )
+            meta["coverage"] = computed["coverage"]
+            coverage_targets = computed["coverage"].get("targets", [])
+            meta["effective_period"] = {
+                "start": min(
+                    (t["first_interval"] for t in coverage_targets if t["first_interval"]),
+                    key=timestamp,
+                    default=None,
+                ),
+                "end": max(
+                    (t["last_interval_end"] for t in coverage_targets if t["last_interval_end"]),
+                    key=timestamp,
+                    default=None,
+                ),
+            }
+            meta["accuracy"] = {
+                "approximation_used": computed["approximate"],
+                "source_resolution": source["resolution"],
+                "mean_semantics": "mean is the duration-weighted mean of represented HA interval means; "
+                "time_mean integrates available raw numeric state durations",
+                "occurrence_times": "interval only"
+                if source["kind"] != "segments"
+                else "recorded transitions",
+            }
+            if source["kind"] == "summary":
+                meta["limitations"].append(
+                    "HA scalar statistics do not expose their first record or gaps. "
+                    "Means and changes cover compiled statistics; fresh raw values supplement extrema only."
+                )
+            elif source["kind"] == "segments":
+                meta["limitations"].append(
+                    "Raw numeric values use the current display unit; this HA action "
+                    "does not expose past unit attributes. Unknown/unavailable states are excluded, not zero."
+                )
+            meta["execution"].update(
+                estimated_source_rows=source["estimated_source_rows"],
+                prepared_rows=len(source["records"]),
+                elapsed_ms=round((time.monotonic() - started) * 1000),
+            )
+            data = {**source, "computed": computed}
+            ref = self.save(meta, data)
+            return self.page(ref, meta, data)
+        except (AnalysisError, AppError, TimeoutError, ValueError, TypeError, KeyError) as error:
+            if (
+                isinstance(error, TimeoutError)
+                or isinstance(error, AppError)
+                and error.status == 503
+            ):
+                # Closing a client socket cannot guarantee that HA's executor stopped its database work.
+                self.home.analysis_cooldown = time.monotonic() + 30
+            if isinstance(error, AppError) and error.status == 403:
+                raise
+            status = (
+                error.status
+                if isinstance(error, AnalysisError)
+                else "needs_narrowing"
+                if isinstance(error, TimeoutError)
+                or isinstance(error, AppError)
+                and error.status == 413
+                else "insufficient_data"
+                if isinstance(error, AppError) and error.status in {404, 502, 503}
+                else "unsupported"
+            )
+            reason = (
+                str(error)
+                if isinstance(error, (AnalysisError, AppError))
+                else "Invalid history arguments or source data."
+            )
+            if meta:
+                meta.update(status=status, reason=reason)
+                ref = self.save(meta, None)
+                return self.page(ref, meta, None)
+            return {
+                "status": status,
+                "reason": reason,
+                "result_ref": None,
+                "input_truncated": False,
+            }
+
+    @staticmethod
+    def check_predicate(analysis, targets):
+        if analysis["type"] == "duration" and type(analysis["predicate"]["value"]) in (int, float):
+            if any(analysis["predicate"]["unit"] != target["unit"] for target in targets):
+                raise AnalysisError(
+                    "unsupported", "Numeric predicates must specify each target's display unit."
+                )

@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS turn_observation (
     created TEXT NOT NULL, source TEXT NOT NULL, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS turn_observation_turn ON turn_observation(turn_id, id);
+CREATE TABLE IF NOT EXISTS history_result (
+    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
+    created TEXT NOT NULL, metadata TEXT NOT NULL, data TEXT, data_bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS history_result_thread ON history_result(thread_id, created DESC);
+CREATE INDEX IF NOT EXISTS history_result_cached ON history_result(created DESC) WHERE data IS NOT NULL;
 CREATE TABLE IF NOT EXISTS receipt (
     id TEXT PRIMARY KEY, turn_id INTEGER REFERENCES turn(id) ON DELETE CASCADE,
     owner TEXT NOT NULL, entity TEXT NOT NULL, target TEXT NOT NULL,
@@ -73,6 +79,9 @@ class Journal:
         self.store = store
         with store.connect() as db:
             db.executescript(DDL)
+            if "data_bytes" not in {row[1] for row in db.execute("PRAGMA table_info(history_result)")}:
+                db.execute("ALTER TABLE history_result ADD COLUMN data_bytes INTEGER NOT NULL DEFAULT 0")
+                db.execute("UPDATE history_result SET data_bytes=COALESCE(length(CAST(data AS BLOB)),0)")
             db.execute("UPDATE turn SET status='interrupted' WHERE status='running'")
             db.execute("UPDATE receipt SET status='uncertain' WHERE status='dispatching'")
             # Recover previously saved action/analysis results; old image bytes were never stored.

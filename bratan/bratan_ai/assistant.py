@@ -12,6 +12,7 @@ from .discovery import (
     camera_request, control_domain, control_value, explicit_control_target, follow_up_target, room,
 )
 from .errors import AppError
+from .history import HistoryAnalysis
 from .home import Entity
 from .journal import HOUSEHOLD, utcnow
 from .provider import TOOLS, DebugFrame, ModelResult
@@ -115,7 +116,8 @@ def find_matches(query: str, entities: list[Entity], aliases: list[dict], *, par
 
 class HomeTools:
     def __init__(self, home, store: Store, user: str, reconsidering: bool, *, knowledge=None,
-                 request_text: str = "", allow_memory: bool = True, journal=None, thread_id=None):
+                 request_text: str = "", allow_memory: bool = True, journal=None, thread_id=None,
+                 history_memory=None):
         self.home = home
         self.store = store
         self.user = user
@@ -138,6 +140,7 @@ class HomeTools:
         self.pending_clarification: dict | None = None
         self.clarification: dict | None = None
         self.clarification_choices = {}
+        self.history_analysis = HistoryAnalysis(home, journal, user, thread_id, history_memory)
 
     def allowed(self):
         names = {tool["name"] for tool in TOOLS if not self.knowledge or self.knowledge.enabled(tool["name"])}
@@ -145,6 +148,8 @@ class HomeTools:
             names.discard("propose_memory")
         if not self.journal or not self.thread_id:
             names.discard("recall_context")
+        if not hasattr(self.home, "analysis_statistics") or not hasattr(self.home, "analysis_segments"):
+            names.difference_update({"analyze_history", "read_history_result"})
         if self.reconsidering:
             names.difference_update({"propose_on_off", "home_request", "resolve_home_target",
                                      "apply_home_action", "request_camera"})
@@ -397,6 +402,11 @@ class HomeTools:
             return {"error": "This tool is disabled for the current turn."}
         if name == "home_request":
             return await self.run_home_request()
+        if name == "analyze_history":
+            return await self.history_analysis.analyze(arguments,
+                {entity_handle(e): e for e in await self.catalog()})
+        if name == "read_history_result":
+            return self.history_analysis.read(arguments)
         if name == "resolve_home_target":
             handle = arguments.get("handle")
             if handle is None:
@@ -584,8 +594,20 @@ async def reply(
                     "For a period-specific counter (today, this week), read its current value first; "
                     "use history for earlier periods and trends. Never count visits or events from a "
                     "downsampled history. If search fails, broaden the query or browse with query=null. "
-                    "For all-time numeric minimum/maximum, call read_statistics with scope=all_available; "
-                    "for longer specified periods use scope=period. read_history requires an explicit window. "
+                    "Use analyze_history for past values, tables, durations, transitions and numeric aggregates. "
+                    "Use period.type=all_available for all-time scalar aggregates; calendar periods use HA time. "
+                    "Perform requested arithmetic, rankings and top-k with analyze_history transforms, "
+                    "rather than calculating from displayed rows. For a daily range use subtract(left=max, "
+                    "right=min, as=spread), followed by top_k(by=spread, order=descending, k=requested count). "
+                    "For a follow-up, reuse its result_ref as previous_result and set unchanged fields to null. "
+                    "Supplied transforms replace the pipeline over FULL BASE rows, including rows outside top-k. "
+                    "Reuse the frozen period unless the user asks for another period or refreshed values. "
+                    "Use read_history_result for pages; recall_context can retrieve older result references. "
+                    "Read status, coverage and limitations before answering. Never silently shorten a period, "
+                    "substitute coarser data for durations, count a starting state as a transition or treat "
+                    "unknown states as zero. On needs_narrowing explain the constraint; on insufficient_data "
+                    "explain which data is missing. Do not present provisional or unsupported calculations as facts. "
+                    "Legacy read_history/read_statistics remain compatible with saved observations. "
                     "A queried window is not the range of all stored data. Never infer that older data is absent "
                     "from a short or empty history response. samples_downsampled affects only graph samples, "
                     "not the summary. Report read_statistics limitations and do not invent occurrence dates. "
@@ -661,7 +683,8 @@ async def reply(
 
         reads = []
         for call in calls[:8]:
-            if call["name"] in {"find_entities", "read_state", "read_history", "read_statistics", "recall_context"}:
+            if call["name"] in {"find_entities", "read_state", "read_history", "read_statistics", "recall_context",
+                                "analyze_history", "read_history_result"}:
                 reads.append(call)
             else:
                 if reads:

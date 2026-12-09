@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import requests
 
 from .errors import AppError
+from .history import HISTORY_TOOLS
 from .store import Store
 
 RESPONSES = "https://api.openai.com/v1/responses"
@@ -148,6 +149,9 @@ TOOLS = [
 ]
 
 
+TOOLS.extend(HISTORY_TOOLS)
+
+
 @dataclass(frozen=True)
 class ModelResult:
     output: list[dict]
@@ -183,11 +187,13 @@ class OpenAIProvider:
         body = {
             "model": model,
             "input": [{"role": "system", "content": settings["text_prompt"]}, *items],
-            "tools": [tool for tool in TOOLS if allowed is None or tool["name"] in allowed],
+            "tools": [tool for tool in TOOLS if (allowed is None or tool["name"] in allowed)
+                      and not (allowed and "analyze_history" in allowed
+                               and tool["name"] in {"read_history", "read_statistics"})],
             "tool_choice": "auto",
             "parallel_tool_calls": settings["parallel_tools"],
             "reasoning": {"effort": settings["deep_effort"] if deep else settings["effort"]},
-            "max_output_tokens": 800 if deep else 400,
+            "max_output_tokens": 800 if deep or allowed and "analyze_history" in allowed else 400,
             "service_tier": "default",
             "prompt_cache_key": "bratan-ai-v1",
             "store": False,
@@ -303,6 +309,8 @@ DATA_SCHEMAS = {
         "summary": {"type": "object"}, "sources": {"type": "array", "items": {"type": "object"}},
         "limitations": {"type": "array", "items": STRING}}),
     "recall_context": {"type": "object"},
+    "analyze_history": {"type": "object"},
+    "read_history_result": {"type": "object"},
     "request_camera": {"type": "object"},
     "propose_on_off": object_schema({"status": STRING, "name": STRING, "state": STRING}),
     "propose_memory": object_schema({"status": STRING, "memory_id": STRING}),
