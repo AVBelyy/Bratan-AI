@@ -274,7 +274,10 @@ class LiveSession:
                         "store": False,
                         "input": self.app.journal.recent_context(self.thread_id, self.user)
                         if self.thread_id else [],
-                        "audio": {"format": {"type": "audio/pcm", "rate": 24000}},
+                        "audio": {
+                            "format": {"type": "audio/pcm", "rate": 24000},
+                            "output": {"voice": "cedar"},
+                        },
                         "delegation": {"type": "client"},
                     },
                 })

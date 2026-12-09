@@ -155,6 +155,10 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         commands = [json.loads(command) for command in upstream.sent]
         self.assertEqual(commands[0]["session"]["model"], "gpt-live-1.1")
         self.assertFalse(commands[0]["session"]["store"])
+        self.assertEqual(commands[0]["session"]["audio"], {
+            "format": {"type": "audio/pcm", "rate": 24000},
+            "output": {"voice": "cedar"},
+        })
         self.assertIn({"type": "session.input_audio.append",
                        "audio": base64.b64encode(b"ab").decode()}, commands)
         self.assertEqual(playback, [b"xx"])
