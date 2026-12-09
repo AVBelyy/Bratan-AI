@@ -126,6 +126,8 @@ async function loadSettings() {
   el("daily").value = (settings.daily / 1e6).toFixed(2);
   el("monthly").value = (settings.monthly / 1e6).toFixed(2);
   el("live-model").value = settings.live_model;
+  el("live-idle").value = settings.live_idle_seconds;
+  el("live-max").value = settings.live_max_seconds / 60;
   el("text-prompt").value = settings.text_prompt;
   el("live-prompt").value = settings.live_prompt;
   el("parallel-tools").checked = settings.parallel_tools;
@@ -561,6 +563,8 @@ el("settings-form").addEventListener("submit", async (event) => {
     await post("settings", {
       pipeline: el("pipeline").value, daily: el("daily").value, monthly: el("monthly").value,
       live_model: el("live-model").value, model: el("text-model").value,
+      live_idle_seconds: Number(el("live-idle").value),
+      live_max_seconds: Number(el("live-max").value) * 60,
       effort: el("effort").value, deep_effort: el("deep-effort").value,
       follow_up_minutes: Number(el("follow-up").value),
       save_household_voice: el("save-household").checked,

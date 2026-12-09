@@ -58,14 +58,18 @@ function stopLive() {
   const call = liveCall;
   if (!call || call.stopping) return;
   call.stopping = true;
+  call.userStopped = true;
   call.stream?.getTracks().forEach((track) => track.stop());
+  for (const source of call.sources) source.stop();
+  call.sources.clear();
   if (call.socket?.readyState !== WebSocket.OPEN) {
     clearLive(call, "Live ended.");
     return;
   }
   call.socket.send("stop");
   showStatus("chat", "Ending Live call…");
-  call.closeTimer = setTimeout(() => clearLive(call, "Live ended."), 5000);
+  call.closeTimer = setTimeout(() => clearLive(call,
+    "Voice closed. Check the conversation for any pending command result."), 32000);
 }
 
 async function startLive() {
@@ -156,12 +160,15 @@ async function startLive() {
       const data = JSON.parse(event.data);
       if (data.type === "ready") {
         call.ready = true;
-        showStatus("chat", "Live · microphone on · up to " + data.value + " seconds");
+        showStatus("chat", "Live · microphone on · " + data.value.idle_seconds
+          + " seconds silence · " + data.value.max_seconds / 60 + " minute call limit");
       } else if (data.type === "input") {
         appendLiveCaption(call, "user", data.value.text, data.value.new);
         if (data.value.new) call.caption.assistant = undefined;
       } else if (data.type === "output") {
         appendLiveCaption(call, "assistant", data.value);
+      } else if (data.type === "result") {
+        appendLiveCaption(call, "assistant", data.value, true);
       } else if (data.type === "interrupt") {
         for (const source of call.sources) source.stop();
         call.sources.clear();
@@ -170,13 +177,21 @@ async function startLive() {
         call.trace.append(data.value);
       } else if (data.type === "review") {
         addReview(data.value);
+      } else if (data.type === "warning") {
+        showStatus("chat", data.value);
+      } else if (data.type === "ending") {
+        call.stopping = true;
+        call.stream?.getTracks().forEach((track) => track.stop());
+        showStatus("chat", data.value.backend_pending
+          ? "Closing Live · waiting for the pending command result…" : "Closing Live…");
       } else if (data.type === "error") {
         clearLive(call, data.value);
       } else if (data.type === "closed") {
-        clearLive(call, "Live ended.");
+        clearLive(call, data.value?.message || "Live ended.");
       }
     };
-    socket.onclose = () => clearLive(call, call.ready ? "Live ended." : "Live could not connect.");
+    socket.onclose = () => clearLive(call, call.userStopped ? "Live ended by request."
+      : call.ready ? "Live connection was interrupted." : "Live could not connect.");
     socket.onerror = () => clearLive(call, "Live could not connect through Home Assistant.");
   } catch (error) {
     await clearLive(call, error.name === "NotAllowedError"

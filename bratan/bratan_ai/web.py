@@ -260,6 +260,12 @@ async def settings(request: Request) -> Response:
     minutes = body.get("follow_up_minutes", prior["follow_up_minutes"])
     save_voice = body.get("save_household_voice", prior["save_household_voice"])
     parallel = body.get("parallel_tools", prior["parallel_tools"])
+    live_idle = body.get("live_idle_seconds", prior["live_idle_seconds"])
+    live_max = body.get("live_max_seconds", prior["live_max_seconds"])
+    if type(live_idle) is not int or not 5 <= live_idle <= 300:
+        raise AppError("Choose a Live inactivity timeout from 5 to 300 seconds.")
+    if type(live_max) is not int or live_max % 60 or not 60 <= live_max <= 1800:
+        raise AppError("Choose a Live call limit from 1 to 30 whole minutes.")
     prompts = {name: body.get(name, prior[name]) for name in ("text_prompt", "live_prompt")}
     if any(not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 6000 for prompt in prompts.values()):
         raise AppError("Each system prompt must contain 1–6,000 characters.")
@@ -274,6 +280,7 @@ async def settings(request: Request) -> Response:
                             to_micro_dollars(body["monthly"]) if "monthly" in body else prior["monthly"], live_model,
                             model=model, effort=effort, deep_effort=deep_effort,
                             follow_up_minutes=minutes, save_household_voice=int(save_voice),
+                            live_idle_seconds=live_idle, live_max_seconds=live_max,
                             parallel_tools=int(parallel), **prompts)
     return await overview(request)
 

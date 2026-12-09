@@ -6,6 +6,7 @@ Live delegates the original input transcript; its own generated reply is never c
 Repeated Live delegations cannot repeat a change within the same utterance. With conversation
 recording off, a pending review and the latest approved frame remain scoped to that Live session
 for follow-ups; action receipts and their consent evidence still persist for audit.
+See [Live voice lifecycle](live.md) for missed-delegation recovery, timeouts and call limits.
 
 `Accept explicit consent` runs a separate bounded model call with only the current user message,
 the exact validated action plan and, when applicable, one recent pending plan's original user

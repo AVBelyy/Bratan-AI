@@ -76,6 +76,8 @@ class Store:
             "follow_up_minutes": int(values.get("follow_up_minutes", "10")),
             "save_household_voice": values.get("save_household_voice", "0") == "1",
             "live_model": values.get("live_model", "gpt-live-1.1"),
+            "live_idle_seconds": int(values.get("live_idle_seconds", "15")),
+            "live_max_seconds": int(values.get("live_max_seconds", "600")),
             "text_prompt": values["text_prompt"],
             "live_prompt": values["live_prompt"],
             "parallel_tools": values["parallel_tools"] == "1",
