@@ -8,7 +8,8 @@ let controlRules = [];
 let defaultTargets = {};
 let controlCandidates = [];
 let controlTypes = [];
-const CONTROL_MODES = [["allow", "Run immediately"], ["confirm", "Ask first"], ["block", "Disabled"]];
+const CONTROL_MODES = [["allow", "Run immediately"], ["consent", "Accept explicit consent"],
+  ["confirm", "Always ask with a button"], ["block", "Disabled"]];
 
 function relativeTime(value, now = new Date()) {
   const date = new Date(value);
@@ -234,6 +235,23 @@ function renderInventory() {
       const label = editField(form, "inventory-label-" + index, "Label override", current?.label, 120);
       const area = editField(form, "inventory-area-" + index, "Area override", current?.area, 80);
       const note = editField(form, "inventory-note-" + index, "Notes for entity matching", current?.note, 1000);
+      let power;
+      if (item.entity_id.startsWith("camera.")) {
+        const powerLabel = document.createElement("label");
+        power = document.createElement("select");
+        power.id = "inventory-power-" + index;
+        powerLabel.htmlFor = power.id;
+        powerLabel.textContent = "Camera power control";
+        const candidates = homeData.entities.filter((entry) => entry.id.startsWith("switch.") &&
+          entry.writable && entry.actions.some(([state]) => state === "on") && !entry.members.length);
+        power.replaceChildren(option("", "Same-device discovery only"),
+          ...candidates.map((entry) => option(entry.identity, entry.name + " · " + entry.id)));
+        if (current?.camera_power && !candidates.some((entry) => entry.identity === current.camera_power)) {
+          power.append(option(current.camera_power, "Saved switch unavailable · choose a replacement"));
+        }
+        power.value = current?.camera_power ?? "";
+        form.append(powerLabel, power);
+      }
       const save = document.createElement("button");
       save.className = "primary";
       save.textContent = "Save override";
@@ -242,7 +260,7 @@ function renderInventory() {
       form.addEventListener("submit", (event) => {
         event.preventDefault();
         homeMutation("inventory", { identity: item.identity, label: label.value, area: area.value,
-          note: note.value }, save, "Inventory override saved.", loadInventory);
+          note: note.value, ...(power ? { camera_power: power.value } : {}) }, save, "Inventory override saved.", loadInventory);
       });
       row.append(form);
     }
@@ -282,15 +300,17 @@ async function loadInventory() {
 
 function selectedControlValue(domain, area) {
   return controlRules.find((rule) => rule.domain === domain && rule.area === area)?.mode ??
-    (area ? "inherit" : "allow");
+    (area ? "inherit" : domain === "camera" ? "consent" : "allow");
 }
 
-function controlOptions(withInherit = false) {
-  const choices = withInherit ? [["inherit", "Use home default"], ...CONTROL_MODES] : CONTROL_MODES;
+function controlOptions(withInherit = false, domain = "") {
+  const modes = CONTROL_MODES.filter(([value]) => domain !== "camera" || value !== "allow");
+  const choices = withInherit ? [["inherit", "Use home default"], ...modes] : modes;
   return choices.map(([value, label]) => option(value, label));
 }
 
 function syncControlException() {
+  el("control-mode").replaceChildren(...controlOptions(true, el("control-domain").value));
   el("control-mode").value = selectedControlValue(el("control-domain").value, el("control-area").value);
 }
 
@@ -315,14 +335,14 @@ function renderControlPermissions() {
     const label = document.createElement("label");
     const select = document.createElement("select");
     label.textContent = labelFor(domain);
-    select.replaceChildren(...controlOptions());
+    select.replaceChildren(...controlOptions(false, domain));
     select.value = selectedControlValue(domain, "");
     select.addEventListener("change", () => saveControlPermission(domain, "", select.value, select));
     label.append(select);
     return label;
   });
   el("control-defaults").replaceChildren(...defaults);
-  const targets = controlTypes.map((domain) => {
+  const targets = controlTypes.filter((domain) => domain !== "camera").map((domain) => {
     const label = document.createElement("label");
     const select = document.createElement("select");
     const candidates = controlCandidates.filter((item) => item.domain === domain);

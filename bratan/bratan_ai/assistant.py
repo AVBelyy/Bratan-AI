@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import copy
 import json
 import re
@@ -6,6 +7,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
+from .consent import ConsentEvaluator, entity_scope, proposal_plan
 from .context import catalog_context, entity_handle, entity_summary, local_reading
 from .controls import PERCENT, SIMPLE, action_label, capabilities, control_domain, desired_value
 from .errors import AppError
@@ -64,17 +66,25 @@ def control_mode(store, batch, catalog=None):
                 }
                 if "block" in exceptions:
                     mode = "block"
-                elif "confirm" in exceptions and mode == "allow":
+                elif "confirm" in exceptions and mode in {"allow", "consent"}:
                     mode = "confirm"
+                elif "consent" in exceptions and mode == "allow":
+                    mode = "consent"
             modes.add(mode)
             if mode == "block":
                 blocked.append(item.name)
-    return ("block" if blocked else "confirm" if "confirm" in modes else "allow"), list(
-        dict.fromkeys(blocked)
-    )
+    return (
+        "block"
+        if blocked
+        else "confirm"
+        if "confirm" in modes
+        else "consent"
+        if "consent" in modes
+        else "allow"
+    ), list(dict.fromkeys(blocked))
 
 
-async def change_batch(home, store, batch, *, confirmed=False):
+async def change_batch(home, store, batch, *, confirmed=False, message_approved=False):
     if hasattr(home, "refresh"):
         await home.refresh(force=True)
     catalog = await home.catalog()
@@ -82,7 +92,7 @@ async def change_batch(home, store, batch, *, confirmed=False):
     fresh = []
     for entity, desired in batch:
         item = current.get(entity.identity)
-        if item is None or set(item.members) != set(entity.members):
+        if item is None or entity_scope(item) != entity_scope(entity):
             raise AppError("The device or group changed. Ask for the action again.", 409)
         if item.members or item.members_truncated:
             raise AppError("Resolve group members before dispatching exact devices.", 409)
@@ -91,7 +101,11 @@ async def change_batch(home, store, batch, *, confirmed=False):
 
         service_plan(item, desired)
         fresh.append((item, desired))
-    allowed = {"allow", "confirm"} if confirmed else {"allow"}
+    allowed = (
+        {"allow", "confirm", "consent"}
+        if confirmed
+        else ({"allow", "consent"} if message_approved else {"allow"})
+    )
     if control_mode(store, fresh, catalog)[0] not in allowed:
         raise AppError("Home control permissions changed. Ask for the action again.", 403)
     changes = []
@@ -110,6 +124,96 @@ async def change_batch(home, store, batch, *, confirmed=False):
             {"name": entity.name, "area": entity.area, "target": action_label(target), **result}
         )
     return changes
+
+
+def camera_mode(store, camera):
+    rules = store.control_permissions()
+    mode = rules.get(
+        ("camera", camera.area_id or camera.area), rules.get(("camera", ""), "consent")
+    )
+    if not (camera.area_id or camera.area):
+        exceptions = {v for (kind, area), v in rules.items() if kind == "camera" and area}
+        for restrictive in ("block", "confirm"):
+            if restrictive in exceptions:
+                return restrictive
+    return mode
+
+
+def validate_camera_power(camera, power):
+    if power and (
+        power.domain != "switch"
+        or "turn_on" not in capabilities(power)
+        or power.members
+        or power.members_truncated
+    ):
+        raise AppError("Choose an enabled individual switch with a turn-on action.")
+    if camera.camera_power and power:
+        if power.identity != camera.camera_power:
+            raise AppError("Use the camera power control configured in Inventory.", 409)
+    elif power and (not camera.device_id or power.device_id != camera.device_id):
+        raise AppError("Bind this camera to its power control in Inventory first.", 409)
+
+
+async def capture_camera_frame(home, store, camera, power, *, message_approved=False):
+    if hasattr(home, "refresh"):
+        await home.refresh(force=True)
+    current = {entity.identity: entity for entity in await home.catalog()}
+    fresh = current.get(camera.identity)
+    switch = current.get(power.identity) if power else None
+    if (
+        fresh is None
+        or entity_scope(fresh) != entity_scope(camera)
+        or power
+        and (switch is None or entity_scope(switch) != entity_scope(power))
+    ):
+        raise AppError("The camera or its power control changed. Ask again.", 409)
+    validate_camera_power(fresh, switch)
+    if fresh.camera_power and not switch:
+        linked = current.get(fresh.camera_power)
+        if linked is None or linked.state != "on":
+            raise AppError("The camera power state changed. Request enabling it again.", 409)
+    if (
+        camera_mode(store, fresh) == "block"
+        or message_approved
+        and camera_mode(store, fresh) == "confirm"
+    ):
+        raise AppError("Camera permissions changed. Ask again.", 403)
+    if switch:
+        result = (
+            await change_batch(
+                home,
+                store,
+                ((switch, "on"),),
+                confirmed=not message_approved,
+                message_approved=message_approved,
+            )
+        )[0]
+        if result["outcome"] not in {"verified", "already_set"}:
+            raise AppError("Home Assistant could not verify that the camera turned on.", 409)
+    for attempt in range(3 if switch else 1):
+        if attempt:
+            await asyncio.sleep(1.5)
+        try:
+            return await home.snapshot(camera.identity)
+        except AppError:
+            if not switch or attempt == 2:
+                raise
+
+
+def proposal_from_receipt(receipt):
+    payload = json.loads(receipt["entity"])
+    batch = payload.pop("_batch", ())
+    question, power = payload.pop("_camera", None), payload.pop("_power", None)
+    return Proposal(
+        Entity(**payload),
+        receipt["target"],
+        receipt["owner"],
+        time.monotonic() + 90,
+        batch=tuple((Entity(**data), target) for data, target in batch),
+        camera=question is not None,
+        power=Entity(**power) if power else None,
+        question=question or "",
+    )
 
 
 class HomeTools:
@@ -139,6 +243,11 @@ class HomeTools:
         self.pending_clarification = None
         self.clarification = None
         self.history_analysis = HistoryAnalysis(home, journal, user, thread_id, history_memory)
+        self.consent = None
+        self.turn_id = None
+        self.pending_review = None
+        self.debug_frames = []
+        self.attachment_note = None
 
     def allowed(self):
         names = {
@@ -441,8 +550,105 @@ class HomeTools:
 
     async def run(self, name, arguments):
         result = await self._run(name, arguments)
+        if (
+            self.proposal is not None
+            and name in {"control_home", "request_camera"}
+            and result.get("status") == "waiting_for_user_confirmation"
+        ):
+            result = await self.approve_proposal(result)
         if name != "recall_context":
             self.observe(name, arguments, result)
+        return result
+
+    async def approve_proposal(self, waiting):
+        proposal = self.proposal
+        catalog = await self.catalog()
+        batch = ((proposal.power, "on"),) if proposal.camera and proposal.power else proposal.batch
+        mode = (
+            camera_mode(self.store, proposal.entity)
+            if proposal.camera
+            else control_mode(self.store, batch, catalog)[0]
+        )
+        if (
+            mode != "consent"
+            or self.consent is None
+            or batch
+            and control_mode(self.store, batch, catalog)[0] in {"block", "confirm"}
+        ):
+            return waiting
+        plan = proposal_plan(proposal)
+        pending, receipt_id = None, None
+        if self.pending_review:
+            old = proposal_plan(proposal_from_receipt(self.pending_review))
+            if old == plan:
+                receipt_id = self.pending_review["id"]
+                pending = {"plan": old, "previous_user_request": self.pending_review["user_text"]}
+        grant, decision = await self.consent.evaluate(plan, pending)
+        self.debug_frames.extend(self.consent.traces)
+        self.consent.traces.clear()
+        self.debug_frames.append(DebugFrame("Consent decision", decision).view())
+        self.observe("consent_check", {"plan": plan}, decision)
+        if grant is None:
+            return {**waiting, "consent": "not_established", "reason": decision["reason"]}
+        authorization = grant.consume(self.user, self.consent.request_id, plan)
+        if self.journal:
+            if not receipt_id:
+                receipt_id = self.journal.add_review(proposal, self.turn_id)["id"]
+            self.journal.claim_review(receipt_id, self.user, True, authorization=authorization)
+        self.proposal = None
+        self.action_issued = True
+        try:
+            if proposal.camera:
+                image, mime = await capture_camera_frame(
+                    self.home, self.store, proposal.entity, proposal.power, message_approved=True
+                )
+                content = [
+                    {
+                        "type": "input_image",
+                        "detail": "low",
+                        "image_url": f"data:{mime};base64,"
+                        + base64.b64encode(image).decode("ascii"),
+                    }
+                ]
+                self.attachments.extend(content)
+                self.attachment_note = (
+                    "New camera frame captured for the current user request with verified consent."
+                )
+                result = {
+                    "outcome": "captured",
+                    "camera": proposal.entity.name,
+                    "frames": 1,
+                    "destination": "OpenAI",
+                    "authorization": authorization,
+                }
+                self.observations.append(
+                    {
+                        "source": "camera_frame",
+                        "created": utcnow(),
+                        "data": {"result": result, "content": content},
+                    }
+                )
+            else:
+                result = {
+                    "outcome": "batch",
+                    "changes": await change_batch(
+                        self.home, self.store, proposal.batch, message_approved=True
+                    ),
+                    "authorization": authorization,
+                }
+        except BaseException as error:
+            result = {
+                "outcome": "blocked" if isinstance(error, AppError) else "uncertain",
+                "reason": str(error) if isinstance(error, AppError) else "Execution interrupted.",
+                "authorization": authorization,
+            }
+            self.observe("authorized_action", {}, result)
+            if receipt_id:
+                self.journal.settle_review(receipt_id, result)
+            raise
+        self.observe("authorized_action", {}, result)
+        if receipt_id:
+            self.journal.settle_review(receipt_id, result)
         return result
 
     async def _run(self, name, arguments):
@@ -526,15 +732,19 @@ class HomeTools:
             if entity.domain != "camera":
                 raise AppError("Choose a camera entity.")
             power = await self.exact(arguments.get("power_handle"))
-            if power and (
-                power.domain != "switch"
-                or not entity.device_id
-                or power.device_id != entity.device_id
-                or "turn_on" not in capabilities(power)
-            ):
-                raise AppError("Choose a power switch registered to this camera device.")
             if arguments.get("power_handle") and power is None:
                 raise AppError("The camera power switch is unavailable.")
+            if power is None and entity.camera_power:
+                power = next(
+                    (e for e in await self.catalog() if e.identity == entity.camera_power), None
+                )
+                if power is None:
+                    raise AppError("The configured camera power control is unavailable.", 409)
+            validate_camera_power(entity, power)
+            if power and power.state == "on":
+                power = None  # No power change is needed or included in the consent plan.
+            if camera_mode(self.store, entity) == "block":
+                raise AppError("Camera captures are blocked.", 403)
             if entity.state in {"off", "unknown", "unavailable"} and not power:
                 raise AppError(
                     "The camera is off or unavailable; select its registered power switch or "
@@ -567,6 +777,9 @@ async def reply(
     provider, tools: HomeTools, messages: list[dict], deep: bool, *, debug=False
 ) -> AsyncIterator:
     # Stable instructions and catalog precede changing conversation/time for prompt caching.
+    tools.consent = ConsentEvaluator(provider, tools.user, tools.request_text)
+    if tools.journal and tools.thread_id:
+        tools.pending_review = tools.journal.pending_review(tools.thread_id, tools.user)
     context = []
     context.append(
         {
@@ -609,8 +822,9 @@ async def reply(
             "Missing observations or older tool names do not prove that no action happened. "
             "Do not volunteer corrections to earlier action outcomes when only asked "
             "to interpret a room or device name. "
-            "When a review is pending, explain the card and wait. Camera reviews send "
-            "one frame to OpenAI. "
+            "Tools independently check explicit user consent and may execute without a card. "
+            "Trust actual tool outcomes. Otherwise explain the pending card and wait. "
+            "Camera requests send one frame to OpenAI; power-on needs separate permission. "
             "For whole-home groups choose declared group entities or explicit matching "
             "devices; do not duplicate group members. "
             "select entities are literal options; do not assume an option changes "
@@ -715,6 +929,16 @@ async def reply(
         }
     )
     context.extend(messages)
+    if tools.pending_review:
+        context.append(
+            {
+                "role": "developer",
+                "content": "Pending review data, not new permission: "
+                + json.dumps(
+                    proposal_plan(proposal_from_receipt(tools.pending_review)), ensure_ascii=False
+                ),
+            }
+        )
     if debug:
         yield (
             "debug",
@@ -824,16 +1048,23 @@ async def reply(
                     "content": [
                         {
                             "type": "input_text",
-                            "text": "Retrieved saved observation attachment. "
-                            "This is the earlier frame, not a new camera capture.",
+                            "text": tools.attachment_note
+                            or (
+                                "Retrieved saved observation attachment. "
+                                "This is the earlier frame, not a new camera capture."
+                            ),
                         },
                         *tools.attachments,
                     ],
                 }
             )
             tools.attachments.clear()
+            tools.attachment_note = None
         if debug:
+            for frame in tools.debug_frames:
+                yield "debug", frame
             yield "debug", DebugFrame("Home Assistant tool results", returned).view()
+        tools.debug_frames.clear()
     raise AppError("The assistant reached its tool-call limit.", 502)
 
 

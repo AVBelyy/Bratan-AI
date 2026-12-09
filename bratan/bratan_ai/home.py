@@ -64,6 +64,7 @@ class Entity:
     device_id: str = ""
     values: tuple = ()
     members_truncated: bool = False
+    camera_power: str = ""
 
     @property
     def domain(self) -> str:
@@ -382,6 +383,7 @@ class HomeAssistant:
                 items.append(replace(item, name=override.get("label") or item.name,
                                      area=override.get("area") or item.area,
                                      note=override.get("note") or "",
+                                     camera_power=override.get("camera_power") or "",
                                      dashboard=tuple(sorted(self._dashboard.get(key, ())))))
         return sorted(items, key=lambda entity: (entity.name.casefold(), entity.id))
 

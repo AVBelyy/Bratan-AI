@@ -31,7 +31,11 @@ def local_reading(reading, timezone):
 
 
 def entity_handle(entity):
-    return "entity_" + hashlib.sha256(entity.identity.encode()).hexdigest()[:20]
+    return identity_handle(entity.identity)
+
+
+def identity_handle(identity):
+    return "entity_" + hashlib.sha256(identity.encode()).hexdigest()[:20]
 
 
 def entity_summary(entity):
@@ -51,6 +55,7 @@ def entity_summary(entity):
         "actions": capabilities(entity),
         "options": list(entity.options),
         "members": list(entity.members),
+        "power_handle": identity_handle(entity.camera_power) if entity.camera_power else None,
     }
 
 
@@ -90,6 +95,9 @@ def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
                 "dashboard": list(entity.dashboard),
                 "options": list(entity.options),
                 "members": [by_id.get(key, key) for key in entity.members],
+                "power_handle": identity_handle(entity.camera_power)
+                if entity.camera_power
+                else None,
             }.items()
             if value
         }

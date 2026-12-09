@@ -126,10 +126,13 @@ TOOLS = [
     ),
     function(
         "request_camera",
-        "Create a confirmation card for one new camera frame sent to OpenAI. "
+        "Request one new camera frame sent to OpenAI. An independent checker accepts explicit "
+        "user consent or creates a confirmation card. "
         "Reuse supplied frames for follow-ups. power_handle optionally names an "
         "exact on/off switch "
-        "registered to the same camera device; no power or capture occurs before confirmation.",
+        "bound in Inventory or registered to the same camera device. A catalog power_handle "
+        "is used automatically when omitted. Power-on needs separate user permission. "
+        "No power or capture occurs before consent or button confirmation.",
         {
             "handle": {"type": "string"},
             "power_handle": NULL_STRING,
@@ -197,6 +200,7 @@ class OpenAIProvider:
         *,
         debug=False,
         definitions: list[dict] | None = None,
+        system_prompt: str | None = None,
     ):
         settings = self.store.settings()
         model = settings["model"]
@@ -205,7 +209,8 @@ class OpenAIProvider:
             raise AppError("Add an OpenAI API key in Secrets first.")
         body = {
             "model": model,
-            "input": [{"role": "system", "content": settings["text_prompt"]}, *items],
+            "input": [{"role": "system", "content": settings["text_prompt"]
+                       if system_prompt is None else system_prompt}, *items],
             "tools": [
                 tool
                 for tool in (TOOLS if definitions is None else definitions)

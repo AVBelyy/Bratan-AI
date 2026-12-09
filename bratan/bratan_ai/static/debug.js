@@ -195,7 +195,8 @@ const BratanDebug = (() => {
       const card = node("article", "debug-event");
       const header = node("div", "debug-event-header");
       const isRequest = data && Array.isArray(data.input);
-      const title = isRequest ? "Model request · Round " + (++round) : frame.label;
+      const title = isRequest ? (frame.label.startsWith("Consent check") ? "Consent check" :
+        "Model request · Round " + (++round)) : frame.label;
       header.append(node("strong", "", title));
       if (frame.created) {
         const time = node("time", "debug-caption", new Date(frame.created).toLocaleTimeString());

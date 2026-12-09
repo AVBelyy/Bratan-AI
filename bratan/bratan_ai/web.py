@@ -21,7 +21,7 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from .assistant import DEEP_PHRASE, DemoProvider, HomeTools, change_batch, reply
+from .assistant import DEEP_PHRASE, DemoProvider, HomeTools, capture_camera_frame, change_batch, reply
 from .discovery import control_domain
 from .errors import AppError
 from .home import Entity, HomeAssistant
@@ -218,6 +218,14 @@ async def mcp_prototype(request: Request) -> Response:
     from .mcp_probe import run_probe
 
     body = await json_body(request)
+    if body.get("consent_only") is True:
+        from .consent_checks import run_consent_checks
+
+        app = runtime(request)
+        if app.text_slots.locked():
+            raise AppError("The assistant is busy. Try again later.", 429)
+        async with app.text_slots, asyncio.timeout(180):
+            return JSONResponse(await run_consent_checks(app.provider))
     if type(body.get("models", False)) is not bool:
         raise AppError("Choose whether to run model experiments.")
     return JSONResponse(await run_probe(runtime(request), models=body.get("models", False)))
@@ -338,6 +346,8 @@ async def control_permissions(request: Request) -> Response:
     app = runtime(request)
     catalog = await app.home.catalog()
     types = {kind for entity in catalog if (kind := control_domain(entity))}
+    if any(entity.domain == "camera" for entity in catalog):
+        types.add("camera")
     if request.method == "POST":
         body = await json_body(request)
         if "default_target" in body:
@@ -352,7 +362,8 @@ async def control_permissions(request: Request) -> Response:
             return Response(status_code=204)
         domain, area, mode = (body.get(key) for key in ("domain", "area", "mode"))
         if (not isinstance(domain, str) or domain not in types or not isinstance(area, str) or len(area) > 120
-                or mode not in ("inherit", "confirm", "allow", "block")):
+                or mode not in ("inherit", "confirm", "consent", "allow", "block")
+                or domain == "camera" and mode == "allow"):
             raise AppError("Choose a device type, room and permission.")
         if area and mode != "inherit" and not any(
             (e.area_id or e.area) == area for e in catalog
@@ -415,21 +426,7 @@ async def review_camera(app, camera, power, question, *, turn_id=None, debug=Fal
         raise AppError("The assistant is busy. Try the camera request again.", 429)
     try:
         async with app.text_slots, asyncio.timeout(32):
-            if power:
-                changed = await change_batch(app.home, app.store, ((power, "on"),), confirmed=True)
-                state = changed[0]
-                if state["outcome"] not in {"verified", "already_set"}:
-                    raise AppError("Home Assistant could not verify that the camera turned on.", 409)
-            frame = None
-            for attempt in range(3 if power else 1):
-                if attempt:
-                    await asyncio.sleep(1.5)
-                try:
-                    frame = await app.home.snapshot(camera.identity)
-                    break
-                except AppError:
-                    if not power or attempt == 2:
-                        raise
+            frame = await capture_camera_frame(app.home, app.store, camera, power)
             return {"outcome": "camera", **await describe_frame(
                 app, frame, question, debug=debug, turn_id=turn_id,
                 camera={"name": camera.name, "entity_id": camera.id},
@@ -549,6 +546,7 @@ async def chat(request: Request) -> Response:
                 if thread_id:
                     channel = "local_voice" if body.get("channel") == "local_voice" else "text"
                     turn_id, context = app.journal.start(thread_id, actor, channel, text, request_id)
+                    tools.turn_id = turn_id
                     tools.pending_clarification = app.journal.pending_home_clarification(turn_id, actor)
                 show_trace = body.get("debug") is True
                 async for kind, value in reply(app.provider, tools, context, deeper,
@@ -641,7 +639,12 @@ async def camera_frame(request: Request) -> Response:
         raise AppError("The assistant is busy. Try again once a reply finishes.", 429)
     try:
         async with app.text_slots, asyncio.timeout(30):
-            answer = await describe_frame(app, await app.home.snapshot(identity), question)
+            camera = next((entity for entity in await app.home.catalog()
+                           if entity.identity == identity and entity.domain == "camera"), None)
+            if camera is None:
+                raise AppError("Choose an enabled camera from Inventory.", 404)
+            answer = await describe_frame(app, await capture_camera_frame(
+                app.home, app.store, camera, None), question)
     except TimeoutError as error:
         raise AppError("Camera analysis timed out.", 504) from error
     return JSONResponse(answer)

@@ -248,10 +248,30 @@ class Journal:
                     ON thread.id=turn.thread_id WHERE turn.id=? AND thread.archived=0""",
                     (turn_id,)).fetchone():
                 raise AppError("This conversation was deleted during the request.", 409)
+            if turn_id is not None:
+                db.execute("""UPDATE receipt SET status='expired' WHERE status='pending'
+                    AND owner=? AND turn_id IN (SELECT id FROM turn WHERE thread_id=
+                    (SELECT thread_id FROM turn WHERE id=?))""", (proposal.user, turn_id))
             db.execute("INSERT INTO receipt VALUES(?,?,?,?,?,?,'pending',NULL)",
                        (key, turn_id, proposal.user, json.dumps(payload),
                         proposal.desired, expires))
         return {"id": key, "target": proposal.desired, **review_details(payload)}
+
+    def pending_review(self, thread_id, user):
+        with self.store.connect() as db:
+            self.access(db, thread_id, user, active=True)
+            rows = db.execute("""SELECT r.*, t.user_text FROM receipt r JOIN turn t ON t.id=r.turn_id
+                WHERE t.thread_id=? AND r.owner=? AND r.status='pending' AND r.expires>?
+                AND t.id=(SELECT MAX(id) FROM turn WHERE thread_id=? AND status!='running')
+                ORDER BY r.rowid DESC LIMIT 2""", (thread_id, user, utcnow(), thread_id)).fetchall()
+        return dict(rows[0]) if len(rows) == 1 else None
+
+    def pending_receipt(self, key, user):
+        """Read an exact session-held receipt; never search across unsaved voice sessions."""
+        with self.store.connect() as db:
+            row = db.execute("""SELECT * FROM receipt WHERE id=? AND owner=?
+                AND status='pending' AND expires>?""", (key, user, utcnow())).fetchone()
+        return dict(row) if row else None
 
     def household_reviews(self):
         with self.store.connect() as db:
@@ -344,7 +364,7 @@ class Journal:
                              if isinstance(message["content"], str) else message["content"])}
                 for message in context]
 
-    def claim_review(self, key: str, user: str, confirm: bool) -> dict:
+    def claim_review(self, key: str, user: str, confirm: bool, *, authorization=None) -> dict:
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM receipt WHERE id=? AND owner IN (?,?)", (key, user, HOUSEHOLD)).fetchone()
@@ -354,6 +374,9 @@ class Journal:
                 raise AppError("This review expired. Ask for the change again.", 409)
             db.execute("UPDATE receipt SET status=? WHERE id=?",
                        ("dispatching" if confirm else "declined", key))
+            if confirm and authorization is not None:
+                db.execute("UPDATE receipt SET result=? WHERE id=?", (json.dumps(
+                    {"outcome": "uncertain", "authorization": authorization}), key))
             return dict(row)
 
     def settle_review(self, key: str, outcome: dict) -> None:
