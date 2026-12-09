@@ -77,6 +77,7 @@ async function startLive() {
   el("playback").hidden = true;
   const call = {
     sources: new Set(), nextAudio: 0, caption: {}, chunks: [], captured: 0, ready: false,
+    trace: createDebugTrace(),
   };
   liveCall = call;
   liveActive = true;
@@ -166,7 +167,7 @@ async function startLive() {
         call.sources.clear();
         call.nextAudio = call.context.currentTime;
       } else if (data.type === "debug") {
-        addDebug(data.value);
+        call.trace.append(data.value);
       } else if (data.type === "review") {
         addReview(data.value);
       } else if (data.type === "error") {

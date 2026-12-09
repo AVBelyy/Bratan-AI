@@ -103,7 +103,7 @@ function renderThread() {
       const line = document.createElement("div");
       if (result?.outcome === "camera") renderMarkdown(line, result.text);
       else line.textContent = result?.outcome === "batch" ? batchResult(result.changes) :
-        review.name + " · " + review.target + " · " + (result?.outcome ?? review.status);
+        describeReceipt(review);
       line.className = "receipt";
       el("messages").append(line);
     }
@@ -128,7 +128,8 @@ function renderSavedTrace(threadId, turn) {
     section.dataset.loading = "true";
     try {
       const events = await (await api("threads/" + threadId + "/trace/" + turn.id)).json();
-      for (const event of events) addDebug(event, null, section);
+      const trace = createDebugTrace(null, section);
+      for (const event of events) trace.append(event);
     } catch (error) {
       section.append(paragraph(error.message));
       delete section.dataset.loading;

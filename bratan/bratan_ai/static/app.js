@@ -231,21 +231,22 @@ function addMessage(role, text) {
   return { container, setText, appendText: (delta) => setText(source + delta) };
 }
 
-function addDebug(frame, anchor, target = el("messages")) {
-  const entry = document.createElement("details");
-  entry.className = "debug-frame";
-  const title = document.createElement("summary");
-  title.textContent = frame.label;
-  const payload = document.createElement("pre");
-  payload.textContent = JSON.stringify(frame.data, (key, value) => {
-    if (["arguments", "output"].includes(key) && typeof value === "string") {
-      try { return JSON.parse(value); } catch { return value; }
+function createDebugTrace(anchor, target = el("messages")) {
+  let trace;
+  return { append(frame) {
+    if (!trace) {
+      trace = BratanDebug.create();
+      if (anchor) anchor.before(trace.element);
+      else target.append(trace.element);
     }
-    return value;
-  }, 2);
-  entry.append(title, payload);
-  if (anchor) anchor.before(entry);
-  else target.append(entry);
+    trace.append(frame);
+  } };
+}
+
+function describeReceipt(review) {
+  const result = review.result;
+  const label = [review.name, review.target, result?.outcome ?? review.status].filter(Boolean).join(" · ");
+  return label + (result?.reason ? ": " + result.reason : "");
 }
 
 function describeChange(change) {
@@ -289,7 +290,8 @@ function addReview(review, target = el("messages")) {
       if (response.outcome === "batch") summary.textContent = batchResult(response.changes);
       else if (response.outcome === "camera") {
         renderMarkdown(summary, response.text);
-        for (const frame of response.debug ?? []) addDebug(frame, card);
+        const trace = createDebugTrace(card);
+        for (const frame of response.debug ?? []) trace.append(frame);
       } else summary.textContent = {
         declined: "Change declined.",
         verified: review.name + " is " + review.target + ".",
@@ -340,6 +342,7 @@ async function sendMessage(text, spoken = false) {
   showStatus("chat", "Waiting for reply…");
   addMessage("user", text);
   const output = addMessage("assistant", "");
+  const trace = createDebugTrace(output.container);
   let finalText = "";
   let completed = false;
 
@@ -352,7 +355,7 @@ async function sendMessage(text, spoken = false) {
       showStatus("chat");
       scrollConversation();
     } else if (event.type === "debug") {
-      addDebug(event.value, output.container);
+      trace.append(event.value);
     } else if (event.type === "review") {
       addReview(event.value);
     } else if (event.type === "done") {
