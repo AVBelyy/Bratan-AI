@@ -242,6 +242,10 @@ async def overview(request: Request) -> Response:
     })
 
 
+async def spending_history(request: Request) -> Response:
+    return JSONResponse(runtime(request).store.spending_history())
+
+
 async def settings(request: Request) -> Response:
     app = runtime(request)
     body = await json_body(request, maximum=64_000)
@@ -746,6 +750,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
     routes = [
         Route("/", index),
         Route("/api/status", overview),
+        Route("/api/usage", spending_history),
         Route("/api/settings", settings, methods=["POST"]),
         Route("/api/key", api_key, methods=["POST"]),
         Route("/api/pipelines", pipelines),

@@ -36,10 +36,6 @@ function post(path, body, signal) {
   });
 }
 
-function money(micros, digits = 2) {
-  return "$" + (micros / 1e6).toFixed(digits);
-}
-
 function syncComposer() {
   const busy = Boolean(requestController) || voiceBusy || Boolean(recording) || liveActive || workspaceBusy;
   for (const button of document.querySelectorAll(".thread-sidebar button, .thread-sidebar input, #thread-actions button, #thread-older")) {
@@ -61,7 +57,7 @@ function syncComposer() {
 
 async function refreshStatus() {
   configuration = await (await api("status")).json();
-  const { demo, has_key: hasKey, settings, usage } = configuration;
+  const { demo, has_key: hasKey, settings } = configuration;
   el("connection").textContent = demo ? "Demo · synthetic devices and voice" :
     "Home Assistant · " + (hasKey ? "OpenAI key configured" : "Add an OpenAI key in Secrets");
   el("model").textContent = demo ? "Demo response engine" : settings.model;
@@ -71,35 +67,6 @@ async function refreshStatus() {
   el("live-prompt-field").hidden = demo;
   el("key-status").textContent = hasKey ? "A key is configured." : "Add your project service-account key.";
   el("key-clear").disabled = !hasKey;
-  el("budget").textContent = "Today " + money(usage.daily, 4) + " of " + money(settings.daily) +
-    " · This month " + money(usage.monthly, 4) + " of " + money(settings.monthly) + " · UTC";
-  el("unsettled").textContent = usage.unsettled
-    ? usage.unsettled + " incomplete request(s) still count at their reserved estimate."
-    : "Costs are estimated from model usage.";
-  const rows = [];
-  for (const [days, stats] of Object.entries(usage.trends)) {
-    const tr = document.createElement("tr");
-    const period = days === "1" ? "24 hours" : days + " days";
-    for (const value of [period, stats.input.toLocaleString(), stats.output.toLocaleString(), stats.cache_read.toLocaleString(),
-      stats.cache_write.toLocaleString(), stats.voice,
-      money(stats.cost, 4)]) {
-      const td = document.createElement("td");
-      td.textContent = value;
-      tr.append(td);
-    }
-    rows.push(tr);
-  }
-  el("usage").replaceChildren(...rows);
-  const max = Math.max(1, ...Object.values(usage.trends).map((stats) => stats.cost));
-  el("usage-chart").replaceChildren(...Object.entries(usage.trends).map(([days, stats]) => {
-    const label = document.createElement("label");
-    label.className = "usage-bar";
-    const meter = document.createElement("meter");
-    meter.max = max;
-    meter.value = stats.cost;
-    label.append(days === "1" ? "24 h" : days + " d", meter, money(stats.cost, 4));
-    return label;
-  }));
   syncComposer();
 }
 
@@ -467,7 +434,7 @@ document.querySelectorAll("[data-view]").forEach((button) => {
       if (view === "home") await loadInventory();
       if (view === "settings") await loadSettings();
       if (view === "secrets") await Promise.all([refreshStatus(), loadSatellites()]);
-      if (view === "spending") await refreshStatus();
+      if (view === "spending") await loadUsage();
       if (view !== "secrets") dismissPairing();
       if (view === "knowledge") await loadKnowledge();
       if (view === "chat" && !activeThreadId) await initializeThreads();

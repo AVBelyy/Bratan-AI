@@ -1,6 +1,6 @@
 import sqlite3
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .errors import AppError
@@ -152,6 +152,34 @@ class Store:
         return {
             "daily": daily, "monthly": monthly, "input": totals[0],
             "output": totals[1], "unsettled": totals[2], "trends": trends,
+        }
+
+    def spending_history(self) -> dict:
+        now = datetime.now(UTC)
+        day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        month = day.replace(day=1)
+        next_month = (month + timedelta(days=32)).replace(day=1)
+        with self.connect() as db:
+            db.execute("BEGIN")  # Read the receipts and caps from the same snapshot.
+            caps = dict(db.execute(
+                "SELECT name, value FROM setting WHERE name IN ('daily', 'monthly')"
+            ))
+            receipts = [tuple(row) for row in db.execute("""
+                SELECT created, micro_usd, input_tokens, output_tokens FROM usage
+                WHERE created >= ? AND created < ?
+                ORDER BY created, id
+            """, (month.isoformat(), next_month.isoformat()))]
+        return {
+            "as_of": now.isoformat(),
+            "daily": {
+                "start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat(),
+                "limit": int(caps.get("daily", DEFAULT_DAILY)),
+            },
+            "monthly": {
+                "start": month.isoformat(), "end": next_month.isoformat(),
+                "limit": int(caps.get("monthly", DEFAULT_MONTHLY)),
+            },
+            "receipts": receipts,
         }
 
     def reserve(self, amount: int = RESERVATION) -> int:

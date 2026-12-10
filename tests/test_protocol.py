@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,6 +19,50 @@ from bratan_ai.store import Store
 
 
 class StoreTests(unittest.TestCase):
+    def test_spending_history_preserves_exact_receipts_and_utc_caps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory))
+            store.save_settings("", 500_000, 2_500_000)
+            with patch("bratan_ai.store.datetime", wraps=datetime) as clock:
+                def reserve_at(when, cost):
+                    clock.now.return_value = datetime.fromisoformat(when)
+                    return store.reserve(cost)
+
+                reserve_at("2028-01-31T23:59:59+00:00", 14_000)
+                reserve_at("2028-02-01T00:00:00+00:00", 30_000)
+                reserve_at("2028-02-28T23:59:59+00:00", 10_000)
+                reserve_at("2028-02-29T00:00:00+00:00", 9_000)
+                voice = reserve_at("2028-02-29T00:00:50+00:00", 50_000)
+                store.settle_voice(voice, 12)
+                text = reserve_at("2028-02-29T00:01:10.123456+00:00", 2_000)
+                store.settle(text, 120, 30, 0, 0)
+                clock.now.return_value = datetime(2028, 2, 29, 6, tzinfo=UTC)
+                history = store.spending_history()
+                totals = store.usage()
+
+                self.assertEqual(history["as_of"], "2028-02-29T06:00:00+00:00")
+                self.assertEqual(history["daily"], {
+                    "start": "2028-02-29T00:00:00+00:00", "end": "2028-03-01T00:00:00+00:00",
+                    "limit": 500_000,
+                })
+                self.assertEqual(history["monthly"], {
+                    "start": "2028-02-01T00:00:00+00:00", "end": "2028-03-01T00:00:00+00:00",
+                    "limit": 2_500_000,
+                })
+                self.assertEqual(history["receipts"], [
+                    ("2028-02-01T00:00:00+00:00", 30_000, None, None),
+                    ("2028-02-28T23:59:59+00:00", 10_000, None, None),
+                    ("2028-02-29T00:00:00+00:00", 9_000, None, None),
+                    ("2028-02-29T00:00:50+00:00", 10_000, None, None),
+                    ("2028-02-29T00:01:10.123456+00:00", 27, 120, 30),
+                ])
+                self.assertEqual(totals["daily"], 19_027)
+                self.assertEqual(totals["monthly"], 59_027)
+
+                clock.now.return_value = datetime(2028, 3, 1, tzinfo=UTC)
+                reset = store.spending_history()
+                self.assertEqual(reset["receipts"], [])
+
     def test_reservation_applies_to_voice_and_responses(self):
         with tempfile.TemporaryDirectory() as directory:
             db = Store(Path(directory))

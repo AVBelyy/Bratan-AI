@@ -140,7 +140,7 @@ button { cursor: pointer; width: fit-content; font-weight: 500; }
 button:hover { background: var(--soft); }
 button:disabled { opacity: .55; cursor: default; }
 button.primary { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
-input[type=checkbox], meter { accent-color: var(--accent); }
+input[type=checkbox] { accent-color: var(--accent); }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 textarea { resize: vertical; width: 100%; }
 .panel { margin-bottom: .8rem; padding: 1.15rem; }
@@ -186,13 +186,47 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--canvas);
 h3 { font-size: .9rem; }
 .receipt { padding: .4rem; margin: 0; color: var(--muted); font-size: .84rem; }
 .field-pair select { width: 100%; margin-top: .3rem; }
-.usage-bar { display: grid; grid-template-columns: 3rem minmax(0, 22rem) 5rem; gap: .6rem; align-items: center; margin: .4rem 0; }
-.usage-bar meter { width: 100%; }
-.table-scroll { overflow-x: auto; }
+.usage-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; }
+.usage-panel { margin: 0; }
+.usage-summary { display: flex; align-items: baseline; gap: .5rem .8rem; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+.usage-summary strong { color: var(--ink); font-size: 1.65rem; font-weight: 600; }
+.usage-plot { display: block; width: 100%; margin-top: .55rem; }
+.usage-plot text { fill: var(--muted); font-size: 16px; }
+.usage-gridline, .usage-cap, .usage-step { fill: none; vector-effect: non-scaling-stroke; }
+.usage-gridline { stroke: var(--line); }
+.usage-cap { stroke: var(--muted); stroke-dasharray: 4 4; }
+.usage-step { stroke: var(--accent); stroke-width: 2; }
+.usage-point { fill: var(--accent); }
+.usage-chart { position: relative; }
+.usage-hitbox { fill: transparent; cursor: crosshair; }
+.usage-cursor { stroke: var(--muted); stroke-dasharray: 2 3; vector-effect: non-scaling-stroke; }
+.usage-tooltip {
+  position: absolute;
+  top: 0;
+  z-index: 1;
+  max-width: 100%;
+  padding: .45rem .6rem;
+  pointer-events: none;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+  box-shadow: 0 2px 8px #0003;
+  font-size: .78rem;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.usage-tooltip strong { display: block; margin-bottom: .15rem; }
+.usage-tooltip-tokens { color: var(--muted); }
+@media (max-width: 800px) {
+  .usage-plot text { font-size: 19px; }
+}
 @media (max-width: 660px) {
   .shell { width: calc(100% - 20px); }
   .chat-layout { grid-template-columns: minmax(0, 1fr); }
   .thread-list { max-height: 9rem; }
+}
+@media (max-width: 560px) {
+  .usage-grid { grid-template-columns: minmax(0, 1fr); }
 }
 #household-reviews { display: grid; gap: .5rem; margin: .6rem 1rem; }
 #satellite-token { margin-top: 1rem; }

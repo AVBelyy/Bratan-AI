@@ -11,6 +11,7 @@
   <script defer src="static/markdown.js"></script>
   <script defer src="static/debug.js"></script>
   <script defer src="static/app.js"></script>
+  <script defer src="static/usage.js"></script>
   <script defer src="static/live.js"></script>
   <script defer src="static/workspace.js"></script>
 </head>
@@ -233,17 +234,18 @@
       </div>
       <p id="knowledge-status" class="status" role="status"></p>
     </section>
-    <section id="spending" aria-labelledby="spending-title" hidden>
-      <div class="panel">
-        <h2 id="spending-title">Usage and spending</h2>
-        <p id="budget"></p>
-        <p id="unsettled"></p>
-        <div id="usage-chart" aria-label="Estimated spend by period"></div>
-        <div class="table-scroll"><table>
-          <caption>Estimates for rolling periods</caption>
-          <thead><tr><th scope="col">Period</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">Cache read</th><th scope="col">Cache write</th><th scope="col">Live sec</th><th scope="col">USD</th></tr></thead>
-          <tbody id="usage"></tbody>
-        </table></div>
+    <section id="spending" aria-label="Usage" hidden>
+      <div class="usage-grid">
+        <div class="panel usage-panel">
+          <h2>Daily limit</h2>
+          <p class="usage-summary"><strong id="daily-percent"></strong><span id="daily-cost"></span></p>
+          <div id="daily-chart" class="usage-chart"></div>
+        </div>
+        <div class="panel usage-panel">
+          <h2>Monthly limit</h2>
+          <p class="usage-summary"><strong id="monthly-percent"></strong><span id="monthly-cost"></span></p>
+          <div id="monthly-chart" class="usage-chart"></div>
+        </div>
       </div>
       <p id="spending-status" class="status" role="status"></p>
     </section>

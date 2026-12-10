@@ -135,6 +135,21 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.http.post("/api/key", {"clear": True}))[0], 403)
         self.assertEqual((await self.http.post("/api/live-ticket", {}))[0], 400)
 
+    async def test_usage_endpoint_returns_spending_series_with_configured_caps(self):
+        store = self.app.state.runtime.store
+        store.save_settings("demo", 10_000, 100_000)
+        store.reserve(3_000)
+        store.save_settings("demo", 0, 100_000)
+
+        status, data = await self.http.request("/api/usage")
+        self.assertEqual(status, 200)
+        result = json.loads(data)
+        self.assertEqual(set(result), {"as_of", "daily", "monthly", "receipts"})
+        self.assertEqual(result["daily"]["limit"], 0)
+        self.assertEqual(result["monthly"]["limit"], 100_000)
+        self.assertEqual(len(result["receipts"]), 1)
+        self.assertEqual(result["receipts"][0][1:], [3_000, None, None])
+
 
 class GuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_ingress_checks_peer_user_and_admin(self):
