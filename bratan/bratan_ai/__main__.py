@@ -21,7 +21,11 @@ def main() -> None:
     satellite_tls = None
     if not args.demo and options.exists():
         if json.loads(options.read_text()).get("satellite_listener") is True:
-            satellite_tls = (Path("/ssl/fullchain.pem"), Path("/ssl/privkey.pem"))
+            cert = Path("/ssl/bratan-satellite.pem")
+            satellite_tls = (
+                (cert, Path("/ssl/bratan-satellite.key")) if cert.is_file()
+                else (Path("/ssl/fullchain.pem"), Path("/ssl/privkey.pem"))
+            )
     uvicorn.run(
         create_app(args.data or Path(".local" if args.demo else "/data"), token or "",
                    demo=args.demo, satellite_tls=satellite_tls),

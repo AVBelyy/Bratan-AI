@@ -1,0 +1,10 @@
+{
+  "domain": "bratan_voice",
+  "name": "Bratan Live Voice",
+  "version": "0.1.0",
+  "dependencies": ["assist_satellite", "esphome", "http"],
+  "iot_class": "local_push",
+  "documentation": "https://github.com/AVBelyy/Bratan-AI/blob/main/satellite/README.md",
+  "codeowners": [],
+  "requirements": []
+}

@@ -1,0 +1,76 @@
+--- a/buildroot/package/thirdreality/linux-voice-assistant-cpp/src/satellite/Satellite.cpp
++++ b/buildroot/package/thirdreality/linux-voice-assistant-cpp/src/satellite/Satellite.cpp
+@@ -2,6 +2,7 @@
+
+ #include <algorithm>
+ #include <chrono>
++#include <cstdlib>
+ #include <filesystem>
+
+ #include <malloc.h>
+@@ -32,7 +33,20 @@
+
+ constexpr const char* kTag = "satellite";
+
++// The selected HA wake word can use the listening LED alone and begin streaming
++// immediately. Other words and local speech processing keep the stock chime.
++const char* ImmediateWakeWord() {
++    const char* configured = std::getenv("LVA_IMMEDIATE_WAKE_WORD");
++    return configured != nullptr && *configured != '\0' ? configured : nullptr;
++}
++
++bool IsImmediateWakeWord(const std::string& phrase) {
++    const char* configured = ImmediateWakeWord();
++    return configured != nullptr && phrase == configured;
++}
++
+ constexpr std::size_t kAudioPumpSamples = 1024;
++constexpr std::size_t kImmediateWakePrerollSamples = 3200;  // 200 ms at 16 kHz
+
+ constexpr double kDuckFactor = 0.2;
+
+@@ -337,6 +351,11 @@
+     lva::tr::Show(lva::tr::LedState::Listening);
+     Duck();
+
++    if (!LocalVoiceEnabled() && IsImmediateWakeWord(wake_word_phrase)) {
++        OpenStreamToHa(wake_word_phrase);
++        return;
++    }
++
+     if (announce_player_ != nullptr) {
+         if (LocalVoiceEnabled() && local_.stt->Ready()) {
+             local_.stt->PrepareUtterance();
+@@ -372,7 +391,8 @@
+     }
+     is_streaming_audio_ = true;
+
+-    {
++    // The idle pump retains a short local pre-roll for immediate wake words.
++    if (!IsImmediateWakeWord(wake_word_phrase)) {
+         std::int16_t scratch[1024];
+         std::size_t total_drained = 0;
+         while (true) {
+@@ -415,10 +435,18 @@
+ void Satellite::PumpAudioToHa() {
+     std::vector<std::int16_t> chunk(kAudioPumpSamples);
+
+-    // Drain while idle, so an overrun only means streaming fell behind.
+-    if (!is_streaming_audio_ || !state_.broadcast ||
+-        state_.mic_muted.load(std::memory_order_relaxed)) {
+-        while (mic_ring_.Read(chunk.data(), chunk.size()) > 0) {
++    const bool muted = state_.mic_muted.load(std::memory_order_relaxed);
++    if (!is_streaming_audio_ || !state_.broadcast || muted) {
++        // Keep only a short local history while on standby. Never transmit it
++        // unless the configured local wake word starts a Home Assistant call.
++        const std::size_t keep = !muted && !pipeline_active_ &&
++                ImmediateWakeWord() && !LocalVoiceEnabled()
++            ? kImmediateWakePrerollSamples : 0;
++        for (std::size_t available = mic_ring_.Size(); available > keep;) {
++            const std::size_t drained =
++                mic_ring_.Read(chunk.data(), std::min(chunk.size(), available - keep));
++            if (drained == 0) break;
++            available -= drained;
+         }
+         return;
+     }
