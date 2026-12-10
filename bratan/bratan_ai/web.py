@@ -525,7 +525,7 @@ async def chat(request: Request) -> Response:
     deeper = bool(match) or body.get("deep") is True
     tools = HomeTools(app.home, app.store, actor, reconsidering=bool(match),
                       knowledge=app.knowledge, request_text=text, allow_memory=thread_id is not None,
-                      journal=app.journal, thread_id=thread_id)
+                      journal=app.journal, thread_id=thread_id, admin_setup=True)
     if app.text_slots.locked():
         raise AppError("The assistant is busy. Try again once a reply finishes.", 429)
 

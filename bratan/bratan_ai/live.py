@@ -33,6 +33,8 @@ PROTOCOL = "bratan-audio"
 LIVE_BACKEND_CONTRACT = """
 Backend capabilities: discover devices, read current states and history, control devices,
 capture camera frames with consent, and manage conversation and memory.
+For signed-in administrators the backend can also edit device and room setup and diagnose
+automations. Delegate such requests normally and rely on the backend's current result.
 Delegate every user request to the backend before answering it. A correction, reversal,
 cancellation, or additional instruction is a NEW request: delegate it even if an earlier
 request concerned the same device. An earlier result never executes a later command.
@@ -245,6 +247,7 @@ class LiveSession:
                     journal=self.app.journal,
                     thread_id=self.thread_id,
                     history_memory=self.history_results,
+                    admin_setup=not self.satellite,
                 )
                 if not self.thread_id and self.pending_review_id:
                     tools.pending_review = self.app.journal.pending_receipt(

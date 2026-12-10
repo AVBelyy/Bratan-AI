@@ -44,6 +44,8 @@ Assistant replies support Markdown in streaming chat, saved threads, voice capti
 
 Optional HA MCP supplies exposed-entity summaries through `read_home`; exact readings and device execution retain their registry-backed paths. Enable HA's MCP integration with Device control and Read-only. Bratan uses its existing app access and falls back to registry reads if MCP is unavailable. An isolated [MCP probe](docs/mcp-prototype.md) remains available for diagnostics.
 
+With the native MCP integration on Home Assistant 2026.12 or newer, administrators in Chat and dashboard Live can move or rename devices, add existing labels, and create, rename or add aliases to rooms. Setup changes require an explicit request and update the shared catalog. Automation diagnostics read configuration and retained traces. These operations use a limited selection of tools from HA's administrative MCP endpoint. Home-speaker sessions have their existing household tools.
+
 ## Data and usage
 
 The installation stores the encrypted API key and its separate master key in the HA app data directory. Treat full backups as sensitive. Audio passes through memory during requests. Confirmed camera frames and tool observations remain in the thread's SQLite data, including after a recoverable deletion. OpenAI receives audio during Live, confirmed frames during camera analysis and visual follow-ups, and selected conversation context and tool results for model calls.

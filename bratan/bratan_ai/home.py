@@ -15,7 +15,7 @@ from websockets.exceptions import WebSocketException
 
 from .controls import service_plan, state_matches
 from .errors import AppError
-from .mcp import HomeContextMCP
+from .mcp import HomeContextMCP, HomeSetupMCP
 
 CORE = "http://supervisor/core"
 CORE_SOCKET = "ws://supervisor/core/websocket"
@@ -158,6 +158,8 @@ class HomeAssistant:
     def __init__(self, token: str, inventory=None):
         self.token = token
         self.mcp = HomeContextMCP(token)
+        self.setup_mcp = HomeSetupMCP(token)
+        self.setup_lock = asyncio.Lock()
         self.inventory = inventory
         self._states: dict[str, dict] = {}
         self._registry: dict[str, dict] = {}
@@ -355,6 +357,14 @@ class HomeAssistant:
                 self._inventory_write.cancel()
             self.publish_inventory()
         return self._profile
+
+    async def setup_metadata(self, *, labels=False, force=False):
+        await self.refresh(force=force)
+        entries = []
+        if labels:
+            async with self.socket() as ws:
+                entries = await self.call(ws, 1, "config/label_registry/list")
+        return self._devices, self._areas, {row["label_id"]: row for row in entries}
 
     def current_value(self, item):
         state = self._states.get(item.id, {})

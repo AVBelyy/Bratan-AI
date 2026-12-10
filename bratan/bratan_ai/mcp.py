@@ -1,4 +1,4 @@
-"""Bounded read-only access to the trusted local HA MCP server."""
+"""Bounded access to the trusted local HA MCP server."""
 
 import asyncio
 import copy
@@ -16,7 +16,7 @@ MAX_BYTES = 1_000_000
 PROTOCOL = "2025-03-26"
 
 
-class ReadOnlyMCPClient:
+class _MCPTransport:
     def __init__(self, token, url=BASE, *, session=None, timeout=30):
         self.url = url
         self.session = session or requests.Session()
@@ -47,9 +47,7 @@ class ReadOnlyMCPClient:
         }:
             raise AppError("Unsupported probe method.")
         if method == "tools/call":
-            tool = self.tools.get((params or {}).get("name"))
-            if not self.readonly(tool):
-                raise AppError("The prototype blocks device-changing and unannotated tools.", 403)
+            self.check_call(params or {})
         self.sequence += 1
         body = {"jsonrpc": "2.0", "method": method}
         if not notification:
@@ -150,6 +148,12 @@ class ReadOnlyMCPClient:
             seen.add(cursor)
         raise AppError("MCP catalog pagination exceeded the probe budget.", 413)
 
+
+class ReadOnlyMCPClient(_MCPTransport):
+    def check_call(self, params):
+        if not self.readonly(self.tools.get(params.get("name"))):
+            raise AppError("The prototype blocks device-changing and unannotated tools.", 403)
+
     def call_readonly(self, name, arguments=None):
         tool = self.tools.get(name)
         if not self.readonly(tool):
@@ -179,6 +183,88 @@ class ReadOnlyMCPClient:
             }
             for row in self.tools.values()
         ]
+
+
+# HA 2026.12 Home Assistant tool set. Keep the permitted fields narrower than HA's schemas.
+ADMIN_READS = {
+    "config__get_device_settings": {"device_id"},
+    "config__get_area_settings": {"area_id"},
+    "automation__list_automations": {"offset"},
+    "automation__get_config": {"entity_id"},
+    "trace__list_traces": {"entity_id"},
+    "trace__get_trace": {"trace_id"},
+}
+ADMIN_WRITES = {
+    "config__update_device_settings": ({"device_id"}, {"name_by_user", "area_id", "labels"}),
+    "config__create_area": ({"name"}, set()),
+    "config__update_area_settings": ({"area_id"}, {"name", "aliases"}),
+}
+
+
+class SetupMCPClient(_MCPTransport):
+    def __init__(self, token, *, session=None):
+        super().__init__(token, BASE + "/homeassistant", session=session, timeout=8)
+
+    def check_call(self, params):
+        name, arguments = params.get("name"), params.get("arguments")
+        tool = self.tools.get(name, {})
+        annotation = tool.get("annotations") or {}
+        if not isinstance(arguments, dict) or not isinstance(annotation, dict):
+            raise AppError("Invalid Home Assistant setup arguments.", 403)
+        fields = set(arguments)
+        if name in ADMIN_WRITES:
+            required, optional = ADMIN_WRITES[name]
+            allowed = (
+                annotation.get("readOnlyHint") is False
+                and required <= fields <= required | optional
+                and (not optional or bool(fields & optional))
+            )
+        else:
+            allowed = annotation.get("readOnlyHint") is True and fields == ADMIN_READS.get(name)
+        schema = tool.get("inputSchema", {})
+        if not allowed or not fields <= set(schema.get("properties", {})):
+            raise AppError("The requested Home Assistant MCP operation is unavailable.", 403)
+
+
+class HomeSetupMCP:
+    def __init__(self, token):
+        self.token = token
+        self._catalog_lock = Lock()
+        self._tools = {}
+        self._expires = 0.0
+
+    async def call(self, name, arguments):
+        return await asyncio.to_thread(self._call, name, arguments)
+
+    def _call(self, name, arguments):
+        client = SetupMCPClient(self.token)
+        try:
+            client.initialize()
+            with self._catalog_lock:
+                if time.monotonic() >= self._expires:
+                    client.discover()
+                    self._tools = {
+                        key: value for key, value in client.tools.items()
+                        if key in ADMIN_READS or key in ADMIN_WRITES
+                    }
+                    self._expires = time.monotonic() + 300
+                client.tools = self._tools
+            result = client.rpc("tools/call", {"name": name, "arguments": arguments})
+            if result.get("isError", False) is not False:
+                raise AppError("Home Assistant rejected the MCP operation.", 409)
+            data = result.get("structuredContent")
+            if data is None:
+                content = result.get("content", [])
+                if len(content) != 1 or content[0].get("type") != "text":
+                    raise ValueError("Missing MCP content")
+                data = json.loads(content[0]["text"])
+            if not isinstance(data, dict):
+                raise ValueError("Invalid MCP content")
+            return data
+        except (ValueError, TypeError, AttributeError, KeyError) as error:
+            raise AppError("Home Assistant returned invalid MCP data.", 502) from error
+        finally:
+            client.close()
 
 
 class HomeContextMCP:

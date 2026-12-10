@@ -33,6 +33,47 @@ def function(name, description, properties, *, required=None):
 NULL_STRING = {"type": ["string", "null"]}
 TOOLS = [
     function(
+        "find_home_setup",
+        "Find registered HA devices, rooms (including empty rooms), or existing labels. "
+        "Use this or find_entities to resolve names and aliases before editing setup. "
+        "Results contain exact IDs and, for devices, handles usable by existing entity tools.",
+        {
+            "kind": {"type": "string", "enum": ["device", "room", "label"]},
+            "query": NULL_STRING,
+            "offset": {"type": ["integer", "null"], "minimum": 0},
+        },
+    ),
+    function(
+        "update_device_setup",
+        "On an explicit request, move or rename one registered HA device or add an existing "
+        "label. Device is an exact device ID, an exact entity handle/ID on the device, or a "
+        "unique exact catalog name or alias. Room and label accept exact IDs or unique names "
+        "(including registered room aliases). Use null for unchanged fields. Ask if ambiguous. "
+        "Use control_home for ordinary operation and update_room_setup for room changes.",
+        {"device": {"type": "string"}, "room": NULL_STRING, "new_name": NULL_STRING,
+         "add_label": NULL_STRING},
+    ),
+    function(
+        "update_room_setup",
+        "On an explicit request, create a Home Assistant room with new_name, or update a "
+        "room's name or add one spoken alias while preserving existing aliases. Resolve the "
+        "target using its exact room ID, name, or unique alias. Other fields are null.",
+        {"operation": {"type": "string", "enum": ["create", "update"]},
+         "room": NULL_STRING, "new_name": NULL_STRING, "add_alias": NULL_STRING},
+    ),
+    function(
+        "inspect_automation",
+        "Read existing automation setup and runs; never runs an automation. List discovers "
+        "automation IDs (all other fields null except offset). Config gives triggers, conditions "
+        "and actions. Traces lists retained runs; trace reads one exact trace_id from those runs. "
+        "For the last three operations, use an exact automation entity ID, entity handle, or "
+        "unique exact automation name/alias. Use find_entities with entity_type=automation to "
+        "resolve aliases. Use null for unused fields. No stored trace is not proof it never ran.",
+        {"operation": {"type": "string", "enum": ["list", "config", "traces", "trace"]},
+         "automation": NULL_STRING, "trace_id": NULL_STRING,
+         "offset": {"type": ["integer", "null"], "minimum": 0}},
+    ),
+    function(
         "find_entities",
         "Browse the full registry catalog, including unexposed entities. "
         "Filters are literal metadata, not natural language. Use null filters to browse; "
@@ -330,6 +371,10 @@ ENTITY_PROPERTIES = {
     "dashboard": {"type": "array", "items": STRING},
 }
 DATA_SCHEMAS = {
+    "find_home_setup": {"type": "object"},
+    "update_device_setup": {"type": "object"},
+    "update_room_setup": {"type": "object"},
+    "inspect_automation": {"type": "object"},
     "find_entities": object_schema(
         {
             "matches": {"type": "array", "items": {"type": "object"}},
