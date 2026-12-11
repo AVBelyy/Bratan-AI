@@ -1,4 +1,4 @@
-"""Connect a wake-triggered ESPHome microphone to the Bratan satellite socket."""
+"""Route a native ESPHome voice conversation to the Bratan socket."""
 
 import asyncio
 import json
@@ -9,11 +9,10 @@ from time import monotonic
 import aiohttp
 from aioesphomeapi import APIConnectionError
 
-from .audio import CaptureBuffer, CaptureResampler
+from .audio import CaptureBuffer
 
 _LOGGER = logging.getLogger(__name__)
-PROTOCOL = "bratan-satellite.v1"
-MIC_TIMEOUT = 4
+PROTOCOL = "bratan-satellite.v2"
 CONNECT_TIMEOUT = 8
 READY_TIMEOUT = 15
 BUFFER_SECONDS = CONNECT_TIMEOUT + READY_TIMEOUT + 1
@@ -29,39 +28,74 @@ class BridgeCall:
         self.started = monotonic()
         self.stopped = asyncio.Event()
         self.audio = CaptureBuffer(BUFFER_SECONDS)
-        self.resampler = CaptureResampler()
+        self.phase = "listening"
 
     def feed(self, pcm):
-        if not self.stopped.is_set() and not self.audio.offer(pcm):
-            _LOGGER.warning("Live satellite microphone buffer rejected an audio packet")
+        if self.phase == "listening" and not self.stopped.is_set() and not self.audio.offer(pcm):
+            _LOGGER.warning("Bratan speaker microphone buffer rejected an audio packet")
             self.speaker.error()
             self.stopped.set()
 
+    def resume(self):
+        if self.phase != "follow_up" or self.stopped.is_set():
+            return False
+        self.speaker.release()
+        self.phase = "listening"
+        self.audio.control("listen")
+        self.speaker.start(buffered_wake=False)
+        return True
+
+    def playback_finished(self):
+        if self.phase != "playing":
+            return
+        self.speaker.release()
+        self.phase = "follow_up"
+        self.audio.control("playback_finished")
+        # ESPHome reports playback completion both after EOF and after local
+        # stop. Reopen the native microphone in either case.
+        self.speaker.request_follow_up()
+
     async def capture(self, socket):
         while True:
-            pcm = await asyncio.wait_for(self.audio.read(), timeout=MIC_TIMEOUT)
-            data = self.resampler.convert(pcm)
-            for start in range(0, len(data), 7680):
-                await socket.send_bytes(data[start:start + 7680])
+            packet = await self.audio.read()
+            if isinstance(packet, str):
+                await socket.send_str(packet)
+            elif self.phase == "listening":
+                for start in range(0, len(packet), 7680):
+                    if self.phase != "listening":
+                        break
+                    await socket.send_bytes(packet[start:start + 7680])
 
     async def receive(self, socket):
         async for message in socket:
             if message.type is aiohttp.WSMsgType.BINARY:
-                self.speaker.play(message.data)
+                if self.phase == "playing":
+                    self.speaker.append(message.data)
             elif message.type is aiohttp.WSMsgType.TEXT:
-                match json.loads(message.data).get("type"):
-                    case "interrupt":
-                        self.speaker.interrupt()
-                    case "ending":
-                        self.speaker.interrupt()
+                event = json.loads(message.data)
+                match event.get("type"):
+                    case "speech_started":
+                        self.speaker.speech_started()
+                    case "processing":
+                        self.phase = "processing"
+                        self.audio.clear()
+                        self.speaker.processing()
+                    case "reply":
+                        self.phase = "playing"
+                        self.speaker.play(event["value"])
+                    case "audio_end":
+                        self.speaker.complete()
+                    case "no_speech":
+                        self.phase = "follow_up"
+                        self.speaker.request_follow_up()
                     case "error":
                         self.speaker.error()
-                        _LOGGER.warning("Bratan rejected or ended the Live satellite call")
+                        _LOGGER.warning("Bratan speaker call failed: %s", event.get("value"))
                         return
                     case "closed":
                         return
             elif message.type is aiohttp.WSMsgType.ERROR:
-                raise ConnectionError("Bratan Live socket closed with an error")
+                raise ConnectionError("Bratan speaker socket closed with an error")
 
     async def exchange(self):
         async with asyncio.timeout(CONNECT_TIMEOUT):
@@ -76,9 +110,9 @@ class BridgeCall:
             if event.get("type") == "skip":
                 return
             if event.get("type") != "ready" or socket.protocol != PROTOCOL:
-                raise ConnectionError("Bratan Live did not accept the satellite")
+                raise ConnectionError("Bratan did not accept the turn-based speaker call")
             _LOGGER.debug(
-                "Live satellite ready after %.0f ms with %d ms of microphone audio queued",
+                "Bratan speaker ready after %.0f ms with %d ms of microphone audio queued",
                 (monotonic() - self.started) * 1000, self.audio.duration_ms,
             )
             capture = asyncio.create_task(self.capture(socket))
@@ -110,7 +144,7 @@ class BridgeCall:
         except (
             APIConnectionError, aiohttp.ClientError, OSError, TimeoutError, ValueError, TypeError,
         ) as error:
-            _LOGGER.warning("Live satellite call ended (%s)", type(error).__name__)
+            _LOGGER.warning("Bratan speaker call ended (%s)", type(error).__name__)
             self.speaker.error()
         finally:
             self.stopped.set()

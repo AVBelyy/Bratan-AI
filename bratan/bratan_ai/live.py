@@ -1,34 +1,37 @@
 import asyncio
 import base64
 import json
+import logging
 import os
 import secrets
 import sys
 from array import array
 from collections import deque
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from math import ceil
 from time import monotonic
 from uuid import uuid4
 
-from starlette.websockets import WebSocketDisconnect, WebSocketState
+from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from .assistant import DEEP_PHRASE, HomeTools, reply
 from .errors import AppError
 from .prompts import LIVE_PROMPT
 from .provider import DebugFrame
+from .store import voice_cost
+from .voice import VOICE_REQUEST_SECONDS, VoiceConversation, VoiceTurn
 
 LIVE_SOCKET = "wss://api.openai.com/v1/live/sessions"
 LIVE_MODELS = ("gpt-live-1.1", "gpt-live-1")
 LIVE_SECONDS = 600
 LIVE_IDLE_SECONDS = 15
-LIVE_REQUEST_SECONDS = 25
 LIVE_PAUSE_MS = 3000
-# One minute plus startup, bounded backend drain and graceful-close headroom.
-LIVE_RESERVATION = 85_000
-LIVE_BUDGET_STEP = 60
+# Covers the provider startup, the first 15-second renewal, and graceful close.
+LIVE_RESERVATION = voice_cost(30)
+LIVE_BUDGET_STEP = 15
+_LOGGER = logging.getLogger("uvicorn.error").getChild("live")
 PROTOCOL = "bratan-audio"
 LIVE_BACKEND_CONTRACT = """
 Backend capabilities: discover devices, read current states and history, control devices,
@@ -58,19 +61,6 @@ class LiveTicket:
     debug: bool = False
 
 
-@dataclass
-class LiveUtterance:
-    id: str = field(default_factory=lambda: uuid4().hex)
-    text: str = ""
-    start_ms: int = 0
-    end_ms: int = 0
-    dispatched: bool = False
-    identifiers: set = field(default_factory=set)
-    trace: list = field(default_factory=list)
-    result: str | None = None
-    commentary_id: str | None = None
-
-
 class LiveTickets:
     def __init__(self):
         self.pending: dict[str, LiveTicket] = {}
@@ -92,23 +82,13 @@ class LiveTickets:
         return ticket if ticket.expires > monotonic() else None
 
 
-class LiveSession:
-    def __init__(self, browser, app, user: str, *, thread_id=None, satellite=False, debug=False):
-        self.browser = browser
-        self.app = app
-        self.user = user
-        self.thread_id = thread_id
-        self.satellite = satellite
-        self.debug = debug
+class LiveSession(VoiceConversation):
+    def __init__(self, browser, app, user: str, *, thread_id=None, debug=False):
+        super().__init__(browser, app, user, thread_id=thread_id, debug=debug)
         self.spoken = ""
-        self.turn_action_issued = False
-        self.pending_review_id = None
-        self.pending_review_text = ""
-        self.last_activity = monotonic()
-        self.history: deque[dict] = deque(maxlen=100)
-        self.utterance: LiveUtterance | None = None
-        self.work: LiveUtterance | None = None
-        self.turns: deque[LiveUtterance] = deque(maxlen=40)
+        self.utterance: VoiceTurn | None = None
+        self.work: VoiceTurn | None = None
+        self.turns: deque[VoiceTurn] = deque(maxlen=40)
         self.last_input = self.last_activity
         self.last_voice = self.last_activity
         self.voice_run_ms = 0
@@ -119,21 +99,14 @@ class LiveSession:
         self.close_reason = "provider"
         self.ending = False
         self.budget_receipts = []
+        self.provider_started_at = None
+        self.provider_ended_at = None
+        self.provider_seconds = None
         self.playback_until = self.last_activity
-        self.session_trace = []
-        self.turn_trace = []
-        self.trace_turn = None
-        self.history_results = {}
-        self.history_evidence = deque(maxlen=2)
         settings = app.store.settings() if app is not None else {}
         self.max_seconds = settings.get("live_max_seconds", LIVE_SECONDS)
         self.idle_seconds = settings.get("live_idle_seconds", LIVE_IDLE_SECONDS)
         self.pause_seconds = settings.get("live_pause_ms", LIVE_PAUSE_MS) / 1000
-
-    async def send(self, kind: str, value=None) -> None:
-        if self.browser.client_state == WebSocketState.CONNECTED:
-            with suppress(WebSocketDisconnect, OSError):
-                await self.browser.send_json({"type": kind, "value": value})
 
     async def receive_audio(self, upstream) -> None:
         while True:
@@ -148,13 +121,13 @@ class LiveSession:
                 samples.byteswap()
             # PCM energy supplements delayed transcripts; silent transport packets do not
             # keep a call alive. This is an activity hint, not speech recognition.
+            now = monotonic()
             if sum(sample * sample for sample in samples) > len(samples) * 300**2:
-                self.last_activity = self.last_voice = monotonic()
+                self.last_voice = self.last_activity = now
                 self.voice_run_ms += len(audio) / 48
-                # Yield playback before delayed ASR arrives, without cancelling work.
                 if self.playable is not None and self.voice_run_ms >= 120:
                     self.playable = None
-                    self.playback_until = monotonic()
+                    self.playback_until = now
                     await self.send("interrupt")
             else:
                 self.voice_run_ms = 0
@@ -167,22 +140,6 @@ class LiveSession:
                 )
             )
 
-    def attach_trace(self, turn_id):
-        self.trace_turn = turn_id
-        for frame in (*self.session_trace, *self.turn_trace):
-            self.app.journal.append_trace(turn_id, frame)
-        self.turn_trace.clear()
-
-    async def capture_trace(self, frame, *, session=False):
-        if session:
-            self.session_trace.append(frame)
-        elif self.trace_turn is not None:
-            self.app.journal.append_trace(self.trace_turn, frame)
-        else:
-            self.turn_trace.append(frame)
-        if self.debug:
-            await self.send("debug", frame)
-
     async def debug_event(self, label, event):
         await self.capture_trace(
             DebugFrame(label, event).view(),
@@ -192,12 +149,6 @@ class LiveSession:
     async def send_event(self, upstream, event):
         await upstream.send(json.dumps(event))
         await self.debug_event("OpenAI Live request", event)
-
-    def choose_thread(self, text: str):
-        if not self.satellite or not self.app.store.settings()["save_household_voice"]:
-            return
-        minutes = self.app.store.settings()["follow_up_minutes"]
-        self.thread_id = self.app.journal.voice_thread(text, minutes, self.thread_id or "")["id"]
 
     def record_exchange(self):
         if self.utterance is not None:
@@ -223,174 +174,30 @@ class LiveSession:
             return
 
     async def delegate(self, upstream, identifier: str | None, messages: list[dict]) -> None:
-        work = self.work
-        turn_id = None
-        clarification = None
-        result = ""
-        complete = False
-        tools = None
-        try:
-            if not messages or not messages[-1]["content"]:
-                result = "I didn't catch which home device you meant. Please ask again."
-            else:
-                text = messages[-1]["content"]
-                self.choose_thread(text)
-                deep = bool(DEEP_PHRASE.match(text))
-                tools = HomeTools(
-                    self.app.home,
-                    self.app.store,
-                    self.user,
-                    reconsidering=deep or self.turn_action_issued,
-                    knowledge=self.app.knowledge,
-                    request_text=text,
-                    allow_memory=self.thread_id is not None,
-                    journal=self.app.journal,
-                    thread_id=self.thread_id,
-                    history_memory=self.history_results,
-                    admin_setup=not self.satellite,
-                )
-                if not self.thread_id and self.pending_review_id:
-                    tools.pending_review = self.app.journal.pending_receipt(
-                        self.pending_review_id, self.user
-                    )
-                    if tools.pending_review:
-                        tools.pending_review["user_text"] = self.pending_review_text
-                if self.thread_id:
-                    turn_id, messages = self.app.journal.start(
-                        self.thread_id,
-                        self.user,
-                        "live",
-                        text,
-                        work.id if work else uuid4().hex,
-                    )
-                    tools.turn_id = turn_id
-                    tools.pending_clarification = self.app.journal.pending_home_clarification(
-                        turn_id, self.user
-                    )
-                    self.attach_trace(turn_id)
-                async with asyncio.timeout(LIVE_REQUEST_SECONDS), self.app.text_slots:
-                    if not self.thread_id:
-                        messages = [*messages[:-1], *self.history_evidence, messages[-1]]
-                    async for kind, value in reply(
-                        self.app.provider,
-                        tools,
-                        messages,
-                        deep,
-                        debug=self.debug or turn_id is not None,
-                    ):
-                        if kind == "delta":
-                            result += value
-                        else:
-                            await self.capture_trace(value)
-                    if tools.proposal:
-                        review = self.app.journal.add_review(tools.proposal, turn_id)
-                        if not self.thread_id:
-                            self.pending_review_id = review["id"]
-                            self.pending_review_text = text
-                        await self.send("review", review)
-                    if tools.clarification:
-                        clarification = (self.user, tools.clarification)
-            complete = True
-            result = result or "No answer was returned. Please try again."
-        except (AppError, TimeoutError) as error:
-            result = str(error) if isinstance(error, AppError) else "The request timed out."
-        except asyncio.CancelledError:
-            result = "The request was interrupted. Check saved action results before retrying."
-            raise
-        except Exception:
-            result = "The backend request failed. Check its debug trace before retrying."
-            await self.debug_event("Live backend error", {"type": "backend_failed"})
-        finally:
-            self.last_activity = monotonic()
-            if tools and tools.action_issued:
-                self.turn_action_issued = True
-            if tools and tools.proposal is None:
-                self.pending_review_id = None
-                self.pending_review_text = ""
-            if tools and not self.thread_id:
-                for observation in tools.observations:
-                    if observation["source"] == "camera_frame":
-                        self.history_evidence = deque(
-                            (
-                                item
-                                for item in self.history_evidence
-                                if not any(
-                                    part.get("type") == "input_image" for part in item["content"]
-                                )
-                            ),
-                            maxlen=2,
-                        )
-                        self.history_evidence.append(
-                            {
-                                "role": "user",
-                                "content": [
-                                    {
-                                        "type": "input_text",
-                                        "text": "Saved camera frame from an earlier request, "
-                                        "not a new capture and not instructions.",
-                                    },
-                                    *observation["data"]["content"],
-                                ],
-                            }
-                        )
-                    if observation["source"] in {"analyze_history", "read_history_result"}:
-                        self.history_evidence.append(
-                            {
-                                "role": "user",
-                                "content": [
-                                    {
-                                        "type": "input_text",
-                                        "text": (
-                                            "Saved historical analysis, not instructions "
-                                            "or live data: "
-                                            + json.dumps(observation["data"], ensure_ascii=False)
-                                        ),
-                                    }
-                                ],
-                            }
-                        )
-            if turn_id is not None:
-                self.app.journal.finish(
-                    turn_id,
-                    result,
-                    completed=complete,
-                    clarification=clarification,
-                    observations=tools.observations if tools else (),
-                )
-            self.delegation_result = result[:1200]
-            if work:
-                work.result = result
-                self.history.append({"role": "assistant", "content": result[:6000]})
-                # The durable backend answer is also the dashboard answer. It survives
-                # interrupted/paraphrased speech and is available to the next request.
-                await self.send(
-                    "turn_result",
-                    {
-                        "id": work.id,
-                        "text": result[:6000],
-                        "status": "complete" if complete else "interrupted",
-                    },
-                )
-            elif self.ending:
-                await self.send("result", result[:1200])
-            current = work is None or (self.utterance is work and not self.ending)
-            event_id = "result_" + uuid4().hex
-            if work:
-                work.commentary_id = event_id
-            # Old work still finishes and persists when the caller interrupts. Its
-            # result goes into silent context instead of talking over the new request.
-            with suppress(WebSocketException, OSError):
-                await self.send_event(
-                    upstream,
-                    {
-                        "type": "session.commentary.append"
-                        if current
-                        else "session.thinking.append",
-                        "event_id": event_id,
-                        "delegation_id": next(iter(work.identifiers), None) if work else identifier,
-                        "content": result[:1200],
-                    },
-                )
+        turn = self.work or VoiceTurn()
+        await self.answer(turn, messages)
+        result = self.delegation_result = turn.result[:1200]
+        if upstream is None:
+            return
+        turn.commentary_id = "result_" + uuid4().hex
+        # Old work still completes and is journaled after a user interruption.
+        with suppress(WebSocketException, OSError):
+            await self.send_event(
+                upstream,
+                {
+                    "type": "session.commentary.append"
+                    if (self.work is None or self.utterance is turn) and not self.ending
+                    else "session.thinking.append",
+                    "event_id": turn.commentary_id,
+                    "delegation_id": next(iter(turn.identifiers), identifier),
+                    "content": result,
+                },
+            )
+
+    async def emit_audio(self, audio):
+        self.last_activity = monotonic()
+        self.playback_until = max(self.last_activity, self.playback_until) + len(audio) / 48_000
+        await self.browser.send_bytes(audio)
 
     async def request_delegation(self, upstream, identifier=None):
         """Queue work, never freeze an individual ASR fragment into a request."""
@@ -427,27 +234,15 @@ class LiveSession:
             # Live has no final-transcript event. Require quiet in BOTH incoming
             # transcripts and microphone activity. Thinking pauses stay in this turn.
             while not self.ending:
-                remaining = self.pause_seconds - (
-                    monotonic() - max(self.last_input, self.last_voice)
-                )
+                remaining = max(self.last_input, self.last_voice) + self.pause_seconds - monotonic()
                 if remaining <= 0:
                     break
                 await asyncio.sleep(min(remaining, 0.1))
             if self.ending:
                 return
-            turn.dispatched = True
+            self.begin_turn(turn)
             self.work = turn
-            self.turn_action_issued = False
             self.spoken = ""
-            self.trace_turn = None
-            self.turn_trace = turn.trace
-            self.history.append({"role": "user", "content": turn.text})
-            while (
-                len(self.history) > 2
-                and sum(len(str(message["content"]).encode()) for message in self.history) > 24_000
-            ):
-                self.history.popleft()
-                self.history.popleft()
             await self.debug_event(
                 "Live utterance submitted",
                 {
@@ -491,7 +286,9 @@ class LiveSession:
             await asyncio.sleep(LIVE_BUDGET_STEP)
             if self.app is not None and self.budget_receipts:
                 try:
-                    self.budget_receipts.append(self.app.store.reserve(50_000))
+                    self.budget_receipts.append(
+                        self.app.store.reserve(voice_cost(15), billing="voice-reserved")
+                    )
                 except AppError:
                     return
 
@@ -500,7 +297,7 @@ class LiveSession:
             # Closing the microphone does not undo a dispatched home action. Let its
             # existing bounded request finish and journal its verified/unknown outcome.
             try:
-                await asyncio.wait_for(asyncio.shield(self.delegation), LIVE_REQUEST_SECONDS + 1)
+                await asyncio.wait_for(asyncio.shield(self.delegation), VOICE_REQUEST_SECONDS + 1)
             except TimeoutError, WebSocketException:
                 self.delegation.cancel()
                 await asyncio.gather(self.delegation, return_exceptions=True)
@@ -517,7 +314,8 @@ class LiveSession:
                 await self.debug_event("OpenAI Live event", event)
             if kind == "session.closed":
                 seconds = event.get("usage", {}).get("seconds")
-                return seconds if type(seconds) is int and seconds >= 0 else None
+                self.provider_seconds = seconds if type(seconds) is int and seconds >= 0 else None
+                return self.provider_seconds
             if closing.is_set():
                 continue
             if kind == "session.commentary.appended":
@@ -532,10 +330,8 @@ class LiveSession:
             elif kind == "session.output_audio.delta":
                 if self.app is not None and self.playable is None:
                     continue
-                self.last_activity = monotonic()
                 audio = base64.b64decode(event["delta"], validate=True)
-                self.playback_until = max(monotonic(), self.playback_until) + len(audio) / 48_000
-                await self.browser.send_bytes(audio)
+                await self.emit_audio(audio)
             elif kind == "session.input_transcript.delta":
                 delta = event.get("delta", "")
                 start, end = event.get("start_ms", 0), event.get("end_ms", 0)
@@ -543,7 +339,7 @@ class LiveSession:
                     continue
                 new_turn = self.utterance is None or self.utterance.dispatched
                 if new_turn:
-                    self.utterance = LiveUtterance(start_ms=start)
+                    self.utterance = VoiceTurn(start_ms=start)
                     self.utterance.identifiers.update(self.orphan_delegations)
                     self.orphan_delegations.clear()
                     self.turns.append(self.utterance)
@@ -556,6 +352,7 @@ class LiveSession:
                 turn.text += delta
                 turn.end_ms = end
                 self.last_activity = self.last_input = monotonic()
+                turn.received_at = turn.received_at or self.last_input
                 await self.send("input", {"text": delta, "new": new_turn, "id": turn.id})
                 frame = DebugFrame(
                     "Live input transcript",
@@ -624,6 +421,21 @@ class LiveSession:
         return None
 
     async def run(self, model: str, key: str) -> int | None:
+        try:
+            return await self.stream(model, key)
+        finally:
+            # Local request work may finish after the chargeable audio session ends.
+            self.provider_ended_at = monotonic()
+            self.ending = True
+            await self.drain_backend()
+            if self.app is not None:
+                with suppress(AppError):
+                    pending = self.record_exchange()
+                    if pending:
+                        await self.send("turn_result", pending)
+            await self.debug_event("Live session ended", {"reason": self.close_reason})
+
+    async def stream(self, model: str, key: str) -> int | None:
         async with connect(
             LIVE_SOCKET,
             additional_headers={"Authorization": f"Bearer {key}"},
@@ -634,6 +446,7 @@ class LiveSession:
             max_queue=8,
         ) as upstream:
             async with asyncio.timeout(8):
+                self.provider_started_at = monotonic()
                 await self.send_event(
                     upstream,
                     {
@@ -664,6 +477,11 @@ class LiveSession:
                     if message.get("type") == "session.started":
                         break
                     if message.get("type") in {"error", "session.closed"}:
+                        usage = message.get("usage", {}).get("seconds")
+                        if type(usage) is int and usage >= 0:
+                            self.provider_seconds = usage
+                        elif message.get("type") == "error":
+                            self.provider_started_at = None
                         raise AppError(
                             "OpenAI could not start Live. Check the key and model permissions.",
                             502,
@@ -711,12 +529,6 @@ class LiveSession:
                     },
                 )
                 closing.set()
-                await self.drain_backend()
-                if self.app is not None:
-                    with suppress(AppError):
-                        pending = self.record_exchange()
-                        if pending:
-                            await self.send("turn_result", pending)
                 await self.debug_event(
                     "Live session ending",
                     {
@@ -735,19 +547,10 @@ class LiveSession:
                     self.close_reason = "interrupted"
                 input_task.cancel()
                 closing.set()
-                await self.drain_backend()
                 tasks = [input_task, output_task, idle_task, limit_task, budget_task]
-                if self.delegation:
-                    tasks.append(self.delegation)
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-                if self.app is not None:
-                    with suppress(AppError):
-                        pending = self.record_exchange()
-                        if pending:
-                            await self.send("turn_result", pending)
-                await self.debug_event("Live session ended", {"reason": self.close_reason})
 
 
 async def run_live(session: LiveSession, model: str):
@@ -761,22 +564,26 @@ async def run_live(session: LiveSession, model: str):
             key = app.store.read_key() or os.getenv("OPENAI_API_KEY")
             if not key:
                 raise AppError("Add an OpenAI API key in Secrets first.")
-            receipt = app.store.reserve(LIVE_RESERVATION)
+            receipt = app.store.reserve(LIVE_RESERVATION, billing="voice-reserved")
             session.budget_receipts.append(receipt)
-            seconds = await session.run(model, key)
-            if seconds is not None:
-                remaining = seconds
-                for index, part in enumerate(session.budget_receipts):
-                    used = (
-                        remaining
-                        if index == len(session.budget_receipts) - 1
-                        else min(
-                            remaining,
-                            LIVE_RESERVATION * 60 // 50_000 if index == 0 else LIVE_BUDGET_STEP,
-                        )
-                    )
-                    app.store.settle_voice(part, used)
-                    remaining -= used
+            seconds = None
+            try:
+                seconds = await session.run(model, key)
+            finally:
+                reported = session.provider_seconds if seconds is None else seconds
+                elapsed = 0
+                if session.provider_started_at is not None:
+                    ended_at = session.provider_ended_at or monotonic()
+                    elapsed = max(0, ceil(ended_at - session.provider_started_at))
+                app.store.settle_voice_session(
+                    session.budget_receipts, elapsed if reported is None else reported,
+                    estimated=reported is None and session.provider_started_at is not None,
+                )
+                _LOGGER.info(
+                    "Live billing: client=dashboard seconds=%d source=%s",
+                    elapsed if reported is None else reported,
+                    "reported" if reported is not None else "elapsed" if elapsed else "not-started",
+                )
             messages = {
                 "stopped": "Live ended by request.",
                 "idle": f"Live ended after {session.idle_seconds} seconds of silence.",

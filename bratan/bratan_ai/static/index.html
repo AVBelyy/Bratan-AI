@@ -139,7 +139,7 @@
           <select id="pipeline"></select>
           <p id="pipeline-note">Choose an Assist pipeline with Whisper and Piper to enable local voice.</p>
           <div id="live-settings" hidden>
-            <label for="live-model">Full-duplex Live model</label>
+            <label for="live-model">Dashboard Live model</label>
             <select id="live-model">
               <option value="">Live disabled</option>
               <option value="gpt-live-1.1">GPT-Live 1.1</option>
@@ -147,17 +147,16 @@
             </select>
             <label for="live-pause">Wait through speech pauses (seconds)</label>
             <input id="live-pause" type="number" min="0.5" max="15" step="0.5" required>
-            <p>Wait this long after speech and transcript activity before processing a request.
-              You can still interrupt a reply immediately.</p>
+            <p>Dashboard Live and paired speakers use this pause to finish listening.
+              On paired speakers, say the device’s stop word during a reply.</p>
             <div class="field-pair">
               <div><label for="live-idle">End after silence (seconds)</label>
                 <input id="live-idle" type="number" min="5" max="300" required></div>
               <div><label for="live-max">Maximum call (minutes)</label>
                 <input id="live-max" type="number" min="1" max="30" required></div>
             </div>
-            <p>Live sends microphone audio to OpenAI during the call. The silence timer waits
-              for replies and pending work to finish. Calls warn before the time limit;
-              closing voice preserves the conversation and lets an active request finish.</p>
+            <p>Paired speakers send one recording per request. Dashboard Live streams during its call.
+              The silence timer starts after the reply, and closing voice preserves the conversation.</p>
           </div>
           <div class="field-pair">
             <div>
@@ -239,6 +238,7 @@
         <div class="panel usage-panel">
           <h2>Daily limit</h2>
           <p class="usage-summary"><strong id="daily-percent"></strong><span id="daily-cost"></span></p>
+          <p class="hint" id="daily-breakdown" hidden></p>
           <div id="daily-chart" class="usage-chart"></div>
         </div>
         <div class="panel usage-panel">

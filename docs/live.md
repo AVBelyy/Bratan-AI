@@ -1,4 +1,4 @@
-# Live voice lifecycle
+# Dashboard Live voice lifecycle
 
 Live uses the same backend agent and permissions as text and local push-to-talk. Input
 transcript deltas are collected into an utterance with a stable ID and original timestamps.

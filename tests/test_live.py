@@ -347,7 +347,7 @@ def test_request_timeout_does_not_end_the_voice_session(tmp_path):
             runtime.provider = SlowModel()
             session = LiveSession(browser(), runtime, "reader")
             upstream = SimpleNamespace(send=AsyncMock())
-            with patch("bratan_ai.live.LIVE_REQUEST_SECONDS", 0.01):
+            with patch("bratan_ai.voice.VOICE_REQUEST_SECONDS", 0.01):
                 await session.delegate(
                     upstream, "one", [{"role": "user", "content": "Read a state"}]
                 )
@@ -581,6 +581,62 @@ def test_microphone_activity_extends_collection_and_interrupts_playback(tmp_path
         assert session.last_voice >= before
         assert session.playable is None
         session.browser.send_json.assert_awaited_with({"type": "interrupt", "value": None})
+
+    asyncio.run(scenario())
+
+
+def test_lost_live_usage_releases_reserve_and_charges_only_elapsed_time(tmp_path):
+    async def scenario():
+        store = Store(tmp_path)
+        store.save_settings("", 1_000_000, 10_000_000)
+        runtime = SimpleNamespace(store=store, live_slot=asyncio.Lock())
+        first = LiveSession(browser(), runtime, "reader")
+        first.run = AsyncMock(side_effect=OSError("could not connect"))
+        second = LiveSession(browser(), runtime, "reader")
+
+        async def interrupted(*_):
+            second.provider_started_at = 40
+            second.provider_ended_at = 47.1
+            raise OSError("connection lost after starting")
+
+        second.run = interrupted
+        with patch("bratan_ai.live.os.getenv", return_value="fixture"):
+            await run_live(first, "gpt-live-1.1")
+            await run_live(second, "gpt-live-1.1")
+        assert store.usage()["unsettled"] == 0
+        assert store.spending_history()["daily_breakdown"]["live_estimated"] == 6667
+        assert store.usage()["daily"] == 6667
+
+    asyncio.run(scenario())
+
+
+def test_realtime_renderer_delivers_audio_and_settles_usage(tmp_path):
+    from bratan_ai.speech import stream_reply
+
+    async def scenario():
+        store = Store(tmp_path)
+        upstream = FakeSocket()
+        upstream.put({"type": "response.output_audio.delta", "delta": "YWJjZA=="})
+        upstream.put({"type": "response.done", "response": {
+            "status": "completed",
+            "usage": {"input_tokens": 20, "output_tokens": 10,
+                      "output_token_details": {"audio_tokens": 8}},
+        }})
+
+        @asynccontextmanager
+        async def connect(*_args, **_kwargs):
+            yield upstream
+
+        emit = AsyncMock()
+        with patch("bratan_ai.speech.connect", connect):
+            await stream_reply(store, "fixture", "Привет.", emit)
+        emit.assert_awaited_once_with(b"abcd")
+        request = json.loads(upstream.sent[0])["response"]
+        assert request["conversation"] == "none"
+        assert request["audio"]["output"]["format"] == {"type": "audio/pcm", "rate": 24000}
+        assert request["input"][0]["content"][0]["text"] == "Привет."
+        assert store.spending_history()["daily_breakdown"] == {"speech_reported": 177}
+        assert store.usage()["unsettled"] == 0
 
     asyncio.run(scenario())
 

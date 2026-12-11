@@ -1,6 +1,5 @@
-"""Keep ESPHome's native wake detection and route selected calls to Bratan Live."""
+"""Keep ESPHome's native wake detection and route selected calls to Bratan."""
 
-import asyncio
 import logging
 import ssl
 from contextlib import suppress
@@ -62,18 +61,21 @@ CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({
 class AudioView(HomeAssistantView):
     """Serve a per-announcement capability URL to the native speaker player."""
 
-    url = PLAYBACK_PATH + "/{key}.wav"
+    url = PLAYBACK_PATH + "/{key}.{extension}"
     name = "api:bratan_voice:playback"
     requires_auth = False
 
     def __init__(self):
         self.streams = {}
 
-    async def get(self, request, key):
+    async def get(self, request, key, extension):
         if key not in self.streams:
             raise web.HTTPNotFound()
         playback = self.streams[key]
-        headers = {"Cache-Control": "no-store", "Content-Type": "audio/wav"}
+        if extension != (playback.extension if playback is not None else "wav"):
+            raise web.HTTPNotFound()
+        content_type = "audio/x-caf" if extension == "caf" else "audio/wav"
+        headers = {"Cache-Control": "no-store", "Content-Type": content_type}
         if playback is None:
             return web.Response(body=SILENCE, headers=headers)
         if playback.claimed or playback.ended.is_set():
@@ -103,6 +105,7 @@ class Speaker:
         self.key = None
         self.errored = False
         self.replaced = False
+        self.follow_up = None
         info = native.config_entry.runtime_data.device_info
         self.thirdreality = bool(info and "thirdreality" in info.project_name.casefold())
 
@@ -123,45 +126,67 @@ class Speaker:
             announcement=True, **kwargs,
         )
 
-    def url(self, key):
-        return f"{self.base_url}{PLAYBACK_PATH}/{key}.wav"
+    def url(self, key, extension="wav"):
+        return f"{self.base_url}{PLAYBACK_PATH}/{key}.{extension}"
 
-    def play(self, pcm):
-        if not pcm:
-            return
-        if self.playback is None:
-            self.key = token_urlsafe(24)
-            self.playback = self.view.streams[self.key] = Playback()
-            self.command(media_url=self.url(self.key))
-        self.playback.append(pcm)
+    def speech_started(self):
+        self.event(EVENT.VOICE_ASSISTANT_STT_VAD_START)
 
-    def interrupt(self):
-        if self.playback is None:
-            return
-        active = not self.playback.ended.is_set()
-        self.playback.finish()
-        self.view.streams.pop(self.key, None)
-        self.key = self.playback = None
-        if not active:
-            return
-        with suppress(APIConnectionError):
-            if self.thirdreality:
-                # ThirdReality directs STOP to the music player while the voice
-                # pipeline owns the announcement player. Replacement flushes it.
-                key = token_urlsafe(24)
-                self.view.streams[key] = None
-                self.hass.loop.call_later(5, self.view.streams.pop, key, None)
-                self.command(media_url=self.url(key))
-            else:
-                self.command(command=MediaPlayerCommand.STOP)
+    def processing(self):
+        self.event(EVENT.VOICE_ASSISTANT_STT_VAD_END)
+
+    def play(self, text):
+        self.key = token_urlsafe(24)
+        self.playback = self.view.streams[self.key] = Playback(caf=self.thirdreality)
+        self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "0"})
+        self.event(EVENT.VOICE_ASSISTANT_TTS_START, {"text": text})
+        self.event(EVENT.VOICE_ASSISTANT_TTS_END, {
+            "url": self.url(self.key, self.playback.extension),
+        })
+        self.event(EVENT.VOICE_ASSISTANT_RUN_END)
+
+    def append(self, pcm):
+        if self.playback is not None:
+            self.playback.append(pcm)
+
+    def release(self):
+        if self.playback is not None:
+            self.playback.finish()
+            self.view.streams.pop(self.key, None)
+            self.key = self.playback = None
+
+    def request_follow_up(self):
+        async def announce():
+            key = token_urlsafe(24)
+            self.view.streams[key] = None
+            try:
+                await self.native.cli.send_voice_assistant_announcement_await_response(
+                    self.url(key), timeout=6, start_conversation=True,
+                )
+            except (APIConnectionError, TimeoutError):
+                _LOGGER.warning("Bratan speaker did not reopen its microphone")
+            finally:
+                self.view.streams.pop(key, None)
+
+        self.follow_up = self.hass.async_create_task(announce(), "Bratan speaker follow-up")
+
+    def complete(self):
+        if self.playback is not None:
+            self.playback.complete()
 
     def error(self):
         self.errored = True
 
     def finish(self):
-        self.interrupt()
+        playing = self.playback is not None
+        self.release()
+        if self.follow_up is not None:
+            self.follow_up.cancel()
         if self.replaced:
             return
+        if playing:
+            with suppress(APIConnectionError):
+                self.command(command=MediaPlayerCommand.STOP)
         if self.errored:
             self.event(EVENT.VOICE_ASSISTANT_ERROR, {
                 "code": "bratan-live-unavailable", "message": "Bratan Live is unavailable",
@@ -184,29 +209,38 @@ class Binding:
         self.preroll = 0
         self.stock = (
             native.handle_pipeline_start, native.handle_pipeline_stop, native.handle_audio,
+            native.handle_announcement_finished,
         )
-        self.handlers = (self.start, self.stop, self.capture)
+        self.handlers = (self.start, self.stop, self.capture, self.announcement_finished)
         self.rewire(self.handlers)
 
     def rewire(self, handlers):
         native = self.native
         native._async_unsubscribe_voice_assistant()
-        native.handle_pipeline_start, native.handle_pipeline_stop, native.handle_audio = handlers
+        (native.handle_pipeline_start, native.handle_pipeline_stop, native.handle_audio,
+         native.handle_announcement_finished) = handlers
         if native.available:
             native._async_subscribe_voice_assistant()
 
     async def start(self, conversation, flags, audio_settings, wake_word, wake_audio=None):
         phrase = wake_word or (wake_audio.wake_word_id if wake_audio is not None else "")
-        if phrase.strip().casefold() not in self.wake_words:
-            if self.call is not None:
-                self.call.speaker.replaced = True
-                self.call.stopped.set()
-                await self.task
+        matched = phrase.strip().casefold() in self.wake_words
+        if self.call is not None:
+            # Native follow-ups have no fresh wake audio. ThirdReality can
+            # repeat the original phrase, whereas Voice PE can omit it.
+            if (not phrase or matched) and wake_audio is None and self.call.resume():
+                return 0
+            if matched:
+                return 0
+            if not phrase:
+                return None
+            self.call.speaker.replaced = True
+            self.call.stopped.set()
+            await self.task
+        if not matched:
             return await self.stock[0](
                 conversation, flags, audio_settings, wake_word, wake_audio,
             )
-        if self.call is not None:
-            return 0
         # An announcement or ordinary Assist run on the same device still owns the mic.
         if self.native._pipeline_task and not self.native._pipeline_task.done():
             return 0
@@ -223,25 +257,22 @@ class Binding:
         return 0
 
     async def run(self, call):
-        async def heartbeat():
-            while True:
-                await asyncio.sleep(25)
-                # This event keeps the native transport alive without ending STT.
-                call.speaker.event(EVENT.VOICE_ASSISTANT_WAKE_WORD_START)
-
-        keepalive = asyncio.create_task(heartbeat())
         try:
             await call.run()
         finally:
             self.call = None
-            keepalive.cancel()
-            await asyncio.gather(keepalive, return_exceptions=True)
 
     async def stop(self, abort):
-        if self.call is not None:
-            self.call.stopped.set()
-        else:
+        if self.call is None:
             await self.stock[1](abort)
+        elif self.call.phase == "listening" or (abort and self.call.phase == "processing"):
+            self.call.stopped.set()
+
+    async def announcement_finished(self, message):
+        if self.call is None:
+            await self.stock[3](message)
+        else:
+            self.call.playback_finished()
 
     async def capture(self, pcm, other=None):
         if self.call is not None:

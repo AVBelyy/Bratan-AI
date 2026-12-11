@@ -11,14 +11,15 @@ from urllib.parse import urlsplit
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-RATE = "24000"
-FRAME = 1920  # 40 ms of mono, signed 16-bit PCM
-PROTOCOL = "bratan-satellite.v1"
+MIC_RATE = "16000"
+PLAYBACK_RATE = "24000"
+FRAME = 1280  # 40 ms of mono, signed 16-bit PCM
+PROTOCOL = "bratan-satellite.v2"
 
 
-async def alsa(program, device, **pipes):
+async def alsa(program, device, rate, **pipes):
     return await asyncio.create_subprocess_exec(
-        program, "-q", "-D", device, "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", RATE,
+        program, "-q", "-D", device, "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", rate,
         **pipes,
     )
 
@@ -41,31 +42,54 @@ async def capture(socket, microphone):
         await socket.send(frame)
 
 
-async def listen(socket, device):
+async def conversation(socket, args):
+    microphone = None
     playback = None
+    capture_task = None
+
+    async def start_listening():
+        if microphone is not None:
+            await socket.send("listen")
+        device = await alsa("arecord", args.capture, MIC_RATE, stdout=asyncio.subprocess.PIPE)
+        return device, asyncio.create_task(capture(socket, device))
+
     try:
+        microphone, capture_task = await start_listening()
         async for message in socket:
             if isinstance(message, bytes):
-                if playback is None:
-                    playback = await alsa("aplay", device, stdin=asyncio.subprocess.PIPE)
                 playback.stdin.write(message)
                 await playback.stdin.drain()
-            else:
-                event = json.loads(message)
-                match event.get("type"):
-                    case "interrupt":
-                        await stop(playback)
-                        playback = None
-                    case "review":
-                        print("A change is waiting for confirmation in the Bratan dashboard.")
-                    case "error":
-                        raise RuntimeError(event["value"])
-                    case "closed":
-                        if playback:
-                            playback.stdin.close()
-                            await asyncio.wait_for(playback.wait(), timeout=4)
-                        return
+                continue
+            event = json.loads(message)
+            match event.get("type"):
+                case "processing":
+                    capture_task.cancel()
+                    await asyncio.gather(capture_task, return_exceptions=True)
+                    await stop(microphone)
+                case "reply":
+                    playback = await alsa(
+                        "aplay", args.playback, PLAYBACK_RATE, stdin=asyncio.subprocess.PIPE,
+                    )
+                case "audio_end":
+                    playback.stdin.close()
+                    async with asyncio.timeout(60):
+                        await playback.wait()
+                    playback = None
+                    await socket.send("playback_finished")
+                    microphone, capture_task = await start_listening()
+                case "no_speech":
+                    microphone, capture_task = await start_listening()
+                case "review":
+                    print("A change is waiting for confirmation in the Bratan dashboard.")
+                case "error":
+                    raise RuntimeError(event["value"])
+                case "closed":
+                    return
     finally:
+        if capture_task is not None:
+            capture_task.cancel()
+            await asyncio.gather(capture_task, return_exceptions=True)
+        await stop(microphone)
         await stop(playback)
 
 
@@ -90,18 +114,7 @@ async def run(args):
             return
         if event.get("type") != "ready":
             raise RuntimeError(event.get("value") or "The satellite session was refused.")
-        microphone = await alsa("arecord", args.capture, stdout=asyncio.subprocess.PIPE)
-        tasks = [asyncio.create_task(capture(socket, microphone)),
-                 asyncio.create_task(listen(socket, args.playback))]
-        try:
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await stop(microphone)
+        await conversation(socket, args)
 
 
 def main():
@@ -109,15 +122,17 @@ def main():
     parser.add_argument("url")
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--ca-file")
-    parser.add_argument("--capture", default="default", help="Echo-cancelled ALSA capture device")
+    parser.add_argument("--capture", default="default", help="ALSA capture device")
     parser.add_argument("--playback", default="default", help="ALSA playback device")
-    parser.add_argument("--confidence", type=int, choices=range(1001), default=500, metavar="0..1000")
+    parser.add_argument(
+        "--confidence", type=int, choices=range(1001), default=500, metavar="0..1000",
+    )
     args = parser.parse_args()
     try:
         asyncio.run(run(args))
     except (WebSocketException, TimeoutError, OSError, ValueError, RuntimeError, EOFError) as error:
         if isinstance(error, WebSocketException):
-            parser.exit(1, "Bratan satellite could not establish or maintain the audio connection.\n")
+            parser.exit(1, "Bratan satellite audio connection failed.\n")
         parser.exit(1, f"{error}\n")
 
 

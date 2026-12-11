@@ -49,13 +49,15 @@ class SatelliteAudioTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await capture.read(), beginning)
         self.assertEqual(capture.duration_ms, 0)
 
-    def test_capture_preserves_phase_across_native_microphone_packets(self):
-        pcm = pack("<7h", 0, 300, 600, 900, 1200, 1500, 1800)
-        expected = tuple(range(0, 1800, 200))
-        fragmented = audio.CaptureResampler()
-        result = b"".join(fragmented.convert(pcm[i:i + 2]) for i in range(0, len(pcm), 2))
-        self.assertEqual(unpack("<9h", result), expected)
-        self.assertEqual(audio.CaptureResampler().convert(pcm), result)
+    async def test_resume_is_sent_before_new_microphone_audio(self):
+        capture = audio.CaptureBuffer(seconds=1)
+        capture.offer(pack("<h", 1000))
+        capture.clear()
+        capture.control("listen")
+        frame = pack("<h", 2000)
+        capture.offer(frame)
+        self.assertEqual(await capture.read(), "listen")
+        self.assertEqual(await capture.read(), frame)
 
     async def test_interruption_discards_buffered_reply_and_wakes_player(self):
         playback = audio.Playback()
@@ -69,6 +71,43 @@ class SatelliteAudioTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StopAsyncIteration):
             await asyncio.wait_for(anext(stream), timeout=0.2)
         self.assertFalse(playback.buffer)
+
+    async def test_thirdreality_caf_stream_preserves_pcm_without_a_known_length(self):
+        playback = audio.Playback(caf=True)
+        frame = pack("<4h", -1200, 0, 2500, -400)
+        playback.append(frame)
+        playback.complete()
+        stream = playback.frames()
+        header = await anext(stream)
+        self.assertEqual(playback.extension, "caf")
+        self.assertEqual(
+            unpack(">4sHH4sqd4sIIIII4sqI", header),
+            (b"caff", 1, 0, b"desc", 32, 24000.0, b"lpcm", 2, 2, 1, 1, 16, b"data", -1, 0),
+        )
+        self.assertEqual(await anext(stream), frame)
+        with self.assertRaises(StopAsyncIteration):
+            await anext(stream)
+
+    async def test_caf_playout_waits_for_missing_pcm_without_inserting_silence(self):
+        playback = audio.Playback(caf=True)
+        first = pack("<h", 2010) * (audio.INITIAL_CAF_AUDIO // 2)
+        playback.append(first)
+        stream = playback.frames()
+        await anext(stream)
+        chunks = []
+        while playback.buffer:
+            chunks.append(await anext(stream))
+        self.assertEqual(b"".join(chunks), first)
+
+        pending = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0)
+        self.assertFalse(pending.done())
+        last = pack("<h", -825) * 16
+        playback.append(last)
+        self.assertEqual(await asyncio.wait_for(pending, 0.2), last)
+        playback.finish()
+        with self.assertRaises(StopAsyncIteration):
+            await anext(stream)
 
     def test_output_is_bounded(self):
         playback = audio.Playback()

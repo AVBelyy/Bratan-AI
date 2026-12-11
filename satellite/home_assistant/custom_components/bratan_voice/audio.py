@@ -2,14 +2,14 @@
 
 import asyncio
 import struct
-import sys
-from array import array
 
 CAPTURE_RATE = 16_000
 LIVE_RATE = 24_000
 SAMPLE_BYTES = 2
 FRAME = LIVE_RATE * SAMPLE_BYTES // 25  # 40 ms
 MAX_OUTPUT = LIVE_RATE * SAMPLE_BYTES * 20
+INITIAL_CAF_AUDIO = LIVE_RATE * SAMPLE_BYTES * 3 // 5
+INITIAL_CAF_WAIT = 0.45
 
 
 def wav_header(length: int) -> bytes:
@@ -23,6 +23,13 @@ SILENCE = wav_header(FRAME) + bytes(FRAME)
 # A WAV decoder can start before the end of a live stream is known. The connection
 # closes at the real EOF. Keep the placeholder below signed RIFF size limits.
 STREAM_HEADER = wav_header(LIVE_RATE * SAMPLE_BYTES * 3600)
+# CAF describes the PCM before the data and supports an indefinite-length chunk.
+# FFmpeg can start decoding it without the several seconds of WAV probing.
+CAF_STREAM_HEADER = struct.pack(
+    ">4sHH4sqd4sIIIII4sqI",
+    b"caff", 1, 0, b"desc", 32, float(LIVE_RATE), b"lpcm", 2,
+    SAMPLE_BYTES, 1, 1, SAMPLE_BYTES * 8, b"data", -1, 0,
+)
 
 
 class CaptureBuffer:
@@ -46,60 +53,59 @@ class CaptureBuffer:
         self.queued_bytes += len(pcm)
         return True
 
+    def control(self, event):
+        self.packets.put_nowait(event)
+
+    def clear(self):
+        while not self.packets.empty():
+            self.packets.get_nowait()
+        self.queued_bytes = 0
+
     async def read(self):
-        pcm = await self.packets.get()
-        self.queued_bytes -= len(pcm)
-        return pcm
-
-
-class CaptureResampler:
-    """Convert native 16 kHz mono PCM to 24 kHz, preserving phase between packets."""
-
-    def __init__(self):
-        self.tail = array("h")
-
-    def convert(self, pcm: bytes) -> bytes:
-        if not pcm:
-            return b""
-        samples = array("h", pcm)
-        if sys.byteorder != "little":
-            samples.byteswap()
-        self.tail.extend(samples)
-        count = (len(self.tail) - 1) // 2
-        result = array("h")
-        for i in range(0, count * 2, 2):
-            left, middle, right = self.tail[i], self.tail[i + 1], self.tail[i + 2]
-            result.extend((left, (left + 2 * middle) // 3, (2 * middle + right) // 3))
-        del self.tail[:count * 2]
-        if sys.byteorder != "little":
-            result.byteswap()
-        return result.tobytes()
+        packet = await self.packets.get()
+        if isinstance(packet, bytes):
+            self.queued_bytes -= len(packet)
+        return packet
 
 
 class Playback:
     """A single revocable announcement stream, paced close to wall-clock time."""
 
-    def __init__(self):
+    def __init__(self, *, caf: bool = False):
+        self.extension = "caf" if caf else "wav"
+        self.header = CAF_STREAM_HEADER if caf else STREAM_HEADER
         self.buffer = bytearray()
         self.ended = asyncio.Event()
+        self.changed = asyncio.Event()
+        self.completed = False
         self.claimed = False
 
     def append(self, pcm: bytes) -> None:
-        if self.ended.is_set():
+        if self.ended.is_set() or self.completed:
             return
         if len(pcm) % 2 or len(self.buffer) + len(pcm) > MAX_OUTPUT:
             raise ValueError("Invalid or excessive Live playback audio")
         self.buffer.extend(pcm)
+        self.changed.set()
 
     def finish(self):
         self.ended.set()
+        self.changed.set()
         self.buffer.clear()
 
+    def complete(self):
+        self.completed = True
+        self.changed.set()
+
     async def frames(self):
+        if self.extension == "caf":
+            async for item in self.caf_frames():
+                yield item
+            return
         clock = asyncio.get_running_loop().time
         deadline = clock()
-        yield STREAM_HEADER
-        while not self.ended.is_set():
+        yield self.header
+        while not self.ended.is_set() and (self.buffer or not self.completed):
             data = bytes(self.buffer[:FRAME])
             del self.buffer[:FRAME]
             yield data or bytes(FRAME)
@@ -112,3 +118,24 @@ class Playback:
                     await asyncio.wait_for(self.ended.wait(), timeout=delay)
                 except TimeoutError:
                     pass
+
+    async def caf_frames(self):
+        # libmpv can queue PCM faster than real time. Priming with real audio
+        # absorbs provider jitter without inserting silence between syllables.
+        yield self.header
+        try:
+            async with asyncio.timeout(INITIAL_CAF_WAIT):
+                while (len(self.buffer) < INITIAL_CAF_AUDIO
+                       and not self.ended.is_set() and not self.completed):
+                    self.changed.clear()
+                    await self.changed.wait()
+        except TimeoutError:
+            pass
+        while not self.ended.is_set() and (self.buffer or not self.completed):
+            if self.buffer:
+                data = bytes(self.buffer[:FRAME * 8])
+                del self.buffer[:len(data)]
+                yield data
+            else:
+                self.changed.clear()
+                await self.changed.wait()

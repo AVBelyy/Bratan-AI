@@ -19,7 +19,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
-from starlette.websockets import WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 from .assistant import DEEP_PHRASE, DemoProvider, HomeTools, capture_camera_frame, change_batch, reply
 from .discovery import control_domain
@@ -687,8 +687,9 @@ async def live_audio(socket: WebSocket) -> None:
     try:
         await run_live(session, ticket.model)
     finally:
-        with suppress(OSError, WebSocketDisconnect):
-            await socket.close()
+        if socket.application_state == socket.client_state == WebSocketState.CONNECTED:
+            with suppress(OSError, WebSocketDisconnect):
+                await socket.close()
 
 
 async def satellites_view(request: Request) -> Response:

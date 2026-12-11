@@ -1,6 +1,6 @@
 # Братан AI
 
-A Home Assistant OS app for Russian and English chat, local push-to-talk and full-duplex voice. It discovers your home automatically and follows your control permissions.
+A Home Assistant OS app for Russian and English chat, local push-to-talk, dashboard Live and turn-based conversations on home speakers. It discovers your home automatically and follows your control permissions.
 
 ## Try it on your computer
 

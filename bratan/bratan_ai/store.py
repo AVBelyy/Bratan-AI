@@ -11,6 +11,11 @@ from .vault import Vault
 RESERVATION = 10_000
 DEFAULT_DAILY = 1_000_000
 DEFAULT_MONTHLY = 10_000_000
+LIVE_MICRO_USD_PER_MINUTE = 50_000
+
+
+def voice_cost(seconds: int) -> int:
+    return (LIVE_MICRO_USD_PER_MINUTE * seconds + 59) // 60
 
 
 class Store:
@@ -37,6 +42,8 @@ class Store:
             if "voice_seconds" not in {row[1] for row in db.execute("PRAGMA table_info(usage)")}:
                 db.execute("ALTER TABLE usage ADD COLUMN voice_seconds INTEGER")
             columns = {row[1] for row in db.execute("PRAGMA table_info(usage)")}
+            if "billing" not in columns:
+                db.execute("ALTER TABLE usage ADD COLUMN billing TEXT NOT NULL DEFAULT ''")
             for name in ("cache_read_tokens", "cache_write_tokens"):
                 if name not in columns:
                     db.execute(f"ALTER TABLE usage ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
@@ -169,8 +176,26 @@ class Store:
                 WHERE created >= ? AND created < ?
                 ORDER BY created, id
             """, (month.isoformat(), next_month.isoformat()))]
+            breakdown = dict(db.execute("""
+                SELECT CASE
+                    WHEN settled = 0 AND billing = 'voice-reserved' THEN 'live_reserved'
+                    WHEN settled = 0 AND billing = 'speech-reserved' THEN 'speech_reserved'
+                    WHEN settled = 0 AND billing = 'transcription-reserved' THEN 'transcription_reserved'
+                    WHEN settled = 0 AND billing = '' AND micro_usd IN (50000, 85000)
+                        THEN 'legacy_live_reserved'
+                    WHEN settled = 0 THEN 'text_reserved'
+                    WHEN billing = 'voice-estimate' THEN 'live_estimated'
+                    WHEN billing = 'speech' THEN 'speech_reported'
+                    WHEN billing = 'speech-estimate' THEN 'speech_estimated'
+                    WHEN billing = 'transcription-estimate' THEN 'transcription_estimated'
+                    WHEN voice_seconds IS NOT NULL THEN 'live_reported'
+                    ELSE 'text_reported'
+                END AS category, SUM(micro_usd)
+                FROM usage WHERE created >= ? AND created < ? GROUP BY category
+            """, (day.isoformat(), (day + timedelta(days=1)).isoformat())))
         return {
             "as_of": now.isoformat(),
+            "daily_breakdown": breakdown,
             "daily": {
                 "start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat(),
                 "limit": int(caps.get("daily", DEFAULT_DAILY)),
@@ -182,7 +207,7 @@ class Store:
             "receipts": receipts,
         }
 
-    def reserve(self, amount: int = RESERVATION) -> int:
+    def reserve(self, amount: int = RESERVATION, *, billing: str = "") -> int:
         now = datetime.now(UTC)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -195,8 +220,8 @@ class Store:
                 if self._total(db, start) + amount > int(caps.get(name, default)):
                     raise AppError(f"The {name} OpenAI spending cap was reached.", 429)
             receipt = db.execute(
-                "INSERT INTO usage (created, micro_usd) VALUES (?, ?)",
-                (now.isoformat(), amount),
+                "INSERT INTO usage (created, micro_usd, billing) VALUES (?, ?, ?)",
+                (now.isoformat(), amount, billing),
             ).lastrowid
             assert receipt is not None
             return receipt
@@ -224,13 +249,42 @@ class Store:
             """, (estimate, input_tokens, output_tokens, cache_read, cache_write, receipt))
 
     def settle_voice(self, receipt: int, seconds: int) -> None:
-        # Live WebSockets are billed at the active rate, $0.05 per minute.
-        estimate = (50_000 * seconds + 59) // 60
+        self.settle_voice_session([receipt], seconds)
+
+    def settle_transcription(self, receipt: int, amount: int) -> None:
         with self.connect() as db:
-            db.execute("""
-                UPDATE usage SET micro_usd = ?, voice_seconds = ?, settled = 1
-                WHERE id = ? AND settled = 0
-            """, (estimate, seconds, receipt))
+            db.execute(
+                "UPDATE usage SET micro_usd=?, settled=1, billing='transcription-estimate' "
+                "WHERE id=? AND settled=0", (amount, receipt),
+            )
+
+    def settle_speech(self, receipt: int, amount: int, *, estimated: bool) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE usage SET micro_usd = ?, settled = 1, billing = ? WHERE id = ? AND settled = 0",
+                (amount, "speech-estimate" if estimated else "speech", receipt),
+            )
+
+    def settle_voice_session(self, receipts: list[int], seconds: int, *, estimated=False) -> None:
+        """Replace all reservations for a call with billed or measured seconds."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            billing = "voice-estimate" if estimated else "voice"
+            for index, receipt in enumerate(receipts):
+                row = db.execute(
+                    "SELECT micro_usd FROM usage WHERE id = ? AND settled = 0", (receipt,),
+                ).fetchone()
+                if row is None:
+                    continue
+                used = seconds
+                if index < len(receipts) - 1:
+                    reserved_seconds = row[0] * 60 // LIVE_MICRO_USD_PER_MINUTE
+                    used = min(seconds, reserved_seconds)
+                db.execute("""
+                    UPDATE usage SET micro_usd = ?, voice_seconds = ?, settled = 1, billing = ?
+                    WHERE id = ?
+                """, (voice_cost(used), used, billing, receipt))
+                seconds -= used
 
     @staticmethod
     def _total(db: sqlite3.Connection, prefix: str) -> int:

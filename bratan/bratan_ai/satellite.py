@@ -15,11 +15,11 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from .errors import AppError
-from .journal import HOUSEHOLD, utcnow
-from .live import LiveSession, run_live
+from .journal import utcnow
+from .speaker import SpeakerSession
 
 AUTH_PREFIX = "Bearer "
-SUBPROTOCOL = "bratan-satellite.v1"
+SUBPROTOCOL = "bratan-satellite.v2"
 ELECTION_SECONDS = .22
 SATELLITE_PORT = 8102
 SATELLITE_DDL = """
@@ -77,7 +77,9 @@ class Satellites:
         if not re.fullmatch(r"[\w-]{43}", token, re.ASCII):
             return None
         with self.store.connect() as db:
-            row = db.execute("SELECT id FROM satellite WHERE token_hash=?", (self.digest(token),)).fetchone()
+            row = db.execute(
+                "SELECT id FROM satellite WHERE token_hash=?", (self.digest(token),),
+            ).fetchone()
         return row["id"] if row else None
 
     async def choose_winner(self):
@@ -129,8 +131,11 @@ class Satellites:
                 return
             self.active_socket = socket
             try:
-                session = LiveSession(AudioSocket(socket), app, HOUSEHOLD, satellite=True)
-                await run_live(session, app.store.settings()["live_model"])
+                if app.live_slot.locked():
+                    await socket.send('{"type":"skip","value":null}')
+                    return
+                async with app.live_slot:
+                    await SpeakerSession(AudioSocket(socket), app).run()
             finally:
                 self.active_id = self.active_socket = None
         except (ConnectionClosed, ValueError, TimeoutError):
