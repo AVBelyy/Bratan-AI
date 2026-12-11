@@ -56,7 +56,7 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         status, html = await self.http.request("/")
         self.assertEqual(status, 200)
         self.assertIn("Братан AI", html.decode())
-        self.assertIn(b"static/live.js", html)
+        self.assertIn(b"static/voice.js", html)
         events = await self.http.ask("What is the temperature?")
         self.assertEqual([event["type"] for event in events], ["delta", "delta", "done"])
         self.assertIn("22.5 °C", "".join(event["value"] for event in events[:-1]))
@@ -133,7 +133,7 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(content)["settings"]["daily"], 0)
         self.assertEqual((await self.http.post("/api/key", {"clear": True}))[0], 403)
-        self.assertEqual((await self.http.post("/api/live-ticket", {}))[0], 400)
+        self.assertEqual((await self.http.post("/api/voice-ticket", {}))[0], 400)
 
     async def test_usage_endpoint_returns_spending_series_with_configured_caps(self):
         store = self.app.state.runtime.store
@@ -173,7 +173,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await ingress.request("/api/status", headers=(
                     (b"x-remote-user-id", b"fixture-admin"),
                 )))[0], 200)
-                self.assertEqual((await ingress.request("/api/live-ticket", {}, headers=(
+                self.assertEqual((await ingress.request("/api/voice-ticket", {}, headers=(
                     (b"x-remote-user-id", b"fixture-admin"),
                     (b"x-bratan-request", b"1"),
                     (b"sec-fetch-site", b"cross-site"),

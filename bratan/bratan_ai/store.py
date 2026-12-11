@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .errors import AppError
-from .prompts import LIVE_PROMPT, PREVIOUS_AGENT_PROMPT, PREVIOUS_TEXT_PROMPT, TEXT_PROMPT
+from .prompts import PREVIOUS_AGENT_PROMPT, PREVIOUS_TEXT_PROMPT, TEXT_PROMPT
 from .vault import Vault
 
 # Reserve one cent per bounded provider call, including failed or interrupted calls.
@@ -48,7 +48,7 @@ class Store:
                 if name not in columns:
                     db.execute(f"ALTER TABLE usage ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
             db.executemany("INSERT OR IGNORE INTO setting VALUES (?,?)",
-                           (("text_prompt", TEXT_PROMPT), ("live_prompt", LIVE_PROMPT),
+                           (("text_prompt", TEXT_PROMPT),
                             ("parallel_tools", "1")))
             db.execute("UPDATE setting SET value=? WHERE name='text_prompt' AND value IN (?,?)",
                        (TEXT_PROMPT, PREVIOUS_TEXT_PROMPT, PREVIOUS_AGENT_PROMPT))
@@ -75,23 +75,21 @@ class Store:
             "deep_effort": values.get("deep_effort", "high"),
             "follow_up_minutes": int(values.get("follow_up_minutes", "10")),
             "save_household_voice": values.get("save_household_voice", "0") == "1",
-            "live_model": values.get("live_model", "gpt-live-1.1"),
             "live_idle_seconds": int(values.get("live_idle_seconds", "15")),
             "live_max_seconds": int(values.get("live_max_seconds", "600")),
             "live_pause_ms": int(values.get("live_pause_ms", "3000")),
             "text_prompt": values["text_prompt"],
-            "live_prompt": values["live_prompt"],
             "parallel_tools": values["parallel_tools"] == "1",
             "daily": int(values.get("daily", DEFAULT_DAILY)),
             "monthly": int(values.get("monthly", DEFAULT_MONTHLY)),
         }
 
-    def save_settings(self, pipeline: str, daily: int, monthly: int, live_model: str = "", **extra) -> None:
+    def save_settings(self, pipeline: str, daily: int, monthly: int, **extra) -> None:
         with self.connect() as db:
             db.executemany(
                 "INSERT OR REPLACE INTO setting VALUES (?, ?)",
                 (("pipeline", pipeline), ("daily", str(daily)), ("monthly", str(monthly)),
-                 ("live_model", live_model), *((name, str(value)) for name, value in extra.items())),
+                 *((name, str(value)) for name, value in extra.items())),
             )
 
     def grants(self) -> set[str]:

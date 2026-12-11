@@ -5,7 +5,6 @@ import json
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
-from time import monotonic
 from uuid import uuid4
 
 from starlette.websockets import WebSocketDisconnect, WebSocketState
@@ -28,16 +27,8 @@ SOCIAL_REPLIES = {
 class VoiceTurn:
     id: str = field(default_factory=lambda: uuid4().hex)
     text: str = ""
-    start_ms: int = 0
-    end_ms: int = 0
-    dispatched: bool = False
-    identifiers: set = field(default_factory=set)
-    trace: list = field(default_factory=list)
+    deep: bool = False
     result: str | None = None
-    commentary_id: str | None = None
-    received_at: float = 0
-    dispatched_at: float = 0
-    result_at: float = 0
 
 
 class VoiceConversation:
@@ -48,16 +39,13 @@ class VoiceConversation:
         self.thread_id = thread_id
         self.household = household
         self.debug = debug
-        self.turn_action_issued = False
         self.pending_review_id = None
         self.pending_review_text = ""
         self.history = deque(maxlen=100)
-        self.session_trace = []
         self.turn_trace = []
         self.trace_turn = None
         self.history_results = {}
         self.history_evidence = deque(maxlen=2)
-        self.last_activity = monotonic()
 
     async def send(self, kind: str, value=None) -> None:
         if self.browser is not None and self.browser.client_state == WebSocketState.CONNECTED:
@@ -66,14 +54,12 @@ class VoiceConversation:
 
     def attach_trace(self, turn_id):
         self.trace_turn = turn_id
-        for frame in (*self.session_trace, *self.turn_trace):
+        for frame in self.turn_trace:
             self.app.journal.append_trace(turn_id, frame)
         self.turn_trace.clear()
 
-    async def capture_trace(self, frame, *, session=False):
-        if session:
-            self.session_trace.append(frame)
-        elif self.trace_turn is not None:
+    async def capture_trace(self, frame):
+        if self.trace_turn is not None:
             self.app.journal.append_trace(self.trace_turn, frame)
         else:
             self.turn_trace.append(frame)
@@ -86,12 +72,10 @@ class VoiceConversation:
         minutes = self.app.store.settings()["follow_up_minutes"]
         self.thread_id = self.app.journal.voice_thread(text, minutes, self.thread_id or "")["id"]
 
-    def begin_turn(self, turn):
-        turn.dispatched = True
-        turn.dispatched_at = monotonic()
-        self.turn_action_issued = False
+    async def request(self, turn):
+        await self.send("input", {"id": turn.id, "text": turn.text})
         self.trace_turn = None
-        self.turn_trace = turn.trace
+        self.turn_trace = []
         self.history.append({"role": "user", "content": turn.text})
         while (
             len(self.history) > 2
@@ -99,6 +83,7 @@ class VoiceConversation:
         ):
             self.history.popleft()
             self.history.popleft()
+        await self.answer(turn, list(self.history))
 
     async def answer(self, work: VoiceTurn, messages: list[dict]) -> None:
         turn_id = None
@@ -114,12 +99,13 @@ class VoiceConversation:
                 text = messages[-1]["content"]
                 short_phrase = " ".join(text.casefold().strip(" .,!?:…").split())
                 self.choose_thread(text)
-                deep = bool(DEEP_PHRASE.match(text))
+                reconsidering = bool(DEEP_PHRASE.match(text))
+                deep = work.deep or reconsidering
                 tools = HomeTools(
                     self.app.home,
                     self.app.store,
                     self.user,
-                    reconsidering=deep or self.turn_action_issued,
+                    reconsidering=reconsidering,
                     knowledge=self.app.knowledge,
                     request_text=text,
                     allow_memory=self.thread_id is not None,
@@ -138,7 +124,7 @@ class VoiceConversation:
                     turn_id, messages = self.app.journal.start(
                         self.thread_id,
                         self.user,
-                        "live",
+                        "voice",
                         text,
                         work.id,
                     )
@@ -189,9 +175,6 @@ class VoiceConversation:
                 DebugFrame("Voice backend error", {"type": "backend_failed"}).view(),
             )
         finally:
-            self.last_activity = monotonic()
-            if tools and tools.action_issued:
-                self.turn_action_issued = True
             if tools and tools.proposal is None and short_phrase not in SOCIAL_REPLIES:
                 self.pending_review_id = None
                 self.pending_review_text = ""
@@ -246,7 +229,6 @@ class VoiceConversation:
                     observations=tools.observations if tools else (),
                 )
             work.result = result
-            work.result_at = monotonic()
             self.history.append({"role": "assistant", "content": result[:6000]})
             # The durable backend answer is also the dashboard answer. It survives
             # interrupted/paraphrased speech and is available to the next request.

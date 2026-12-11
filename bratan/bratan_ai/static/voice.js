@@ -1,0 +1,248 @@
+"use strict";
+
+const VOICE_INPUT_RATE = 16000;
+const VOICE_OUTPUT_RATE = 24000;
+let voiceCall;
+
+function setVoicePhase(call, phase) {
+  call.phase = phase;
+  call.chunks = [];
+  call.captured = 0;
+  call.stream?.getAudioTracks().forEach((track) => { track.enabled = phase === "listening"; });
+  voiceReplyPlaying = phase === "playing";
+  syncComposer();
+}
+
+function resumeVoice(call, afterPlayback = false) {
+  if (voiceCall !== call || call.phase === "ending" || call.phase === "resuming") return;
+  setVoicePhase(call, "resuming");
+  if (afterPlayback) call.socket.send("playback_finished");
+  // Give the speaker's tail a moment to decay before enabling the microphone.
+  call.resumeTimer = setTimeout(() => {
+    if (voiceCall !== call || call.phase !== "resuming") return;
+    call.socket.send("listen");
+    setVoicePhase(call, "listening");
+    showStatus("chat", "Listening…");
+  }, afterPlayback ? 180 : 0);
+}
+
+function stopVoiceReply() {
+  const call = voiceCall;
+  if (call?.phase !== "playing") return;
+  resumeVoice(call, true);
+  for (const source of call.sources) source.stop();
+  call.sources.clear();
+  call.nextAudio = 0;
+}
+
+function playVoiceAudio(call, bytes) {
+  if (call.phase !== "playing" || !bytes.byteLength || bytes.byteLength % 2) return;
+  const context = call.context;
+  const pcm = new DataView(bytes);
+  const buffer = context.createBuffer(1, pcm.byteLength / 2, VOICE_OUTPUT_RATE);
+  const samples = buffer.getChannelData(0);
+  for (let index = 0; index < samples.length; index++) {
+    samples[index] = pcm.getInt16(index * 2, true) / 32768;
+  }
+  const source = context.createBufferSource();
+  source.buffer = buffer;
+  source.connect(context.destination);
+  call.sources.add(source);
+  source.onended = () => {
+    call.sources.delete(source);
+    if (call.phase === "playing" && call.audioEnded && !call.sources.size) resumeVoice(call, true);
+  };
+  const start = Math.max(context.currentTime + 0.025, call.nextAudio);
+  source.start(start);
+  call.nextAudio = start + buffer.duration;
+}
+
+function showVoiceResult(call, { id, text }) {
+  const turn = call.turn;
+  if (turn?.id !== id) return;
+  if (!turn.output) {
+    turn.output = addMessage("assistant", text);
+    turn.input.container.after(turn.output.container);
+    const trace = createDebugTrace(turn.output.container);
+    for (const frame of turn.frames) trace.append(frame);
+  } else {
+    turn.output.setText(text);
+  }
+  scrollConversation();
+}
+
+function clearVoice(call, message) {
+  if (voiceCall !== call) return;
+  voiceCall = undefined;
+  voiceActive = false;
+  voiceReplyPlaying = false;
+  call.phase = "ending";
+  clearTimeout(call.closeTimer);
+  clearTimeout(call.resumeTimer);
+  call.stream?.getTracks().forEach((track) => track.stop());
+  call.node?.disconnect();
+  if (call.socket && call.socket.readyState < WebSocket.CLOSING) call.socket.close();
+  call.context?.close().catch(() => {});
+  syncComposer();
+  showStatus("chat", message);
+  refreshStatus().catch(() => {});
+  refreshThreads().catch(() => {});
+}
+
+function endVoice() {
+  const call = voiceCall;
+  if (!call || call.phase === "ending") return;
+  setVoicePhase(call, "ending");
+  call.stream?.getTracks().forEach((track) => track.stop());
+  for (const source of call.sources) source.stop();
+  call.sources.clear();
+  if (call.socket?.readyState !== WebSocket.OPEN) {
+    clearVoice(call, "Voice session ended.");
+    return;
+  }
+  call.socket.send("stop");
+  showStatus("chat", "Ending voice session…");
+  call.closeTimer = setTimeout(() => clearVoice(call, "Voice session ended."), 30000);
+}
+
+function handleVoiceEvent(call, { type, value }) {
+  if (call.phase === "ending" && !["turn_result", "debug", "review", "error", "closed"].includes(type)) return;
+  switch (type) {
+    case "ready":
+      setVoicePhase(call, "listening");
+      showStatus("chat", "Listening…");
+      break;
+    case "processing":
+      setVoicePhase(call, "processing");
+      showStatus("chat", "Processing your request…");
+      break;
+    case "input":
+      call.turn = { id: value.id, input: addMessage("user", value.text), frames: [] };
+      el("deep").checked = false;
+      scrollConversation();
+      break;
+    case "turn_result":
+      showVoiceResult(call, value);
+      break;
+    case "reply":
+      call.audioEnded = false;
+      setVoicePhase(call, "playing");
+      showStatus("chat", "Speaking…");
+      break;
+    case "audio_end":
+      call.audioEnded = true;
+      if (call.phase === "playing" && !call.sources.size) resumeVoice(call, true);
+      break;
+    case "no_speech":
+      resumeVoice(call);
+      break;
+    case "debug":
+      call.turn?.frames.push(value);
+      break;
+    case "review":
+      addReview(value);
+      break;
+    case "warning":
+      showStatus("chat", value);
+      break;
+    case "error":
+      clearVoice(call, value);
+      break;
+    case "closed":
+      clearVoice(call, value?.reason === "idle" ? "Voice session ended after silence."
+        : value?.reason === "session_limit" ? "Voice session reached its time limit."
+          : "Voice session ended.");
+      break;
+  }
+}
+
+async function startVoice() {
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    showStatus("chat", "Open Home Assistant over HTTPS to use your microphone.");
+    return;
+  }
+  el("playback").pause();
+  el("playback").hidden = true;
+  const call = { sources: new Set(), nextAudio: 0, phase: "connecting" };
+  voiceCall = call;
+  voiceActive = true;
+  setVoicePhase(call, "connecting");
+  showStatus("chat", "Waiting for microphone permission…");
+  try {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    const context = call.context = new Audio();
+    const started = context.resume();
+    started.catch(() => {});
+    const microphone = navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    }).then((stream) => {
+      if (voiceCall === call && call.phase !== "ending") {
+        stream.getAudioTracks().forEach((track) => { track.enabled = false; });
+        call.stream = stream;
+      } else stream.getTracks().forEach((track) => track.stop());
+      return stream;
+    });
+    let permissionTimer;
+    let stream;
+    try {
+      stream = await Promise.race([microphone, new Promise((_, reject) => {
+        permissionTimer = setTimeout(() => reject(new Error("Microphone permission timed out.")), 20000);
+      })]);
+    } finally {
+      clearTimeout(permissionTimer);
+    }
+    if (voiceCall !== call) return;
+    showStatus("chat", "Connecting voice…");
+    await started;
+    await context.audioWorklet.addModule("static/recorder.js");
+    if (voiceCall !== call) return;
+    const { ticket } = await (await post("voice-ticket", {
+      thread_id: activeThreadId, debug: el("debug").checked, deep: el("deep").checked,
+    })).json();
+    if (voiceCall !== call) return;
+
+    const url = new URL("api/voice-audio", document.baseURI);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    const socket = call.socket = new WebSocket(url, ["bratan-voice", ticket]);
+    socket.binaryType = "arraybuffer";
+    call.node = new AudioWorkletNode(context, "bratan-recorder", {
+      channelCount: 1, channelCountMode: "explicit", numberOfOutputs: 0,
+      processorOptions: { targetRate: VOICE_INPUT_RATE },
+    });
+    call.node.port.onmessage = (event) => {
+      if (call.phase !== "listening" || socket.readyState !== WebSocket.OPEN) return;
+      call.chunks.push(new Uint8Array(event.data));
+      call.captured += event.data.byteLength;
+      if (call.captured < 1280) return; // 40 ms of 16 kHz PCM
+      if (socket.bufferedAmount > 24_000) {
+        clearVoice(call, "The microphone connection fell behind.");
+        return;
+      }
+      const frame = new Uint8Array(call.captured);
+      let offset = 0;
+      for (const chunk of call.chunks) {
+        frame.set(chunk, offset);
+        offset += chunk.length;
+      }
+      socket.send(frame);
+      call.chunks = [];
+      call.captured = 0;
+    };
+    call.source = context.createMediaStreamSource(stream);
+    call.source.connect(call.node);
+    socket.onmessage = (event) => {
+      if (voiceCall !== call) return;
+      if (event.data instanceof ArrayBuffer) playVoiceAudio(call, event.data);
+      else handleVoiceEvent(call, JSON.parse(event.data));
+    };
+    socket.onclose = () => clearVoice(call, call.phase === "ending"
+      ? "Voice session ended." : "The voice connection closed.");
+    socket.onerror = () => clearVoice(call, "Voice could not connect through Home Assistant.");
+  } catch (error) {
+    clearVoice(call, error.name === "NotAllowedError" ? "Microphone access was denied." : error.message);
+  }
+}
+
+window.addEventListener("pagehide", () => {
+  if (voiceCall) clearVoice(voiceCall, "");
+});

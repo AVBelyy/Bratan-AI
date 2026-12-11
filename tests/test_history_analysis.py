@@ -15,7 +15,7 @@ from bratan_ai.history_compute import AnalysisError, compute
 from bratan_ai.home import Entity, HomeAssistant
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.knowledge import Knowledge
-from bratan_ai.live import LiveSession
+from bratan_ai.voice import VoiceConversation, VoiceTurn
 from bratan_ai.provider import ModelResult, tool_definitions
 from bratan_ai.store import Store
 
@@ -875,12 +875,9 @@ def test_unrecorded_live_delegations_replay_query_evidence_before_the_followup(t
             provider=Model(),
             text_slots=asyncio.Semaphore(1),
         )
-        session = LiveSession(None, app, "reader")
-        session.send_event = AsyncMock()
-        await session.delegate(
-            None, "one", [{"role": "user", "content": "Show two historical days."}]
-        )
-        await session.delegate(None, "two", [{"role": "user", "content": "Actually show seven."}])
+        session = VoiceConversation(None, app, "reader")
+        await session.request(VoiceTurn(text="Show two historical days."))
+        await session.request(VoiceTurn(text="Actually show seven."))
         assert len(contexts) == 2 and len(session.history_evidence) == 2
         home.analysis_statistics.assert_awaited_once()
         with journal.store.connect() as db:

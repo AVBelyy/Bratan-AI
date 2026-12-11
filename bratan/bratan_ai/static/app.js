@@ -9,7 +9,8 @@ let homeData = { entities: [] };
 let requestController;
 let recording;
 let voiceBusy = false;
-let liveActive = false;
+let voiceActive = false;
+let voiceReplyPlaying = false;
 let playbackUrl;
 
 function showStatus(section, message = "") {
@@ -37,22 +38,16 @@ function post(path, body, signal) {
 }
 
 function syncComposer() {
-  const busy = Boolean(requestController) || voiceBusy || Boolean(recording) || liveActive || workspaceBusy;
+  const busy = Boolean(requestController) || voiceBusy || Boolean(recording) || voiceActive || workspaceBusy;
   for (const button of document.querySelectorAll(".thread-sidebar button, .thread-sidebar input, #thread-actions button, #thread-older")) {
     button.disabled = busy;
   }
   el("composer").hidden = threadArchived;
   el("send").disabled = busy || !activeThreadId;
-  el("stop").hidden = !requestController;
-  const voiceMode = el("voice-mode");
-  const hasLive = Boolean(configuration?.settings.live_model && !configuration?.demo);
-  const hasLocal = Boolean(configuration?.settings.pipeline);
-  voiceMode.hidden = !(hasLive && hasLocal);
-  voiceMode.disabled = busy;
-  el("mic").disabled = !(recording || liveActive) && (busy || !activeThreadId);
-  el("mic").textContent = liveActive ? "End Live" : recording ? "Stop recording" : "Record";
-  el("mic").title = hasLive && (!hasLocal || voiceMode.value === "live")
-    ? "Start an OpenAI Live call" : "Record with the local Assist pipeline";
+  el("stop").hidden = !requestController && !voiceReplyPlaying;
+  el("mic").disabled = !(recording || voiceActive) && (busy || !activeThreadId);
+  el("mic").textContent = voiceActive ? "End voice" : recording ? "Stop recording" : "Record";
+  el("mic").title = "Start or end a voice conversation";
 }
 
 async function refreshStatus() {
@@ -63,8 +58,7 @@ async function refreshStatus() {
   el("model").textContent = demo ? "Demo response engine" : settings.model;
   el("key-panel").hidden = demo;
   el("demo-key-note").hidden = !demo;
-  el("live-settings").hidden = demo;
-  el("live-prompt-field").hidden = demo;
+  el("voice-settings").hidden = demo;
   el("key-status").textContent = hasKey ? "A key is configured." : "Add your project service-account key.";
   el("key-clear").disabled = !hasKey;
   syncComposer();
@@ -91,12 +85,10 @@ async function loadSettings() {
   el("save-household").checked = settings.save_household_voice;
   el("daily").value = (settings.daily / 1e6).toFixed(2);
   el("monthly").value = (settings.monthly / 1e6).toFixed(2);
-  el("live-model").value = settings.live_model;
   el("live-idle").value = settings.live_idle_seconds;
   el("live-pause").value = settings.live_pause_ms / 1000;
   el("live-max").value = settings.live_max_seconds / 60;
   el("text-prompt").value = settings.text_prompt;
-  el("live-prompt").value = settings.live_prompt;
   el("parallel-tools").checked = settings.parallel_tools;
   const choices = await (await api("pipelines")).json();
   el("pipeline").replaceChildren(
@@ -445,7 +437,7 @@ document.querySelectorAll("[data-view]").forEach((button) => {
 el("composer").addEventListener("submit", (event) => {
   event.preventDefault();
   const text = el("message").value.trim();
-  if (text && !requestController && !voiceBusy && !liveActive && !recording) {
+  if (text && !requestController && !voiceBusy && !voiceActive && !recording) {
     el("message").value = "";
     sendMessage(text);
   }
@@ -456,21 +448,20 @@ el("message").addEventListener("keydown", (event) => {
     el("composer").requestSubmit();
   }
 });
-el("voice-mode").addEventListener("change", syncComposer);
 el("debug").addEventListener("change", () => {
   el("messages").classList.toggle("debug-visible", el("debug").checked);
 });
 el("mic").addEventListener("click", () => {
-  if (liveActive) return stopLive();
+  if (voiceActive) return endVoice();
   if (recording) return endRecording();
-  const { settings, demo } = configuration ?? {};
-  if (settings?.live_model && !demo && (!settings.pipeline || el("voice-mode").value === "live")) {
-    return startLive();
-  }
-  if (settings?.pipeline) return beginRecording();
-  showStatus("chat", "Choose OpenAI Live or a local Assist pipeline in Models.");
+  if (configuration?.demo) return beginRecording();
+  if (configuration?.has_key) return startVoice();
+  showStatus("chat", "Add an OpenAI API key in Secrets first.");
 });
-el("stop").addEventListener("click", () => requestController?.abort());
+el("stop").addEventListener("click", () => {
+  if (voiceReplyPlaying) stopVoiceReply();
+  else requestController?.abort();
+});
 function clearConversation() {
   el("playback").pause();
   el("playback").hidden = true;
@@ -483,14 +474,14 @@ el("settings-form").addEventListener("submit", async (event) => {
   try {
     await post("settings", {
       pipeline: el("pipeline").value, daily: el("daily").value, monthly: el("monthly").value,
-      live_model: el("live-model").value, model: el("text-model").value,
+      model: el("text-model").value,
       live_idle_seconds: Number(el("live-idle").value),
       live_pause_ms: Math.round(Number(el("live-pause").value) * 1000),
       live_max_seconds: Number(el("live-max").value) * 60,
       effort: el("effort").value, deep_effort: el("deep-effort").value,
       follow_up_minutes: Number(el("follow-up").value),
       save_household_voice: el("save-household").checked,
-      text_prompt: el("text-prompt").value, live_prompt: el("live-prompt").value,
+      text_prompt: el("text-prompt").value,
       parallel_tools: el("parallel-tools").checked,
     });
     await refreshStatus();

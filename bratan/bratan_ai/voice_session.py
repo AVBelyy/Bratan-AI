@@ -1,4 +1,4 @@
-"""One request and one playback at a time on a paired speaker."""
+"""One request and one playback at a time for dashboard and room microphones."""
 
 import asyncio
 import logging
@@ -7,14 +7,14 @@ import struct
 from collections import deque
 from time import monotonic
 
+from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .errors import AppError
-from .journal import HOUSEHOLD
 from .speech import stream_reply, transcribe
 from .voice import VoiceConversation, VoiceTurn
 
-LOGGER = logging.getLogger("uvicorn.error").getChild("speaker")
+LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 MIC_RATE = 16_000
 MIC_BLOCK = MIC_RATE * 2 // 50  # 20 ms of mono PCM
 ONSET_BLOCKS = 4
@@ -56,9 +56,12 @@ class Utterance:
         return None
 
 
-class SpeakerSession(VoiceConversation):
-    def __init__(self, socket, app):
-        super().__init__(socket, app, HOUSEHOLD, household=True)
+class VoiceSession(VoiceConversation):
+    def __init__(
+        self, socket, app, user, *, thread_id=None, household=False, debug=False, deep=False,
+    ):
+        super().__init__(socket, app, user, thread_id=thread_id, household=household, debug=debug)
+        self.deep = deep
         settings = app.store.settings()
         self.pause_ms = settings["live_pause_ms"]
         self.idle_seconds = settings["live_idle_seconds"]
@@ -76,7 +79,7 @@ class SpeakerSession(VoiceConversation):
             if data is None:
                 raise EndCall("stopped")
             if not 2 <= len(data) <= 8192 or len(data) % 2:
-                raise AppError("Invalid speaker microphone frame.")
+                raise AppError("Invalid microphone audio frame.")
             speech_started = bool(utterance.audio)
             audio = utterance.feed(data)
             if not speech_started and utterance.audio:
@@ -101,7 +104,7 @@ class SpeakerSession(VoiceConversation):
             nonlocal audio_started
             if not audio_started:
                 LOGGER.info(
-                    "Speaker turn timing: transcription %.0f ms, text %.0f ms, "
+                    "Voice turn timing: transcription %.0f ms, text %.0f ms, "
                     "synthesis to first PCM %.0f ms",
                     (transcribed - captured) * 1000, (answered - transcribed) * 1000,
                     (monotonic() - answered) * 1000,
@@ -115,7 +118,7 @@ class SpeakerSession(VoiceConversation):
         except (AppError, OSError, ValueError, TimeoutError, WebSocketException) as error:
             if not audio_started:
                 raise
-            LOGGER.warning("Speaker synthesis ended early (%s)", type(error).__name__)
+            LOGGER.warning("Voice synthesis ended early (%s)", type(error).__name__)
         await self.send("audio_end")
 
     async def playback(self, key, result, timings):
@@ -138,29 +141,49 @@ class SpeakerSession(VoiceConversation):
                 task.cancel()
             await asyncio.gather(render, player, return_exceptions=True)
 
+    async def process_turn(self, key, audio):
+        captured = monotonic()
+        transcript = await transcribe(self.app.store, key, audio, MIC_RATE)
+        transcribed = monotonic()
+        if not transcript:
+            return None
+        turn = VoiceTurn(text=transcript, deep=self.deep)
+        self.deep = False
+        answer = asyncio.create_task(self.request(turn))
+        try:
+            await asyncio.shield(answer)
+        except asyncio.CancelledError:
+            # Finish and save a dispatched request even if the user ended the call.
+            await asyncio.gather(answer, return_exceptions=True)
+            raise
+        return turn.result, (captured, transcribed, monotonic())
+
     async def conversation(self, key):
         await self.send("ready")
         while True:
             audio = await self.microphone()
-            captured = monotonic()
-            transcript = await transcribe(self.app.store, key, audio, MIC_RATE)
-            transcribed = monotonic()
-            if not transcript:
-                # An empty recognition uses the same native playback-to-listening transition.
+            stop = asyncio.create_task(self.expect())
+            process = asyncio.create_task(self.process_turn(key, audio))
+            try:
+                done, _ = await asyncio.wait((process, stop), return_when=asyncio.FIRST_COMPLETED)
+                if stop in done:
+                    stop.result()
+                response = process.result()
+            finally:
+                for task in (stop, process):
+                    task.cancel()
+                await asyncio.gather(stop, process, return_exceptions=True)
+            if response is None:
                 await self.send("no_speech")
                 async with asyncio.timeout(FOLLOW_UP_TIMEOUT):
                     await self.expect("listen")
-                continue
-            turn = VoiceTurn(text=transcript)
-            self.begin_turn(turn)
-            answer = asyncio.create_task(self.answer(turn, list(self.history)))
-            try:
-                await asyncio.shield(answer)
-            except asyncio.CancelledError:
-                # The call can reach its limit after a device action was dispatched.
-                await asyncio.gather(answer, return_exceptions=True)
-                raise
-            await self.playback(key, turn.result, (captured, transcribed, monotonic()))
+            else:
+                await self.playback(key, *response)
+
+    async def warn_at_limit(self):
+        warning_seconds = min(30, self.max_seconds / 2)
+        await asyncio.sleep(self.max_seconds - warning_seconds)
+        await self.send("warning", f"Voice session ends in {warning_seconds:g} seconds.")
 
     async def run(self):
         key = self.app.store.read_key() or os.getenv("OPENAI_API_KEY")
@@ -168,6 +191,7 @@ class SpeakerSession(VoiceConversation):
             await self.send("error", "Add an OpenAI API key in Secrets first.")
             return
         deadline = asyncio.timeout(self.max_seconds)
+        warning = asyncio.create_task(self.warn_at_limit())
         try:
             async with deadline:
                 await self.conversation(key)
@@ -177,9 +201,14 @@ class SpeakerSession(VoiceConversation):
             await self.send("closed", {"reason": "session_limit" if deadline.expired() else "idle"})
         except AppError as error:
             await self.send("error", str(error))
-        except (ConnectionClosed, OSError, ValueError, WebSocketException) as error:
-            LOGGER.warning("Paired speaker session ended (%s)", type(error).__name__)
-            await self.send("error", "The speaker audio connection was interrupted.")
+        except (
+            ConnectionClosed, OSError, ValueError, WebSocketDisconnect, WebSocketException,
+        ) as error:
+            LOGGER.warning("Voice session ended (%s)", type(error).__name__)
+            await self.send("error", "The voice connection was interrupted.")
+        finally:
+            warning.cancel()
+            await asyncio.gather(warning, return_exceptions=True)
 
 
 class EndCall(Exception):

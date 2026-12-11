@@ -12,7 +12,7 @@
   <script defer src="static/debug.js"></script>
   <script defer src="static/app.js"></script>
   <script defer src="static/usage.js"></script>
-  <script defer src="static/live.js"></script>
+  <script defer src="static/voice.js"></script>
   <script defer src="static/workspace.js"></script>
 </head>
 <body>
@@ -61,10 +61,6 @@
           <textarea id="message" rows="2" maxlength="2000" placeholder="Message Братан AI" required></textarea>
           <div class="composer-actions">
             <button type="button" id="mic">Record</button>
-            <select id="voice-mode" aria-label="Voice mode" hidden>
-              <option value="live">OpenAI Live</option>
-              <option value="local">Local push-to-talk</option>
-            </select>
             <label><input type="checkbox" id="deep"> Think deeper</label>
             <label><input type="checkbox" id="debug"> Debug mode</label>
             <button type="button" id="stop" hidden>Stop reply</button>
@@ -134,20 +130,14 @@
           <label><input id="save-household" type="checkbox" aria-describedby="save-household-note"> Save conversations from home speakers</label>
           <p id="save-household-note">Applies to paired speakers activated by a wake word.
             When off, their conversations are not saved in Chat. Memories remain available
-            in text chat, Live and home speakers. Dashboard conversations are saved separately.</p>
-          <label for="pipeline">Local voice pipeline</label>
+            in text chat and through both microphones. Dashboard voice saves in the open thread.</p>
+          <label for="pipeline">Local playback for text replies</label>
           <select id="pipeline"></select>
-          <p id="pipeline-note">Choose an Assist pipeline with Whisper and Piper to enable local voice.</p>
-          <div id="live-settings" hidden>
-            <label for="live-model">Dashboard Live model</label>
-            <select id="live-model">
-              <option value="">Live disabled</option>
-              <option value="gpt-live-1.1">GPT-Live 1.1</option>
-              <option value="gpt-live-1">GPT-Live 1</option>
-            </select>
+          <p id="pipeline-note">An optional Assist pipeline with Whisper and Piper.</p>
+          <div id="voice-settings" hidden>
             <label for="live-pause">Wait through speech pauses (seconds)</label>
             <input id="live-pause" type="number" min="0.5" max="15" step="0.5" required>
-            <p>Dashboard Live and paired speakers use this pause to finish listening.
+            <p>This pause applies to the dashboard and paired speakers.
               On paired speakers, say the device’s stop word during a reply.</p>
             <div class="field-pair">
               <div><label for="live-idle">End after silence (seconds)</label>
@@ -155,8 +145,7 @@
               <div><label for="live-max">Maximum call (minutes)</label>
                 <input id="live-max" type="number" min="1" max="30" required></div>
             </div>
-            <p>Paired speakers send one recording per request. Dashboard Live streams during its call.
-              The silence timer starts after the reply, and closing voice preserves the conversation.</p>
+            <p>The silence timer starts when the microphone reopens after the reply.</p>
           </div>
           <div class="field-pair">
             <div>
@@ -172,10 +161,6 @@
             <summary>System prompts and tools</summary>
             <label for="text-prompt">Text system prompt</label>
             <textarea id="text-prompt" rows="9" maxlength="6000" required></textarea>
-            <div id="live-prompt-field">
-              <label for="live-prompt">Live system prompt</label>
-              <textarea id="live-prompt" rows="7" maxlength="6000" required></textarea>
-            </div>
             <label><input id="parallel-tools" type="checkbox"> Allow parallel tool calls</label>
           </details>
           <button type="submit" class="primary">Save settings</button>
@@ -216,7 +201,7 @@
     <section id="knowledge" aria-label="Memories and tools" hidden>
       <div class="panel">
         <h2>Memories</h2>
-        <p>Shared across text chat, Live and home speakers.</p>
+        <p>Shared across text chat and voice.</p>
         <form id="memory-form">
           <label for="memory-text">Memory</label>
           <textarea id="memory-text" maxlength="2000" rows="3" required></textarea>

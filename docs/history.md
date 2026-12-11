@@ -65,7 +65,7 @@ For example, replace a top two with a top seven by reusing the reference and sup
 
 `read_history_result(result_ref, offset)` reads pages without contacting HA. `next_offset` indexes the complete computed result. Recent references and query metadata enter conversation context through ordinary saved observations; `recall_context` retrieves older observations. This works independently of Debug mode and after app restarts. Private and household references obey the same thread access checks as their conversations, including soft deletion and restoration.
 
-When household voice recording is disabled, Live results and their query evidence stay in bounded session memory and disappear when the session ends. They are not written to conversation storage.
+When household voice recording is disabled, voice results and their query evidence stay in bounded session memory and disappear when the session ends. They are not written to conversation storage.
 
 ## Accuracy and coverage
 
@@ -91,7 +91,7 @@ The server owns the limits; model arguments cannot raise them:
 - One heavy history read at a time, with source-call limits per turn and a 10-second client deadline. A failed/timed-out HA read enters a cooldown because cancelling the client cannot guarantee cancellation of HA's database executor.
 - Computation runs in a disposable process with a two-second wall deadline and CPU limit; Linux additionally limits its address space to 256 MiB. Worker input/output is capped at 2 MB each.
 - Responses contain at most 40 rows and 10 KB. Full rows remain available by reference.
-- Cached datasets are capped at 48 MB on disk or 12 MB per unrecorded Live session. Eviction preserves the canonical request so a follow-up can rerun the original period, subject to current data availability.
+- Cached datasets are capped at 48 MB on disk or 12 MB per unrecorded speaker session. Eviction preserves the canonical request so a follow-up can rerun the original period, subject to current data availability.
 
 All-time native scalar queries avoid transferring the source series; HA does not expose their scan size or a server-side execution deadline. The tool reports an unknown source-row estimate for this path rather than inventing one. These limits are admission controls, not a guarantee that every HA database query completes within a particular latency.
 

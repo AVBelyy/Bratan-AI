@@ -8,14 +8,14 @@ from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.consent import ConsentEvaluator
 from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant
-from bratan_ai.live import LiveSession
+from bratan_ai.voice import VoiceConversation, VoiceTurn
 from bratan_ai.mcp import ADMIN_READS, ADMIN_WRITES, HomeSetupMCP, SetupMCPClient
 from bratan_ai.provider import ModelResult
 from bratan_ai.setup import SETUP_TOOLS, SETUP_WRITES
 from bratan_ai.store import Store
 from bratan_ai.web import create_app
 from test_app import HTTP
-from test_live import Events, browser
+from test_voice import browser
 from test_mcp_probe import Response, Session
 
 CAMERA, LAMP, AUTOMATION = "camera.example", "light.example", "automation.example_shades"
@@ -408,7 +408,7 @@ def test_setup_mcp_uses_the_native_catalog_and_enforces_write_tool_and_field_all
     assert SetupMCPClient("fixture").url.endswith("/homeassistant")
 
 
-def test_chat_and_open_live_call_use_the_same_automation_tools(tmp_path):
+def test_chat_and_dashboard_voice_use_the_same_automation_tools(tmp_path):
     async def scenario():
         app = create_app(tmp_path, demo=True)
         async with app.router.lifespan_context(app):
@@ -418,10 +418,10 @@ def test_chat_and_open_live_call_use_the_same_automation_tools(tmp_path):
             messages = [{"role": "user", "content": "Почему не сработали вечерние шторы?"}]
             events = await HTTP(app).ask(messages[-1]["content"])
             assert events[0] == {"type": "delta", "value": "Не прошло условие."}
-            session = LiveSession(browser(), runtime, "admin")
-            upstream = Events()
-            await session.delegate(upstream, "fixture", messages)
-            assert json.loads(upstream.send.call_args.args[0])["content"] == "Не прошло условие."
+            session = VoiceConversation(browser(), runtime, "admin")
+            turn = VoiceTurn(text=messages[-1]["content"])
+            await session.request(turn)
+            assert turn.result == "Не прошло условие."
             assert len(home.setup_mcp.calls) == 4
 
     asyncio.run(scenario())

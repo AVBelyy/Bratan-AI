@@ -6,12 +6,14 @@ import logging
 import math
 import os
 import re
+import secrets
 import struct
 import wave
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from pathlib import Path
+from time import monotonic
 
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
@@ -28,16 +30,47 @@ from .home import Entity, HomeAssistant
 from .inventory import Inventory
 from .journal import HOUSEHOLD, Journal
 from .knowledge import Knowledge
-from .live import LIVE_MODELS, PROTOCOL, LiveSession, LiveTickets, run_live
 from .provider import EFFORTS, MODELS, OpenAIProvider, tool_definitions
 from .satellite import Satellites, satellite_listener
 from .store import Store
+from .voice_session import VoiceSession
 
 STATIC = Path(__file__).with_name("static")
 SUPERVISOR_PEER = "172.30.32.2"
 LOGGER = logging.getLogger(__name__)
 MAX_AUDIO = 2 * 1024 * 1024
 MAX_MESSAGES = 9
+VOICE_PROTOCOL = "bratan-voice"
+
+
+@dataclass(frozen=True)
+class VoiceTicket:
+    user: str
+    thread_id: str
+    debug: bool
+    deep: bool
+    expires: float
+
+
+class VoiceTickets:
+    def __init__(self):
+        self.pending: dict[str, VoiceTicket] = {}
+
+    def issue(self, user, thread_id, *, debug=False, deep=False):
+        now = monotonic()
+        self.pending = {key: ticket for key, ticket in self.pending.items() if ticket.expires > now}
+        if len(self.pending) >= 20:
+            raise AppError("Too many voice sessions are waiting to connect.", 429)
+        key = secrets.token_urlsafe(24)
+        self.pending[key] = VoiceTicket(user, thread_id, debug, deep, now + 25)
+        return key
+
+    def consume(self, key, user):
+        ticket = self.pending.get(key)
+        if ticket is None or ticket.user != user:
+            return None
+        self.pending.pop(key)
+        return ticket if ticket.expires > monotonic() else None
 
 
 @dataclass
@@ -48,11 +81,11 @@ class Runtime:
     journal: Journal
     knowledge: Knowledge
     inventory: Inventory
-    tickets: LiveTickets
+    tickets: VoiceTickets
     demo: bool
     text_slots: asyncio.Semaphore
     audio_slot: asyncio.Lock
-    live_slot: asyncio.Lock
+    voice_slot: asyncio.Lock
     satellites: Satellites
 
 
@@ -251,11 +284,8 @@ async def settings(request: Request) -> Response:
     body = await json_body(request, maximum=64_000)
     prior = app.store.settings()
     pipeline = body.get("pipeline", prior["pipeline"])
-    live_model = body.get("live_model", prior["live_model"])
     if not isinstance(pipeline, str) or len(pipeline) > 128:
         raise AppError("Select a valid local pipeline.")
-    if live_model not in ("", *LIVE_MODELS) or (app.demo and live_model):
-        raise AppError("Select a supported Live voice model.")
     if pipeline and not any(pipeline == row["id"] for row in await app.home.local_pipelines()):
         raise AppError("Select an Assist pipeline that uses local Wyoming speech engines.")
     model = body.get("model", prior["model"])
@@ -268,14 +298,14 @@ async def settings(request: Request) -> Response:
     live_max = body.get("live_max_seconds", prior["live_max_seconds"])
     live_pause = body.get("live_pause_ms", prior["live_pause_ms"])
     if type(live_pause) is not int or not 500 <= live_pause <= 15000:
-        raise AppError("Choose a Live speech pause from 0.5 to 15 seconds.")
+        raise AppError("Choose a voice speech pause from 0.5 to 15 seconds.")
     if type(live_idle) is not int or not 5 <= live_idle <= 300:
-        raise AppError("Choose a Live inactivity timeout from 5 to 300 seconds.")
+        raise AppError("Choose a voice inactivity timeout from 5 to 300 seconds.")
     if type(live_max) is not int or live_max % 60 or not 60 <= live_max <= 1800:
-        raise AppError("Choose a Live call limit from 1 to 30 whole minutes.")
-    prompts = {name: body.get(name, prior[name]) for name in ("text_prompt", "live_prompt")}
-    if any(not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 6000 for prompt in prompts.values()):
-        raise AppError("Each system prompt must contain 1–6,000 characters.")
+        raise AppError("Choose a voice call limit from 1 to 30 whole minutes.")
+    prompt = body.get("text_prompt", prior["text_prompt"])
+    if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 6000:
+        raise AppError("The system prompt must contain 1–6,000 characters.")
     if type(parallel) is not bool:
         raise AppError("Choose whether to enable parallel read tools.")
     if model not in MODELS or effort not in EFFORTS or deep_effort not in EFFORTS:
@@ -284,12 +314,12 @@ async def settings(request: Request) -> Response:
         raise AppError("Choose a follow-up window from zero to 30 minutes.")
     app.store.save_settings(pipeline,
                             to_micro_dollars(body["daily"]) if "daily" in body else prior["daily"],
-                            to_micro_dollars(body["monthly"]) if "monthly" in body else prior["monthly"], live_model,
+                            to_micro_dollars(body["monthly"]) if "monthly" in body else prior["monthly"],
                             model=model, effort=effort, deep_effort=deep_effort,
                             follow_up_minutes=minutes, save_household_voice=int(save_voice),
                             live_idle_seconds=live_idle, live_max_seconds=live_max,
                             live_pause_ms=live_pause,
-                            parallel_tools=int(parallel), **prompts)
+                            parallel_tools=int(parallel), text_prompt=prompt)
     return await overview(request)
 
 
@@ -646,46 +676,58 @@ async def describe_frame(app, frame, question, *, debug=False, turn_id=None, cam
     return {"text": "".join(answer), **({"debug": trace} if debug else {})}
 
 
-async def live_ticket(request: Request) -> Response:
+async def voice_ticket(request: Request) -> Response:
     app = runtime(request)
-    model = app.store.settings()["live_model"]
-    if app.demo or model not in LIVE_MODELS:
-        raise AppError("Enable a GPT-Live model in Models first.")
+    if app.demo:
+        raise AppError("The demo uses a local voice fixture.")
     if not (app.store.read_key() or os.getenv("OPENAI_API_KEY")):
         raise AppError("Add an OpenAI API key in Secrets first.")
-    body = await json_body(request) if request.headers.get("content-type") else {}
+    body = await json_body(request)
     thread_id = body.get("thread_id")
-    if thread_id is not None:
-        if not isinstance(thread_id, str):
-            raise AppError("Invalid conversation.")
-        with app.store.connect() as db:
-            app.journal.access(db, thread_id, request.state.user, active=True)
-    return JSONResponse({"ticket": app.tickets.issue(request.state.user, model, thread_id,
-                                                     debug=body.get("debug") is True)})
+    if not isinstance(thread_id, str):
+        raise AppError("Choose a conversation first.")
+    with app.store.connect() as db:
+        app.journal.access(db, thread_id, request.state.user, active=True)
+    ticket = app.tickets.issue(
+        request.state.user, thread_id, debug=body.get("debug") is True, deep=body.get("deep") is True,
+    )
+    return JSONResponse({"ticket": ticket})
 
 
-async def live_audio(socket: WebSocket) -> None:
+async def voice_audio(socket: WebSocket) -> None:
     app = socket.app.state.runtime
     protocols = socket.scope.get("subprotocols", [])
     user = socket.headers.get("x-remote-user-id", "")
     if (app.demo or not socket.client or socket.client.host != SUPERVISOR_PEER or not user
-            or len(protocols) != 2 or protocols[0] != PROTOCOL
+            or len(protocols) != 2 or protocols[0] != VOICE_PROTOCOL
             or socket.headers.get("sec-fetch-site") == "cross-site"):
         await socket.close(code=1008)
         return
     ticket = app.tickets.consume(protocols[1], user)
+    if ticket is None:
+        await socket.close(code=1008)
+        return
     try:
-        verified = ticket is not None and await app.home.is_admin(user)
+        verified = await app.home.is_admin(user)
+        if verified:
+            with app.store.connect() as db:
+                app.journal.access(db, ticket.thread_id, user, active=True)
     except AppError:
         verified = False
-    if not verified or ticket.model != app.store.settings()["live_model"]:
+    if not verified:
         await socket.close(code=1008)
         return
 
-    await socket.accept(subprotocol=PROTOCOL)
-    session = LiveSession(socket, app, user, thread_id=ticket.thread_id, debug=ticket.debug)
+    await socket.accept(subprotocol=VOICE_PROTOCOL)
+    session = VoiceSession(
+        socket, app, user, thread_id=ticket.thread_id, debug=ticket.debug, deep=ticket.deep,
+    )
     try:
-        await run_live(session, ticket.model)
+        if app.voice_slot.locked():
+            await session.send("error", "Another voice conversation is active.")
+        else:
+            async with app.voice_slot:
+                await session.run()
     finally:
         if socket.application_state == socket.client_state == WebSocketState.CONNECTED:
             with suppress(OSError, WebSocketDisconnect):
@@ -733,8 +775,8 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         app.state.runtime = Runtime(
             store=store, home=home, provider=DemoProvider() if demo else OpenAIProvider(store),
             journal=Journal(store), knowledge=Knowledge(store), inventory=inventory,
-            tickets=LiveTickets(), demo=demo, text_slots=asyncio.Semaphore(2),
-            audio_slot=asyncio.Lock(), live_slot=asyncio.Lock(),
+            tickets=VoiceTickets(), demo=demo, text_slots=asyncio.Semaphore(2),
+            audio_slot=asyncio.Lock(), voice_slot=asyncio.Lock(),
             satellites=Satellites(store, enabled=satellite_tls is not None and not demo),
         )
         watcher = None if demo else asyncio.create_task(home.watch())
@@ -771,8 +813,8 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/mcp-prototype", mcp_prototype, methods=["POST"]),
         Route("/api/transcribe", transcribe, methods=["POST"]),
         Route("/api/speak", speak, methods=["POST"]),
-        Route("/api/live-ticket", live_ticket, methods=["POST"]),
-        WebSocketRoute("/api/live-audio", live_audio),
+        Route("/api/voice-ticket", voice_ticket, methods=["POST"]),
+        WebSocketRoute("/api/voice-audio", voice_audio),
         Route("/api/satellites", satellites_view, methods=["GET", "POST"]),
         Mount("/static", StaticFiles(directory=STATIC), name="static"),
     ]

@@ -1,12 +1,8 @@
 # Explicit consent
 
-Text chat, local push-to-talk transcripts and Live input transcripts use the same home-agent
-consent checker. The checker uses the configured text model at its normal reasoning effort.
-Live delegates the original input transcript; its own generated reply is never consent.
-Repeated Live delegations cannot repeat a change within the same utterance. With conversation
-recording off, a pending review and the latest approved frame remain scoped to that Live session
-for follow-ups; action receipts and their consent evidence still persist for audit.
-See [Live voice lifecycle](live.md) for missed-delegation recovery, timeouts and call limits.
+Text chat and voice transcripts use the same home-agent permission checks. With household
+recording off, a pending review and the latest approved frame remain scoped to the current
+voice session. See the [voice lifecycle](live.md) for turn boundaries and timeouts.
 
 `Accept explicit consent` runs a separate bounded model call with only the current user message,
 the exact validated action plan and, when applicable, one recent pending plan's original user

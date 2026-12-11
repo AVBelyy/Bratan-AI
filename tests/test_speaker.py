@@ -1,10 +1,12 @@
 """Paired speaker turn boundaries and local stop behavior."""
 
 import asyncio
+import json
 from struct import pack
 from unittest.mock import AsyncMock, patch
 
-from bratan_ai.speaker import MIC_BLOCK, SpeakerSession, Utterance
+from bratan_ai.journal import HOUSEHOLD
+from bratan_ai.voice_session import MIC_BLOCK, Utterance, VoiceSession
 from bratan_ai.web import create_app
 from starlette.websockets import WebSocketState
 
@@ -55,7 +57,7 @@ def test_echo_and_native_stop_keep_two_real_turns_in_one_thread(tmp_path):
                 live_pause_ms=2000,
             )
             socket = SpeakerSocket()
-            speaker = SpeakerSession(socket, runtime)
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             speaker.idle_seconds = 0.15
             transcription = AsyncMock(side_effect=["Как у тебя дела?", "Привет"])
             first_cancelled = asyncio.Event()
@@ -74,9 +76,9 @@ def test_echo_and_native_stop_keep_two_real_turns_in_one_thread(tmp_path):
                     socket.put(pcm=QUIET * 10)
 
             with (
-                patch("bratan_ai.speaker.transcribe", transcription),
-                patch("bratan_ai.speaker.stream_reply", render),
-                patch("bratan_ai.speaker.os.getenv", return_value="fixture"),
+                patch("bratan_ai.voice_session.transcribe", transcription),
+                patch("bratan_ai.voice_session.stream_reply", render),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -106,5 +108,91 @@ def test_echo_and_native_stop_keep_two_real_turns_in_one_thread(tmp_path):
                 "Как у тебя дела?", "Привет",
             ]
             assert all(turn["status"] == "complete" for turn in page["turns"])
+
+    asyncio.run(scenario())
+
+
+def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
+    from bratan_ai.home import HomeAssistant
+    from bratan_ai.web import SUPERVISOR_PEER, VOICE_PROTOCOL
+    from test_app import HTTP
+
+    async def scenario():
+        app = create_app(tmp_path)
+        user = "example-admin"
+        transcription = AsyncMock(side_effect=["Как у тебя дела?", "Привет"])
+
+        async def synthesize(_store, _key, _text, emit):
+            await emit(b"ab")
+
+        incoming = asyncio.Queue()
+        outgoing = asyncio.Queue()
+
+        def question():
+            incoming.put_nowait({"type": "websocket.receive", "bytes": VOICE * 4})
+            for _ in range(10):
+                incoming.put_nowait({"type": "websocket.receive", "bytes": QUIET * 10})
+
+        def command(value):
+            incoming.put_nowait({"type": "websocket.receive", "text": value})
+
+        async def expect(kind):
+            async with asyncio.timeout(2):
+                while True:
+                    event = json.loads((await outgoing.get())["text"])
+                    if event["type"] == kind:
+                        return event["value"]
+
+        with (
+            patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            patch.object(HomeAssistant, "is_admin", AsyncMock(return_value=True)),
+            patch.object(HomeAssistant, "watch", AsyncMock()),
+            patch("bratan_ai.voice_session.transcribe", transcription),
+            patch("bratan_ai.voice_session.stream_reply", synthesize),
+        ):
+            async with app.router.lifespan_context(app):
+                runtime = app.state.runtime
+                runtime.store.save_settings("", 1_000_000, 10_000_000, live_pause_ms=2000)
+                thread = runtime.journal.create(user)["id"]
+                headers = ((b"x-remote-user-id", user.encode()),)
+                status, body = await HTTP(app, SUPERVISOR_PEER).request(
+                    "/api/voice-ticket", {"thread_id": thread, "debug": True},
+                    headers=(*headers, (b"x-bratan-request", b"1")),
+                )
+                assert status == 200
+                scope = {
+                    "type": "websocket", "path": "/api/voice-audio",
+                    "client": (SUPERVISOR_PEER, 12345), "headers": headers,
+                    "subprotocols": [VOICE_PROTOCOL, json.loads(body)["ticket"]],
+                }
+                incoming.put_nowait({"type": "websocket.connect"})
+                task = asyncio.create_task(app(scope, incoming.get, outgoing.put))
+                try:
+                    accepted = await asyncio.wait_for(outgoing.get(), 2)
+                    assert accepted["subprotocol"] == VOICE_PROTOCOL
+                    await expect("ready")
+                    for text in ("Как у тебя дела?", "Привет"):
+                        question()
+                        await expect("processing")
+                        turn = await expect("input")
+                        assert turn["text"] == text
+                        assert (await expect("turn_result"))["id"] == turn["id"]
+                        await expect("reply")
+                        assert (await asyncio.wait_for(outgoing.get(), 2))["bytes"] == b"ab"
+                        await expect("audio_end")
+                        question()  # Echo before the explicit return to listening is discarded.
+                        command("playback_finished")
+                        command("listen")
+                    command("stop")
+                    assert (await expect("closed"))["reason"] == "stopped"
+                    await asyncio.wait_for(task, 2)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+                page = runtime.journal.page(thread, user)
+                assert [turn["user_text"] for turn in page["turns"]] == ["Как у тебя дела?", "Привет"]
+                assert transcription.await_count == 2
+                assert runtime.store.usage()["daily"] == 0
 
     asyncio.run(scenario())

@@ -1,6 +1,6 @@
 # Agent context and Home Assistant tools
 
-Text, local voice and Live delegation use the same backend agent. The model
+Text and voice use the same backend agent. The model
 resolves language, aliases, names and ambiguity. There is no keyword-based
 preselection of entities or memories, and no local command parser that
 can expand a specific device into a room-wide action before the model runs.
@@ -64,7 +64,7 @@ Approved memories receive 24 KB on every turn. Partial context is labeled;
 A memory can also be read by its stable ID. Memories are data, not authority to
 perform unrequested actions.
 
-All approved memories are shared across text chat, browser Live and paired home
+All approved memories are shared across text chat, dashboard voice and paired home
 speakers, including entries saved under the older personal/household model.
 Unapproved memories still require approval. Conversation history and action
 receipts retain their thread/user access checks; sharing memory does not expose

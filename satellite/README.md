@@ -42,7 +42,7 @@ The integration uses the native ESPHome Assist subscription in Home Assistant Co
 
 ThirdReality replies stream as PCM in a CAF container so its FFmpeg player can start before several seconds of audio have arrived. A short buffer holds real audio at startup. The stream waits for more PCM during gaps and ends after speech stops so the player can drain its final samples. Other ESPHome speakers continue to receive PCM in WAV.
 
-Each completed recording is transcribed once with `gpt-transcribe`. The shared text agent runs tools and records the canonical answer, then Bratan renders the reply as audio. The Usage view shows the estimated transcription cost and the reply synthesis charge alongside text and dashboard Live. Waiting for a follow-up uses no GPT-Live connection.
+Each completed recording is transcribed once with `gpt-transcribe`. The shared text agent runs tools and records the canonical answer, then Bratan renders the reply as audio. The Usage view shows the estimated transcription cost and the reply synthesis charge alongside text. The dashboard uses the same voice session.
 
 [ThirdReality firmware](https://github.com/thirdreality/voice-music-assistant) · [Voice PE firmware](https://github.com/esphome/home-assistant-voice-pe) · [ESPHome voice assistant](https://esphome.io/components/voice_assistant/)
 

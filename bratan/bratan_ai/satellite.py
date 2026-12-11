@@ -15,8 +15,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from .errors import AppError
-from .journal import utcnow
-from .speaker import SpeakerSession
+from .journal import HOUSEHOLD, utcnow
+from .voice_session import VoiceSession
 
 AUTH_PREFIX = "Bearer "
 SUBPROTOCOL = "bratan-satellite.v2"
@@ -126,16 +126,16 @@ class Satellites:
             if type(confidence) is not int or not 0 <= confidence <= 1000:
                 await socket.close(code=1003)
                 return
-            if app.live_slot.locked() or not await self.elect(user, confidence):
+            if app.voice_slot.locked() or not await self.elect(user, confidence):
                 await socket.send('{"type":"skip","value":null}')
                 return
             self.active_socket = socket
             try:
-                if app.live_slot.locked():
+                if app.voice_slot.locked():
                     await socket.send('{"type":"skip","value":null}')
                     return
-                async with app.live_slot:
-                    await SpeakerSession(AudioSocket(socket), app).run()
+                async with app.voice_slot:
+                    await VoiceSession(AudioSocket(socket), app, HOUSEHOLD, household=True).run()
             finally:
                 self.active_id = self.active_socket = None
         except (ConnectionClosed, ValueError, TimeoutError):

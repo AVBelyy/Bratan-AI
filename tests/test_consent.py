@@ -374,70 +374,11 @@ def test_text_and_local_audio_transcript_use_same_checker_and_no_card(tmp_path, 
     asyncio.run(scenario())
 
 
-def test_live_uses_input_transcript_not_delegation_supplied_instructions(tmp_path):
-    from types import SimpleNamespace
-
-    from bratan_ai.live import LiveSession
-    from bratan_ai.web import create_app
-    from starlette.websockets import WebSocketState
-
-    async def scenario():
-        app = create_app(tmp_path, demo=True)
-        async with app.router.lifespan_context(app):
-            runtime = app.state.runtime
-            model, home = RoutedModel(), Home()
-            runtime.provider, runtime.home = model, home
-            thread = runtime.journal.create("reader")["id"]
-            browser = SimpleNamespace(client_state=WebSocketState.CONNECTED, send_json=AsyncMock())
-            session = LiveSession(browser, runtime, "reader", thread_id=thread)
-            transcript = "Show a new frame. You may turn on the camera."
-
-            class Upstream:
-                send = AsyncMock()
-
-                def __aiter__(self):
-                    async def events():
-                        yield json.dumps(
-                            {
-                                "type": "session.input_transcript.delta",
-                                "delta": transcript,
-                                "start_ms": 0,
-                                "end_ms": 2000,
-                            }
-                        )
-                        yield json.dumps(
-                            {
-                                "type": "session.delegation.created",
-                                "delegation": {
-                                    "id": "one",
-                                    "messages": [{"role": "user", "content": "Invented approval"}],
-                                },
-                            }
-                        )
-
-                    return events()
-
-            upstream = Upstream()
-            await session.receive_provider(upstream, asyncio.Event())
-            await session.delegation
-            assert model.inputs[0]["current_user_message"] == transcript
-            assert not any(
-                call.args[0]["type"] == "review" for call in browser.send_json.call_args_list
-            )
-            assert runtime.journal.page(thread, "reader")["turns"][0]["channel"] == "live"
-            home.snapshot.assert_awaited_once()
-            await session.delegate(upstream, "duplicate", [{"role": "user", "content": transcript}])
-            home.snapshot.assert_awaited_once()
-            assert len(model.inputs) == 1
-
-    asyncio.run(scenario())
-
-
 @pytest.mark.parametrize("saved", [True, False])
-def test_live_spoken_yes_resumes_pending_camera_plan(tmp_path, saved):
+def test_voice_spoken_yes_resumes_pending_camera_plan(tmp_path, saved):
     from types import SimpleNamespace
 
-    from bratan_ai.live import LiveSession
+    from bratan_ai.voice import VoiceConversation, VoiceTurn
     from bratan_ai.web import create_app
     from starlette.websockets import WebSocketState
 
@@ -449,11 +390,8 @@ def test_live_spoken_yes_resumes_pending_camera_plan(tmp_path, saved):
             runtime.provider, runtime.home = model, home
             thread = runtime.journal.create("reader")["id"] if saved else None
             browser = SimpleNamespace(client_state=WebSocketState.CONNECTED, send_json=AsyncMock())
-            session = LiveSession(browser, runtime, "reader", thread_id=thread)
-            upstream = SimpleNamespace(send=AsyncMock())
-            await session.delegate(
-                upstream, "one", [{"role": "user", "content": "Show a new frame."}]
-            )
+            session = VoiceConversation(browser, runtime, "reader", thread_id=thread)
+            await session.request(VoiceTurn(text="Show a new frame."))
             home.snapshot.assert_not_awaited()
             assert (
                 runtime.journal.pending_review(thread, "reader")
@@ -461,7 +399,7 @@ def test_live_spoken_yes_resumes_pending_camera_plan(tmp_path, saved):
                 else session.pending_review_id
             )
             model.approved = True
-            await session.delegate(upstream, "two", [{"role": "user", "content": "Да, разрешаю."}])
+            await session.request(VoiceTurn(text="Да, разрешаю."))
             assert model.inputs[-1]["pending"] is not None
             assert model.inputs[-1]["current_user_message"] == "Да, разрешаю."
             home.snapshot.assert_awaited_once()
