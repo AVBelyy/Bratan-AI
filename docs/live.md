@@ -6,9 +6,9 @@ the selected thread with **Record**. A paired speaker opens a household session 
 1. Bratan buffers 16 kHz microphone audio until the configured speech pause. It keeps up to
    half a second before speech onset and after the last detected syllable. The end-of-speech
    threshold is more sensitive than the onset threshold so quiet endings stay in the recording.
-2. The client pauses capture. Bratan sends the completed recording to `gpt-transcribe` with
-   Russian and English language hints. A result identified solely as another language is treated
-   as an unrecognized request and the microphone reopens.
+2. The client pauses capture. Bratan sends the completed recording to `gpt-transcribe` for
+   automatic language detection, with Russian and English as hints for ambiguous audio.
+   The transcript preserves the speaker's language, including changes of language within a turn.
 3. The shared text agent runs the request with the conversation's tools and permissions.
    Bratan saves the transcript, canonical answer, actions and debug trace in the selected thread.
 4. `gpt-realtime-2.1-mini` renders the answer as 24 kHz PCM with Cedar. Bratan checks that

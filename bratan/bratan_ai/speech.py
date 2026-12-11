@@ -127,11 +127,12 @@ async def synthesize_part(store, key, script, limit):
 
 
 TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions"
-TRANSCRIPTION_LANGUAGES = ("ru", "en")
+TRANSCRIPTION_LANGUAGE_HINTS = ("ru", "en")
 TRANSCRIPTION_PROMPT = (
-    "A spoken request to the Bratan home assistant in Russian or English. The speaker may "
-    "switch between Russian and English or use English device and room names in Russian speech. "
-    "Write only what is audible, in the original language."
+    "A spoken request to a multilingual home assistant. Russian and English are common here. "
+    "Favor them only when the audio is ambiguous about the language. Transcribe what is audible "
+    "in its original language and script, whatever the speaker uses. Preserve language switches "
+    "and names as spoken. Do not translate."
 )
 
 
@@ -157,7 +158,7 @@ def _transcribe(store, key, pcm, rate):
                 headers={"Authorization": f"Bearer {key}"},
                 data={
                     "model": "gpt-transcribe",
-                    "languages[]": TRANSCRIPTION_LANGUAGES,
+                    "languages[]": TRANSCRIPTION_LANGUAGE_HINTS,
                     "prompt": TRANSCRIPTION_PROMPT,
                 },
                 files={"file": ("utterance.wav", recording.getvalue(), "audio/wav")},
@@ -170,13 +171,6 @@ def _transcribe(store, key, pcm, rate):
             transcript = body.get("text") if isinstance(body, dict) else None
             if not isinstance(transcript, str) or len(transcript) > 6000:
                 raise AppError("The transcription service returned an invalid result.", 502)
-            languages = body.get("languages")
-            if isinstance(languages, list):
-                detected = {item["code"] for item in languages if isinstance(item, dict)
-                            and isinstance(item.get("code"), str)}
-                if detected and detected.isdisjoint(TRANSCRIPTION_LANGUAGES):
-                    LOGGER.info("Voice transcription detected only unexpected languages")
-                    return ""
             return transcript.strip()
     except (requests.RequestException, ValueError) as error:
         raise AppError("The voice service could not transcribe the request.", 502) from error

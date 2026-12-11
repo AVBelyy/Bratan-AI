@@ -128,15 +128,15 @@ def test_long_speech_keeps_all_sentences_after_the_former_limit():
     assert " ".join(parts) == text
 
 
-@pytest.mark.parametrize(("detected", "text", "expected"), [
-    ([{"code": "ru"}], "Как дела?", "Как дела?"),
-    ([{"code": "ru"}, {"code": "en"}], "Включи floor lamp.", "Включи floor lamp."),
-    ([{"code": "sr"}], "Како ће бити?", ""),
-    ([], "Hello.", "Hello."),
+@pytest.mark.parametrize(("detected", "text"), [
+    ([{"code": "ru"}], "Как дела?"),
+    ([{"code": "ru"}, {"code": "en"}], "Включи floor lamp."),
+    ([{"code": "uk"}], "Як у тебе справи?"),
+    ([{"code": "cmn"}], "你好，你今天好吗？"),
+    ([{"code": "sr"}], "Како си?"),
+    ([], "Hello."),
 ])
-def test_transcription_sends_bilingual_hints_without_altering_pcm_or_text(
-    tmp_path, detected, text, expected,
-):
+def test_transcription_preserves_languages_and_pcm_with_a_soft_prior(tmp_path, detected, text):
     from bratan_ai.speech import _transcribe
 
     store = Store(tmp_path)
@@ -146,10 +146,12 @@ def test_transcription_sends_bilingual_hints_without_altering_pcm_or_text(
     with patch("bratan_ai.speech.requests.Session") as session:
         client = session.return_value.__enter__.return_value
         client.post.return_value = response
-        assert _transcribe(store, "fixture", pcm, 16000) == expected
+        assert _transcribe(store, "fixture", pcm, 16000) == text
     request = client.post.call_args.kwargs
     assert request["data"]["languages[]"] == ("ru", "en")
-    assert "switch between Russian and English" in request["data"]["prompt"]
+    assert "language" not in request["data"]
+    assert "Russian and English are common" in request["data"]["prompt"]
+    assert "only when the audio is ambiguous" in request["data"]["prompt"]
     with wave.open(io.BytesIO(request["files"]["file"][1])) as recording:
         assert recording.getframerate() == 16000
         assert recording.readframes(16000) == pcm
