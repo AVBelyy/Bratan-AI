@@ -76,7 +76,9 @@ async def synthesize_part(store, key, script, limit):
     try:
         async with asyncio.timeout(30), connect(
             SPEECH_SOCKET, additional_headers={"Authorization": f"Bearer {key}"},
-            proxy=None, open_timeout=5, close_timeout=1, max_size=512 * 1024,
+            # The reply and usage are final at response.done. Keep the close
+            # handshake from delaying delivery of otherwise complete audio.
+            proxy=None, open_timeout=5, close_timeout=0.15, max_size=512 * 1024,
         ) as socket:
             await socket.send(json.dumps({
                 "type": "response.create",
