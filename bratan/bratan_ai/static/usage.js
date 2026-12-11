@@ -5,7 +5,7 @@ const usageDate = new Intl.DateTimeFormat("en-US", {
   month: "short", day: "numeric", timeZone: "UTC",
 });
 const usageMoney = new Intl.NumberFormat("en-US", {
-  style: "currency", currency: "USD", maximumFractionDigits: 4,
+  style: "currency", currency: "USD", maximumFractionDigits: 2,
 });
 const usagePercent = new Intl.NumberFormat("en-US", {
   style: "percent", maximumFractionDigits: 2,
@@ -21,6 +21,10 @@ const usageTime = new Intl.DateTimeFormat("en-GB", {
   hourCycle: "h23", timeZone: "UTC",
 });
 const usagePlot = { width: 440, height: 220, left: 55, right: 408, top: 16, bottom: 172 };
+
+function formatUsageCost(amount) {
+  return amount > 0 && amount < 5_000 ? "<$0.01" : usageMoney.format(amount / 1e6);
+}
 
 function plotElement(name, attributes, label) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", name);
@@ -150,8 +154,7 @@ function renderUsage(period, { start, end, limit }, asOf, receipts) {
   const fraction = limit ? total / limit : 0;
   el(period + "-percent").textContent = !limit ? "Paused" :
     fraction > 0 && fraction < 0.0001 ? "<0.01%" : usagePercent.format(fraction);
-  const cost = total > 0 && total < 100 ? "<$0.0001" : usageMoney.format(total / 1e6);
-  el(period + "-cost").textContent = cost + " / " + usageMoney.format(limit / 1e6);
+  el(period + "-cost").textContent = formatUsageCost(total) + " / " + usageMoney.format(limit / 1e6);
 
   const { width, height, left, right, top, bottom } = usagePlot;
   const x = (time) => (left + (right - left) * (time - from) / (until - from)).toFixed(2);
@@ -219,7 +222,7 @@ function renderUsageBreakdown(period, summary = {}) {
   ].filter(([, amount]) => amount).sort((left, right) => right[1] - left[1]);
   const breakdown = el(period + "-breakdown");
   breakdown.textContent = lines.map(([label, amount]) =>
-    label + " " + usageMoney.format(amount / 1e6)).join(" · ");
+    label + " " + formatUsageCost(amount)).join(" · ");
   breakdown.hidden = !lines.length;
 }
 
