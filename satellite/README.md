@@ -40,7 +40,7 @@ bratan_voice:
 
 The integration uses the native ESPHome Assist subscription in Home Assistant Core 2026.12. Check it after a Core or device firmware update. Other ESPHome speakers can use the same path if they expose native TCP microphone audio and a separate announcement player, and report native voice announcement completion. Add each speaker as another entry under `speakers` with its own pairing token.
 
-Home Assistant publishes each complete PCM reply as a finite CAF file for ThirdReality and as WAV for other ESPHome speakers. The device can fetch the file again while the announcement is active. Home Assistant removes the URL when playback ends or is stopped.
+Home Assistant publishes each complete PCM reply as a finite WAV file. This also works around ThirdReality playback failures observed with larger CAF replies. The device can fetch the file again while the announcement is active. Home Assistant removes the URL when playback ends or is stopped.
 
 Each completed recording is transcribed once with `gpt-transcribe`. The shared text agent runs tools and records the canonical answer, then Bratan renders the reply as audio. The Usage view shows the estimated transcription cost and the reply synthesis charge alongside text. The dashboard uses the same voice session.
 

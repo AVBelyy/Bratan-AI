@@ -30,6 +30,7 @@ class VoiceTurn:
     text: str = ""
     deep: bool = False
     result: str | None = None
+    answer_source: str = "local"
     created: str = field(default_factory=utcnow)
 
 
@@ -144,6 +145,7 @@ class VoiceConversation:
                     )
                 else:
                     async with asyncio.timeout(VOICE_REQUEST_SECONDS), self.app.text_slots:
+                        work.answer_source = "model"
                         if not self.thread_id:
                             messages = [*messages[:-1], *self.history_evidence, messages[-1]]
                         async for kind, value in reply(

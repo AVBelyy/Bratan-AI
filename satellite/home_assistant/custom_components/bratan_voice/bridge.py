@@ -4,7 +4,9 @@ import asyncio
 import json
 import logging
 from contextlib import suppress
+from functools import partial
 from time import monotonic
+from uuid import uuid4
 
 import aiohttp
 from aioesphomeapi import APIConnectionError
@@ -26,26 +28,51 @@ class BridgeCall:
         self.tls = tls
         self.speaker = speaker
         self.started = monotonic()
+        self.call_id = uuid4().hex[:16]
+        self.turn = 0
         self.stopped = asyncio.Event()
         self.audio = CaptureBuffer(BUFFER_SECONDS)
         self.phase = "listening"
+        self.first_packet = False
+        self.player_changes = 0
+        self.mark("wake_received")
+
+    def mark(self, event, *, turn=None, **fields):
+        details = "".join(f" {key}={value}" for key, value in fields.items())
+        _LOGGER.info(
+            "voice call=%s turn=%d side=ha ms=%.0f event=%s%s", self.call_id,
+            self.turn if turn is None else turn, (monotonic() - self.started) * 1000,
+            event, details,
+        )
 
     def feed(self, pcm):
-        if self.phase == "listening" and not self.stopped.is_set() and not self.audio.offer(pcm):
-            _LOGGER.warning("Bratan speaker microphone buffer rejected an audio packet")
+        if self.phase != "listening" or self.stopped.is_set() or not pcm:
+            return
+        if not self.first_packet:
+            self.first_packet = True
+            self.mark("microphone_pcm", turn=self.turn + 1)
+        if not self.audio.offer(pcm):
+            self.mark("microphone_buffer_rejected", bytes=len(pcm))
             self.speaker.error()
             self.stopped.set()
 
     def resume(self):
         if self.phase != "follow_up" or self.stopped.is_set():
             return False
-        self.speaker.release()
         self.phase = "listening"
+        self.first_packet = False
+        self.mark("microphone_reopened")
         self.audio.control("listen")
         self.speaker.start(buffered_wake=False)
         return True
 
-    def playback_finished(self):
+    def player_state(self, state):
+        if self.phase in ("playing", "follow_up") and self.player_changes < 8:
+            self.player_changes += 1
+            self.mark("player_state", phase=self.phase, state=state)
+
+    def playback_finished(self, success):
+        self.mark("device_announcement_finished", phase=self.phase, success=success)
         if self.phase != "playing":
             return
         self.speaker.release()
@@ -53,7 +80,7 @@ class BridgeCall:
         self.audio.control("playback_finished")
         # ESPHome reports playback completion both after EOF and after local
         # stop. Reopen the native microphone in either case.
-        self.speaker.request_follow_up()
+        self.speaker.request_follow_up(partial(self.mark, turn=self.turn))
 
     async def capture(self, socket):
         while True:
@@ -75,25 +102,32 @@ class BridgeCall:
                 event = json.loads(message.data)
                 match event.get("type"):
                     case "speech_started":
+                        self.turn += 1
+                        self.player_changes = 0
+                        self.mark("speech_started")
                         self.speaker.speech_started()
                     case "processing":
                         self.phase = "processing"
+                        self.mark("processing")
                         self.audio.clear()
                         self.speaker.processing()
                     case "reply":
                         self.phase = "buffering"
+                        self.mark("reply_received")
                         self.speaker.play(event["value"])
                     case "audio_end":
                         self.phase = "playing"
-                        self.speaker.complete()
+                        self.speaker.complete(partial(self.mark, turn=self.turn))
                     case "no_speech":
                         self.phase = "follow_up"
-                        self.speaker.request_follow_up()
+                        self.mark("no_speech")
+                        self.speaker.request_follow_up(partial(self.mark, turn=self.turn))
                     case "error":
                         self.speaker.error()
-                        _LOGGER.warning("Bratan speaker call failed: %s", event.get("value"))
+                        self.mark("app_error", phase=self.phase)
                         return
                     case "closed":
+                        self.mark("app_closed", phase=self.phase)
                         return
             elif message.type is aiohttp.WSMsgType.ERROR:
                 raise ConnectionError("Bratan speaker socket closed with an error")
@@ -106,16 +140,16 @@ class BridgeCall:
                 timeout=aiohttp.ClientWSTimeout(ws_close=1),
             )
         try:
-            await socket.send_json({"type": "wake", "confidence": 500})
+            await socket.send_json({
+                "type": "wake", "confidence": 500, "call_id": self.call_id,
+            })
             event = await socket.receive_json(timeout=READY_TIMEOUT)
             if event.get("type") == "skip":
+                self.mark("skipped")
                 return
             if event.get("type") != "ready" or socket.protocol != PROTOCOL:
                 raise ConnectionError("Bratan did not accept the turn-based speaker call")
-            _LOGGER.debug(
-                "Bratan speaker ready after %.0f ms with %d ms of microphone audio queued",
-                (monotonic() - self.started) * 1000, self.audio.duration_ms,
-            )
+            self.mark("app_ready", queued_mic_ms=self.audio.duration_ms)
             capture = asyncio.create_task(self.capture(socket))
             receive = asyncio.create_task(self.receive(socket))
             try:
@@ -145,11 +179,12 @@ class BridgeCall:
         except (
             APIConnectionError, aiohttp.ClientError, OSError, TimeoutError, ValueError, TypeError,
         ) as error:
-            _LOGGER.warning("Bratan speaker call ended (%s)", type(error).__name__)
+            self.mark("bridge_error", phase=self.phase, error=type(error).__name__)
             self.speaker.error()
         finally:
             self.stopped.set()
             for task in (exchange, stop):
                 task.cancel()
             await asyncio.gather(exchange, stop, return_exceptions=True)
+            self.mark("bridge_closed", phase=self.phase)
             self.speaker.finish()

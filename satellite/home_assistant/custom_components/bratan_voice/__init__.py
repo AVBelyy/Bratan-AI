@@ -2,8 +2,11 @@
 
 import logging
 import ssl
+from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from secrets import token_urlsafe
 from urllib.parse import urlsplit
 
@@ -17,12 +20,13 @@ from homeassistant.components.esphome.media_player import EsphomeMediaPlayer
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.media_player.const import DATA_COMPONENT as PLAYERS
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.start import async_at_started
 
-from .audio import SILENCE, Playback
+from .audio import LIVE_RATE, SAMPLE_BYTES, SILENCE, Playback
 from .bridge import BridgeCall
 
 DOMAIN = "bratan_voice"
@@ -58,25 +62,51 @@ CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({
 })}, extra=vol.ALLOW_EXTRA)
 
 
+@dataclass(slots=True)
+class AudioClip:
+    body: bytes
+    mark: Callable
+    requests: int = 0
+
+
+class AudioResponse(web.Response):
+    def __init__(self, clip, mark):
+        super().__init__(body=clip.body, content_type="audio/wav",
+                         headers={"Cache-Control": "no-store"})
+        self.mark = mark
+
+    async def write_eof(self, data=b""):
+        mark, self.mark = self.mark, None
+        try:
+            await super().write_eof(data)
+        except OSError as error:
+            if mark:
+                mark("http_write_failed", error=type(error).__name__)
+            raise
+        if mark:
+            mark("http_written")
+
+
 class AudioView(HomeAssistantView):
     """Serve a per-announcement capability URL to the native speaker player."""
 
-    url = PLAYBACK_PATH + "/{key}.{extension}"
+    url = PLAYBACK_PATH + "/{key}.wav"
     name = "api:bratan_voice:playback"
     requires_auth = False
 
     def __init__(self):
         self.streams = {}
 
-    async def get(self, request, key, extension):
-        if key not in self.streams:
+    async def get(self, request, key):
+        clip = self.streams.get(key)
+        if clip is None:
             raise web.HTTPNotFound()
-        audio_extension, audio = self.streams[key]
-        if extension != audio_extension:
-            raise web.HTTPNotFound()
-        content_type = "audio/x-caf" if extension == "caf" else "audio/wav"
-        return web.Response(body=audio, content_type=content_type,
-                            headers={"Cache-Control": "no-store"})
+        clip.requests += 1
+        # A player can make multiple requests. Keep the first few and the final count.
+        mark = partial(clip.mark, attempt=clip.requests) if clip.requests <= 3 else None
+        if mark:
+            mark("http_request", status=200, range_request="Range" in request.headers)
+        return AudioResponse(clip, mark)
 
 
 class Speaker:
@@ -92,12 +122,13 @@ class Speaker:
         self.errored = False
         self.replaced = False
         self.follow_up = None
-        info = native.config_entry.runtime_data.device_info
-        self.thirdreality = bool(info and "thirdreality" in info.project_name.casefold())
 
     def event(self, event, data=None):
-        with suppress(APIConnectionError):
+        try:
             self.native.cli.send_voice_assistant_event(event, data)
+        except APIConnectionError:
+            return False
+        return True
 
     def start(self, buffered_wake):
         self.event(EVENT.VOICE_ASSISTANT_RUN_START)
@@ -112,8 +143,8 @@ class Speaker:
             announcement=True, **kwargs,
         )
 
-    def url(self, key, extension="wav"):
-        return f"{self.base_url}{PLAYBACK_PATH}/{key}.{extension}"
+    def url(self, key):
+        return f"{self.base_url}{PLAYBACK_PATH}/{key}.wav"
 
     def speech_started(self):
         self.event(EVENT.VOICE_ASSISTANT_STT_VAD_START)
@@ -123,7 +154,7 @@ class Speaker:
 
     def play(self, text):
         self.text = text
-        self.playback = Playback(caf=self.thirdreality)
+        self.playback = Playback()
 
     def append(self, pcm):
         if self.playback is not None:
@@ -131,36 +162,45 @@ class Speaker:
 
     def release(self):
         if self.key is not None:
-            self.view.streams.pop(self.key, None)
+            clip = self.view.streams.pop(self.key)
+            clip.mark("clip_released", requests=clip.requests)
         self.key = self.playback = None
 
-    def request_follow_up(self):
+    def request_follow_up(self, mark):
         async def announce():
             key = token_urlsafe(24)
-            self.view.streams[key] = ("wav", SILENCE)
+            clip = AudioClip(SILENCE, partial(mark, clip="follow_up"))
+            self.view.streams[key] = clip
+            mark("follow_up_requested")
             try:
-                await self.native.cli.send_voice_assistant_announcement_await_response(
+                response = await self.native.cli.send_voice_assistant_announcement_await_response(
                     self.url(key), timeout=6, start_conversation=True,
                 )
-            except (APIConnectionError, TimeoutError):
-                _LOGGER.warning("Bratan speaker did not reopen its microphone")
+                mark("follow_up_ack", success=response.success)
+            except (APIConnectionError, TimeoutError) as error:
+                mark("follow_up_failed", error=type(error).__name__)
             finally:
                 self.view.streams.pop(key, None)
+                clip.mark("clip_released", requests=clip.requests)
 
         self.follow_up = self.hass.async_create_task(announce(), "Bratan speaker follow-up")
 
-    def complete(self):
+    def complete(self, mark):
         if self.playback is None:
             raise ValueError("Bratan completed a reply without audio")
-        extension, audio = self.playback.complete()
+        pcm_bytes = len(self.playback.buffer)
+        audio = self.playback.complete()
         self.playback = None
         self.key = token_urlsafe(24)
-        self.view.streams[self.key] = (extension, audio)
+        self.view.streams[self.key] = AudioClip(audio, partial(mark, clip="reply"))
+        mark("clip_published", format="wav", pcm_bytes=pcm_bytes,
+             audio_ms=pcm_bytes * 1000 // (LIVE_RATE * SAMPLE_BYTES))
         self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "0"})
         self.event(EVENT.VOICE_ASSISTANT_TTS_START, {"text": self.text})
-        self.event(EVENT.VOICE_ASSISTANT_TTS_END, {
-            "url": self.url(self.key, extension),
+        sent = self.event(EVENT.VOICE_ASSISTANT_TTS_END, {
+            "url": self.url(self.key),
         })
+        mark("tts_event_sent", queued=sent)
         self.event(EVENT.VOICE_ASSISTANT_RUN_END)
 
     def error(self):
@@ -202,6 +242,9 @@ class Binding:
         )
         self.handlers = (self.start, self.stop, self.capture, self.announcement_finished)
         self.rewire(self.handlers)
+        self.unsubscribe_player = async_track_state_change_event(
+            hass, [options["player"]], self.player_state_changed,
+        )
 
     def rewire(self, handlers):
         native = self.native
@@ -254,14 +297,24 @@ class Binding:
     async def stop(self, abort):
         if self.call is None:
             await self.stock[1](abort)
-        elif self.call.phase == "listening" or (abort and self.call.phase == "processing"):
-            self.call.stopped.set()
+        else:
+            self.call.mark("device_stop_received", abort=abort, phase=self.call.phase)
+            if self.call.phase == "listening" or (abort and self.call.phase == "processing"):
+                self.call.stopped.set()
+
+    @callback
+    def player_state_changed(self, event):
+        if self.call is None:
+            return
+        old, new = event.data["old_state"], event.data["new_state"]
+        if new is not None and (old is None or old.state != new.state):
+            self.call.player_state(new.state)
 
     async def announcement_finished(self, message):
         if self.call is None:
             await self.stock[3](message)
         else:
-            self.call.playback_finished()
+            self.call.playback_finished(message.success)
 
     async def capture(self, pcm, other=None):
         if self.call is not None:
@@ -273,6 +326,7 @@ class Binding:
             await self.stock[2](pcm, other)
 
     def close(self):
+        self.unsubscribe_player()
         if self.call is not None:
             self.call.stopped.set()
         with suppress(APIConnectionError):

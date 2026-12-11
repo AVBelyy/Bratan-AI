@@ -126,6 +126,9 @@ class Satellites:
             if type(confidence) is not int or not 0 <= confidence <= 1000:
                 await socket.close(code=1003)
                 return
+            call_id = payload.get("call_id")
+            if not isinstance(call_id, str) or not re.fullmatch("[a-f0-9]{16}", call_id):
+                call_id = None
             if app.voice_slot.locked() or not await self.elect(user, confidence):
                 await socket.send('{"type":"skip","value":null}')
                 return
@@ -135,7 +138,9 @@ class Satellites:
                     await socket.send('{"type":"skip","value":null}')
                     return
                 async with app.voice_slot:
-                    await VoiceSession(AudioSocket(socket), app, HOUSEHOLD, household=True).run()
+                    await VoiceSession(
+                        AudioSocket(socket), app, HOUSEHOLD, household=True, call_id=call_id,
+                    ).run()
             finally:
                 self.active_id = self.active_socket = None
         except (ConnectionClosed, ValueError, TimeoutError):

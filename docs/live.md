@@ -35,3 +35,24 @@ already dispatched request, subject to its 25-second backend timeout.
 
 Usage reflects transcription duration, text tokens and synthesized audio. Idle follow-up
 time uses no provider session. Existing Live usage entries retain their historical amounts.
+
+## Playback diagnostics
+
+Enable the speaker milestones in Home Assistant's `configuration.yaml` by setting
+`custom_components.bratan_voice: info` under `logger.logs`.
+
+Read the existing Home Assistant journals with `ha apps logs local_bratan -v` and
+`ha core logs -v`. Search both for the same `voice call=<id>`, then match the `turn` number.
+The journal timestamps align the two processes. The `ms` field measures time since the call
+started in each process. For a paired speaker the Home Assistant side starts at the native wake
+request, and the Bratan side starts when it accepts the audio socket.
+
+Bratan records speech detection, transcription, answer and synthesis boundaries, the PCM byte
+count, and the client's playback acknowledgment. Home Assistant records the submitted TTS
+event, the speaker's HTTP request and response write, reported player state changes, announcement
+success, and the follow-up microphone request. The announcement success flag comes from the
+device. The HTTP write and the player state alone do not confirm audible playback.
+
+These entries use the host journal's existing rotation and retention. The instrumentation logs
+voice milestones and the first three HTTP attempts for each clip. It stores no recordings,
+transcript text, credentials or playback URLs.

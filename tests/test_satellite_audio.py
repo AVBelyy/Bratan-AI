@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from struct import pack, unpack
+from struct import pack
 
 source = (
     Path(__file__).resolve().parents[1]
@@ -66,21 +66,8 @@ class SatelliteAudioTest(unittest.IsolatedAsyncioTestCase):
         last = pack("<h", -825) * 16
         playback.append(frame)
         playback.append(last)
-        extension, body = playback.complete()
-        self.assertEqual(extension, "wav")
+        body = playback.complete()
         self.assertEqual(body, audio.wav_header(len(frame) + len(last)) + frame + last)
-
-    def test_thirdreality_caf_announcement_has_exact_size_and_pcm(self):
-        playback = audio.Playback(caf=True)
-        frame = pack("<4h", -1200, 0, 2500, -400)
-        playback.append(frame)
-        extension, body = playback.complete()
-        self.assertEqual(extension, "caf")
-        self.assertEqual(
-            unpack(">4sHH4sqd4sIIIII4sqI", body[:-len(frame)]),
-            (b"caff", 1, 0, b"desc", 32, 24000.0, b"lpcm", 2, 2, 1, 1, 16, b"data", 12, 0),
-        )
-        self.assertEqual(body[-len(frame):], frame)
 
     def test_output_is_bounded(self):
         playback = audio.Playback()

@@ -20,14 +20,6 @@ def wav_header(length: int) -> bytes:
 SILENCE = wav_header(FRAME) + bytes(FRAME)
 
 
-def caf_header(length: int) -> bytes:
-    return struct.pack(
-        ">4sHH4sqd4sIIIII4sqI",
-        b"caff", 1, 0, b"desc", 32, float(LIVE_RATE), b"lpcm", 2,
-        SAMPLE_BYTES, 1, 1, SAMPLE_BYTES * 8, b"data", length + 4, 0,
-    )
-
-
 class CaptureBuffer:
     """Hold the oldest available post-wake audio until Bratan can consume it."""
 
@@ -67,8 +59,7 @@ class CaptureBuffer:
 class Playback:
     """Collect the full PCM before publishing an immutable announcement."""
 
-    def __init__(self, *, caf: bool = False):
-        self.extension = "caf" if caf else "wav"
+    def __init__(self):
         self.buffer = bytearray()
 
     def append(self, pcm: bytes) -> None:
@@ -76,9 +67,8 @@ class Playback:
             raise ValueError("Invalid or excessive Bratan playback audio")
         self.buffer.extend(pcm)
 
-    def complete(self) -> tuple[str, bytes]:
+    def complete(self) -> bytes:
         length = len(self.buffer)
         if not length:
             raise ValueError("Bratan sent an empty reply")
-        header = caf_header(length) if self.extension == "caf" else wav_header(length)
-        return self.extension, header + self.buffer
+        return wav_header(length) + self.buffer
