@@ -37,8 +37,12 @@ function post(path, body, signal) {
   });
 }
 
+function composerBusy() {
+  return Boolean(requestController || voiceBusy || recording || voiceActive || workspaceBusy);
+}
+
 function syncComposer() {
-  const busy = Boolean(requestController) || voiceBusy || Boolean(recording) || voiceActive || workspaceBusy;
+  const busy = composerBusy();
   for (const button of document.querySelectorAll(".thread-sidebar button, .thread-sidebar input, #thread-actions button, #thread-older")) {
     button.disabled = busy;
   }
@@ -437,7 +441,7 @@ document.querySelectorAll("[data-view]").forEach((button) => {
 el("composer").addEventListener("submit", (event) => {
   event.preventDefault();
   const text = el("message").value.trim();
-  if (text && !requestController && !voiceBusy && !voiceActive && !recording) {
+  if (text && !composerBusy()) {
     el("message").value = "";
     sendMessage(text);
   }

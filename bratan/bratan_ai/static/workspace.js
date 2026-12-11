@@ -40,7 +40,7 @@ function paragraph(text) {
 }
 
 async function threadAction(action) {
-  if (workspaceBusy || requestController || liveActive || voiceBusy || recording) return;
+  if (composerBusy()) return;
   workspaceBusy = true;
   syncComposer();
   try {
