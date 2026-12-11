@@ -213,10 +213,10 @@ function renderUsageBreakdown(period, summary = {}) {
   const reserved = (summary.live_reserved ?? 0) + (summary.speech_reserved ?? 0) +
     (summary.text_reserved ?? 0) + (summary.transcription_reserved ?? 0);
   const lines = [
-    ["Live", (summary.live_reported ?? 0) + (summary.live_estimated ?? 0)],
-    ["Reply audio", (summary.speech_reported ?? 0) + (summary.speech_estimated ?? 0)],
-    ["Transcription", summary.transcription_estimated],
-    ["Text", summary.text_reported],
+    ["Audio LLM", (summary.live_reported ?? 0) + (summary.live_estimated ?? 0)],
+    ["TTS", (summary.speech_reported ?? 0) + (summary.speech_estimated ?? 0)],
+    ["STT", summary.transcription_estimated],
+    ["Text LLM", summary.text_reported],
     ["Reserved", reserved],
     ["Legacy Live reserves", summary.legacy_live_reserved],
   ].filter(([, amount]) => amount).sort((left, right) => right[1] - left[1]);

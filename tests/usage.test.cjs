@@ -55,11 +55,11 @@ test("spending breakdown groups costs and orders each period by amount", async (
   context.renderUsage = () => {};
   await context.loadUsage();
   assert.deepEqual(elements["daily-breakdown"], {
-    textContent: "Live $0.55 · Text $0.26 · Reply audio $0.18 · Transcription $0.02",
+    textContent: "Audio LLM $0.55 · Text LLM $0.26 · TTS $0.18 · STT $0.02",
     hidden: false,
   });
   assert.deepEqual(elements["monthly-breakdown"], {
-    textContent: "Text $0.80 · Live $0.55 · Reply audio $0.18 · Reserved $0.02 · Transcription $0.02",
+    textContent: "Text LLM $0.80 · Audio LLM $0.55 · TTS $0.18 · Reserved $0.02 · STT $0.02",
     hidden: false,
   });
   assert.equal(context.formatUsageCost(1_000), "<$0.01");
