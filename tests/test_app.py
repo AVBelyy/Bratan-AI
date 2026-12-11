@@ -144,8 +144,11 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         status, data = await self.http.request("/api/usage")
         self.assertEqual(status, 200)
         result = json.loads(data)
-        self.assertEqual(set(result), {"as_of", "daily", "monthly", "receipts", "daily_breakdown"})
+        self.assertEqual(set(result), {
+            "as_of", "daily", "monthly", "receipts", "daily_breakdown", "monthly_breakdown",
+        })
         self.assertEqual(result["daily_breakdown"], {"text_reserved": 3_000})
+        self.assertEqual(result["monthly_breakdown"], {"text_reserved": 3_000})
         self.assertEqual(result["daily"]["limit"], 0)
         self.assertEqual(result["monthly"]["limit"], 100_000)
         self.assertEqual(len(result["receipts"]), 1)

@@ -27,7 +27,8 @@ class StoreTests(unittest.TestCase):
 
                 reserve_at("2028-01-31T23:59:59+00:00", 14_000)
                 reserve_at("2028-02-01T00:00:00+00:00", 30_000)
-                reserve_at("2028-02-28T23:59:59+00:00", 10_000)
+                speech = reserve_at("2028-02-28T23:59:59+00:00", 10_000)
+                store.settle_speech(speech, 10_000, estimated=True)
                 reserve_at("2028-02-29T00:00:00+00:00", 9_000)
                 voice = reserve_at("2028-02-29T00:00:50+00:00", 50_000)
                 store.settle_voice(voice, 12)
@@ -53,12 +54,21 @@ class StoreTests(unittest.TestCase):
                     ("2028-02-29T00:00:50+00:00", 10_000, None, None),
                     ("2028-02-29T00:01:10.123456+00:00", 27, 120, 30),
                 ])
+                self.assertEqual(history["daily_breakdown"], {
+                    "live_reported": 10_000, "text_reported": 27, "text_reserved": 9_000,
+                })
+                self.assertEqual(history["monthly_breakdown"], {
+                    "live_reported": 10_000, "speech_estimated": 10_000,
+                    "text_reported": 27, "text_reserved": 39_000,
+                })
                 self.assertEqual(totals["daily"], 19_027)
                 self.assertEqual(totals["monthly"], 59_027)
 
                 clock.now.return_value = datetime(2028, 3, 1, tzinfo=UTC)
                 reset = store.spending_history()
                 self.assertEqual(reset["receipts"], [])
+                self.assertEqual(reset["daily_breakdown"], {})
+                self.assertEqual(reset["monthly_breakdown"], {})
 
     def test_reservation_applies_to_voice_and_responses(self):
         with tempfile.TemporaryDirectory() as directory:

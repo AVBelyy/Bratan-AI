@@ -28,3 +28,41 @@ test("usage inspection selects cumulative spending and available tokens at the h
   assert.equal(monthly[usageIndexAt(monthly, 249)].input, 1440);
   assert.equal(usageIndexAt([], 250), -1);
 });
+
+test("spending breakdown groups costs and orders each period by amount", async () => {
+  const elements = { "daily-breakdown": {}, "monthly-breakdown": {} };
+  const usage = {
+    as_of: "2028-02-29T12:00:00Z",
+    daily: {},
+    monthly: {},
+    receipts: [],
+    daily_breakdown: {
+      live_reported: 500_000, live_estimated: 50_000, text_reported: 260_500,
+      speech_reported: 175_000, speech_estimated: 9_200, transcription_estimated: 17_900,
+    },
+  };
+  usage.monthly_breakdown = {
+    ...usage.daily_breakdown, text_reported: 800_000,
+    text_reserved: 10_000, speech_reserved: 10_000,
+  };
+  const context = vm.createContext({
+    window: { setInterval() {} },
+    el: (id) => elements[id],
+    api: async () => ({ json: async () => usage }),
+    showStatus() {},
+  });
+  vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/usage.js"), "utf8"), context);
+  context.renderUsage = () => {};
+  await context.loadUsage();
+  assert.deepEqual(elements["daily-breakdown"], {
+    textContent: "Live $0.55 · Text $0.2605 · Reply audio $0.1842 · Transcription $0.0179",
+    hidden: false,
+  });
+  assert.deepEqual(elements["monthly-breakdown"], {
+    textContent: "Text $0.80 · Live $0.55 · Reply audio $0.1842 · Reserved $0.02 · Transcription $0.0179",
+    hidden: false,
+  });
+  usage.daily_breakdown = {};
+  await context.loadUsage();
+  assert.deepEqual(elements["daily-breakdown"], { textContent: "", hidden: true });
+});

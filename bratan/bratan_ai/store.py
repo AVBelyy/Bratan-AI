@@ -162,6 +162,7 @@ class Store:
     def spending_history(self) -> dict:
         now = datetime.now(UTC)
         day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        next_day = day + timedelta(days=1)
         month = day.replace(day=1)
         next_month = (month + timedelta(days=32)).replace(day=1)
         with self.connect() as db:
@@ -174,7 +175,7 @@ class Store:
                 WHERE created >= ? AND created < ?
                 ORDER BY created, id
             """, (month.isoformat(), next_month.isoformat()))]
-            breakdown = dict(db.execute("""
+            breakdown = db.execute("""
                 SELECT CASE
                     WHEN settled = 0 AND billing = 'voice-reserved' THEN 'live_reserved'
                     WHEN settled = 0 AND billing = 'speech-reserved' THEN 'speech_reserved'
@@ -188,14 +189,20 @@ class Store:
                     WHEN billing = 'transcription-estimate' THEN 'transcription_estimated'
                     WHEN voice_seconds IS NOT NULL THEN 'live_reported'
                     ELSE 'text_reported'
-                END AS category, SUM(micro_usd)
+                END AS category,
+                    SUM(micro_usd) FILTER (WHERE created >= ? AND created < ?),
+                    SUM(micro_usd)
                 FROM usage WHERE created >= ? AND created < ? GROUP BY category
-            """, (day.isoformat(), (day + timedelta(days=1)).isoformat())))
+            """, (day.isoformat(), next_day.isoformat(), month.isoformat(),
+                  next_month.isoformat())).fetchall()
         return {
             "as_of": now.isoformat(),
-            "daily_breakdown": breakdown,
+            "daily_breakdown": {
+                category: daily for category, daily, _ in breakdown if daily is not None
+            },
+            "monthly_breakdown": {category: monthly for category, _, monthly in breakdown},
             "daily": {
-                "start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat(),
+                "start": day.isoformat(), "end": next_day.isoformat(),
                 "limit": int(caps.get("daily", DEFAULT_DAILY)),
             },
             "monthly": {

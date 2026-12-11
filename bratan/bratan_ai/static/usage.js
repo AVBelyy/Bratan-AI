@@ -206,29 +206,33 @@ function renderUsage(period, { start, end, limit }, asOf, receipts) {
   attachUsageInspection(el(period + "-chart"), plot, points, { from, until, now, limit, x, y });
 }
 
+function renderUsageBreakdown(period, summary = {}) {
+  const reserved = (summary.live_reserved ?? 0) + (summary.speech_reserved ?? 0) +
+    (summary.text_reserved ?? 0) + (summary.transcription_reserved ?? 0);
+  const lines = [
+    ["Live", (summary.live_reported ?? 0) + (summary.live_estimated ?? 0)],
+    ["Reply audio", (summary.speech_reported ?? 0) + (summary.speech_estimated ?? 0)],
+    ["Transcription", summary.transcription_estimated],
+    ["Text", summary.text_reported],
+    ["Reserved", reserved],
+    ["Legacy Live reserves", summary.legacy_live_reserved],
+  ].filter(([, amount]) => amount).sort((left, right) => right[1] - left[1]);
+  const breakdown = el(period + "-breakdown");
+  breakdown.textContent = lines.map(([label, amount]) =>
+    label + " " + usageMoney.format(amount / 1e6)).join(" · ");
+  breakdown.hidden = !lines.length;
+}
+
 let usageRequest;
 function loadUsage() {
   usageRequest ??= api("usage").then((response) => response.json())
-    .then(({ as_of, daily, monthly, receipts, daily_breakdown }) => {
+    .then(({ as_of, daily, monthly, receipts, daily_breakdown, monthly_breakdown }) => {
       const asOf = Date.parse(as_of);
       const dated = receipts.map(([created, ...values]) => [Date.parse(created), ...values]);
       renderUsage("daily", daily, asOf, dated);
       renderUsage("monthly", monthly, asOf, dated);
-      const summary = daily_breakdown || {};
-      const lines = [
-        ["Live reported", summary.live_reported],
-        ["Live estimated", summary.live_estimated],
-        ["Reply audio reported", summary.speech_reported],
-        ["Transcription estimated", summary.transcription_estimated],
-        ["Reply audio estimated", summary.speech_estimated],
-        ["Text calculated", summary.text_reported],
-        ["Reserved", (summary.live_reserved || 0) + (summary.speech_reserved || 0) + (summary.text_reserved || 0) + (summary.transcription_reserved || 0)],
-        ["Older Live reservations awaiting reconciliation", summary.legacy_live_reserved],
-      ].filter(([, amount]) => amount);
-      const breakdown = el("daily-breakdown");
-      breakdown.textContent = lines.map(([label, amount]) =>
-        label + " " + usageMoney.format(amount / 1e6)).join(" · ");
-      breakdown.hidden = !lines.length;
+      renderUsageBreakdown("daily", daily_breakdown);
+      renderUsageBreakdown("monthly", monthly_breakdown);
       showStatus("spending");
     }).finally(() => { usageRequest = null; });
   return usageRequest;
