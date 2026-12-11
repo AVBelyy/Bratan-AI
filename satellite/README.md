@@ -40,7 +40,7 @@ bratan_voice:
 
 The integration uses the native ESPHome Assist subscription in Home Assistant Core 2026.12. Check it after a Core or device firmware update. Other ESPHome speakers can use the same path if they expose native TCP microphone audio and a separate announcement player, and report native voice announcement completion. Add each speaker as another entry under `speakers` with its own pairing token.
 
-ThirdReality replies stream as PCM in a CAF container so its FFmpeg player can start before several seconds of audio have arrived. A short buffer holds real audio at startup. The stream waits for more PCM during gaps and ends after speech stops so the player can drain its final samples. Other ESPHome speakers continue to receive PCM in WAV.
+Home Assistant publishes each complete PCM reply as a finite CAF file for ThirdReality and as WAV for other ESPHome speakers. The device can fetch the file again while the announcement is active. Home Assistant removes the URL when playback ends or is stopped.
 
 Each completed recording is transcribed once with `gpt-transcribe`. The shared text agent runs tools and records the canonical answer, then Bratan renders the reply as audio. The Usage view shows the estimated transcription cost and the reply synthesis charge alongside text. The dashboard uses the same voice session.
 
@@ -60,7 +60,7 @@ ThirdReality firmware v1.2.6 starts its native stream after the wake chime and t
 | Nominate | One JSON text frame `{"type":"wake","confidence":720}`. Confidence is an integer 0–1000. |
 | Wait | `skip` means close silently. `ready` means begin sending audio. Keep a short post-wake buffer on device and flush it only after `ready`. |
 | Listen | Send mono 16 kHz signed PCM16 little-endian. Prefer 20–40 ms per frame. On `processing`, stop sending microphone audio. |
-| Reply | On `reply`, start native playback. Server binary frames are mono 24 kHz signed PCM16 little-endian. `audio_end` marks synthesis EOF. |
+| Reply | On `reply`, collect the mono 24 kHz signed PCM16 little-endian frames. `audio_end` marks the end of the complete clip and allows playback to start. |
 | Resume | Send `playback_finished` when the device reports completion or local stop, then `listen` when capture actually reopens. On `no_speech`, reopen capture and send `listen`. |
 | Close | `error` and `closed` end the call. A `stop` text frame closes the conversation. |
 

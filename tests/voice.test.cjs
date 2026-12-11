@@ -67,3 +67,25 @@ test("stopping playback gates the microphone until the same session resumes", ()
   assert.deepEqual(commands, ["playback_finished", "listen"]);
   assert.equal(track.enabled, true);
 });
+
+test("the browser plays one continuous clip after the final PCM packet", () => {
+  const events = [];
+  const samples = new Float32Array(3);
+  const source = { connect() {}, start() { events.push("start"); } };
+  const call = { sources: new Set(), context: {
+    createBuffer(channels, length, rate) {
+      assert.deepEqual([channels, length, rate], [1, 3, 24000]);
+      return { getChannelData: () => samples };
+    },
+    createBufferSource: () => source,
+  } };
+  const context = loadVoice({ call });
+  vm.runInContext(`voiceCall = call;
+    handleVoiceEvent(call, { type: "reply" });
+    queueVoiceAudio(call, new Uint8Array([0, 64]).buffer);
+    queueVoiceAudio(call, new Uint8Array([0, 128, 0, 0]).buffer);`, context);
+  assert.deepEqual(events, []);
+  vm.runInContext('handleVoiceEvent(call, { type: "audio_end" });', context);
+  assert.deepEqual(events, ["start"]);
+  assert.deepEqual([...samples], [0.5, -1, 0]);
+});

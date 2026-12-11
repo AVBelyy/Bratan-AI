@@ -71,27 +71,12 @@ class AudioView(HomeAssistantView):
     async def get(self, request, key, extension):
         if key not in self.streams:
             raise web.HTTPNotFound()
-        playback = self.streams[key]
-        if extension != (playback.extension if playback is not None else "wav"):
+        audio_extension, audio = self.streams[key]
+        if extension != audio_extension:
             raise web.HTTPNotFound()
         content_type = "audio/x-caf" if extension == "caf" else "audio/wav"
-        headers = {"Cache-Control": "no-store", "Content-Type": content_type}
-        if playback is None:
-            return web.Response(body=SILENCE, headers=headers)
-        if playback.claimed or playback.ended.is_set():
-            raise web.HTTPGone()
-        playback.claimed = True
-        response = web.StreamResponse(headers=headers)
-        try:
-            await response.prepare(request)
-            async for frame in playback.frames():
-                await response.write(frame)
-            await response.write_eof()
-        except (ConnectionError, OSError):
-            pass
-        finally:
-            playback.finish()
-        return response
+        return web.Response(body=audio, content_type=content_type,
+                            headers={"Cache-Control": "no-store"})
 
 
 class Speaker:
@@ -102,6 +87,7 @@ class Speaker:
         self.view = view
         self.base_url = get_url(hass, allow_external=False).rstrip("/")
         self.playback = None
+        self.text = ""
         self.key = None
         self.errored = False
         self.replaced = False
@@ -136,29 +122,22 @@ class Speaker:
         self.event(EVENT.VOICE_ASSISTANT_STT_VAD_END)
 
     def play(self, text):
-        self.key = token_urlsafe(24)
-        self.playback = self.view.streams[self.key] = Playback(caf=self.thirdreality)
-        self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "0"})
-        self.event(EVENT.VOICE_ASSISTANT_TTS_START, {"text": text})
-        self.event(EVENT.VOICE_ASSISTANT_TTS_END, {
-            "url": self.url(self.key, self.playback.extension),
-        })
-        self.event(EVENT.VOICE_ASSISTANT_RUN_END)
+        self.text = text
+        self.playback = Playback(caf=self.thirdreality)
 
     def append(self, pcm):
         if self.playback is not None:
             self.playback.append(pcm)
 
     def release(self):
-        if self.playback is not None:
-            self.playback.finish()
+        if self.key is not None:
             self.view.streams.pop(self.key, None)
-            self.key = self.playback = None
+        self.key = self.playback = None
 
     def request_follow_up(self):
         async def announce():
             key = token_urlsafe(24)
-            self.view.streams[key] = None
+            self.view.streams[key] = ("wav", SILENCE)
             try:
                 await self.native.cli.send_voice_assistant_announcement_await_response(
                     self.url(key), timeout=6, start_conversation=True,
@@ -171,14 +150,24 @@ class Speaker:
         self.follow_up = self.hass.async_create_task(announce(), "Bratan speaker follow-up")
 
     def complete(self):
-        if self.playback is not None:
-            self.playback.complete()
+        if self.playback is None:
+            raise ValueError("Bratan completed a reply without audio")
+        extension, audio = self.playback.complete()
+        self.playback = None
+        self.key = token_urlsafe(24)
+        self.view.streams[self.key] = (extension, audio)
+        self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "0"})
+        self.event(EVENT.VOICE_ASSISTANT_TTS_START, {"text": self.text})
+        self.event(EVENT.VOICE_ASSISTANT_TTS_END, {
+            "url": self.url(self.key, extension),
+        })
+        self.event(EVENT.VOICE_ASSISTANT_RUN_END)
 
     def error(self):
         self.errored = True
 
     def finish(self):
-        playing = self.playback is not None
+        playing = self.key is not None
         self.release()
         if self.follow_up is not None:
             self.follow_up.cancel()

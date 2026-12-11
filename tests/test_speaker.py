@@ -5,8 +5,10 @@ import json
 from struct import pack
 from unittest.mock import AsyncMock, patch
 
+import pytest
+from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD
-from bratan_ai.voice_session import MIC_BLOCK, Utterance, VoiceSession
+from bratan_ai.voice_session import MAX_REQUEST_BLOCKS, MIC_BLOCK, Utterance, VoiceSession
 from bratan_ai.web import create_app
 from starlette.websockets import WebSocketState
 
@@ -18,7 +20,23 @@ def test_audio_pause_keeps_short_gaps_in_one_utterance_and_bounds_silence():
     detector = Utterance(2000)
     assert detector.feed(QUIET * 20 + VOICE * 4 + QUIET * 99) is None
     assert detector.feed(VOICE * 5 + QUIET * 99) is None
-    assert detector.feed(QUIET) == QUIET * 11 + VOICE * 4 + QUIET * 99 + VOICE * 5 + QUIET * 8
+    assert detector.feed(QUIET) == QUIET * 20 + VOICE * 4 + QUIET * 99 + VOICE * 5 + QUIET * 25
+
+
+def test_capture_keeps_soft_onset_and_quiet_ending_across_packet_boundaries():
+    detector = Utterance(1200)
+    onset = pack("<h", 60) * (MIC_BLOCK // 2) * 19
+    ending = pack("<h", 110) * (MIC_BLOCK // 2) * 31
+    incoming = onset + VOICE * 6 + ending + QUIET * 60
+    captured = None
+    for offset in range(0, len(incoming), 796):
+        captured = detector.feed(incoming[offset:offset + 796])
+    assert captured == onset + VOICE * 6 + ending + QUIET * 25
+
+
+def test_capture_rejects_overlong_utterance_before_transcribing_partial_command():
+    with pytest.raises(AppError, match="shorter request"):
+        Utterance(2000).feed(VOICE * MAX_REQUEST_BLOCKS)
 
 
 class SpeakerSocket:
@@ -60,15 +78,8 @@ def test_echo_and_native_stop_keep_two_real_turns_in_one_thread(tmp_path):
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             speaker.idle_seconds = 0.15
             transcription = AsyncMock(side_effect=["Как у тебя дела?", "Привет"])
-            first_cancelled = asyncio.Event()
-
             async def render(_store, _key, result, emit):
                 await emit(b"ab")
-                if result.startswith("Всё ровно"):
-                    try:
-                        await asyncio.Future()
-                    finally:
-                        first_cancelled.set()
 
             def question():
                 socket.put(pcm=VOICE * 4)
@@ -85,9 +96,9 @@ def test_echo_and_native_stop_keep_two_real_turns_in_one_thread(tmp_path):
                 question()
                 await socket.event("processing")
                 await socket.event("reply")
+                await socket.event("audio_end")
                 question()  # Simulated leaked reply audio while the speaker owns playback.
                 socket.put(command="playback_finished")
-                await asyncio.wait_for(first_cancelled.wait(), 1)
                 assert transcription.await_count == 1
                 socket.put(command="listen")
                 question()
@@ -108,6 +119,25 @@ def test_echo_and_native_stop_keep_two_real_turns_in_one_thread(tmp_path):
                 "Как у тебя дела?", "Привет",
             ]
             assert all(turn["status"] == "complete" for turn in page["turns"])
+
+    asyncio.run(scenario())
+
+
+def test_synthesis_failure_never_sends_half_a_reply(tmp_path):
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            socket = SpeakerSocket()
+            voice = VoiceSession(socket, app.state.runtime, HOUSEHOLD, household=True)
+
+            async def incomplete(_store, _key, _result, emit):
+                await emit(b"partial!")
+                raise AppError("The speech service did not finish the reply.", 502)
+
+            with patch("bratan_ai.voice_session.stream_reply", incomplete):
+                assert not await voice.playback("fixture", "A full answer.", (0, 0, 0))
+            assert "did not finish" in await socket.event("error")
+            socket.send_bytes.assert_not_awaited()
 
     asyncio.run(scenario())
 

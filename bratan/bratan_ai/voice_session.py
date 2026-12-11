@@ -5,21 +5,25 @@ import logging
 import os
 import struct
 from collections import deque
+from math import sqrt
 from time import monotonic
 
 from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .errors import AppError
-from .speech import stream_reply, transcribe
+from .speech import MAX_SPEECH_BYTES, SPEECH_RATE, stream_reply, transcribe
 from .voice import VoiceConversation, VoiceTurn
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 MIC_RATE = 16_000
 MIC_BLOCK = MIC_RATE * 2 // 50  # 20 ms of mono PCM
-ONSET_BLOCKS = 4
+ONSET_BLOCKS = 3
+LEAD_IN_BLOCKS = 25  # 500 ms for soft consonants and the beginning of the first word.
+TAIL_BLOCKS = 25
 MAX_REQUEST_BLOCKS = 25 * 50
-PLAYBACK_TIMEOUT = 90
+SYNTHESIS_TIMEOUT = 45
+PLAYBACK_TIMEOUT = SYNTHESIS_TIMEOUT + MAX_SPEECH_BYTES // (SPEECH_RATE * 2) + 10
 FOLLOW_UP_TIMEOUT = 7
 
 
@@ -28,11 +32,12 @@ class Utterance:
 
     def __init__(self, pause_ms):
         self.pause_blocks = (pause_ms + 19) // 20
-        self.lead_in = deque(maxlen=15)
+        self.lead_in = deque(maxlen=LEAD_IN_BLOCKS)
         self.remainder = bytearray()
         self.audio = bytearray()
         self.onset = 0
         self.quiet = 0
+        self.noise = 0.0
 
     def feed(self, data):
         self.remainder.extend(data)
@@ -40,19 +45,24 @@ class Utterance:
             block = bytes(self.remainder[:MIC_BLOCK])
             del self.remainder[:MIC_BLOCK]
             samples = struct.unpack("<320h", block)
-            loud = sum(sample * sample for sample in samples) > len(samples) * 300**2
+            rms = sqrt(sum(sample * sample for sample in samples) / len(samples))
             if not self.audio:
                 self.lead_in.append(block)
+                loud = rms > max(120, self.noise * 2.5)
+                if not loud:
+                    self.noise += (rms - self.noise) * 0.08
                 self.onset = self.onset + 1 if loud else max(0, self.onset - 1)
                 if self.onset >= ONSET_BLOCKS:
                     self.audio.extend(b"".join(self.lead_in))
                 continue
             self.audio.extend(block)
+            loud = rms > max(90, self.noise * 1.6)
             self.quiet = 0 if loud else self.quiet + 1
-            if self.quiet >= self.pause_blocks or len(self.audio) >= MAX_REQUEST_BLOCKS * MIC_BLOCK:
-                # Keep 160 ms of the trailing silence for low-energy final syllables.
-                trim = max(0, self.quiet - 8) * MIC_BLOCK
+            if self.quiet >= self.pause_blocks:
+                trim = max(0, self.quiet - TAIL_BLOCKS) * MIC_BLOCK
                 return bytes(self.audio[:len(self.audio) - trim])
+            if len(self.audio) >= (MAX_REQUEST_BLOCKS + self.quiet) * MIC_BLOCK:
+                raise AppError("The spoken request was too long. Please try a shorter request.")
         return None
 
 
@@ -73,8 +83,13 @@ class VoiceSession(VoiceConversation):
         deadline = loop.time() + self.idle_seconds
         while True:
             remaining = 4 if utterance.audio else max(0, deadline - loop.time())
-            async with asyncio.timeout(remaining):
-                message = await self.browser.receive()
+            try:
+                async with asyncio.timeout(remaining):
+                    message = await self.browser.receive()
+            except TimeoutError as error:
+                if utterance.audio:
+                    raise AppError("Microphone audio stopped mid-request. Please try again.") from error
+                raise
             data = message.get("bytes")
             if data is None:
                 raise EndCall("stopped")
@@ -85,6 +100,7 @@ class VoiceSession(VoiceConversation):
             if not speech_started and utterance.audio:
                 await self.send("speech_started")
             if audio is not None:
+                LOGGER.info("Captured %.0f ms of voice input", len(audio) * 500 / MIC_RATE)
                 await self.send("processing")
                 return audio
 
@@ -97,29 +113,36 @@ class VoiceSession(VoiceConversation):
                 return message["text"]
 
     async def render(self, key, result, timings):
-        audio_started = False
+        pcm = bytearray()
         captured, transcribed, answered = timings
 
         async def emit(data):
-            nonlocal audio_started
-            if not audio_started:
-                LOGGER.info(
-                    "Voice turn timing: transcription %.0f ms, text %.0f ms, "
-                    "synthesis to first PCM %.0f ms",
-                    (transcribed - captured) * 1000, (answered - transcribed) * 1000,
-                    (monotonic() - answered) * 1000,
-                )
-                await self.send("reply", result[:500])
-                audio_started = True
-            await self.browser.send_bytes(data)
+            if len(pcm) + len(data) > MAX_SPEECH_BYTES:
+                raise AppError("The reply is too long to play. Ask for a shorter answer.", 502)
+            pcm.extend(data)
 
         try:
-            await stream_reply(self.app.store, key, result, emit)
+            async with asyncio.timeout(SYNTHESIS_TIMEOUT):
+                await stream_reply(self.app.store, key, result, emit)
+            if not pcm:
+                raise AppError("The speech service returned no audio.", 502)
         except (AppError, OSError, ValueError, TimeoutError, WebSocketException) as error:
-            if not audio_started:
-                raise
-            LOGGER.warning("Voice synthesis ended early (%s)", type(error).__name__)
+            LOGGER.warning("Voice synthesis failed before playback (%s)", type(error).__name__)
+            await self.send("error", str(error) if isinstance(error, AppError)
+                            else "The voice service could not finish the reply.")
+            return False
+
+        LOGGER.info(
+            "Voice turn timing: transcription %.0f ms, text %.0f ms, synthesis %.0f ms, "
+            "playback %.2f s",
+            (transcribed - captured) * 1000, (answered - transcribed) * 1000,
+            (monotonic() - answered) * 1000, len(pcm) / (SPEECH_RATE * 2),
+        )
+        await self.send("reply", result[:500])
+        for offset in range(0, len(pcm), 48_000):
+            await self.browser.send_bytes(bytes(pcm[offset:offset + 48_000]))
         await self.send("audio_end")
+        return True
 
     async def playback(self, key, result, timings):
         render = asyncio.create_task(self.render(key, result, timings))
@@ -128,7 +151,8 @@ class VoiceSession(VoiceConversation):
             async with asyncio.timeout(PLAYBACK_TIMEOUT):
                 done, _ = await asyncio.wait((render, player), return_when=asyncio.FIRST_COMPLETED)
                 if render in done:
-                    render.result()
+                    if not render.result():
+                        return False
                 event = await player
                 if not render.done():
                     render.cancel()
@@ -136,6 +160,7 @@ class VoiceSession(VoiceConversation):
             if event == "playback_finished":
                 async with asyncio.timeout(FOLLOW_UP_TIMEOUT):
                     await self.expect("listen")
+            return True
         finally:
             for task in (render, player):
                 task.cancel()
@@ -174,11 +199,12 @@ class VoiceSession(VoiceConversation):
                     task.cancel()
                 await asyncio.gather(stop, process, return_exceptions=True)
             if response is None:
-                await self.send("no_speech")
+                LOGGER.info("Voice turn had no usable transcript")
+                await self.send("no_speech", "I didn't catch that. Please try again.")
                 async with asyncio.timeout(FOLLOW_UP_TIMEOUT):
                     await self.expect("listen")
-            else:
-                await self.playback(key, *response)
+            elif not await self.playback(key, *response):
+                return
 
     async def warn_at_limit(self):
         warning_seconds = min(30, self.max_seconds / 2)

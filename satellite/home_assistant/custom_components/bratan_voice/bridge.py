@@ -69,7 +69,7 @@ class BridgeCall:
     async def receive(self, socket):
         async for message in socket:
             if message.type is aiohttp.WSMsgType.BINARY:
-                if self.phase == "playing":
+                if self.phase == "buffering":
                     self.speaker.append(message.data)
             elif message.type is aiohttp.WSMsgType.TEXT:
                 event = json.loads(message.data)
@@ -81,9 +81,10 @@ class BridgeCall:
                         self.audio.clear()
                         self.speaker.processing()
                     case "reply":
-                        self.phase = "playing"
+                        self.phase = "buffering"
                         self.speaker.play(event["value"])
                     case "audio_end":
+                        self.phase = "playing"
                         self.speaker.complete()
                     case "no_speech":
                         self.phase = "follow_up"

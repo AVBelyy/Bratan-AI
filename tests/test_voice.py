@@ -1,11 +1,14 @@
 """Voice settings, synthesis, and the text-agent path for microphone requests."""
 
 import asyncio
+import io
 import json
+import wave
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
 from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
 from bratan_ai.voice import VoiceConversation, VoiceTurn
@@ -83,6 +86,74 @@ def test_realtime_renderer_delivers_audio_and_settles_usage(tmp_path):
         assert store.usage()["unsettled"] == 0
 
     asyncio.run(scenario())
+
+
+def test_synthesis_retries_token_limit_without_replaying_partial_pcm(tmp_path):
+    from bratan_ai.speech import stream_reply
+
+    async def scenario():
+        store = Store(tmp_path)
+        truncated, completed = FakeSocket(), FakeSocket()
+        truncated.put({"type": "response.output_audio.delta", "delta": "cGFydA=="})
+        truncated.put({"type": "response.done", "response": {
+            "status": "incomplete", "status_details": {"reason": "max_output_tokens"},
+        }})
+        completed.put({"type": "response.output_audio.delta", "delta": "ZnVsbA=="})
+        completed.put({"type": "response.done", "response": {"status": "completed"}})
+        attempts = iter((truncated, completed))
+
+        @asynccontextmanager
+        async def connect(*_args, **_kwargs):
+            yield next(attempts)
+
+        emit = AsyncMock()
+        with patch("bratan_ai.speech.connect", connect):
+            await stream_reply(store, "fixture", "A complete sentence.", emit)
+        emit.assert_awaited_once_with(b"full")
+        first = json.loads(truncated.sent[0])["response"]
+        second = json.loads(completed.sent[0])["response"]
+        assert first["input"] == second["input"]
+        assert second["max_output_tokens"] == first["max_output_tokens"] * 2
+        assert store.usage()["unsettled"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_long_speech_keeps_all_sentences_after_the_former_limit():
+    from bratan_ai.speech import SPEECH_PART_LIMIT, speech_parts
+
+    text = " ".join(f"This is sentence number {index}." for index in range(80))
+    parts = list(speech_parts(text))
+    assert all(len(part) <= SPEECH_PART_LIMIT and part.endswith(".") for part in parts)
+    assert " ".join(parts) == text
+
+
+@pytest.mark.parametrize(("detected", "text", "expected"), [
+    ([{"code": "ru"}], "Как дела?", "Как дела?"),
+    ([{"code": "ru"}, {"code": "en"}], "Включи floor lamp.", "Включи floor lamp."),
+    ([{"code": "sr"}], "Како ће бити?", ""),
+    ([], "Hello.", "Hello."),
+])
+def test_transcription_sends_bilingual_hints_without_altering_pcm_or_text(
+    tmp_path, detected, text, expected,
+):
+    from bratan_ai.speech import _transcribe
+
+    store = Store(tmp_path)
+    pcm = b"\x13\x07" * 16000
+    response = Mock(status_code=200)
+    response.json.return_value = {"text": text, "languages": detected}
+    with patch("bratan_ai.speech.requests.Session") as session:
+        client = session.return_value.__enter__.return_value
+        client.post.return_value = response
+        assert _transcribe(store, "fixture", pcm, 16000) == expected
+    request = client.post.call_args.kwargs
+    assert request["data"]["languages[]"] == ("ru", "en")
+    assert "switch between Russian and English" in request["data"]["prompt"]
+    with wave.open(io.BytesIO(request["files"]["file"][1])) as recording:
+        assert recording.getframerate() == 16000
+        assert recording.readframes(16000) == pcm
+    assert store.usage()["unsettled"] == 0
 
 
 def test_bare_yes_uses_prior_clarification_and_original_full_request(tmp_path):

@@ -14,6 +14,7 @@ from websockets.exceptions import WebSocketException
 MIC_RATE = "16000"
 PLAYBACK_RATE = "24000"
 FRAME = 1280  # 40 ms of mono, signed 16-bit PCM
+MAX_PLAYBACK_BYTES = int(PLAYBACK_RATE) * 2 * 100
 PROTOCOL = "bratan-satellite.v2"
 
 
@@ -45,6 +46,7 @@ async def capture(socket, microphone):
 async def conversation(socket, args):
     microphone = None
     playback = None
+    pcm = bytearray()
     capture_task = None
 
     async def start_listening():
@@ -57,8 +59,9 @@ async def conversation(socket, args):
         microphone, capture_task = await start_listening()
         async for message in socket:
             if isinstance(message, bytes):
-                playback.stdin.write(message)
-                await playback.stdin.drain()
+                if len(message) % 2 or len(pcm) + len(message) > MAX_PLAYBACK_BYTES:
+                    raise ValueError("Invalid or excessive Bratan playback audio.")
+                pcm.extend(message)
                 continue
             event = json.loads(message)
             match event.get("type"):
@@ -67,13 +70,18 @@ async def conversation(socket, args):
                     await asyncio.gather(capture_task, return_exceptions=True)
                     await stop(microphone)
                 case "reply":
+                    pcm.clear()
+                case "audio_end":
+                    if not pcm:
+                        raise ValueError("Bratan sent an empty reply.")
                     playback = await alsa(
                         "aplay", args.playback, PLAYBACK_RATE, stdin=asyncio.subprocess.PIPE,
                     )
-                case "audio_end":
-                    playback.stdin.close()
-                    async with asyncio.timeout(60):
-                        await playback.wait()
+                    async with asyncio.timeout(len(pcm) / (int(PLAYBACK_RATE) * 2) + 10):
+                        await playback.communicate(bytes(pcm))
+                    if playback.returncode:
+                        raise RuntimeError("The audio player could not finish the reply.")
+                    pcm.clear()
                     playback = None
                     await socket.send("playback_finished")
                     microphone, capture_task = await start_listening()

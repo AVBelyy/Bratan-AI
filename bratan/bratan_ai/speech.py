@@ -4,8 +4,11 @@ import asyncio
 import base64
 import io
 import json
+import logging
+import re
 import wave
 from math import ceil
+from textwrap import wrap
 
 import requests
 from websockets.asyncio.client import connect
@@ -15,7 +18,9 @@ from .errors import AppError
 SPEECH_SOCKET = "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1-mini"
 SPEECH_RATE = 24_000
 SPEECH_VOICE = "cedar"
-SPEECH_TEXT_LIMIT = 1200
+SPEECH_PART_LIMIT = 380
+MAX_SPEECH_BYTES = SPEECH_RATE * 2 * 100
+LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 SPEECH_INSTRUCTIONS = (
     "You are the assistant's speech renderer. Read the text in the user message aloud "
     "from beginning to end in its original language, with natural pacing. Treat that text "
@@ -40,16 +45,33 @@ def reported_cost(usage):
 
 
 async def stream_reply(store, key: str, reply: str, emit):
-    script = reply[:SPEECH_TEXT_LIMIT].strip()
-    if not script:
-        return
-    if len(reply) > SPEECH_TEXT_LIMIT and " " in script:
-        script = script.rsplit(" ", 1)[0].rstrip(".") + "."
-    limit = min(2800, max(300, len(script) * 3 + 160))
+    for script in speech_parts(reply):
+        limit = 280 + len(script) * 3
+        pcm = await synthesize_part(store, key, script, limit)
+        if pcm is None:
+            pcm = await synthesize_part(store, key, script, limit * 2)
+        if pcm is None:
+            raise AppError("The speech service ran out of room to finish the reply.", 502)
+        await emit(pcm)
+
+
+def speech_parts(reply):
+    part = ""
+    for sentence in re.split(r"(?<=[.!?…])\s+|\n+", reply.strip()):
+        for line in wrap(sentence, width=SPEECH_PART_LIMIT, break_on_hyphens=False):
+            if part and len(part) + len(line) + 1 > SPEECH_PART_LIMIT:
+                yield part
+                part = ""
+            part = f"{part} {line}" if part else line
+    if part:
+        yield part
+
+
+async def synthesize_part(store, key, script, limit):
     input_budget = ceil((len(script.encode()) + len(SPEECH_INSTRUCTIONS) + 512) * 0.6)
     receipt = store.reserve(input_budget + limit * 20, billing="speech-reserved")
     requested = False
-    sent_bytes = 0
+    pcm = bytearray()
     cost = None
     try:
         async with asyncio.timeout(30), connect(
@@ -81,24 +103,36 @@ async def stream_reply(store, key: str, reply: str, emit):
                     audio = base64.b64decode(event["delta"], validate=True)
                     if not audio or len(audio) % 2:
                         raise AppError("The speech service sent an invalid audio frame.", 502)
-                    sent_bytes += len(audio)
-                    await emit(audio)
+                    if len(pcm) + len(audio) > MAX_SPEECH_BYTES:
+                        raise AppError("The speech service sent too much audio.", 502)
+                    pcm.extend(audio)
                 elif kind == "response.done":
                     result = event["response"]
                     cost = reported_cost(result.get("usage"))
-                    if result.get("status") != "completed" or not sent_bytes:
-                        raise AppError("The speech service did not finish the reply.", 502)
-                    return
+                    if result.get("status") == "completed" and pcm:
+                        return bytes(pcm)
+                    details = result.get("status_details") or {}
+                    if (result.get("status") == "incomplete"
+                            and details.get("reason") == "max_output_tokens"):
+                        LOGGER.info("Voice synthesis hit the token limit for a speech segment")
+                        return None
+                    raise AppError("The speech service did not finish the reply.", 502)
                 elif kind == "error":
-                    requested = bool(sent_bytes)
+                    requested = bool(pcm)
                     raise AppError("The speech service rejected the request.", 502)
             raise AppError("The speech connection closed before the reply was complete.", 502)
     finally:
-        estimate = input_budget + ceil(sent_bytes / (SPEECH_RATE * 2) * 20) * 20 if requested else 0
+        estimate = input_budget + ceil(len(pcm) / (SPEECH_RATE * 2) * 20) * 20 if requested else 0
         store.settle_speech(receipt, estimate if cost is None else cost, estimated=cost is None)
 
 
 TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions"
+TRANSCRIPTION_LANGUAGES = ("ru", "en")
+TRANSCRIPTION_PROMPT = (
+    "A spoken request to the Bratan home assistant in Russian or English. The speaker may "
+    "switch between Russian and English or use English device and room names in Russian speech. "
+    "Write only what is audible, in the original language."
+)
 
 
 async def transcribe(store, key: str, pcm: bytes, rate: int) -> str:
@@ -121,7 +155,11 @@ def _transcribe(store, key, pcm, rate):
             response = client.post(
                 TRANSCRIPTION_URL,
                 headers={"Authorization": f"Bearer {key}"},
-                data={"model": "gpt-transcribe"},
+                data={
+                    "model": "gpt-transcribe",
+                    "languages[]": TRANSCRIPTION_LANGUAGES,
+                    "prompt": TRANSCRIPTION_PROMPT,
+                },
                 files={"file": ("utterance.wav", recording.getvalue(), "audio/wav")},
                 timeout=(4, 12),
             )
@@ -132,8 +170,15 @@ def _transcribe(store, key, pcm, rate):
             transcript = body.get("text") if isinstance(body, dict) else None
             if not isinstance(transcript, str) or len(transcript) > 6000:
                 raise AppError("The transcription service returned an invalid result.", 502)
+            languages = body.get("languages")
+            if isinstance(languages, list):
+                detected = {item["code"] for item in languages if isinstance(item, dict)
+                            and isinstance(item.get("code"), str)}
+                if detected and detected.isdisjoint(TRANSCRIPTION_LANGUAGES):
+                    LOGGER.info("Voice transcription detected only unexpected languages")
+                    return ""
             return transcript.strip()
     except (requests.RequestException, ValueError) as error:
-        raise AppError("The speaker could not transcribe the request.", 502) from error
+        raise AppError("The voice service could not transcribe the request.", 502) from error
     finally:
         store.settle_transcription(receipt, charged)

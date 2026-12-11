@@ -2,6 +2,7 @@
 
 const VOICE_INPUT_RATE = 16000;
 const VOICE_OUTPUT_RATE = 24000;
+const MAX_VOICE_AUDIO_BYTES = VOICE_OUTPUT_RATE * 2 * 100;
 let voiceCall;
 
 function setVoicePhase(call, phase) {
@@ -13,7 +14,7 @@ function setVoicePhase(call, phase) {
   syncComposer();
 }
 
-function resumeVoice(call, afterPlayback = false) {
+function resumeVoice(call, afterPlayback = false, status = "Listening…") {
   if (voiceCall !== call || call.phase === "ending" || call.phase === "resuming") return;
   setVoicePhase(call, "resuming");
   if (afterPlayback) call.socket.send("playback_finished");
@@ -22,7 +23,7 @@ function resumeVoice(call, afterPlayback = false) {
     if (voiceCall !== call || call.phase !== "resuming") return;
     call.socket.send("listen");
     setVoicePhase(call, "listening");
-    showStatus("chat", "Listening…");
+    showStatus("chat", status);
   }, afterPlayback ? 180 : 0);
 }
 
@@ -32,29 +33,48 @@ function stopVoiceReply() {
   resumeVoice(call, true);
   for (const source of call.sources) source.stop();
   call.sources.clear();
-  call.nextAudio = 0;
+  call.audioChunks = [];
 }
 
-function playVoiceAudio(call, bytes) {
-  if (call.phase !== "playing" || !bytes.byteLength || bytes.byteLength % 2) return;
-  const context = call.context;
-  const pcm = new DataView(bytes);
-  const buffer = context.createBuffer(1, pcm.byteLength / 2, VOICE_OUTPUT_RATE);
-  const samples = buffer.getChannelData(0);
-  for (let index = 0; index < samples.length; index++) {
-    samples[index] = pcm.getInt16(index * 2, true) / 32768;
+function queueVoiceAudio(call, bytes) {
+  if (call.phase !== "playing") return;
+  if (!bytes.byteLength || bytes.byteLength % 2
+      || call.audioBytes + bytes.byteLength > MAX_VOICE_AUDIO_BYTES) {
+    clearVoice(call, "The voice connection sent invalid audio.");
+    return;
   }
+  call.audioChunks.push(bytes);
+  call.audioBytes += bytes.byteLength;
+}
+
+function playVoiceAudio(call) {
+  if (call.phase !== "playing") return;
+  if (!call.audioBytes) {
+    clearVoice(call, "No reply audio was received.");
+    return;
+  }
+  const context = call.context;
+  const buffer = context.createBuffer(1, call.audioBytes / 2, VOICE_OUTPUT_RATE);
+  const samples = buffer.getChannelData(0);
+  let position = 0;
+  for (const bytes of call.audioChunks) {
+    const pcm = new DataView(bytes);
+    for (let offset = 0; offset < pcm.byteLength; offset += 2) {
+      samples[position++] = pcm.getInt16(offset, true) / 32768;
+    }
+  }
+  call.audioChunks = [];
+  call.audioBytes = 0;
   const source = context.createBufferSource();
   source.buffer = buffer;
   source.connect(context.destination);
   call.sources.add(source);
   source.onended = () => {
     call.sources.delete(source);
-    if (call.phase === "playing" && call.audioEnded && !call.sources.size) resumeVoice(call, true);
+    if (call.phase === "playing") resumeVoice(call, true);
   };
-  const start = Math.max(context.currentTime + 0.025, call.nextAudio);
-  source.start(start);
-  call.nextAudio = start + buffer.duration;
+  source.start();
+  showStatus("chat", "Speaking…");
 }
 
 function showVoiceResult(call, { id, text, response_sent_at: responseSentAt }) {
@@ -112,6 +132,9 @@ function handleVoiceEvent(call, { type, value }) {
       setVoicePhase(call, "listening");
       showStatus("chat", "Listening…");
       break;
+    case "speech_started":
+      showStatus("chat", "Listening…");
+      break;
     case "processing":
       setVoicePhase(call, "processing");
       showStatus("chat", "Processing your request…");
@@ -125,16 +148,15 @@ function handleVoiceEvent(call, { type, value }) {
       showVoiceResult(call, value);
       break;
     case "reply":
-      call.audioEnded = false;
+      call.audioChunks = [];
+      call.audioBytes = 0;
       setVoicePhase(call, "playing");
-      showStatus("chat", "Speaking…");
       break;
     case "audio_end":
-      call.audioEnded = true;
-      if (call.phase === "playing" && !call.sources.size) resumeVoice(call, true);
+      playVoiceAudio(call);
       break;
     case "no_speech":
-      resumeVoice(call);
+      resumeVoice(call, false, value);
       break;
     case "debug":
       call.turn?.frames.push(value);
@@ -163,7 +185,7 @@ async function startVoice() {
   }
   el("playback").pause();
   el("playback").hidden = true;
-  const call = { sources: new Set(), nextAudio: 0, phase: "connecting" };
+  const call = { sources: new Set(), phase: "connecting" };
   voiceCall = call;
   voiceActive = true;
   setVoicePhase(call, "connecting");
@@ -232,7 +254,7 @@ async function startVoice() {
     call.source.connect(call.node);
     socket.onmessage = (event) => {
       if (voiceCall !== call) return;
-      if (event.data instanceof ArrayBuffer) playVoiceAudio(call, event.data);
+      if (event.data instanceof ArrayBuffer) queueVoiceAudio(call, event.data);
       else handleVoiceEvent(call, JSON.parse(event.data));
     };
     socket.onclose = () => clearVoice(call, call.phase === "ending"
