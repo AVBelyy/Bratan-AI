@@ -148,10 +148,14 @@ class VoiceConversation:
                         work.answer_source = "model"
                         if not self.thread_id:
                             messages = [*messages[:-1], *self.history_evidence, messages[-1]]
+                        spoken_reply = {
+                            "role": "developer",
+                            "content": "Delivery channel: voice. The reply will be spoken aloud.",
+                        }
                         async for kind, value in reply(
                             self.app.provider,
                             tools,
-                            messages,
+                            [spoken_reply, *messages],
                             deep,
                             debug=self.debug or turn_id is not None,
                         ):
