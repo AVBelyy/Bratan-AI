@@ -27,7 +27,7 @@ CREATE INDEX IF NOT EXISTS thread_owner ON thread(owner, archived, updated DESC)
 CREATE TABLE IF NOT EXISTS turn (
     id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
     channel TEXT NOT NULL, user_text TEXT NOT NULL, response TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL, request_id TEXT, created TEXT NOT NULL,
+    status TEXT NOT NULL, request_id TEXT, created TEXT NOT NULL, response_sent_at TEXT,
     UNIQUE(thread_id, request_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_running_turn ON turn(thread_id) WHERE status = 'running';
@@ -81,6 +81,8 @@ class Journal:
         self.store = store
         with store.connect() as db:
             db.executescript(DDL)
+            if "response_sent_at" not in {row[1] for row in db.execute("PRAGMA table_info(turn)")}:
+                db.execute("ALTER TABLE turn ADD COLUMN response_sent_at TEXT")
             if "data_bytes" not in {row[1] for row in db.execute("PRAGMA table_info(history_result)")}:
                 db.execute("ALTER TABLE history_result ADD COLUMN data_bytes INTEGER NOT NULL DEFAULT 0")
                 db.execute("UPDATE history_result SET data_bytes=COALESCE(length(CAST(data AS BLOB)),0)")
@@ -134,7 +136,7 @@ class Journal:
         with self.store.connect() as db:
             thread = dict(self.access(db, thread_id, user))
             rows = db.execute("""
-                SELECT id, channel, user_text, response, status, created,
+                SELECT id, channel, user_text, response, status, created, response_sent_at,
                     (SELECT COUNT(*) FROM trace_event WHERE turn_id=turn.id) AS debug_events
                 FROM turn WHERE thread_id=? AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT 31
             """, (thread_id, before, before)).fetchall()
@@ -167,8 +169,11 @@ class Journal:
                 "SELECT created, payload FROM trace_event WHERE turn_id=? ORDER BY id", (turn_id,),
             )]
 
-    def start(self, thread_id: str, user: str, channel: str, text: str, request_id: str):
-        now = utcnow()
+    def start(
+        self, thread_id: str, user: str, channel: str, text: str, request_id: str,
+        *, created: str | None = None,
+    ):
+        now = created or utcnow()
         try:
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -197,11 +202,16 @@ class Journal:
             """, (actor, turn_id)).fetchone()
         return json.loads(row["payload"]) if row else None
 
-    def finish(self, turn_id: int, response: str, *, completed: bool, clarification=None,
-               observations=()) -> None:
+    def finish(
+        self, turn_id: int, response: str, *, completed: bool, clarification=None,
+        observations=(), response_sent_at: str | None = None,
+    ) -> None:
         with self.store.connect() as db:
-            changed = db.execute("UPDATE turn SET response=?, status=? WHERE id=? AND status='running'",
-                                 (response[:6000], "complete" if completed else "interrupted", turn_id))
+            status = "complete" if completed else "interrupted"
+            changed = db.execute("""
+                UPDATE turn SET response=?, status=?, response_sent_at=?
+                WHERE id=? AND status='running'
+            """, (response[:6000], status, response_sent_at, turn_id))
             if changed.rowcount:
                 for item in observations:
                     self._insert_observation(db, turn_id, item)

@@ -150,13 +150,20 @@ function scrollConversation() {
   el("messages").scrollTop = el("messages").scrollHeight;
 }
 
-function addMessage(role, text) {
+function addMessage(role, text, timestamp, timestampLabel) {
   el("empty").hidden = true;
   const container = document.createElement("article");
   container.className = "message " + role;
   container.setAttribute("aria-label", role === "user" ? "You" : "Братан AI");
   const body = document.createElement("div");
   let source = "";
+  function setTimestamp(value, label = "") {
+    if (!value) return;
+    const date = new Date(value);
+    if (Number.isFinite(date.getTime())) {
+      container.title = label + date.toLocaleString(undefined, { dateStyle: "full", timeStyle: "long" });
+    }
+  }
   function setText(value) {
     source = value;
     if (role === "assistant") renderMarkdown(body, source);
@@ -164,10 +171,11 @@ function addMessage(role, text) {
     container.hidden = !source.trim();
   }
   setText(text);
+  setTimestamp(timestamp, timestampLabel);
   container.append(body);
   el("messages").append(container);
   scrollConversation();
-  return { container, setText, appendText: (delta) => setText(source + delta) };
+  return { container, setText, setTimestamp, appendText: (delta) => setText(source + delta) };
 }
 
 function createDebugTrace(anchor, target = el("messages")) {
@@ -279,7 +287,7 @@ async function sendMessage(text, spoken = false) {
   el("deep").checked = false;
   syncComposer();
   showStatus("chat", "Waiting for reply…");
-  addMessage("user", text);
+  const input = addMessage("user", text, new Date());
   const output = addMessage("assistant", "");
   const trace = createDebugTrace(output.container);
   let finalText = "";
@@ -290,6 +298,8 @@ async function sendMessage(text, spoken = false) {
     const event = JSON.parse(line);
     if (event.type === "delta") {
       finalText += event.value;
+      input.setTimestamp(event.created);
+      output.setTimestamp(event.response_sent_at);
       output.setText(finalText);
       showStatus("chat");
       scrollConversation();

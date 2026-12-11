@@ -102,6 +102,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             status, response = await client.post("/api/chat", body)
             self.assertEqual(status, 200)
             self.assertIn("22.5 °C", response.decode())
+            events = [json.loads(line) for line in response.splitlines()]
+            timestamps = [event for event in events if "response_sent_at" in event]
+            self.assertEqual(len(timestamps), 1)
+            first_delta = next(event for event in events if event["type"] == "delta")
+            self.assertEqual(timestamps[0], first_delta)
+            self.assertLess(timestamps[0]["created"], timestamps[0]["response_sent_at"])
             _, duplicate = await client.post("/api/chat", body)
             self.assertEqual(json.loads(duplicate)["type"], "error")
             room = app.state.runtime.journal.create(HOUSEHOLD)
@@ -110,7 +116,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         async with app.router.lifespan_context(app):
             status, body = await HTTP(app).request("/api/threads/" + identifier)
             self.assertEqual(status, 200)
-            self.assertEqual(len(json.loads(body)["turns"]), 1)
+            turn, = json.loads(body)["turns"]
+            self.assertEqual(turn["created"], timestamps[0]["created"])
+            self.assertEqual(turn["response_sent_at"], timestamps[0]["response_sent_at"])
             journal = app.state.runtime.journal
             with self.assertRaises(AppError):
                 journal.page(identifier, HOUSEHOLD)

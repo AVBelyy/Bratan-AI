@@ -28,7 +28,7 @@ from .discovery import control_domain
 from .errors import AppError
 from .home import Entity, HomeAssistant
 from .inventory import Inventory
-from .journal import HOUSEHOLD, Journal
+from .journal import HOUSEHOLD, Journal, utcnow
 from .knowledge import Knowledge
 from .provider import EFFORTS, MODELS, OpenAIProvider, tool_definitions
 from .satellite import Satellites, satellite_listener
@@ -237,8 +237,9 @@ def to_micro_dollars(value: object) -> int:
     return int(amount * 1_000_000)
 
 
-def packet(kind: str, value) -> bytes:
-    return (json.dumps({"type": kind, "value": value}, ensure_ascii=False) + "\n").encode()
+def packet(kind: str, value, **metadata) -> bytes:
+    event = {"type": kind, "value": value, **metadata}
+    return (json.dumps(event, ensure_ascii=False) + "\n").encode()
 
 
 async def index(_: Request) -> Response:
@@ -567,12 +568,16 @@ async def chat(request: Request) -> Response:
         answer = ""
         completed = False
         turn_id = None
+        response_sent_at = None
         try:
             async with app.text_slots, asyncio.timeout(60):
                 context = messages
                 if thread_id:
                     channel = "local_voice" if body.get("channel") == "local_voice" else "text"
-                    turn_id, context = app.journal.start(thread_id, actor, channel, text, request_id)
+                    created = utcnow()
+                    turn_id, context = app.journal.start(
+                        thread_id, actor, channel, text, request_id, created=created,
+                    )
                     tools.turn_id = turn_id
                     tools.pending_clarification = app.journal.pending_home_clarification(turn_id, actor)
                 show_trace = body.get("debug") is True
@@ -580,6 +585,12 @@ async def chat(request: Request) -> Response:
                                                debug=show_trace or turn_id is not None):
                     if kind == "delta":
                         answer += value
+                        if turn_id is not None and response_sent_at is None and value.strip():
+                            response_sent_at = utcnow()
+                            yield packet(
+                                kind, value, created=created, response_sent_at=response_sent_at,
+                            )
+                            continue
                     elif kind == "debug" and turn_id is not None:
                         app.journal.append_trace(turn_id, value)
                     if kind != "debug" or show_trace:
@@ -588,9 +599,11 @@ async def chat(request: Request) -> Response:
                     yield packet("review", app.journal.add_review(tools.proposal, turn_id))
                 completed = True
                 if turn_id is not None:
-                    app.journal.finish(turn_id, answer, completed=True,
-                                       clarification=(actor, tools.clarification) if tools.clarification else None,
-                                       observations=tools.observations)
+                    app.journal.finish(
+                        turn_id, answer, completed=True,
+                        clarification=(actor, tools.clarification) if tools.clarification else None,
+                        observations=tools.observations, response_sent_at=response_sent_at,
+                    )
                 yield packet("done", {"turn_id": turn_id})
         except AppError as error:
             if turn_id is not None:
@@ -603,7 +616,10 @@ async def chat(request: Request) -> Response:
             yield packet("error", "The assistant could not complete the request.")
         finally:
             if turn_id is not None and not completed:
-                app.journal.finish(turn_id, answer, completed=False, observations=tools.observations)
+                app.journal.finish(
+                    turn_id, answer, completed=False, observations=tools.observations,
+                    response_sent_at=response_sent_at,
+                )
 
     return StreamingResponse(
         stream(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"},

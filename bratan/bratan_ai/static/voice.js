@@ -57,11 +57,11 @@ function playVoiceAudio(call, bytes) {
   call.nextAudio = start + buffer.duration;
 }
 
-function showVoiceResult(call, { id, text }) {
+function showVoiceResult(call, { id, text, response_sent_at: responseSentAt }) {
   const turn = call.turn;
   if (turn?.id !== id) return;
   if (!turn.output) {
-    turn.output = addMessage("assistant", text);
+    turn.output = addMessage("assistant", text, responseSentAt);
     turn.input.container.after(turn.output.container);
     const trace = createDebugTrace(turn.output.container);
     for (const frame of turn.frames) trace.append(frame);
@@ -117,7 +117,7 @@ function handleVoiceEvent(call, { type, value }) {
       showStatus("chat", "Processing your request…");
       break;
     case "input":
-      call.turn = { id: value.id, input: addMessage("user", value.text), frames: [] };
+      call.turn = { id: value.id, input: addMessage("user", value.text, value.created), frames: [] };
       el("deep").checked = false;
       scrollConversation();
       break;

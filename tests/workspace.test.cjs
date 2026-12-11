@@ -21,18 +21,24 @@ test("dashboard startup opens saved history and Deleted can switch lists", async
     return nodes.get(id);
   };
   const thread = { id: "saved", title: "Saved conversation", updated: "2026-12-11T12:00:00Z" };
+  const created = "2026-12-11T11:59:50Z";
+  const responseSentAt = thread.updated;
   const deleted = { ...thread, id: "deleted", title: "Deleted conversation" };
   const requests = [];
   const responses = {
     "api/status": { demo: false, has_key: true, settings: { model: "fixture" } },
     "api/satellites": { enabled: false, paired: [] },
     "api/threads": [thread],
-    "api/threads/saved": { thread, turns: [{ user_text: "My saved question" }] },
+    "api/threads/saved": { thread, turns: [
+      { user_text: "My saved question", response: "My saved answer", created, response_sent_at: responseSentAt },
+      { user_text: "My older question", response: "My older answer", created, response_sent_at: null },
+    ] },
     "api/threads?archived=1": [deleted],
   };
   const context = vm.createContext({
     document: { getElementById: get, createElement: element, querySelectorAll: () => [] },
     window: { addEventListener() {} },
+    renderMarkdown(node, text) { node.textContent = text; },
     setInterval() {},
     async fetch(path, options) {
       requests.push(path);
@@ -49,7 +55,12 @@ test("dashboard startup opens saved history and Deleted can switch lists", async
 
   assert.equal(get("thread-list").children[0].textContent, thread.title);
   assert.equal(get("thread-title").textContent, thread.title);
-  assert.equal(get("messages").children[1].children[0].textContent, "My saved question");
+  const messages = get("messages").children.filter((node) => node.className?.startsWith("message "));
+  assert.equal(messages[0].children[0].textContent, "My saved question");
+  const format = (value) => new Date(value).toLocaleString(undefined, { dateStyle: "full", timeStyle: "long" });
+  assert.deepEqual(messages.map((node) => node.title), [
+    format(created), format(responseSentAt), format(created), "Turn started · " + format(created),
+  ]);
   assert.equal(get("mic").disabled, false);
 
   const toggle = get("thread-archived");

@@ -11,6 +11,7 @@ from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from .assistant import DEEP_PHRASE, HomeTools, reply
 from .errors import AppError
+from .journal import utcnow
 from .provider import DebugFrame
 
 VOICE_REQUEST_SECONDS = 25
@@ -29,6 +30,7 @@ class VoiceTurn:
     text: str = ""
     deep: bool = False
     result: str | None = None
+    created: str = field(default_factory=utcnow)
 
 
 class VoiceConversation:
@@ -73,7 +75,7 @@ class VoiceConversation:
         self.thread_id = self.app.journal.voice_thread(text, minutes, self.thread_id or "")["id"]
 
     async def request(self, turn):
-        await self.send("input", {"id": turn.id, "text": turn.text})
+        await self.send("input", {"id": turn.id, "text": turn.text, "created": turn.created})
         self.trace_turn = None
         self.turn_trace = []
         self.history.append({"role": "user", "content": turn.text})
@@ -127,6 +129,7 @@ class VoiceConversation:
                         "voice",
                         text,
                         work.id,
+                        created=work.created,
                     )
                     tools.turn_id = turn_id
                     tools.pending_clarification = self.app.journal.pending_home_clarification(
@@ -220,6 +223,7 @@ class VoiceConversation:
                                 ],
                             }
                         )
+            response_sent_at = utcnow()
             if turn_id is not None:
                 self.app.journal.finish(
                     turn_id,
@@ -227,6 +231,7 @@ class VoiceConversation:
                     completed=complete,
                     clarification=clarification,
                     observations=tools.observations if tools else (),
+                    response_sent_at=response_sent_at,
                 )
             work.result = result
             self.history.append({"role": "assistant", "content": result[:6000]})
@@ -238,5 +243,6 @@ class VoiceConversation:
                     "id": work.id,
                     "text": result[:6000],
                     "status": "complete" if complete else "interrupted",
+                    "response_sent_at": response_sent_at,
                 },
             )

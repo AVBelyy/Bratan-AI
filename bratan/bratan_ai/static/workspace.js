@@ -87,10 +87,12 @@ function renderThread() {
   el("thread-older").hidden = !threadData?.before;
   el("thread-archive").textContent = threadArchived ? "Restore" : "Delete";
   for (const turn of threadData?.turns ?? []) {
-    addMessage("user", turn.user_text);
+    addMessage("user", turn.user_text, turn.created);
     renderSavedTrace(thread.id, turn);
     if (turn.response) {
-      const output = addMessage("assistant", turn.response);
+      const output = turn.response_sent_at
+        ? addMessage("assistant", turn.response, turn.response_sent_at)
+        : addMessage("assistant", turn.response, turn.created, "Turn started · ");
       if (configuration?.settings.pipeline) {
         output.container.append(makeButton("Play reply", () => playSpeech(turn.response)));
       }

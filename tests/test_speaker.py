@@ -171,12 +171,16 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
                     accepted = await asyncio.wait_for(outgoing.get(), 2)
                     assert accepted["subprotocol"] == VOICE_PROTOCOL
                     await expect("ready")
+                    timestamps = []
                     for text in ("Как у тебя дела?", "Привет"):
                         question()
                         await expect("processing")
                         turn = await expect("input")
                         assert turn["text"] == text
-                        assert (await expect("turn_result"))["id"] == turn["id"]
+                        result = await expect("turn_result")
+                        assert result["id"] == turn["id"]
+                        assert turn["created"] < result["response_sent_at"]
+                        timestamps.append((turn["created"], result["response_sent_at"]))
                         await expect("reply")
                         assert (await asyncio.wait_for(outgoing.get(), 2))["bytes"] == b"ab"
                         await expect("audio_end")
@@ -192,6 +196,8 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
 
                 page = runtime.journal.page(thread, user)
                 assert [turn["user_text"] for turn in page["turns"]] == ["Как у тебя дела?", "Привет"]
+                saved = [(turn["created"], turn["response_sent_at"]) for turn in page["turns"]]
+                assert saved == timestamps
                 assert transcription.await_count == 2
                 assert runtime.store.usage()["daily"] == 0
 
