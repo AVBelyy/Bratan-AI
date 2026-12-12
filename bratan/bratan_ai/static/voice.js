@@ -3,6 +3,10 @@
 const VOICE_INPUT_RATE = 16000;
 const VOICE_OUTPUT_RATE = 24000;
 const MAX_VOICE_AUDIO_BYTES = VOICE_OUTPUT_RATE * 2 * 100;
+// Reply audio streams in while it is synthesized. Start once a little is buffered so later
+// chunks arrive before the scheduled audio runs out.
+const VOICE_START_BYTES = VOICE_OUTPUT_RATE * 2 * 0.3;
+const VOICE_SCHEDULE_LEAD = 0.05;
 let voiceCall;
 
 function setVoicePhase(call, phase) {
@@ -43,37 +47,54 @@ function queueVoiceAudio(call, bytes) {
     clearVoice(call, "The voice connection sent invalid audio.");
     return;
   }
-  call.audioChunks.push(bytes);
   call.audioBytes += bytes.byteLength;
+  if (call.playhead === undefined) {
+    call.audioChunks.push(bytes);
+    call.pendingBytes += bytes.byteLength;
+    if (call.pendingBytes >= VOICE_START_BYTES) playVoiceAudio(call);
+  } else {
+    scheduleVoiceAudio(call, bytes);
+  }
 }
 
-function playVoiceAudio(call) {
-  if (call.phase !== "playing") return;
-  if (!call.audioBytes) {
-    clearVoice(call, "No reply audio was received.");
-    return;
-  }
+function scheduleVoiceAudio(call, bytes) {
   const context = call.context;
-  const buffer = context.createBuffer(1, call.audioBytes / 2, VOICE_OUTPUT_RATE);
+  const pcm = new DataView(bytes);
+  const buffer = context.createBuffer(1, pcm.byteLength / 2, VOICE_OUTPUT_RATE);
   const samples = buffer.getChannelData(0);
-  let position = 0;
-  for (const bytes of call.audioChunks) {
-    const pcm = new DataView(bytes);
-    for (let offset = 0; offset < pcm.byteLength; offset += 2) {
-      samples[position++] = pcm.getInt16(offset, true) / 32768;
-    }
+  for (let offset = 0, position = 0; offset < pcm.byteLength; offset += 2) {
+    samples[position++] = pcm.getInt16(offset, true) / 32768;
   }
-  call.audioChunks = [];
-  call.audioBytes = 0;
+  const now = context.currentTime ?? 0;
+  let start = call.playhead;
+  if (start < now + VOICE_SCHEDULE_LEAD) {
+    if (call.sources.size) call.underruns = (call.underruns ?? 0) + 1;
+    start = now + VOICE_SCHEDULE_LEAD;
+  }
   const source = context.createBufferSource();
   source.buffer = buffer;
   source.connect(context.destination);
   call.sources.add(source);
   source.onended = () => {
     call.sources.delete(source);
-    if (call.phase === "playing") resumeVoice(call, true);
+    if (call.phase === "playing" && call.audioEnded && !call.sources.size) resumeVoice(call, true);
   };
-  source.start();
+  source.start(start);
+  call.playhead = start + buffer.duration;
+}
+
+function playVoiceAudio(call) {
+  if (call.phase !== "playing" || call.playhead !== undefined) return;
+  if (!call.audioBytes) {
+    clearVoice(call, "No reply audio was received.");
+    return;
+  }
+  call.playhead = 0;
+  const pending = call.audioChunks;
+  call.audioChunks = [];
+  call.pendingBytes = 0;
+  for (const bytes of pending) scheduleVoiceAudio(call, bytes);
+  if (call.socket?.readyState === 1) call.socket.send("playback_started"); // OPEN
   showStatus("chat", "Speaking…");
 }
 
@@ -150,10 +171,15 @@ function handleVoiceEvent(call, { type, value }) {
     case "reply":
       call.audioChunks = [];
       call.audioBytes = 0;
+      call.pendingBytes = 0;
+      call.playhead = undefined;
+      call.audioEnded = false;
       setVoicePhase(call, "playing");
       break;
     case "audio_end":
-      playVoiceAudio(call);
+      call.audioEnded = true;
+      if (call.playhead === undefined) playVoiceAudio(call);
+      else if (call.phase === "playing" && !call.sources.size) resumeVoice(call, true);
       break;
     case "no_speech":
       resumeVoice(call, false, value);

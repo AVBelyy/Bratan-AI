@@ -2,21 +2,35 @@
 
 Dashboard voice and paired speakers use the same turn-based session. The dashboard opens
 the selected thread with **Record**. A paired speaker opens a household session with its wake word.
+Turns stay strictly in order: the assistant never talks over the user, and the microphone is
+closed while a reply plays.
 
-1. Bratan buffers 16 kHz microphone audio until the configured speech pause. It keeps up to
-   half a second before speech onset and after the last detected syllable. The end-of-speech
-   threshold is more sensitive than the onset threshold so quiet endings stay in the recording.
-2. The client pauses capture. Bratan sends the completed recording to `gpt-transcribe` for
-   automatic language detection, with Russian and English as hints for ambiguous audio.
-   The transcript preserves the speaker's language, including changes of language within a turn.
-3. The shared text agent runs the request with the conversation's tools and permissions.
-   Bratan saves the transcript, canonical answer, actions and debug trace in the selected thread.
-4. `gpt-realtime-2.1-mini` renders the answer as 24 kHz PCM with Cedar. Bratan checks that
-   synthesis completed and retries a segment once when the model hits its token limit. The client
-   starts playback after receiving all audio. This adds the remaining synthesis time before the
-   first word and prevents playback gaps while synthesis is running. The microphone reopens after
-   playback finishes or is stopped. Use **Stop reply** in the dashboard or the device's local stop
-   word. This keeps the conversation open for a follow-up.
+1. While the user speaks, Bratan streams the 16 kHz microphone audio to `gpt-live-transcribe`,
+   with Russian and English as hints for ambiguous audio. It keeps up to half a second before
+   speech onset. The end-of-speech threshold is more sensitive than the onset threshold so quiet
+   endings stay in the recording.
+2. After 0.6 seconds of quiet, Bratan commits the audio and receives the final transcript about
+   half a second later. The shared text agent then starts on it speculatively, with the
+   conversation's tools and permissions, and `gpt-realtime-2.1-mini` begins rendering the answer
+   with Cedar sentence by sentence. Reads run immediately. Tools that change the home, Home
+   Assistant setup or memories wait, and nothing is saved yet.
+3. The configured speech pause (**Wait through speech pauses**) confirms the turn. Bratan then
+   saves the transcript in the thread, lets waiting home changes run and sends the reply audio,
+   which streams to the client while it is still being synthesized. If the user starts speaking
+   again before the pause ends, the speculative work is discarded without side effects and the
+   whole utterance is transcribed again as one recording.
+4. Bratan saves the canonical answer, actions and debug trace in the selected thread. The
+   microphone reopens after playback finishes or is stopped. Use **Stop reply** in the dashboard
+   or the device's local stop word. This keeps the conversation open for a follow-up; an answer
+   that is still running completes and is saved.
+
+The speech pause bounds how quickly a reply can start, and it is what prevents replies to an
+unfinished sentence. Shortening it makes replies faster for complete requests and cuts off users
+who pause to think.
+
+If live transcription is unavailable, Bratan uploads the recording to `gpt-transcribe` instead.
+If the reply synthesis socket fails before any audio, Bratan renders the reply with separate
+requests. Both fallbacks are logged.
 
 The dashboard uses an expiring, single-use WebSocket ticket tied to the authenticated
 Home Assistant user and the open thread. Paired speakers authenticate with their own token.
@@ -31,27 +45,46 @@ When household recording is off, follow-ups use bounded in-memory context.
 
 The idle timer starts when the microphone opens. It waits during recognition, backend work
 and playback. The call limit applies across turns. Ending the call preserves the result of an
-already dispatched request, subject to its 25-second backend timeout.
+already confirmed request, subject to its 25-second backend timeout.
 
-Usage reflects transcription duration, text tokens and synthesized audio. Idle follow-up
-time uses no provider session. Existing Live usage entries retain their historical amounts.
+Usage reflects streamed transcription time, text tokens and synthesized audio. Speculative work
+that is discarded is billed by what it sent. Idle follow-up time uses no provider session.
+Existing Live usage entries retain their historical amounts.
 
-## Playback diagnostics
+## Diagnostics
+
+Each voice milestone is a log line `voice call=<id> turn=<n> side=<side> ms=<since call start>
+event=<name>`, without transcript or reply text. Speculative steps carry `gen=<n>`; a later
+generation replaces an abandoned one. Each turn ends with one `event=turn_summary` line:
+
+| Field | Meaning |
+| --- | --- |
+| `outcome` | `answered`, `stopped`, `not_delivered`, `commit_failed` or `no_speech` |
+| `ttfu_ms` | End of the user's speech to the first reply audio sent to the client |
+| `stt` | `live`, `upload` (after resumed speech) or `upload_after_live_failure` |
+| `speculations`, `cancelled` | Speculative attempts and how many were discarded |
+| `*_ms` | Milestones after the end of speech: tentative end, final transcript, first agent text, agent finished, first synthesized audio, confirmation, last audio sent |
+| `write_waits` | Home, setup or memory changes that waited for confirmation |
+
+Other events include `stt_late_start` (the live session opened after speech began and received
+the earlier audio at once), `speech_resumed` with `speculation_cancelled stage=<step>`,
+`stt_fallback`, `tts_fallback`, `tts_failed_midstream`, `write_gate_wait tool=<name>`,
+`client_playback_started` (dashboard) and `waiting_for_previous_answer`. The same timing summary is
+saved as the **Voice turn timing** frame in the turn's debug trace.
 
 Enable the speaker milestones in Home Assistant's `configuration.yaml` by setting
 `custom_components.bratan_voice: info` under `logger.logs`.
 
 Read the existing Home Assistant journals with `ha apps logs local_bratan -v` and
 `ha core logs -v`. Search both for the same `voice call=<id>`, then match the `turn` number.
-The journal timestamps align the two processes. The `ms` field measures time since the call
-started in each process. For a paired speaker the Home Assistant side starts at the native wake
-request, and the Bratan side starts when it accepts the audio socket.
+The journal timestamps align the two processes. For a paired speaker the Home Assistant side
+starts at the native wake request, and the Bratan side starts when it accepts the audio socket.
 
-Bratan records speech detection, transcription, answer and synthesis boundaries, the PCM byte
-count, and the client's playback acknowledgment. Home Assistant records the submitted TTS
-event, the speaker's HTTP request and response write, reported player state changes, announcement
-success, and the follow-up microphone request. The announcement success flag comes from the
-device. The HTTP write and the player state alone do not confirm audible playback.
+Home Assistant records the submitted TTS event, the reply format chosen for the player
+(`clip_published format=flac|wav`), the player's HTTP request, the first streamed bytes,
+transport stalls (`stream_stall`), the end of the stream, reported player state changes,
+announcement success and the follow-up microphone request. The announcement success flag comes
+from the device. The HTTP write and the player state alone do not confirm audible playback.
 
 These entries use the host journal's existing rotation and retention. The instrumentation logs
 voice milestones and the first three HTTP attempts for each clip. It stores no recordings,

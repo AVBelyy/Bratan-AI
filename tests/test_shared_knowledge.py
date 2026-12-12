@@ -65,7 +65,11 @@ def test_every_agent_receives_legacy_and_new_memories_without_private_threads(tm
 
     class InspectProvider:
         async def stream(self, items, deep, allowed, **kwargs):
-            contexts = [item["content"] for item in items if item.get("role") == "developer"]
+            contexts = [
+                item["content"] if isinstance(item["content"], str)
+                else "".join(part["text"] for part in item["content"])
+                for item in items if item.get("role") == "developer"
+            ]
             memories = next(
                 text for text in contexts if text.startswith("Approved shared memories")
             )

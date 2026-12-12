@@ -20,6 +20,7 @@ from .setup import SETUP_TOOLS, SETUP_WRITES, HomeSetup
 from .store import Store
 
 DEEP_PHRASE = re.compile(r"^\s*(подумай[ -]+ещ[её]|think (?:deeper|harder))\b", re.IGNORECASE)
+WRITE_TOOLS = {"control_home", "request_camera", "propose_memory", *SETUP_WRITES}
 
 
 @dataclass(frozen=True)
@@ -253,6 +254,10 @@ class HomeTools:
         self.pending_review = None
         self.debug_frames = []
         self.attachment_note = None
+        # Speculative voice work sets an unset gate: reads run, while tools that change the
+        # home, Home Assistant setup or memories wait until the user's turn is confirmed.
+        self.write_gate = None
+        self.on_write_wait = None
 
     def allowed(self):
         names = {
@@ -554,6 +559,10 @@ class HomeTools:
         )
 
     async def run(self, name, arguments):
+        if name in WRITE_TOOLS and self.write_gate is not None and not self.write_gate.is_set():
+            if self.on_write_wait:
+                self.on_write_wait(name)
+            await self.write_gate.wait()
         result = await self._run(name, arguments)
         if (
             self.proposal is not None
@@ -814,6 +823,14 @@ class HomeTools:
         raise AppError("Unknown tool.")
 
 
+def cache_breakpoint(message):
+    """Mark the end of the stable prompt prefix for an explicit cache write."""
+    return {**message, "content": [{
+        "type": "input_text", "text": message["content"],
+        "prompt_cache_breakpoint": {"mode": "explicit"},
+    }]}
+
+
 async def reply(
     provider, tools: HomeTools, messages: list[dict], deep: bool, *, debug=False
 ) -> AsyncIterator:
@@ -920,6 +937,9 @@ async def reply(
                 + json.dumps(knowledge, ensure_ascii=False),
             }
         )
+    # Implicit caching ends at the latest message, which changes every turn. Cache the
+    # instructions, catalog and memories explicitly; the clock and conversation follow.
+    context[-1] = cache_breakpoint(context[-1])
     if hasattr(tools.home, "clock_context"):
         context.append(
             {

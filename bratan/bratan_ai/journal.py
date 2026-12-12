@@ -190,6 +190,23 @@ class Journal:
             raise AppError("A reply is already running or this request was submitted before.", 409) from error
         return cursor.lastrowid, messages
 
+    def preview(self, thread_id: str, user: str, text: str) -> list[dict]:
+        """The context start() would return, without opening a turn (speculative voice work)."""
+        with self.store.connect() as db:
+            self.access(db, thread_id, user, active=True)
+            messages = self._context(db, thread_id, reserved=len(text.encode()))
+        messages.append({"role": "user", "content": text})
+        return messages
+
+    def latest_home_clarification(self, thread_id: str, actor: str) -> dict | None:
+        """The clarification pending_home_clarification() will find once the next turn opens."""
+        with self.store.connect() as db:
+            row = db.execute("""
+                SELECT payload FROM home_clarification WHERE owner=? AND turn_id=(
+                    SELECT id FROM turn WHERE thread_id=? ORDER BY id DESC LIMIT 1)
+            """, (actor, thread_id)).fetchone()
+        return json.loads(row["payload"]) if row else None
+
     def pending_home_clarification(self, turn_id: int, actor: str) -> dict | None:
         with self.store.connect() as db:
             row = db.execute("""
@@ -220,10 +237,14 @@ class Journal:
                 db.execute("INSERT INTO home_clarification VALUES (?,?,?)",
                            (turn_id, actor, json.dumps(payload, ensure_ascii=False)))
 
-    def voice_thread(self, utterance: str, minutes: int, selected: str = "") -> dict:
-        """Only household history is eligible for unauthenticated paired voice."""
+    def voice_thread(self, utterance: str, minutes: int, selected: str = "", *,
+                     create: bool = True) -> dict | None:
+        """Only household history is eligible for unauthenticated paired voice.
+
+        With create=False a decision to start a new thread returns None instead of creating it.
+        """
         if NEW_THREAD.match(utterance.strip()):
-            return self.create(HOUSEHOLD)
+            return self.create(HOUSEHOLD) if create else None
         explicit = RESUME.match(utterance.strip())
         if explicit:
             title = re.sub(RESUME, "", utterance.strip(), count=1).strip(" «»\"?.")
@@ -239,7 +260,7 @@ class Journal:
             recent = [row for row in self.list(HOUSEHOLD) if row["updated"] > since]
             if len(recent) == 1:
                 return recent[0]
-        return self.create(HOUSEHOLD)
+        return self.create(HOUSEHOLD) if create else None
 
     def add_review(self, proposal, turn_id: int | None) -> dict:
         from dataclasses import asdict

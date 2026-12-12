@@ -268,6 +268,12 @@ class OpenAIProvider:
             "include": ["reasoning.encrypted_content"],
             "stream": True,
         }
+        if any(
+            isinstance(item.get("content"), list)
+            and any("prompt_cache_breakpoint" in part for part in item["content"])
+            for item in items
+        ):
+            body["prompt_cache_options"] = {"mode": "explicit"}
         size = len(json.dumps(body, ensure_ascii=False).encode())
         has_image = any(
             isinstance(item.get("content"), list)
@@ -282,6 +288,7 @@ class OpenAIProvider:
         if debug:
             yield DebugFrame("OpenAI Responses request", body)
         stream = self._events(key, body)
+        settled = False
         try:
             while (event := await asyncio.to_thread(next, stream, None)) is not None:
                 kind = event.get("type")
@@ -303,6 +310,7 @@ class OpenAIProvider:
                         detail.get("cache_write_tokens", 0),
                         model,
                     )
+                    settled = True
                 if kind == "response.completed":
                     if debug:
                         yield DebugFrame("OpenAI Responses output", response["output"])
@@ -312,6 +320,12 @@ class OpenAIProvider:
                     raise AppError("The response hit its output limit. Try a shorter request.", 502)
                 raise AppError("OpenAI could not complete the response.", 502)
             raise AppError("OpenAI ended the connection before completing the response.", 502)
+        except (asyncio.CancelledError, GeneratorExit):
+            if not settled:
+                # Abandoned requests (speculative voice turns) are routine: count the prompt
+                # they sent at the uncached rate instead of keeping the one-cent reservation.
+                self.store.settle(receipt, size // 4, 0, 0, 0, model)
+            raise
         finally:
             # During cancellation a background socket read may still be winding down.
             try:

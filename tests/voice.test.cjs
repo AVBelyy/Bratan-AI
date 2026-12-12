@@ -68,17 +68,36 @@ test("stopping playback gates the microphone until the same session resumes", ()
   assert.equal(track.enabled, true);
 });
 
-test("the browser plays one continuous clip after the final PCM packet", () => {
-  const events = [];
-  const samples = new Float32Array(3);
-  const source = { connect() {}, start() { events.push("start"); } };
-  const call = { sources: new Set(), context: {
+function audioContext(events, created) {
+  return {
+    currentTime: 10,
+    destination: {},
     createBuffer(channels, length, rate) {
-      assert.deepEqual([channels, length, rate], [1, 3, 24000]);
-      return { getChannelData: () => samples };
+      assert.equal(channels, 1);
+      assert.equal(rate, 24000);
+      const samples = new Float32Array(length);
+      created.push(samples);
+      return { duration: length / rate, getChannelData: () => samples };
     },
-    createBufferSource: () => source,
-  } };
+    createBufferSource() {
+      const source = {
+        connect() {},
+        start(when) { events.push(["start", when]); },
+        stop() { events.push(["stop"]); },
+      };
+      return source;
+    },
+  };
+}
+
+test("a short reply waits for its last packet, then plays its chunks back to back", () => {
+  const events = [];
+  const created = [];
+  const commands = [];
+  const call = {
+    sources: new Set(), context: audioContext(events, created),
+    socket: { readyState: 1, send: (command) => commands.push(command) },
+  };
   const context = loadVoice({ call });
   vm.runInContext(`voiceCall = call;
     handleVoiceEvent(call, { type: "reply" });
@@ -86,6 +105,39 @@ test("the browser plays one continuous clip after the final PCM packet", () => {
     queueVoiceAudio(call, new Uint8Array([0, 128, 0, 0]).buffer);`, context);
   assert.deepEqual(events, []);
   vm.runInContext('handleVoiceEvent(call, { type: "audio_end" });', context);
-  assert.deepEqual(events, ["start"]);
-  assert.deepEqual([...samples], [0.5, -1, 0]);
+  assert.deepEqual(created.map((samples) => [...samples]), [[0.5], [-1, 0]]);
+  assert.equal(events.length, 2);
+  assert.equal(events[0][1], 10.05);
+  assert.ok(Math.abs(events[1][1] - (10.05 + 1 / 24000)) < 1e-9);
+  assert.deepEqual(commands, ["playback_started"]);
+});
+
+test("a longer reply starts before its last packet and resumes listening after the end", () => {
+  const events = [];
+  const created = [];
+  const commands = [];
+  const timers = [];
+  const track = { enabled: false };
+  const call = {
+    sources: new Set(), context: audioContext(events, created),
+    stream: { getAudioTracks: () => [track] },
+    socket: { readyState: 1, send: (command) => commands.push(command) },
+  };
+  const context = loadVoice({ call, setTimeout: (callback) => timers.push(callback) });
+  vm.runInContext(`voiceCall = call;
+    handleVoiceEvent(call, { type: "reply" });
+    queueVoiceAudio(call, new Uint8Array(24000 * 2 * 0.2).buffer);`, context);
+  assert.deepEqual(events, []);
+  vm.runInContext("queueVoiceAudio(call, new Uint8Array(24000 * 2 * 0.2).buffer);", context);
+  assert.equal(events.length, 2, "playback starts once 0.3 s is buffered");
+  assert.deepEqual(commands, ["playback_started"]);
+  vm.runInContext("queueVoiceAudio(call, new Uint8Array(4800).buffer);", context);
+  assert.equal(events.length, 3, "later chunks are scheduled immediately");
+  assert.ok(Math.abs(events[2][1] - (10.05 + 0.4)) < 1e-9);
+  vm.runInContext('handleVoiceEvent(call, { type: "audio_end" });', context);
+  for (const source of [...call.sources]) source.onended();
+  assert.deepEqual(commands, ["playback_started", "playback_finished"]);
+  timers.shift()();
+  assert.deepEqual(commands, ["playback_started", "playback_finished", "listen"]);
+  assert.equal(track.enabled, true);
 });

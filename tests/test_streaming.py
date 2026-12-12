@@ -1,0 +1,306 @@
+"""Live transcription, streamed reply synthesis, reply segmentation and prompt caching."""
+
+import asyncio
+import base64
+import json
+from array import array
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from bratan_ai.assistant import HomeTools, reply
+from bratan_ai.errors import AppError
+from bratan_ai.knowledge import Knowledge
+from bratan_ai.provider import OpenAIProvider
+from bratan_ai.store import Store
+from bratan_ai.streaming import LiveTranscriber, Resampler, SentenceChunker, SpeechStream
+from test_consent import Home
+
+
+class Socket:
+    """A Realtime WebSocket fixture: records sends and replays scripted server events."""
+
+    def __init__(self, respond=None):
+        self.sent = []
+        self.events = asyncio.Queue()
+        self.respond = respond
+        self.closed = False
+
+    async def send(self, raw):
+        event = json.loads(raw)
+        self.sent.append(event)
+        if self.respond:
+            for reply_event in self.respond(event):
+                self.events.put_nowait(json.dumps(reply_event))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raw = await self.events.get()
+        if raw is None:
+            raise StopAsyncIteration
+        return raw
+
+    async def close(self):
+        self.closed = True
+        self.events.put_nowait(None)
+
+
+def connected(socket):
+    async def connect(*args, **kwargs):
+        return socket
+    return connect
+
+
+def test_resampler_keeps_length_and_continuity_across_chunks():
+    resampler = Resampler(16_000, 24_000)
+    ramp = array("h", range(0, 3200, 10)).tobytes()  # 320 samples, 20 ms
+    first, second = resampler.convert(ramp[:300]), resampler.convert(ramp[300:])
+    out = array("h", first + second)
+    assert abs(len(out) - 480) <= 1
+    assert all(b >= a for a, b in zip(out, out[1:], strict=False))  # no jump at the boundary
+    assert array("h", Resampler(24_000, 48_000).convert(ramp)).tolist()[:4] == [0, 5, 10, 15]
+
+
+@pytest.mark.parametrize(("deltas", "segments"), [
+    (["В спальне сейчас 25", ".6 °C. ", "Влажность 40 %."],
+     ["В спальне сейчас 25.6 °C.", "Влажность 40 %."]),
+    (["Да. ", "На кухне выключил свет, а в спальне включил ночник."],
+     ["Да. На кухне выключил свет, а в спальне включил ночник."]),
+    (["Список:\n- первое\n- второе"], ["Список:\n- первое", "- второе"]),
+])
+def test_sentence_chunker_keeps_decimals_and_joins_short_sentences(deltas, segments):
+    chunker = SentenceChunker(first=12, minimum=48)
+    produced = []
+    for delta in deltas:
+        produced.extend(chunker.feed(delta))
+    assert produced + chunker.flush() == segments
+
+
+def test_sentence_chunker_splits_long_text_without_losing_words():
+    chunker = SentenceChunker(limit=60)
+    text = "слово " * 40
+    produced = chunker.feed(text) + chunker.flush()
+    assert all(len(segment) <= 60 for segment in produced)
+    assert " ".join(produced).split() == text.split()
+
+
+def test_live_transcriber_pairs_commits_with_their_transcripts_and_bills_streamed_audio(tmp_path):
+    marks = []
+    items = iter(["item_1", "item_2"])
+
+    def respond(event):
+        if event["type"] == "input_audio_buffer.commit":
+            item = next(items)
+            # The transcript can even arrive before a later commit is acknowledged.
+            yield {"type": "input_audio_buffer.committed", "item_id": item}
+            yield {"type": "conversation.item.input_audio_transcription.completed",
+                   "item_id": item, "transcript": f" text of {item} "}
+
+    async def scenario():
+        store = Store(tmp_path)
+        socket = Socket(respond)
+        with patch("bratan_ai.streaming.connect", connected(socket)):
+            transcriber = LiveTranscriber(store, "fixture", lambda e, **f: marks.append((e, f)))
+            await transcriber.open()
+            assert socket.sent[0]["session"]["audio"]["input"]["transcription"]["model"] == (
+                "gpt-live-transcribe")
+            await transcriber.begin()
+            await transcriber.append(bytes(32_000))  # one second at 16 kHz
+            assert await transcriber.commit() == "text of item_1"
+            assert await transcriber.commit() == "text of item_2"
+            appended = sum(len(base64.b64decode(e["audio"])) for e in socket.sent
+                           if e["type"] == "input_audio_buffer.append")
+            assert abs(appended - 48_000) <= 2  # resampled to 24 kHz
+            await transcriber.close()
+        usage = store.usage()
+        assert usage["unsettled"] == 0
+        assert usage["daily"] == 284  # $0.017 per minute for one streamed second
+        assert ("stt_opened", ) == marks[0][:1]
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_commit_keeps_later_commits_aligned(tmp_path):
+    async def scenario():
+        store = Store(tmp_path)
+        socket = Socket()
+        with patch("bratan_ai.streaming.connect", connected(socket)):
+            transcriber = LiveTranscriber(store, "fixture", lambda *a, **f: None)
+            await transcriber.open()
+            stale = asyncio.create_task(transcriber.commit())
+            await asyncio.sleep(0)
+            stale.cancel()
+            await asyncio.gather(stale, return_exceptions=True)
+            current = asyncio.create_task(transcriber.commit())
+            await asyncio.sleep(0)
+            for item, text in (("old", "abandoned"), ("new", "kept")):
+                socket.events.put_nowait(json.dumps(
+                    {"type": "input_audio_buffer.committed", "item_id": item}))
+                socket.events.put_nowait(json.dumps(
+                    {"type": "conversation.item.input_audio_transcription.completed",
+                     "item_id": item, "transcript": text}))
+            assert await asyncio.wait_for(current, 1) == "kept"
+            await transcriber.close()
+
+    asyncio.run(scenario())
+
+
+def test_live_transcriber_failure_is_reported_and_marks_the_session_unavailable(tmp_path):
+    marks = []
+
+    async def scenario():
+        socket = Socket()
+        with patch("bratan_ai.streaming.connect", connected(socket)):
+            transcriber = LiveTranscriber(Store(tmp_path), "fixture",
+                                          lambda e, **f: marks.append((e, f)))
+            await transcriber.open()
+            pending = asyncio.create_task(transcriber.commit())
+            await asyncio.sleep(0)
+            socket.events.put_nowait(None)  # the server closes the session
+            with pytest.raises(AppError):
+                await asyncio.wait_for(pending, 1)
+            assert not transcriber.available
+            with pytest.raises(AppError):
+                await transcriber.commit()
+
+    asyncio.run(scenario())
+    assert ("stt_unavailable", {"reason": "closed"}) in marks
+
+
+def test_speech_stream_forwards_pcm_as_generated_and_settles_reported_usage(tmp_path):
+    marks = []
+    audio = [b"\x01\x00" * 10, b"\x02\x00" * 20]
+
+    def respond(event):
+        assert event["type"] == "response.create"
+        assert event["response"]["conversation"] == "none"
+        for chunk in audio:
+            yield {"type": "response.output_audio.delta", "delta": base64.b64encode(chunk).decode()}
+        yield {"type": "response.done", "response": {
+            "status": "completed",
+            "usage": {"input_tokens": 100, "output_tokens": 50,
+                      "output_token_details": {"audio_tokens": 50}}}}
+
+    async def scenario():
+        store = Store(tmp_path)
+        socket = Socket(respond)
+        emitted = []
+
+        async def emit(pcm):
+            emitted.append(pcm)
+
+        with patch("bratan_ai.streaming.connect", connected(socket)):
+            stream = SpeechStream(store, "fixture", lambda e, **f: marks.append(e))
+            await stream.open()
+            assert await stream.speak("Пятьдесят шесть.", emit) == 60
+            assert await stream.speak("Ещё одна фраза.", emit) == 60
+            await stream.close()
+        assert emitted == audio * 2
+        usage = store.usage()
+        assert usage["unsettled"] == 0
+        assert usage["daily"] == 2 * ((6 * 100 + 200 * 50 + 9) // 10)
+
+    asyncio.run(scenario())
+    assert marks.count("tts_first_audio") == 1  # logged for the first segment of a reply
+    assert marks.count("tts_segment_finished") == 2
+
+
+def test_speech_stream_raises_when_the_service_rejects_a_segment(tmp_path):
+    async def scenario():
+        socket = Socket(lambda event: [{"type": "error", "error": {"code": "invalid"}}])
+
+        async def emit(pcm):
+            raise AssertionError("no audio expected")
+
+        with patch("bratan_ai.streaming.connect", connected(socket)):
+            stream = SpeechStream(Store(tmp_path), "fixture", lambda *a, **f: None)
+            await stream.open()
+            with pytest.raises(AppError, match="rejected"):
+                await stream.speak("Привет.", emit)
+        assert Store(tmp_path).usage()["unsettled"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_agent_requests_cache_the_stable_prefix_explicitly(tmp_path):
+    store = Store(tmp_path)
+    knowledge = Knowledge(store)
+    knowledge.save("Prefer metric units.", "reader", "requested")
+    captured = {}
+
+    def events(key, body):
+        captured.update(body)
+        yield {"type": "response.completed", "response": {
+            "usage": {"input_tokens": 3000, "output_tokens": 5,
+                      "input_tokens_details": {"cached_tokens": 2500, "cache_write_tokens": 0}},
+            "output": []}}
+
+    async def scenario():
+        tools = HomeTools(Home(), store, "reader", False, knowledge=knowledge)
+        provider = OpenAIProvider(store)
+        with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+                provider, "_events", events):
+            async for _ in reply(provider, tools, [{"role": "user", "content": "Привет"}], False):
+                pass
+
+    asyncio.run(scenario())
+    assert captured["prompt_cache_options"] == {"mode": "explicit"}
+    marked = [item for item in captured["input"] if isinstance(item.get("content"), list)
+              and any("prompt_cache_breakpoint" in part for part in item["content"])]
+    assert len(marked) == 1
+    assert marked[0]["content"][0]["text"].startswith("Approved shared memories")
+    position = captured["input"].index(marked[0])
+    later = json.dumps(captured["input"][position + 1:], ensure_ascii=False)
+    assert "Привет" in later  # the conversation follows the cached prefix
+    # Requests without a breakpoint keep the default caching behavior.
+    plain = {}
+
+    def plain_events(key, body):
+        plain.update(body)
+        yield {"type": "response.completed", "response": {"output": []}}
+
+    async def consent_like():
+        provider = OpenAIProvider(store)
+        with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+                provider, "_events", plain_events):
+            async for _ in provider.stream([{"role": "user", "content": "x"}], False):
+                pass
+
+    asyncio.run(consent_like())
+    assert "prompt_cache_options" not in plain
+
+
+if __name__ == "__main__":
+    pytest.main([str(Path(__file__))])
+
+
+def test_an_abandoned_agent_request_is_settled_from_its_prompt_size(tmp_path):
+    store = Store(tmp_path)
+    started = __import__("threading").Event()
+    release = __import__("threading").Event()
+
+    def events(key, body):
+        started.set()
+        release.wait(2)
+        yield {"type": "response.output_text.delta", "delta": "late"}
+
+    async def scenario():
+        provider = OpenAIProvider(store)
+        with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+                provider, "_events", events):
+            async def consume():
+                async for _ in provider.stream([{"role": "user", "content": "x" * 4000}], False):
+                    pass
+            task = asyncio.create_task(consume())
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            release.set()
+
+    asyncio.run(scenario())
+    usage = store.usage()
+    assert usage["unsettled"] == 0
+    assert 0 < usage["daily"] < 10_000  # not the one-cent reservation

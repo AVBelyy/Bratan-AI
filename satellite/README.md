@@ -34,15 +34,16 @@ bratan_voice:
       player: media_player.example_room
       token: !secret bratan_room_token
       wake_words: [Братан, ru_bratan_mww]
+      # stream: auto  # auto (default), flac or wav
 ```
 
 4. Restart Core. Say «Братан», ask a question, then say `stop` during the answer. Ask a follow-up after the listening indicator returns. With a publicly trusted certificate, omit `ca_file` and use the certificate's hostname in `url`. The speaker must be able to reach the internal Home Assistant URL for the audio announcement.
 
 The integration uses the native ESPHome Assist subscription in Home Assistant Core 2026.12. Check it after a Core or device firmware update. Other ESPHome speakers can use the same path if they expose native TCP microphone audio and a separate announcement player, and report native voice announcement completion. Add each speaker as another entry under `speakers` with its own pairing token.
 
-Home Assistant publishes each complete PCM reply as a finite WAV file. This also works around ThirdReality playback failures observed with larger CAF replies. The device can fetch the file again while the announcement is active. Home Assistant removes the URL when playback ends or is stopped.
+Home Assistant streams each reply to the player as FLAC while Bratan is still synthesizing it. It hands the URL to the player once 1.6 seconds of audio are buffered, or when a shorter reply is complete; the stock ThirdReality player played through a 1.5-second transport stall with that much buffered. The format follows the announcement format the player declares to Home Assistant: Voice PE declares 48 kHz FLAC, and players that declare nothing, such as the ThirdReality, receive 24 kHz FLAC. A player that only declares other formats receives the complete reply as a finite WAV file, as does any speaker configured with `stream: wav`. Avoid streamed CAF on the ThirdReality: larger CAF replies failed to play. The device can fetch the URL again while the announcement is active. Home Assistant removes the URL when playback ends or is stopped. The integration logs each speaker's chosen format when it attaches.
 
-Each completed recording is transcribed once with `gpt-transcribe`. The shared text agent runs tools and records the canonical answer, then Bratan renders the reply as audio. The Usage view shows the estimated transcription cost and the reply synthesis charge alongside text. The dashboard uses the same voice session.
+Speech is transcribed live while the user talks, and the shared text agent starts speculatively after a short pause. Bratan saves the turn, allows home changes and releases the reply only after the configured speech pause; see the [voice lifecycle](../docs/live.md). The Usage view shows the estimated transcription cost and the reply synthesis charge alongside text. The dashboard uses the same voice session.
 
 [ThirdReality firmware](https://github.com/thirdreality/voice-music-assistant) · [Voice PE firmware](https://github.com/esphome/home-assistant-voice-pe) · [ESPHome voice assistant](https://esphome.io/components/voice_assistant/)
 
@@ -60,7 +61,7 @@ ThirdReality firmware v1.2.6 starts its native stream after the wake chime and t
 | Nominate | One JSON text frame `{"type":"wake","confidence":720}`. Confidence is an integer 0–1000. |
 | Wait | `skip` means close silently. `ready` means begin sending audio. Keep a short post-wake buffer on device and flush it only after `ready`. |
 | Listen | Send mono 16 kHz signed PCM16 little-endian. Prefer 20–40 ms per frame. On `processing`, stop sending microphone audio. |
-| Reply | On `reply`, collect the mono 24 kHz signed PCM16 little-endian frames. `audio_end` marks the end of the complete clip and allows playback to start. |
+| Reply | After `reply`, mono 24 kHz signed PCM16 little-endian frames arrive while the reply is synthesized. Playback may start before `audio_end`, which marks the end of the reply. |
 | Resume | Send `playback_finished` when the device reports completion or local stop, then `listen` when capture actually reopens. On `no_speech`, reopen capture and send `listen`. |
 | Close | `error` and `closed` end the call. A `stop` text frame closes the conversation. |
 

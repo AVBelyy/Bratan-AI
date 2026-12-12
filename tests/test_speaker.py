@@ -1,4 +1,4 @@
-"""Paired speaker turn boundaries and local stop behavior."""
+"""Voice turns: speculative answers, confirmation, streamed replies and local stop behavior."""
 
 import asyncio
 import json
@@ -9,35 +9,42 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD
-from bratan_ai.voice_session import MAX_REQUEST_BLOCKS, MIC_BLOCK, Utterance, VoiceSession
+from bratan_ai.provider import ModelResult
+from bratan_ai.voice_session import MAX_REQUEST_BLOCKS, MIC_BLOCK, TurnDetector, VoiceSession
 from bratan_ai.web import create_app
 from starlette.websockets import WebSocketState
 
 VOICE = pack("<h", 1000) * (MIC_BLOCK // 2)
 QUIET = bytes(MIC_BLOCK)
+TENTATIVE_QUIET = 30  # 600 ms
+PAUSE_QUIET = 100  # the 2 s pause used by these tests
 
 
-def test_audio_pause_keeps_short_gaps_in_one_utterance_and_bounds_silence():
-    detector = Utterance(2000)
-    assert detector.feed(QUIET * 20 + VOICE * 4 + QUIET * 99) is None
-    assert detector.feed(VOICE * 5 + QUIET * 99) is None
-    assert detector.feed(QUIET) == QUIET * 20 + VOICE * 4 + QUIET * 99 + VOICE * 5 + QUIET * 25
+def test_detector_reports_tentative_and_confirmed_ends_and_keeps_the_lead_in():
+    detector = TurnDetector(2000, 600)
+    assert detector.feed(QUIET * 20 + VOICE * 4) == ["onset"]
+    assert detector.feed(QUIET * (TENTATIVE_QUIET - 1)) == []
+    assert detector.feed(QUIET) == ["tentative"]
+    assert detector.feed(QUIET * (PAUSE_QUIET - TENTATIVE_QUIET - 1)) == []
+    assert detector.feed(QUIET) == ["confirmed"]
+    # Lead-in from before the onset and at most 500 ms of trailing quiet are kept.
+    assert detector.trimmed() == QUIET * 20 + VOICE * 4 + QUIET * 25
 
 
-def test_capture_keeps_soft_onset_and_quiet_ending_across_packet_boundaries():
-    detector = Utterance(1200)
-    onset = pack("<h", 60) * (MIC_BLOCK // 2) * 19
-    ending = pack("<h", 110) * (MIC_BLOCK // 2) * 31
-    incoming = onset + VOICE * 6 + ending + QUIET * 60
-    captured = None
-    for offset in range(0, len(incoming), 796):
-        captured = detector.feed(incoming[offset:offset + 796])
-    assert captured == onset + VOICE * 6 + ending + QUIET * 25
+def test_detector_resumes_only_on_sustained_speech_after_a_tentative_end():
+    detector = TurnDetector(2000, 600)
+    detector.feed(VOICE * 4 + QUIET * TENTATIVE_QUIET)
+    assert detector.feed(VOICE * 2 + QUIET * 10) == []  # a click does not resume the turn
+    assert detector.feed(VOICE * 3) == ["resumed"]
+    assert detector.feed(QUIET * TENTATIVE_QUIET) == ["tentative"]
+    short = TurnDetector(2000, 600)
+    short.feed(VOICE * 4 + QUIET * 10)
+    assert short.feed(VOICE + QUIET * TENTATIVE_QUIET) == ["tentative"]  # gaps before 600 ms
 
 
 def test_capture_rejects_overlong_utterance_before_transcribing_partial_command():
     with pytest.raises(AppError, match="shorter request"):
-        Utterance(2000).feed(VOICE * MAX_REQUEST_BLOCKS)
+        TurnDetector(2000).feed(VOICE * MAX_REQUEST_BLOCKS)
 
 
 class SpeakerSocket:
@@ -46,12 +53,15 @@ class SpeakerSocket:
     def __init__(self):
         self.inbound = asyncio.Queue()
         self.outbound = asyncio.Queue()
-        self.send_bytes = AsyncMock()
+        self.events = []
+        self.audio = []
+        self.send_bytes = AsyncMock(side_effect=self.audio.append)
 
     async def receive(self):
         return await self.inbound.get()
 
     async def send_json(self, event):
+        self.events.append(event)
         self.outbound.put_nowait(event)
 
     def put(self, *, pcm=None, command=None):
@@ -59,103 +69,443 @@ class SpeakerSocket:
         message.update({"bytes": pcm} if pcm is not None else {"text": command})
         self.inbound.put_nowait(message)
 
+    def speak(self, voice_blocks=4, quiet_blocks=PAUSE_QUIET):
+        if voice_blocks:
+            self.put(pcm=VOICE * voice_blocks)
+        for start in range(0, quiet_blocks, 10):
+            self.put(pcm=QUIET * min(10, quiet_blocks - start))
+
     async def event(self, kind):
         async with asyncio.timeout(2):
             while (event := await self.outbound.get())["type"] != kind:
                 pass
         return event["value"]
 
+    def kinds(self):
+        return [event["type"] for event in self.events]
 
-def test_echo_and_native_stop_keep_two_real_turns_in_one_thread(tmp_path, caplog):
+
+def services(transcripts, spoken=None, *, commit_error=None, speak_error=None):
+    """Live transcription and synthesis fixtures for one test."""
+    spoken = [] if spoken is None else spoken
+    transcribers = []
+
+    class Transcriber:
+        def __init__(self, store, key, mark):
+            self.available = False
+            self.failure = None
+            self.audio = bytearray()
+            self.commits = 0
+            transcribers.append(self)
+
+        async def open(self):
+            self.available = True
+
+        async def begin(self):
+            self.audio.clear()
+
+        async def append(self, pcm):
+            self.audio.extend(pcm)
+
+        async def commit(self):
+            self.commits += 1
+            if commit_error:
+                raise commit_error
+            return transcripts.pop(0)
+
+        def settle(self):
+            pass
+
+        async def close(self):
+            pass
+
+    class Speech:
+        def __init__(self, store, key, mark):
+            self.mark = mark
+
+        async def open(self):
+            pass
+
+        async def speak(self, script, emit):
+            spoken.append(script)
+            if speak_error:
+                await speak_error(emit)
+            await emit(b"ab" * len(script))
+            return 2 * len(script)
+
+        async def close(self):
+            pass
+
+    return Transcriber, Speech, transcribers, spoken
+
+
+async def wait_for(predicate, timeout=2):
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.005)
+
+
+def session_app(tmp_path):
+    return create_app(tmp_path, demo=True)
+
+
+def configure(runtime, **settings):
+    runtime.store.save_settings("", 1_000_000, 10_000_000, live_pause_ms=2000, **settings)
+
+
+def test_two_household_turns_stream_replies_and_ignore_echo(tmp_path, caplog):
     async def scenario():
-        app = create_app(tmp_path, demo=True)
+        app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
-            runtime.store.save_settings(
-                "", 1_000_000, 10_000_000, save_household_voice=1,
-                live_pause_ms=2000,
-            )
+            configure(runtime, save_household_voice=1)
             socket = SpeakerSocket()
             speaker = VoiceSession(
                 socket, runtime, HOUSEHOLD, household=True, call_id="0123456789abcdef",
             )
-            speaker.idle_seconds = 0.15
-            transcription = AsyncMock(side_effect=["Как у тебя дела?", "Привет"])
-            async def render(_store, _key, result, emit):
-                await emit(b"ab")
-
-            def question():
-                socket.put(pcm=VOICE * 4)
-                for _ in range(10):
-                    socket.put(pcm=QUIET * 10)
-
+            speaker.idle_seconds = 0.2
+            Transcriber, Speech, transcribers, spoken = services(["Как у тебя дела?", "Привет"])
             with (
-                patch("bratan_ai.voice_session.transcribe", transcription),
-                patch("bratan_ai.voice_session.stream_reply", render),
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
-                question()
-                await socket.event("processing")
-                await socket.event("reply")
-                await socket.event("audio_end")
-                question()  # Simulated leaked reply audio while the speaker owns playback.
-                socket.put(command="playback_finished")
-                assert transcription.await_count == 1
-                socket.put(command="listen")
-                question()
-                await socket.event("processing")
-                await socket.event("reply")
-                await socket.event("audio_end")
-                socket.put(command="playback_finished")
-                socket.put(command="listen")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                for number in (1, 2):
+                    socket.speak()
+                    await socket.event("processing")
+                    await socket.event("reply")
+                    await socket.event("audio_end")
+                    socket.speak()  # Leaked reply audio while the speaker owns playback.
+                    socket.put(command="playback_finished")
+                    socket.put(command="listen")
+                    if number == 1:
+                        await wait_for(lambda: speaker.phase == "listening")
                 assert (await socket.event("closed"))["reason"] == "idle"
                 await call
 
-            assert transcription.await_count == 2
-            assert runtime.store.usage()["daily"] == 0  # No Live reservation.
+            assert transcribers[0].commits == 2
+            assert spoken == ["Всё ровно, братан. Я на связи.", "Привет, братан. Я на связи."]
+            assert socket.audio == [b"ab" * len(text) for text in spoken]
             threads = runtime.journal.list("dashboard-admin")
             assert len(threads) == 1
             page = runtime.journal.page(threads[0]["id"], "dashboard-admin")
-            assert [turn["user_text"] for turn in page["turns"]] == [
-                "Как у тебя дела?", "Привет",
-            ]
+            assert [turn["user_text"] for turn in page["turns"]] == ["Как у тебя дела?", "Привет"]
             assert all(turn["status"] == "complete" for turn in page["turns"])
+            first_turn = page["turns"][0]["id"]
+            trace = runtime.journal.trace(threads[0]["id"], first_turn, "dashboard-admin")
+            timing = next(frame for frame in trace if frame["label"] == "Voice turn timing")
+            assert timing["data"]["outcome"] == "answered"
+            assert timing["data"]["stt"] == "live"
 
     with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
         asyncio.run(scenario())
     events = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.voice"]
-    assert len(events) > 10
     assert all("call=0123456789abcdef" in line for line in events)
     for number in (1, 2):
-        turn = [line for line in events if f"turn={number} " in line]
-        milestones = (
-            "transcription_started", "answer_finished", "synthesis_finished",
-            "audio_sent", "player_control_received",
-        )
-        assert [
-            line.split("event=")[1].split()[0]
-            for line in turn if line.split("event=")[1].split()[0] in milestones
-        ] == list(milestones)
+        names = [line.split("event=")[1].split()[0] for line in events if f"turn={number} " in line]
+        # Speculative steps run concurrently with listening, so only their own order is fixed.
+        for milestones in (
+            ["speech_started", "tentative_endpoint", "confirmed", "turn_committed",
+             "reply_started", "first_audio_sent", "audio_sent", "player_control_received",
+             "turn_summary"],
+            ["tentative_endpoint", "stt_commit", "stt_final", "agent_started", "turn_committed"],
+        ):
+            assert [name for name in names if name in milestones] == milestones
+        summary = next(
+            line for line in events if f"turn={number} " in line and "turn_summary" in line)
+        assert "outcome=answered" in summary and "ttfu_ms=" in summary
     assert all("Как у тебя дела?" not in line and "Привет" not in line for line in events)
 
 
-def test_synthesis_failure_never_sends_half_a_reply(tmp_path):
+def test_reply_audio_and_turn_wait_for_the_confirmed_end_of_speech(tmp_path):
     async def scenario():
-        app = create_app(tmp_path, demo=True)
+        app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
             socket = SpeakerSocket()
-            voice = VoiceSession(socket, app.state.runtime, HOUSEHOLD, household=True)
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, spoken = services(["Привет"])
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak(quiet_blocks=TENTATIVE_QUIET + 10)
+                await wait_for(lambda: spoken)  # synthesized speculatively
+                await asyncio.sleep(0.05)
+                assert "processing" not in socket.kinds()
+                assert "reply" not in socket.kinds() and not socket.audio
+                assert not runtime.journal.list("dashboard-admin")  # no turn before confirmation
+                socket.speak(voice_blocks=0, quiet_blocks=PAUSE_QUIET - TENTATIVE_QUIET - 10)
+                await socket.event("audio_end")
+                kinds = socket.kinds()
+                assert kinds.index("processing") < kinds.index("input") < kinds.index("reply")
+                assert socket.audio == [b"ab" * len(spoken[0])]
+                socket.put(command="stop")
+                await call
+            assert len(runtime.journal.list("dashboard-admin")) == 1
 
-            async def incomplete(_store, _key, _result, emit):
-                await emit(b"partial!")
-                raise AppError("The speech service did not finish the reply.", 502)
+    asyncio.run(scenario())
 
-            with patch("bratan_ai.voice_session.stream_reply", incomplete):
-                assert not await voice.playback("fixture", "A full answer.")
-            assert "did not finish" in await socket.event("error")
-            socket.send_bytes.assert_not_awaited()
+
+class SlowModel:
+    """Answers each request after `release` is set; optionally saves a memory first."""
+
+    def __init__(self, *, remember=False):
+        self.requests = []
+        self.release = asyncio.Event()
+        self.remember = remember
+
+    async def stream(self, items, *args, **kwargs):
+        question = next(item["content"] for item in reversed(items) if item.get("role") == "user")
+        if any(item.get("type") == "function_call_output" for item in items):
+            yield "Запомнил."
+            yield ModelResult([])
+            return
+        self.requests.append(question)
+        await self.release.wait()
+        if self.remember:
+            yield ModelResult([{"type": "function_call", "name": "propose_memory",
+                                "call_id": "memory", "arguments": json.dumps({"text": question})}])
+        else:
+            yield f"Ответ на: {question}"
+            yield ModelResult([])
+
+
+def test_resumed_speech_abandons_speculation_and_transcribes_the_whole_turn(tmp_path, caplog):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            model = SlowModel(remember=True)
+            runtime.provider = model
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, spoken = services(["Запомни код"])
+            upload = AsyncMock(return_value="Запомни код от гаража")
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", upload),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak(quiet_blocks=TENTATIVE_QUIET + 5)
+                await wait_for(lambda: model.requests == ["Запомни код"])
+                socket.speak(voice_blocks=6, quiet_blocks=PAUSE_QUIET)  # the user goes on
+                await wait_for(lambda: len(model.requests) == 2)
+                assert runtime.knowledge.view("dashboard-admin")["memories"] == []
+                model.release.set()
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+
+            assert model.requests == ["Запомни код", "Запомни код от гаража"]
+            assert upload.await_count == 1
+            uploaded = upload.await_args.args[2]
+            assert uploaded.count(VOICE) == 10  # both parts of the sentence, as one recording
+            memories = runtime.knowledge.view("dashboard-admin")["memories"]
+            assert [memory["body"] for memory in memories] == ["Запомни код от гаража"]
+            [thread] = runtime.journal.list("dashboard-admin")
+            page = runtime.journal.page(thread["id"], "dashboard-admin")
+            assert [turn["user_text"] for turn in page["turns"]] == ["Запомни код от гаража"]
+            assert spoken == ["Запомнил."]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    lines = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.voice"]
+    assert any("event=speculation_cancelled" in line and "reason=speech_resumed" in line
+               and "stage=answering" in line for line in lines)
+    assert any("event=stt_commit" in line and "mode=upload" in line for line in lines)
+
+
+def test_memory_writes_wait_for_confirmation_and_never_run_when_abandoned(tmp_path, caplog):
+    def gate_waits():
+        return [r for r in caplog.records if "event=write_gate_wait" in r.getMessage()]
+
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            model = SlowModel(remember=True)
+            model.release.set()  # the model asks to save a memory right away
+            runtime.provider = model
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, _ = services(["Запомни код"])
+            upload = AsyncMock(return_value="Запомни код семь три ноль девять")
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", upload),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak(quiet_blocks=TENTATIVE_QUIET + 5)
+                await wait_for(lambda: len(gate_waits()) == 1)
+                await asyncio.sleep(0.05)
+                assert runtime.knowledge.view("dashboard-admin")["memories"] == []
+                socket.speak(voice_blocks=6, quiet_blocks=PAUSE_QUIET)  # the sentence continues
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            memories = runtime.knowledge.view("dashboard-admin")["memories"]
+            assert [memory["body"] for memory in memories] == ["Запомни код семь три ноль девять"]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert "tool=propose_memory" in gate_waits()[0].getMessage()
+
+
+def test_live_transcription_failure_falls_back_to_an_upload(tmp_path, caplog):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime)
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, _ = services(
+                [], commit_error=AppError("Live transcription is unavailable.", 502))
+            upload = AsyncMock(return_value="Привет")
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", upload),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                assert (await socket.event("input"))["text"] == "Привет"
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            assert upload.await_count == 1
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert any("event=stt_fallback" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("midstream", [False, True])
+def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, caplog, midstream):
+    async def fail(emit):
+        if midstream:
+            await emit(b"partial!")
+        raise AppError("The speech service did not finish the reply.", 502)
+
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, _ = services(["Привет"], speak_error=fail)
+
+            async def full_reply(_store, _key, text, emit):
+                await emit(b"cd" * len(text))
+
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.stream_reply", full_reply),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            text = "Привет, братан. Я на связи."
+            assert socket.audio == ([b"partial!"] if midstream else [b"cd" * len(text)])
+            [thread] = runtime.journal.list("dashboard-admin")
+            [turn] = runtime.journal.page(thread["id"], "dashboard-admin")["turns"]
+            assert turn["response"] == text and turn["status"] == "complete"
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    expected = "tts_failed_midstream" if midstream else "tts_fallback"
+    assert any(f"event={expected}" in r.getMessage() for r in caplog.records)
+
+
+def test_unusable_speech_reopens_the_microphone_without_a_turn(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, spoken = services([""])
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                await socket.event("no_speech")
+                socket.put(command="listen")
+                await wait_for(lambda: speaker.phase == "listening")
+                socket.put(command="stop")
+                await call
+            assert spoken == [] and not socket.audio
+            assert runtime.journal.list("dashboard-admin") == []
+
+    asyncio.run(scenario())
+
+
+def test_local_stop_during_a_reply_keeps_the_answer_and_resumes_listening(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            model = SlowModel()
+            runtime.provider = model
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, _ = services(["Расскажи сказку"])
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                await socket.event("processing")
+                socket.put(command="playback_finished")  # native stop before the reply ends
+                socket.put(command="listen")
+                await wait_for(lambda: speaker.phase == "listening")
+                model.release.set()
+                socket.put(command="stop")
+                await call
+            [thread] = runtime.journal.list("dashboard-admin")
+            [turn] = runtime.journal.page(thread["id"], "dashboard-admin")["turns"]
+            assert turn["user_text"] == "Расскажи сказку"
+            assert turn["response"] == "Ответ на: Расскажи сказку"
 
     asyncio.run(scenario())
 
@@ -168,11 +518,7 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
     async def scenario():
         app = create_app(tmp_path)
         user = "example-admin"
-        transcription = AsyncMock(side_effect=["Как у тебя дела?", "Привет"])
-
-        async def synthesize(_store, _key, _text, emit):
-            await emit(b"ab")
-
+        Transcriber, Speech, transcribers, spoken = services(["Как у тебя дела?", "Привет"])
         incoming = asyncio.Queue()
         outgoing = asyncio.Queue()
 
@@ -184,19 +530,25 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
         def command(value):
             incoming.put_nowait({"type": "websocket.receive", "text": value})
 
-        async def expect(kind):
+        async def collect_until(kind):
+            events = []
             async with asyncio.timeout(2):
                 while True:
-                    event = json.loads((await outgoing.get())["text"])
+                    message = await outgoing.get()
+                    if "bytes" in message:
+                        events.append(("bytes", message["bytes"]))
+                        continue
+                    event = json.loads(message["text"])
+                    events.append((event["type"], event["value"]))
                     if event["type"] == kind:
-                        return event["value"]
+                        return events
 
         with (
             patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             patch.object(HomeAssistant, "is_admin", AsyncMock(return_value=True)),
             patch.object(HomeAssistant, "watch", AsyncMock()),
-            patch("bratan_ai.voice_session.transcribe", transcription),
-            patch("bratan_ai.voice_session.stream_reply", synthesize),
+            patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+            patch("bratan_ai.voice_session.SpeechStream", Speech),
         ):
             async with app.router.lifespan_context(app):
                 runtime = app.state.runtime
@@ -218,37 +570,42 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
                 try:
                     accepted = await asyncio.wait_for(outgoing.get(), 2)
                     assert accepted["subprotocol"] == VOICE_PROTOCOL
-                    await expect("ready")
+                    await collect_until("ready")
+                    await wait_for(lambda: transcribers and transcribers[0].available)
                     timestamps = []
                     for text in ("Как у тебя дела?", "Привет"):
                         question()
-                        await expect("processing")
-                        turn = await expect("input")
-                        assert turn["text"] == text
-                        result = await expect("turn_result")
-                        assert result["id"] == turn["id"]
+                        events = await collect_until("audio_end")
+                        kinds = [kind for kind, _ in events]
+                        if "turn_result" not in kinds:
+                            events += await collect_until("turn_result")
+                            kinds = [kind for kind, _ in events]
+                        turn = dict(events)["input"]
+                        result = dict(events)["turn_result"]
+                        assert turn["text"] == text and result["id"] == turn["id"]
                         assert turn["created"] < result["response_sent_at"]
+                        order = [kinds.index(kind) for kind in
+                                 ("processing", "input", "reply", "bytes", "audio_end")]
+                        assert order == sorted(order)
+                        assert "debug" in kinds  # debug frames follow their saved turn
                         timestamps.append((turn["created"], result["response_sent_at"]))
-                        await expect("reply")
-                        assert (await asyncio.wait_for(outgoing.get(), 2))["bytes"] == b"ab"
-                        await expect("audio_end")
                         question()  # Echo before the explicit return to listening is discarded.
+                        command("playback_started")
                         command("playback_finished")
                         command("listen")
                     command("stop")
-                    assert (await expect("closed"))["reason"] == "stopped"
+                    await collect_until("closed")
                     await asyncio.wait_for(task, 2)
                 finally:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
 
                 page = runtime.journal.page(thread, user)
-                assert [turn["user_text"] for turn in page["turns"]] == [
-                    "Как у тебя дела?", "Привет",
-                ]
+                texts = [turn["user_text"] for turn in page["turns"]]
+                assert texts == ["Как у тебя дела?", "Привет"]
                 saved = [(turn["created"], turn["response_sent_at"]) for turn in page["turns"]]
                 assert saved == timestamps
-                assert transcription.await_count == 2
-                assert runtime.store.usage()["daily"] == 0
+                assert transcribers[0].commits == 2
+                assert len(spoken) == 2
 
     asyncio.run(scenario())

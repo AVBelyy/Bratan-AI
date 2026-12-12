@@ -35,6 +35,7 @@ class BridgeCall:
         self.phase = "listening"
         self.first_packet = False
         self.player_changes = 0
+        self.reply_bytes = 0
         self.mark("wake_received")
 
     def mark(self, event, *, turn=None, **fields):
@@ -96,8 +97,15 @@ class BridgeCall:
     async def receive(self, socket):
         async for message in socket:
             if message.type is aiohttp.WSMsgType.BINARY:
-                if self.phase == "buffering":
+                # Reply audio streams in while the player may already be playing it.
+                if self.phase in ("buffering", "playing") and self.speaker.receiving:
+                    if not self.reply_bytes:
+                        self.mark("reply_first_audio")
+                    self.reply_bytes += len(message.data)
                     self.speaker.append(message.data)
+                    if self.phase == "buffering" and self.speaker.ready():
+                        self.phase = "playing"
+                        self.speaker.publish(partial(self.mark, turn=self.turn))
             elif message.type is aiohttp.WSMsgType.TEXT:
                 event = json.loads(message.data)
                 match event.get("type"):
@@ -113,11 +121,16 @@ class BridgeCall:
                         self.speaker.processing()
                     case "reply":
                         self.phase = "buffering"
-                        self.mark("reply_received")
+                        self.reply_bytes = 0
+                        self.mark("reply_received", format=self.speaker.format)
                         self.speaker.play(event["value"])
                     case "audio_end":
-                        self.phase = "playing"
-                        self.speaker.complete(partial(self.mark, turn=self.turn))
+                        self.mark("reply_audio_complete",
+                                  audio_ms=self.reply_bytes * 1000 // (24_000 * 2))
+                        self.speaker.end_reply()
+                        if self.phase == "buffering":
+                            self.phase = "playing"
+                            self.speaker.publish(partial(self.mark, turn=self.turn))
                     case "no_speech":
                         self.phase = "follow_up"
                         self.mark("no_speech")

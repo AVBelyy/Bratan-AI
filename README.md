@@ -20,7 +20,7 @@ Open [the local demo](http://127.0.0.1:8080). Ask “What is the temperature?”
 Use **Install Bratan AI** from a published release. For local development, copy `bratan/` into the HA host’s `local_apps/bratan` directory and install it under **Settings → Apps → Install app → Local apps**. To update a local build, replace those sources and choose **Rebuild**. [Home Assistant local app instructions](https://contributors.home-assistant.io/apps/guides/testing/#a-real-device)
 
 1. Start the app and open **Web UI** as a Home Assistant administrator. The **Inventory** page fills automatically, even before you add an OpenAI key.
-2. Open **Secrets** and save an OpenAI project service-account key with access to your chosen models. The app uses Responses for the agent, Transcriptions for input and Realtime for synthesis. **Models** selects the reasoning effort and sets the local spending limits.
+2. Open **Secrets** and save an OpenAI project service-account key with access to your chosen models. The app uses Responses for the agent, Realtime for live transcription (`gpt-live-transcribe`) and synthesis, and Transcriptions as a fallback. **Models** selects the reasoning effort and sets the local spending limits.
 3. Open **Chat** and use **Record** over HTTPS to start a voice conversation in the selected thread. [Voice lifecycle](docs/live.md)
 4. **Inventory → Control permissions** lists device types discovered from HA's service and entity registries. Ordinary explicit commands run immediately by default. **Accept explicit consent** independently checks the user's message against the exact plan; **Always ask with a button** requires a click, and **Disabled** blocks changes. Existing Ask first rules keep requiring a button. Cameras default to accepting explicit consent for one frame sent to OpenAI; enabling a camera also needs permission. Expand a camera in Inventory to bind its **Camera power control**, including a template switch. **Default devices or groups** sets the target for commands that name a device type without a room. [Consent and camera binding details](docs/consent.md)
 
@@ -48,7 +48,7 @@ With the native MCP integration on Home Assistant 2026.12 or newer, administrato
 
 ## Data and usage
 
-The installation stores the encrypted API key and its separate master key in the HA app data directory. Treat full backups as sensitive. Audio passes through memory during requests. Confirmed camera frames and tool observations remain in the thread's SQLite data, including after a recoverable deletion. OpenAI receives completed microphone recordings for transcription, confirmed frames during camera analysis and visual follow-ups, and selected conversation context and tool results for model calls.
+The installation stores the encrypted API key and its separate master key in the HA app data directory. Treat full backups as sensitive. Audio passes through memory during requests. Confirmed camera frames and tool observations remain in the thread's SQLite data, including after a recoverable deletion. OpenAI receives microphone audio for transcription from detected speech onset (with half a second of lead-in) until the end of each utterance, including speech that is later discarded, confirmed frames during camera analysis and visual follow-ups, and selected conversation context and tool results for model calls.
 
 The **Usage** page shows daily and monthly spending, including transcription and reply audio. Local caps default to $1 per UTC day and $10 per UTC month. Unsettled provider calls count at their reserved estimate.
 

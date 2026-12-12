@@ -78,3 +78,98 @@ class SatelliteAudioTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             playback.complete()
         self.assertFalse(playback.buffer)
+
+
+def decode_flac(data):
+    """A strict reader for the verbatim FLAC the bridge streams: checks CRCs, returns PCM."""
+    assert data[:4] == b"fLaC" and data[4] == 0x80 and data[5:8] == b"\x00\x00\x22"
+    info = int.from_bytes(data[18:26], "big")
+    rate, channels = info >> 44, ((info >> 41) & 7) + 1
+    position, frames, pcm = 42, 0, bytearray()
+    while position < len(data):
+        start = position
+        assert data[position:position + 2] == b"\xff\xf8"
+        size_code = data[position + 2] >> 4
+        position += 4
+        first = data[position]
+        length = 1 if first < 0x80 else 8 - (~first & 0xFF).bit_length()
+        number = first & (0xFF >> (length + 1)) if length > 1 else first
+        for byte in data[position + 1:position + length]:
+            number = number << 6 | (byte & 0x3F)
+        assert number == frames
+        position += length
+        if size_code == 0b1100:
+            count = 4096
+        elif size_code == 0b0110:
+            count, position = data[position] + 1, position + 1
+        else:
+            count, position = int.from_bytes(data[position:position + 2], "big") + 1, position + 2
+        assert audio._crc8(data[start:position]) == data[position]
+        position += 1
+        channel_data = []
+        for _ in range(channels):
+            assert data[position] == 0x02
+            channel_data.append(data[position + 1:position + 1 + 2 * count])
+            position += 1 + 2 * count
+        assert audio._crc16(data[start:position]) == int.from_bytes(
+            data[position:position + 2], "big")
+        position += 2
+        for index in range(count):
+            for channel in channel_data:
+                pcm += channel[2 * index:2 * index + 2][::-1]  # big-endian to little-endian
+        frames += 1
+    return rate, channels, bytes(pcm)
+
+
+class StreamingAudioTest(unittest.IsolatedAsyncioTestCase):
+    def test_flac_frames_follow_arbitrary_chunks_and_end_with_a_short_block(self):
+        pcm = b"".join(pack("<h", (index * 37) % 20000 - 10000) for index in range(9000))
+        encoder = audio.FlacEncoder(24_000)
+        stream = encoder.header()
+        for start in range(0, len(pcm), 777):
+            stream += encoder.encode(pcm[start:start + 777])
+        stream += encoder.encode(b"", final=True)
+        self.assertEqual(decode_flac(stream), (24_000, 1, pcm))
+        stereo = audio.FlacEncoder(48_000, 2)
+        body = stereo.header() + stereo.encode(pcm[:600], final=True)
+        rate, channels, decoded = decode_flac(body)
+        self.assertEqual((rate, channels), (48_000, 2))
+        self.assertEqual(decoded[:4], pcm[:2] * 2)
+
+    def test_frame_numbers_use_multi_byte_coding(self):
+        self.assertEqual(audio._coded_number(0x7F), b"\x7f")
+        self.assertEqual(audio._coded_number(0x80), b"\xc2\x80")
+        self.assertEqual(audio._coded_number(0x800), b"\xe0\xa0\x80")
+
+    async def test_streaming_playback_serves_audio_before_the_reply_is_complete(self):
+        playback = audio.StreamingPlayback()
+        playback.append(b"\x01\x00" * 4)
+        self.assertEqual(await playback.read(0, 1), b"\x01\x00" * 4)
+        waiting = asyncio.create_task(playback.read(8, 1))
+        await asyncio.sleep(0)
+        self.assertFalse(waiting.done())
+        playback.append(b"\x02\x00")
+        self.assertEqual(await waiting, b"\x02\x00")
+        playback.finish()
+        self.assertEqual(await playback.read(10, 1), b"")
+        with self.assertRaises(ValueError):
+            playback.append(b"\x03\x00")
+        with self.assertRaises(TimeoutError):
+            await audio.StreamingPlayback().read(0, 0.01)
+
+    def test_announcement_format_follows_the_players_declared_formats(self):
+        from types import SimpleNamespace as Format
+
+        voice_pe = [Format(format="flac", sample_rate=48000, num_channels=2, purpose=0),
+                    Format(format="flac", sample_rate=48000, num_channels=1, purpose=1)]
+        self.assertEqual(audio.announcement_format(voice_pe), ("flac", 48000, 1))
+        self.assertEqual(audio.announcement_format([]), ("flac", 24000, 1))  # ThirdReality
+        mp3_only = [Format(format="mp3", sample_rate=44100, num_channels=1, purpose=1)]
+        self.assertEqual(audio.announcement_format(mp3_only), ("wav", 24000, 1))
+        self.assertEqual(audio.announcement_format(mp3_only, "flac"), ("flac", 24000, 1))
+        self.assertEqual(audio.announcement_format(voice_pe, "wav"), ("wav", 24000, 1))
+
+    def test_resampler_doubles_the_rate_for_48_khz_players(self):
+        resampler = audio.Resampler(24_000, 48_000)
+        out = resampler.convert(pack("<4h", 0, 100, 200, 300))
+        self.assertEqual(list(audio.array("h", out))[:6], [0, 50, 100, 150, 200, 250])

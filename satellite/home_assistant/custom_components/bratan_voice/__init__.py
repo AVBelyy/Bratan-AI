@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
 from secrets import token_urlsafe
+from time import monotonic
 from urllib.parse import urlsplit
 
 import homeassistant.helpers.config_validation as cv
@@ -26,13 +27,27 @@ from homeassistant.helpers.event import async_track_state_change_event, async_tr
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.start import async_at_started
 
-from .audio import LIVE_RATE, SAMPLE_BYTES, SILENCE, Playback
+from .audio import (
+    LIVE_RATE,
+    SAMPLE_BYTES,
+    SILENCE,
+    FlacEncoder,
+    Playback,
+    Resampler,
+    StreamingPlayback,
+    announcement_format,
+)
 from .bridge import BridgeCall
 
 DOMAIN = "bratan_voice"
 _LOGGER = logging.getLogger(__name__)
 EVENT = VoiceAssistantEventType
 PLAYBACK_PATH = "/api/bratan_voice/playback"
+# Publish a streamed reply once this much audio is buffered (or the reply is complete). The
+# stock ThirdReality player played streamed FLAC through a 1.5 s transport stall with 1.6 s.
+PRIME_MS = 1600
+STALL_LOG_MS = 500
+STALL_ABANDON_SECONDS = 30
 
 
 def _url(value):
@@ -58,6 +73,9 @@ CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({
         vol.Optional("wake_words", default=["Братан", "ru_bratan_mww"]): vol.All(
             cv.ensure_list, vol.Length(min=1), [vol.All(cv.string, vol.Length(min=1))],
         ),
+        # auto: FLAC streaming in the player's announcement format, or a finite WAV reply if the
+        # player only declares other formats. wav always waits for the complete reply.
+        vol.Optional("stream", default="auto"): vol.In(["auto", "flac", "wav"]),
     })]),
 })}, extra=vol.ALLOW_EXTRA)
 
@@ -67,6 +85,10 @@ class AudioClip:
     body: bytes
     mark: Callable
     requests: int = 0
+    playback: StreamingPlayback | None = None
+    rate: int = LIVE_RATE
+    channels: int = 1
+    published: float = 0.0
 
 
 class AudioResponse(web.Response):
@@ -90,32 +112,91 @@ class AudioResponse(web.Response):
 class AudioView(HomeAssistantView):
     """Serve a per-announcement capability URL to the native speaker player."""
 
-    url = PLAYBACK_PATH + "/{key}.wav"
+    url = PLAYBACK_PATH + "/{name}"
     name = "api:bratan_voice:playback"
     requires_auth = False
 
     def __init__(self):
         self.streams = {}
 
-    async def get(self, request, key):
+    async def get(self, request, name):
+        key, _, extension = name.rpartition(".")
         clip = self.streams.get(key)
-        if clip is None:
+        if clip is None or extension != ("flac" if clip.playback is not None else "wav"):
             raise web.HTTPNotFound()
         clip.requests += 1
         # A player can make multiple requests. Keep the first few and the final count.
         mark = partial(clip.mark, attempt=clip.requests) if clip.requests <= 3 else None
         if mark:
             mark("http_request", status=200, range_request="Range" in request.headers)
+        if clip.playback is not None:
+            return await self.stream(request, clip, mark)
         return AudioResponse(clip, mark)
+
+    async def stream(self, request, clip, mark):
+        """Chunked FLAC that follows the reply while it is still being synthesized."""
+        playback = clip.playback
+        response = web.StreamResponse(headers={"Content-Type": "audio/flac",
+                                               "Cache-Control": "no-store"})
+        response.enable_chunked_encoding()
+        await response.prepare(request)
+        encoder = FlacEncoder(clip.rate, clip.channels)
+        resampler = Resampler(LIVE_RATE, clip.rate) if clip.rate != LIVE_RATE else None
+        offset, sent, stalls, stalled_ms = 0, 0, 0, 0
+        last_write = None
+        try:
+            await response.write(encoder.header())
+            while True:
+                waiting = monotonic()
+                try:
+                    pcm = await playback.read(offset, STALL_ABANDON_SECONDS)
+                except TimeoutError:
+                    if mark:
+                        mark("stream_abandoned", reason="no_audio", sent_ms=self.ms(offset))
+                    break
+                waited = round((monotonic() - waiting) * 1000)
+                if waited >= STALL_LOG_MS and last_write is not None:
+                    stalls += 1
+                    stalled_ms += waited
+                    if mark and stalls <= 3:
+                        mark("stream_stall", ms=waited, sent_ms=self.ms(offset))
+                if not pcm:
+                    break
+                offset += len(pcm)
+                data = encoder.encode(resampler.convert(pcm) if resampler else pcm)
+                if data:
+                    await response.write(data)
+                    sent += len(data)
+                    if last_write is None and mark:
+                        mark("stream_first_bytes",
+                             ms_after_publish=round((monotonic() - clip.published) * 1000),
+                             buffered_ms=self.ms(len(playback.buffer)))
+                    last_write = monotonic()
+            await response.write(encoder.encode(b"", final=True))
+            await response.write_eof()
+        except (ConnectionError, OSError) as error:
+            if mark:
+                mark("stream_aborted", error=type(error).__name__, sent_ms=self.ms(offset))
+            return response
+        if mark:
+            mark("stream_finished", audio_ms=self.ms(offset), bytes=sent, stalls=stalls,
+                 stalled_ms=stalled_ms)
+        return response
+
+    @staticmethod
+    def ms(pcm_bytes):
+        return pcm_bytes * 1000 // (LIVE_RATE * SAMPLE_BYTES)
 
 
 class Speaker:
-    def __init__(self, hass, native, player, view):
+    def __init__(self, hass, native, player, view, stream="auto"):
         self.hass = hass
         self.native = native
         self.player = player
         self.view = view
         self.base_url = get_url(hass, allow_external=False).rstrip("/")
+        self.format, self.rate, self.channels = announcement_format(
+            getattr(player._static_info, "supported_formats", None), stream)
         self.playback = None
         self.text = ""
         self.key = None
@@ -143,8 +224,8 @@ class Speaker:
             announcement=True, **kwargs,
         )
 
-    def url(self, key):
-        return f"{self.base_url}{PLAYBACK_PATH}/{key}.wav"
+    def url(self, key, extension="wav"):
+        return f"{self.base_url}{PLAYBACK_PATH}/{key}.{extension}"
 
     def speech_started(self):
         self.event(EVENT.VOICE_ASSISTANT_STT_VAD_START)
@@ -154,15 +235,30 @@ class Speaker:
 
     def play(self, text):
         self.text = text
-        self.playback = Playback()
+        self.playback = StreamingPlayback() if self.format == "flac" else Playback()
+
+    @property
+    def receiving(self):
+        return self.playback is not None and not getattr(self.playback, "finished", False)
 
     def append(self, pcm):
         if self.playback is not None:
             self.playback.append(pcm)
 
+    def ready(self):
+        """A streamed reply can start before it is complete."""
+        return (self.key is None and self.playback is not None and self.playback.streaming
+                and self.playback.duration_ms >= PRIME_MS)
+
+    def end_reply(self):
+        if self.playback is not None and self.playback.streaming:
+            self.playback.finish()
+
     def release(self):
         if self.key is not None:
             clip = self.view.streams.pop(self.key)
+            if clip.playback is not None:
+                clip.playback.finish()
             clip.mark("clip_released", requests=clip.requests)
         self.key = self.playback = None
 
@@ -185,20 +281,29 @@ class Speaker:
 
         self.follow_up = self.hass.async_create_task(announce(), "Bratan speaker follow-up")
 
-    def complete(self, mark):
-        if self.playback is None:
-            raise ValueError("Bratan completed a reply without audio")
-        pcm_bytes = len(self.playback.buffer)
-        audio = self.playback.complete()
-        self.playback = None
+    def publish(self, mark):
+        """Hand the reply URL to the player: streamed FLAC early, or a complete WAV."""
+        if self.playback is None or self.key is not None:
+            raise ValueError("Bratan published a reply without audio")
+        playback = self.playback
+        pcm_bytes = len(playback.buffer)
+        if playback.streaming:
+            clip = AudioClip(b"", partial(mark, clip="reply"), playback=playback,
+                             rate=self.rate, channels=self.channels, published=monotonic())
+            extension = "flac"
+        else:
+            clip = AudioClip(playback.complete(), partial(mark, clip="reply"),
+                             published=monotonic())
+            extension = "wav"
         self.key = token_urlsafe(24)
-        self.view.streams[self.key] = AudioClip(audio, partial(mark, clip="reply"))
-        mark("clip_published", format="wav", pcm_bytes=pcm_bytes,
-             audio_ms=pcm_bytes * 1000 // (LIVE_RATE * SAMPLE_BYTES))
+        self.view.streams[self.key] = clip
+        mark("clip_published", format=extension, rate=clip.rate, channels=clip.channels,
+             buffered_ms=pcm_bytes * 1000 // (LIVE_RATE * SAMPLE_BYTES),
+             complete=not self.receiving)
         self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "0"})
         self.event(EVENT.VOICE_ASSISTANT_TTS_START, {"text": self.text})
         sent = self.event(EVENT.VOICE_ASSISTANT_TTS_END, {
-            "url": self.url(self.key),
+            "url": self.url(self.key, extension),
         })
         mark("tts_event_sent", queued=sent)
         self.event(EVENT.VOICE_ASSISTANT_RUN_END)
@@ -277,7 +382,8 @@ class Binding:
         if self.native._pipeline_task and not self.native._pipeline_task.done():
             return 0
         try:
-            speaker = Speaker(self.hass, self.native, self.player, self.view)
+            speaker = Speaker(self.hass, self.native, self.player, self.view,
+                              self.options["stream"])
         except NoURLAvailableError:
             _LOGGER.warning("Bratan Live requires an internal Home Assistant URL for playback")
             return None
@@ -365,7 +471,16 @@ async def async_setup(hass, config):
                     bindings[name] = Binding(hass, native, player, endpoint, options, view)
                 except APIConnectionError:
                     continue
-                _LOGGER.info("Bratan Live attached to %s", name)
+                kind, rate, channels = announcement_format(
+                    getattr(player._static_info, "supported_formats", None), options["stream"])
+                declared = [
+                    f"{getattr(item, 'format', '?')}/{getattr(item, 'sample_rate', 0)}/"
+                    f"{getattr(item, 'num_channels', 0)}/{getattr(item, 'purpose', '?')}"
+                    for item in getattr(player._static_info, "supported_formats", None) or []
+                ]
+                _LOGGER.info("Bratan Live attached to %s: replies as %s %d Hz %d ch "
+                             "(declared formats: %s)", name, kind, rate, channels,
+                             ", ".join(declared) or "none")
 
     async def started(event):
         await reconcile(event)

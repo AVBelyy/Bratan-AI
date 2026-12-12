@@ -1,13 +1,37 @@
-"""Bounded microphone buffering and complete native announcement audio."""
+"""Bounded microphone buffering and native announcement audio (finite WAV or streaming FLAC)."""
 
 import asyncio
 import struct
+import sys
+from array import array
 
 CAPTURE_RATE = 16_000
 LIVE_RATE = 24_000
 SAMPLE_BYTES = 2
 FRAME = LIVE_RATE * SAMPLE_BYTES // 25  # 40 ms
 MAX_OUTPUT = LIVE_RATE * SAMPLE_BYTES * 100
+FLAC_BLOCK = 4096
+FLAC_RATE_CODES = {8000: 0b0100, 16000: 0b0101, 22050: 0b0110, 24000: 0b0111, 32000: 0b1000,
+                   44100: 0b1001, 48000: 0b1010, 96000: 0b1011}
+ANNOUNCEMENT = 1  # aioesphomeapi MediaPlayerFormatPurpose.ANNOUNCEMENT
+
+
+def announcement_format(declared, option="auto"):
+    """(format, sample rate, channels) for replies sent to a player with these formats."""
+    if option == "wav":
+        return "wav", LIVE_RATE, 1
+    declared = list(declared or [])
+    formats = [item for item in declared if getattr(item, "purpose", 0) == ANNOUNCEMENT] or declared
+    flac = next((item for item in formats if str(getattr(item, "format", "")).lower() == "flac"),
+                None)
+    if flac is not None:
+        rate = getattr(flac, "sample_rate", 0) or LIVE_RATE
+        channels = min(max(getattr(flac, "num_channels", 1) or 1, 1), 2)
+        return "flac", rate if rate in FLAC_RATE_CODES else LIVE_RATE, channels
+    if not formats or option == "flac":
+        # Players that declare nothing (ThirdReality) decode FLAC with their media library.
+        return "flac", LIVE_RATE, 1
+    return "wav", LIVE_RATE, 1
 
 
 def wav_header(length: int) -> bytes:
@@ -59,8 +83,14 @@ class CaptureBuffer:
 class Playback:
     """Collect the full PCM before publishing an immutable announcement."""
 
+    streaming = False
+
     def __init__(self):
         self.buffer = bytearray()
+
+    @property
+    def duration_ms(self):
+        return len(self.buffer) * 1000 // (LIVE_RATE * SAMPLE_BYTES)
 
     def append(self, pcm: bytes) -> None:
         if not pcm or len(pcm) % 2 or len(self.buffer) + len(pcm) > MAX_OUTPUT:
@@ -72,3 +102,159 @@ class Playback:
         if not length:
             raise ValueError("Bratan sent an empty reply")
         return wav_header(length) + self.buffer
+
+
+class StreamingPlayback(Playback):
+    """Reply PCM that readers can stream while it is still arriving."""
+
+    streaming = True
+
+    def __init__(self):
+        super().__init__()
+        self.finished = False
+        self.updated = asyncio.Event()
+
+    def _signal(self):
+        updated, self.updated = self.updated, asyncio.Event()
+        updated.set()
+
+    def append(self, pcm: bytes) -> None:
+        if self.finished:
+            raise ValueError("Bratan sent audio after the end of the reply")
+        super().append(pcm)
+        self._signal()
+
+    def finish(self) -> None:
+        if not self.finished:
+            self.finished = True
+            self._signal()
+
+    async def read(self, offset: int, timeout: float) -> bytes:
+        """New PCM from offset; b"" once the reply is complete. Raises TimeoutError on a stall."""
+        while True:
+            if offset < len(self.buffer):
+                return bytes(self.buffer[offset:])
+            if self.finished:
+                return b""
+            async with asyncio.timeout(timeout):
+                await self.updated.wait()
+
+
+class Resampler:
+    """Stateful linear resampler for mono PCM16 that keeps continuity across chunks."""
+
+    def __init__(self, source: int, target: int):
+        self.step = source / target
+        self.position = 0.0
+        self.previous = None
+
+    def convert(self, pcm: bytes) -> bytes:
+        samples = array("h")
+        samples.frombytes(pcm)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        if not samples:
+            return b""
+        if self.previous is None:
+            self.previous, self.position = samples[0], 1.0  # start at the first real sample
+        data = [self.previous, *samples]
+        out = array("h")
+        position, limit, step = self.position, len(data) - 1, self.step
+        while position < limit:
+            index = int(position)
+            first = data[index]
+            out.append(int(first + (data[index + 1] - first) * (position - index)))
+            position += step
+        self.position = position - limit
+        self.previous = data[limit]
+        if sys.byteorder != "little":
+            out.byteswap()
+        return out.tobytes()
+
+
+def _crc8(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+_CRC16 = []
+for _value in range(256):
+    _crc = _value << 8
+    for _ in range(8):
+        _crc = ((_crc << 1) ^ 0x8005) & 0xFFFF if _crc & 0x8000 else (_crc << 1) & 0xFFFF
+    _CRC16.append(_crc)
+
+
+def _crc16(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc = ((crc << 8) & 0xFFFF) ^ _CRC16[(crc >> 8) ^ byte]
+    return crc
+
+
+def _coded_number(value: int) -> bytes:
+    """FLAC frame numbers use UTF-8 style variable-length coding."""
+    if value < 0x80:
+        return bytes([value])
+    length = 2
+    while value >= 1 << (5 * length + 1):
+        length += 1
+    first = (0xFF << (8 - length)) & 0xFF
+    tail = [0x80 | ((value >> (6 * index)) & 0x3F) for index in range(length - 1)]
+    return bytes([first | (value >> (6 * (length - 1))), *reversed(tail)])
+
+
+class FlacEncoder:
+    """Streamable FLAC with verbatim subframes for 16-bit PCM of unknown total length."""
+
+    def __init__(self, rate: int, channels: int = 1):
+        if not 1 <= channels <= 2:
+            raise ValueError("FLAC announcements use one or two channels")
+        self.rate = rate
+        self.channels = channels
+        self.frame_number = 0
+        self.pending = bytearray()
+
+    def header(self) -> bytes:
+        info = struct.pack(">HH", FLAC_BLOCK, FLAC_BLOCK) + bytes(6)  # unknown frame sizes
+        packed = (self.rate << 44) | ((self.channels - 1) << 41) | (15 << 36)  # total unknown
+        info += packed.to_bytes(8, "big") + bytes(16)  # MD5 unknown
+        return b"fLaC" + bytes([0x80, 0, 0, len(info)]) + info
+
+    def encode(self, pcm: bytes, *, final: bool = False) -> bytes:
+        """Frames for complete blocks; final=True also emits the last partial block."""
+        self.pending.extend(pcm)
+        out = bytearray()
+        block = FLAC_BLOCK * SAMPLE_BYTES
+        while len(self.pending) >= block or (final and self.pending):
+            chunk = bytes(self.pending[:block])
+            del self.pending[:block]
+            out += self._frame(chunk)
+        return bytes(out)
+
+    def _frame(self, chunk: bytes) -> bytes:
+        samples = array("h")
+        samples.frombytes(chunk)
+        if sys.byteorder == "little":
+            samples.byteswap()  # FLAC stores big-endian samples.
+        count = len(samples)
+        if count == FLAC_BLOCK:
+            size_code, size = 0b1100, b""
+        elif count <= 256:
+            size_code, size = 0b0110, bytes([count - 1])
+        else:
+            size_code, size = 0b0111, (count - 1).to_bytes(2, "big")
+        channel_code = 0b0000 if self.channels == 1 else 0b0001  # mono or independent L/R
+        header = bytearray(b"\xff\xf8")  # sync code, fixed block size
+        header.append(size_code << 4 | FLAC_RATE_CODES.get(self.rate, 0))
+        header.append(channel_code << 4 | 0b100 << 1)  # 16 bits per sample
+        header += _coded_number(self.frame_number) + size
+        header.append(_crc8(header))
+        subframe = b"\x02" + samples.tobytes()  # verbatim subframe, no wasted bits
+        frame = bytes(header) + subframe * self.channels
+        self.frame_number += 1
+        return frame + _crc16(frame).to_bytes(2, "big")
