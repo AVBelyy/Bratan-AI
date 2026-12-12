@@ -43,8 +43,10 @@ def test_detector_resumes_only_on_sustained_speech_after_a_tentative_end():
 
 
 def test_capture_rejects_overlong_utterance_before_transcribing_partial_command():
+    # Speech-like: loud syllables with short dips (a constant level would be background).
+    talk = (pack("<h", 3000) * (MIC_BLOCK // 2) * 4 + VOICE) * (MAX_REQUEST_BLOCKS // 5 + 1)
     with pytest.raises(AppError, match="shorter request"):
-        TurnDetector(2000).feed(VOICE * MAX_REQUEST_BLOCKS)
+        TurnDetector(2000).feed(talk)
 
 
 class SpeakerSocket:
@@ -609,3 +611,128 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
                 assert len(spoken) == 2
 
     asyncio.run(scenario())
+
+
+class LongModel:
+    """Answers with a reply long enough for two Live voice parts."""
+
+    async def stream(self, items, *args, **kwargs):
+        yield " ".join(f"Подробное предложение номер {n} про погоду в доме." for n in range(12))
+        yield ModelResult([])
+
+
+def live_voice(opened, used):
+    """GPT-Live connection and synthesis fixtures that record which connection spoke."""
+
+    class Connection:
+        closed = False
+
+        async def close(self):
+            self.closed = True
+
+    async def open_live_socket(key):
+        opened.append(Connection())
+        return opened[-1]
+
+    async def synthesize(store, key, voice, prompt, script, emit, mark, socket=None):
+        used.append(socket)
+        await emit(b"ab" * len(script))
+
+    return (patch("bratan_ai.voice_session.open_live_socket", open_live_socket),
+            patch("bratan_ai.voice_session.synthesize_live_reply", synthesize))
+
+
+def test_live_voice_connects_while_the_answer_is_written(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime)
+            model = SlowModel()
+            runtime.provider = model
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            speaker.reply_voice_id = "voice_fixture"
+            Transcriber, Speech, transcribers, _ = services(["Сколько"])
+            upload = AsyncMock(return_value="Сколько градусов")
+            opened, used = [], []
+            connect, synthesize = live_voice(opened, used)
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", upload),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                connect, synthesize,
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak(quiet_blocks=TENTATIVE_QUIET + 5)
+                await wait_for(lambda: model.requests == ["Сколько"])
+                assert len(opened) == 1 and not opened[0].closed  # open before the answer
+                socket.speak(voice_blocks=6, quiet_blocks=PAUSE_QUIET)  # the user goes on
+                await wait_for(lambda: len(model.requests) == 2)
+                assert opened[0].closed  # the abandoned speculation's connection
+                model.release.set()
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            assert len(opened) == 2 and used == [opened[1]]
+
+    asyncio.run(scenario())
+
+
+def test_each_live_voice_part_connects_while_the_previous_one_speaks(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime)
+            runtime.provider = LongModel()
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            speaker.reply_voice_id = "voice_fixture"
+            Transcriber, Speech, transcribers, _ = services(["Расскажи"])
+            opened, used = [], []
+            connect, synthesize = live_voice(opened, used)
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                connect, synthesize,
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            assert len(opened) == 2 and used == opened  # one connection per part, none left over
+
+    asyncio.run(scenario())
+
+
+def background(level, blocks):
+    """Steady room noise: a square wave with the given RMS."""
+    return pack("<2h", level, -level) * (MIC_BLOCK // 4) * blocks
+
+
+def test_detector_ends_speech_over_a_steady_background():
+    loud_voice = pack("<h", 4000) * (MIC_BLOCK // 2)
+    detector = TurnDetector(2000, 600)
+    # The old fixed floor took 300 RMS of room noise for speech and never ended the turn.
+    events = detector.feed(background(300, 15) + loud_voice * 20)
+    assert events == ["onset"]
+    events = detector.feed(background(300, PAUSE_QUIET))
+    assert events == ["tentative", "confirmed"]
+
+
+def test_the_background_level_carries_over_to_the_next_turn():
+    loud_voice = pack("<h", 4000) * (MIC_BLOCK // 2)
+    first = TurnDetector(2000, 600)
+    first.feed(background(300, 20) + loud_voice * 20 + background(300, PAUSE_QUIET))
+    following = TurnDetector(2000, 600, first.levels)
+    assert following.feed(background(300, 50)) == []  # the room alone does not start a turn
+    # Without that history the room starts a turn until its level has been learned.
+    assert TurnDetector(2000, 600).feed(background(300, 50))[0] == "onset"

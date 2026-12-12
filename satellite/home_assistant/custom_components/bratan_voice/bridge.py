@@ -18,6 +18,12 @@ PROTOCOL = "bratan-satellite.v2"
 CONNECT_TIMEOUT = 8
 READY_TIMEOUT = 15
 BUFFER_SECONDS = CONNECT_TIMEOUT + READY_TIMEOUT + 1
+# Replies ask the device to continue the conversation itself, which reopens its microphone right
+# after playback (ThirdReality waits 0.5 s by default). A local stop clears that request, so a
+# silent announcement reopens the microphone if the device has not done so by then.
+NATIVE_FOLLOW_UP_SECONDS = 1.5
+# Playback that ends this much before the reply's length was stopped on the device.
+EARLY_STOP_MS = 500
 
 
 class BridgeCall:
@@ -36,6 +42,9 @@ class BridgeCall:
         self.first_packet = False
         self.player_changes = 0
         self.reply_bytes = 0
+        self.reply_complete = False
+        self.published = None
+        self.follow_up_timer = None
         self.mark("wake_received")
 
     def mark(self, event, *, turn=None, **fields):
@@ -60,12 +69,29 @@ class BridgeCall:
     def resume(self):
         if self.phase != "follow_up" or self.stopped.is_set():
             return False
+        self.cancel_follow_up()
         self.phase = "listening"
         self.first_packet = False
         self.mark("microphone_reopened")
         self.audio.control("listen")
         self.speaker.start(buffered_wake=False)
         return True
+
+    def cancel_follow_up(self):
+        if self.follow_up_timer is not None:
+            self.follow_up_timer.cancel()
+            self.follow_up_timer = None
+
+    def request_follow_up(self, reason="native_timeout"):
+        self.follow_up_timer = None
+        if self.phase == "follow_up" and not self.stopped.is_set():
+            self.mark("follow_up_announcement", reason=reason)
+            self.speaker.request_follow_up(partial(self.mark, turn=self.turn))
+
+    def publish(self):
+        self.phase = "playing"
+        self.published = monotonic()
+        self.speaker.publish(partial(self.mark, turn=self.turn))
 
     def player_state(self, state):
         if self.phase in ("playing", "follow_up") and self.player_changes < 8:
@@ -79,9 +105,17 @@ class BridgeCall:
         self.speaker.release()
         self.phase = "follow_up"
         self.audio.control("playback_finished")
-        # ESPHome reports playback completion both after EOF and after local
-        # stop. Reopen the native microphone in either case.
-        self.speaker.request_follow_up(partial(self.mark, turn=self.turn))
+        # ESPHome reports completion both after the end of the reply and after a local stop.
+        audio_ms = self.reply_bytes * 1000 // (24_000 * 2)
+        played_ms = round((monotonic() - self.published) * 1000)
+        if not success:
+            self.request_follow_up("playback_failed")
+        elif not self.reply_complete or played_ms < audio_ms - EARLY_STOP_MS:
+            self.request_follow_up("stopped")
+        else:
+            self.mark("follow_up_native_wait", played_ms=played_ms, audio_ms=audio_ms)
+            self.follow_up_timer = asyncio.get_running_loop().call_later(
+                NATIVE_FOLLOW_UP_SECONDS, self.request_follow_up)
 
     async def capture(self, socket):
         while True:
@@ -104,8 +138,7 @@ class BridgeCall:
                     self.reply_bytes += len(message.data)
                     self.speaker.append(message.data)
                     if self.phase == "buffering" and self.speaker.ready():
-                        self.phase = "playing"
-                        self.speaker.publish(partial(self.mark, turn=self.turn))
+                        self.publish()
             elif message.type is aiohttp.WSMsgType.TEXT:
                 event = json.loads(message.data)
                 match event.get("type"):
@@ -122,15 +155,16 @@ class BridgeCall:
                     case "reply":
                         self.phase = "buffering"
                         self.reply_bytes = 0
+                        self.reply_complete = False
                         self.mark("reply_received", format=self.speaker.format)
                         self.speaker.play(event["value"])
                     case "audio_end":
+                        self.reply_complete = True
                         self.mark("reply_audio_complete",
                                   audio_ms=self.reply_bytes * 1000 // (24_000 * 2))
                         self.speaker.end_reply()
                         if self.phase == "buffering":
-                            self.phase = "playing"
-                            self.speaker.publish(partial(self.mark, turn=self.turn))
+                            self.publish()
                     case "no_speech":
                         self.phase = "follow_up"
                         self.mark("no_speech")
@@ -196,6 +230,7 @@ class BridgeCall:
             self.speaker.error()
         finally:
             self.stopped.set()
+            self.cancel_follow_up()
             for task in (exchange, stop):
                 task.cancel()
             await asyncio.gather(exchange, stop, return_exceptions=True)

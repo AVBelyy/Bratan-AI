@@ -1,15 +1,26 @@
 import asyncio
 import json
 import os
+import threading
 from dataclasses import dataclass
+from time import monotonic
 
 import requests
+from urllib3.exceptions import ProtocolError
 
 from .errors import AppError
 from .history import HISTORY_TOOLS
 from .store import Store
 
 RESPONSES = "https://api.openai.com/v1/responses"
+# One keep-alive pool for all model requests: on HA Green a new TLS connection to OpenAI takes
+# about 0.2 s, and a voice answer usually needs two model rounds.
+HTTP = requests.Session()
+HTTP.trust_env = False
+# Pooled connections idle longer than this are replaced rather than trusted.
+IDLE_SECONDS = 50
+WARM_SECONDS = 20
+pool_used = pool_warmed = 0.0
 MODEL = "gpt-6-luna"
 MODELS = (MODEL, "gpt-6.2-sol")
 EFFORTS = ("low", "medium", "high")
@@ -225,9 +236,90 @@ class DebugFrame:
         return {"label": self.label, "data": redact(self.data)}
 
 
+def refresh_pool():
+    global pool_used
+    if monotonic() - pool_used > IDLE_SECONDS:
+        HTTP.close()  # The server or a router may have dropped connections idle this long.
+    pool_used = monotonic()
+
+
+def post_responses(key: str, body: dict):
+    refresh_pool()
+    for attempt in range(2):
+        try:
+            return HTTP.post(
+                RESPONSES,
+                json=body,
+                headers={"Authorization": f"Bearer {key}", "Accept": "text/event-stream"},
+                timeout=(5, 18),
+                stream=True,
+                allow_redirects=False,
+            )
+        except requests.ConnectionError as error:
+            # A pooled connection closed by the server fails before the request reaches it.
+            if attempt or not (error.args and isinstance(error.args[0], ProtocolError)):
+                raise
+
+
+class EventStream:
+    """Read a blocking server-sent event stream on one thread and pass events to the loop."""
+
+    def __init__(self, events):
+        self.events = events
+        self.loop = asyncio.get_running_loop()
+        self.queue = asyncio.Queue()
+        self.stopped = threading.Event()
+        threading.Thread(target=self.pump, name="openai-events", daemon=True).start()
+
+    def put(self, item):
+        try:
+            self.loop.call_soon_threadsafe(self.queue.put_nowait, item)
+        except RuntimeError:  # The event loop closed; nobody reads the rest.
+            self.stopped.set()
+
+    def pump(self):
+        try:
+            for event in self.events:
+                if self.stopped.is_set():
+                    break
+                self.put((event, None))
+        except Exception as error:  # Raised again on the event loop.
+            self.put((None, error))
+        finally:
+            self.events.close()
+            self.put((None, None))
+
+    async def next(self):
+        event, error = await self.queue.get()
+        if error is not None:
+            raise error
+        return event
+
+    def stop(self):
+        # An abandoned request finishes its current read in the background.
+        self.stopped.set()
+
+
 class OpenAIProvider:
     def __init__(self, store: Store):
         self.store = store
+
+    def warm(self):
+        """Open a pooled connection to OpenAI in the background before the agent needs it."""
+        global pool_warmed
+        if monotonic() - pool_warmed < WARM_SECONDS:
+            return
+        pool_warmed = monotonic()
+
+        def head():
+            refresh_pool()
+            try:
+                # Unauthenticated: OpenAI answers 401 and keeps the connection open.
+                HTTP.head(RESPONSES, timeout=5, allow_redirects=False).close()
+            except requests.RequestException:
+                pass
+
+        threading.Thread(target=head, name="openai-warm", daemon=True).start()
 
     async def stream(
         self,
@@ -287,10 +379,10 @@ class OpenAIProvider:
         )
         if debug:
             yield DebugFrame("OpenAI Responses request", body)
-        stream = self._events(key, body)
+        events = EventStream(self._events(key, body))
         settled = False
         try:
-            while (event := await asyncio.to_thread(next, stream, None)) is not None:
+            while (event := await events.next()) is not None:
                 kind = event.get("type")
                 if kind == "response.output_text.delta":
                     yield event["delta"]
@@ -327,36 +419,23 @@ class OpenAIProvider:
                 self.store.settle(receipt, size // 4, 0, 0, 0, model)
             raise
         finally:
-            # During cancellation a background socket read may still be winding down.
-            try:
-                stream.close()
-            except ValueError:
-                pass
+            events.stop()
 
     @staticmethod
     def _events(key: str, body: dict):
         try:
-            with requests.Session() as client:
-                client.trust_env = False
-                with client.post(
-                    RESPONSES,
-                    json=body,
-                    headers={"Authorization": f"Bearer {key}", "Accept": "text/event-stream"},
-                    timeout=(5, 18),
-                    stream=True,
-                    allow_redirects=False,
-                ) as response:
-                    if response.status_code != 200:
-                        message = {
-                            401: "OpenAI rejected the API key.",
-                            403: "This key cannot use the selected model with the Responses API.",
-                            404: "The selected model is unavailable to this OpenAI project.",
-                            429: "OpenAI reached a rate, credit, or spend limit.",
-                        }.get(response.status_code, "OpenAI rejected the request.")
-                        raise AppError(message, 502)
-                    for line in response.iter_lines(chunk_size=128):
-                        if line.startswith(b"data: ") and line != b"data: [DONE]":
-                            yield json.loads(line[6:])
+            with post_responses(key, body) as response:
+                if response.status_code != 200:
+                    message = {
+                        401: "OpenAI rejected the API key.",
+                        403: "This key cannot use the selected model with the Responses API.",
+                        404: "The selected model is unavailable to this OpenAI project.",
+                        429: "OpenAI reached a rate, credit, or spend limit.",
+                    }.get(response.status_code, "OpenAI rejected the request.")
+                    raise AppError(message, 502)
+                for line in response.iter_lines(chunk_size=128):
+                    if line.startswith(b"data: ") and line != b"data: [DONE]":
+                        yield json.loads(line[6:])
         except (requests.RequestException, ValueError) as error:
             raise AppError("The connection to OpenAI was interrupted.", 502) from error
 

@@ -16,6 +16,7 @@ import logging
 import os
 import struct
 from collections import Counter, deque
+from contextlib import suppress
 from math import sqrt
 from time import monotonic
 from uuid import uuid4
@@ -24,7 +25,7 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .errors import AppError
-from .live_speech import synthesize_live_reply
+from .live_speech import open_live_socket, synthesize_live_reply
 from .provider import DebugFrame
 from .speech import MAX_SPEECH_BYTES, SPEECH_RATE, speech_parts, stream_reply, transcribe
 from .streaming import LiveTranscriber, SentenceChunker, SpeechStream
@@ -38,6 +39,10 @@ RESUME_BLOCKS = 3  # 60 ms of renewed speech after a tentative end cancels specu
 LEAD_IN_BLOCKS = 25  # 500 ms for soft consonants and the beginning of the first word.
 TAIL_BLOCKS = 25
 MAX_REQUEST_BLOCKS = 25 * 50
+# Background level: the quietest tenth of the last 3 s of 20 ms blocks. Gaps between words keep
+# it at the room's level while the user speaks, so a steady background is not taken for speech.
+FLOOR_BLOCKS = 150
+FLOOR_MIN_BLOCKS = 10
 # A tentative end of speech starts speculative work; the configured pause confirms the turn.
 TENTATIVE_MS = 600
 SPECULATIVE = True
@@ -54,9 +59,10 @@ class TurnDetector:
     feed() returns the events found in the new audio: "onset", "tentative" (quiet for the
     tentative interval), "resumed" (sustained speech after a tentative end) and "confirmed"
     (quiet for the full pause). Onset keeps a little lead-in; the end-of-speech threshold is more
-    sensitive than the onset threshold so quiet endings stay in the recording."""
+    sensitive than the onset threshold so quiet endings stay in the recording. Both thresholds
+    follow the background level, which `levels` can carry over from the previous turn."""
 
-    def __init__(self, pause_ms: int, tentative_ms: int = TENTATIVE_MS):
+    def __init__(self, pause_ms: int, tentative_ms: int = TENTATIVE_MS, levels=None):
         self.pause_blocks = max(1, (pause_ms + 19) // 20)
         self.tentative_blocks = min(max(1, (tentative_ms + 19) // 20), self.pause_blocks)
         self.lead_in = deque(maxlen=LEAD_IN_BLOCKS)
@@ -65,7 +71,13 @@ class TurnDetector:
         self.onset = 0
         self.quiet = 0
         self.loud_run = 0
-        self.noise = 0.0
+        self.levels = deque(maxlen=FLOOR_BLOCKS) if levels is None else levels
+
+    @property
+    def noise(self) -> float:
+        if len(self.levels) < FLOOR_MIN_BLOCKS:
+            return 0.0
+        return sorted(self.levels)[len(self.levels) // 10]
 
     @property
     def speaking(self) -> bool:
@@ -84,11 +96,10 @@ class TurnDetector:
             del self.remainder[:MIC_BLOCK]
             samples = struct.unpack("<320h", block)
             rms = sqrt(sum(sample * sample for sample in samples) / len(samples))
+            self.levels.append(rms)
             if not self.audio:
                 self.lead_in.append(block)
                 loud = rms > max(120, self.noise * 2.5)
-                if not loud:
-                    self.noise += (rms - self.noise) * 0.08
                 self.onset = self.onset + 1 if loud else max(0, self.onset - 1)
                 if self.onset >= ONSET_BLOCKS:
                     self.audio.extend(b"".join(self.lead_in))
@@ -137,10 +148,35 @@ class Speculation:
         self.answering = asyncio.Event()
         self.speech = SpeechStream(session.app.store, key, self.mark)
         self.opening = None if session.reply_voice_id else asyncio.create_task(self.open_speech())
+        # A Live voice session needs the finished script, but its connection can open now.
+        self.voice_key = session.reply_voice_key or key
+        self.live_socket = (asyncio.create_task(open_live_socket(self.voice_key))
+                            if session.reply_voice_id else None)
         self.task = asyncio.create_task(self.run())
 
     def mark(self, event, **fields):
         self.session.mark(event, gen=self.generation, **fields)
+
+    async def take_live_socket(self):
+        """The early Live connection, or None to connect when the reply starts."""
+        task, self.live_socket = self.live_socket, None
+        if task is None:
+            return None
+        try:
+            return await task
+        except SPEECH_ERRORS as error:
+            self.mark("tts_preopen_failed", error=type(error).__name__)
+            return None
+
+    async def close_live_socket(self):
+        task, self.live_socket = self.live_socket, None
+        if task is None:
+            return
+        task.cancel()
+        (socket,) = await asyncio.gather(task, return_exceptions=True)
+        if not isinstance(socket, BaseException):
+            with suppress(OSError, WebSocketException):
+                await socket.close()
 
     async def open_speech(self):
         try:
@@ -237,11 +273,17 @@ class Speculation:
             while (segment := await segments.get()) is not None:
                 self.spoken_text.append(segment)
                 if self.session.reply_voice_id:
-                    for part in speech_parts(segment):
+                    parts = list(speech_parts(segment))
+                    for number, part in enumerate(parts, 1):
+                        socket = await self.take_live_socket()
+                        if number < len(parts):
+                            # The next part connects while this one is being spoken.
+                            self.live_socket = asyncio.create_task(
+                                open_live_socket(self.voice_key))
                         await synthesize_live_reply(
-                            self.session.app.store, self.session.reply_voice_key or self.key,
-                            self.session.reply_voice_id,
+                            self.session.app.store, self.voice_key, self.session.reply_voice_id,
                             self.session.reply_voice_prompt, part, self.emit, self.mark,
+                            socket=socket,
                         )
                 else:
                     await self.speech.speak(segment, self.emit)
@@ -264,6 +306,7 @@ class Speculation:
                 self.mark("tts_failed", error=type(fallback).__name__)
         finally:
             await self.speech.close()
+            await self.close_live_socket()
             self.pcm.put_nowait(None)
 
     async def emit(self, pcm: bytes):
@@ -286,6 +329,7 @@ class Speculation:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await self.speech.close()
+        await self.close_live_socket()
 
     async def stop_speech(self):
         """The listener stopped playback: stop synthesizing, but let the answer finish."""
@@ -316,6 +360,8 @@ class VoiceSession(VoiceConversation):
         self.stt = None
         self.stt_opening = None
         self.previous_answer = None
+        # The room's background level carries over from one turn to the next.
+        self.levels = deque(maxlen=FLOOR_BLOCKS)
         self.timeline = {}
         self.counts = Counter()
 
@@ -356,7 +402,8 @@ class VoiceSession(VoiceConversation):
     async def capture_turn(self, key):
         """Listen until a confirmed end of speech; returns its speculation, None for no speech."""
         await self.ensure_transcriber(key)
-        detector = TurnDetector(self.pause_ms, TENTATIVE_MS if SPECULATIVE else self.pause_ms)
+        detector = TurnDetector(self.pause_ms, TENTATIVE_MS if SPECULATIVE else self.pause_ms,
+                                self.levels)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.idle_seconds
         speculation, generation, resumed, streamed, live_turn = None, 0, False, 0, False
@@ -383,6 +430,8 @@ class VoiceSession(VoiceConversation):
                     self.timeline, self.counts = {}, Counter()
                     self.mark("speech_started")
                     await self.send("speech_started")
+                    if warm := getattr(self.app.provider, "warm", None):
+                        warm()  # The agent's connection is ready when the request is.
                 if (detector.speaking and not live_turn and not generation
                         and self.stt is not None and self.stt.available):
                     # Speech that began while the session was connecting is sent as a catch-up.

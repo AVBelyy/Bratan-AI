@@ -8,12 +8,18 @@ closed while a reply plays.
 1. While the user speaks, Bratan streams the 16 kHz microphone audio to `gpt-live-transcribe`,
    with Russian and English as hints for ambiguous audio. It keeps up to half a second before
    speech onset. The end-of-speech threshold is more sensitive than the onset threshold so quiet
-   endings stay in the recording.
+   endings stay in the recording. Both follow the room's background level: the quietest tenth
+   of the last three seconds, carried over between turns of a call. Gaps between words keep it
+   at the room's level, so steady noise or a microphone's automatic gain does not hold a turn
+   open.
 2. After 0.6 seconds of quiet, Bratan commits the audio and receives the final transcript about
    half a second later. The shared text agent then starts on it speculatively, with the
    conversation's tools and permissions, and `gpt-realtime-2.1-mini` begins rendering the answer
    with Cedar sentence by sentence. Reads run immediately. Tools that change the home, Home
-   Assistant setup or memories wait, and nothing is saved yet.
+   Assistant setup or memories wait, and nothing is saved yet. A custom reply voice reads the
+   finished answer in a GPT-Live session; its connection opens at this point and the session
+   starts once the answer is complete. The agent's connection to OpenAI is opened when speech
+   starts and kept alive between requests.
 3. The configured speech pause (**Wait through speech pauses**) confirms the turn. Bratan then
    saves the transcript in the thread, lets waiting home changes run and sends the reply audio,
    which streams to the client while it is still being synthesized. If the user starts speaking
@@ -22,7 +28,9 @@ closed while a reply plays.
 4. Bratan saves the canonical answer, actions and debug trace in the selected thread. The
    microphone reopens after playback finishes or is stopped. Use **Stop reply** in the dashboard
    or the device's local stop word. This keeps the conversation open for a follow-up; an answer
-   that is still running completes and is saved.
+   that is still running completes and is saved. A paired speaker reopens its microphone itself
+   once the reply has played; after a local stop or failed playback, or if it has not reopened
+   within 1.5 seconds, Home Assistant reopens it with a silent announcement.
 
 The speech pause bounds how quickly a reply can start, and it is what prevents replies to an
 unfinished sentence. Shortening it makes replies faster for complete requests and cuts off users
@@ -69,8 +77,11 @@ generation replaces an abandoned one. Each turn ends with one `event=turn_summar
 Other events include `stt_late_start` (the live session opened after speech began and received
 the earlier audio at once), `speech_resumed` with `speculation_cancelled stage=<step>`,
 `stt_fallback`, `tts_fallback`, `tts_failed_midstream`, `write_gate_wait tool=<name>`,
-`client_playback_started` (dashboard) and `waiting_for_previous_answer`. The same timing summary is
-saved as the **Voice turn timing** frame in the turn's debug trace.
+`client_playback_started` (dashboard) and `waiting_for_previous_answer`. With a custom reply
+voice, `tts_opened preopened=True connect_ms=<n>` times the session start on the early
+connection; `tts_preopen_failed` and `tts_preopened_stale` mean it connected when the reply
+started instead. The same timing summary is saved as the **Voice turn timing** frame in the
+turn's debug trace.
 
 Enable the speaker milestones in Home Assistant's `configuration.yaml` by setting
 `custom_components.bratan_voice: info` under `logger.logs`.
@@ -83,8 +94,10 @@ starts at the native wake request, and the Bratan side starts when it accepts th
 Home Assistant records the submitted TTS event, the reply format chosen for the player
 (`clip_published format=flac|wav`), the player's HTTP request, the first streamed bytes,
 transport stalls (`stream_stall`), the end of the stream, reported player state changes,
-announcement success and the follow-up microphone request. The announcement success flag comes
-from the device. The HTTP write and the player state alone do not confirm audible playback.
+announcement success and how the microphone reopened: `follow_up_native_wait` then
+`microphone_reopened` when the device continued itself, or `follow_up_announcement
+reason=native_timeout|stopped|playback_failed`. The announcement success flag comes from the
+device. The HTTP write and the player state alone do not confirm audible playback.
 
 These entries use the host journal's existing rotation and retention. The instrumentation logs
 voice milestones and the first three HTTP attempts for each clip. It stores no recordings,

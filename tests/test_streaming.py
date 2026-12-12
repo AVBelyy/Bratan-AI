@@ -56,8 +56,6 @@ def connected(socket):
 
 def test_live_reply_streams_with_the_saved_voice_and_settles_reported_duration(tmp_path):
     async def run():
-        from contextlib import asynccontextmanager
-
         frame = array("h", [1200] * 480).tobytes()
         quiet = bytes(48_000)
         output = []
@@ -84,9 +82,8 @@ def test_live_reply_streams_with_the_saved_voice_and_settles_reported_duration(t
 
         socket = LiveSocket(respond)
 
-        @asynccontextmanager
         async def connection(*args, **kwargs):
-            yield socket
+            return socket
 
         async def emit(packet):
             output.append(packet)
@@ -108,9 +105,85 @@ def test_live_reply_streams_with_the_saved_voice_and_settles_reported_duration(t
         assert "<say>Всё в порядке.</say>" in config["input"][0]["content"][0]["text"]
         assert output == [frame, quiet]
         assert "tts_first_audio" in log
+        assert socket.closed
         with store.connect() as db:
             usage = db.execute("SELECT micro_usd, billing, settled FROM usage").fetchone()
         assert tuple(usage) == (4167, "speech", 1)
+
+    asyncio.run(run())
+
+
+class LiveFixture(Socket):
+    """A GPT-Live socket that speaks once it hears input: one voiced frame, then quiet."""
+
+    voiced = array("h", [1200] * 480).tobytes()
+
+    def __init__(self):
+        super().__init__(self.reply)
+        self.heard = False
+
+    def reply(self, event):
+        def audio(pcm):
+            return {"type": "session.output_audio.delta",
+                    "delta": base64.b64encode(pcm).decode()}
+
+        if event["type"] == "session.start":
+            return [{"type": "session.started"}]
+        if event["type"] == "session.input_audio.append" and not self.heard:
+            self.heard = True
+            return [audio(self.voiced),
+                    {"type": "session.output_transcript.delta", "delta": "Готово."},
+                    audio(bytes(48_000))]
+        if event["type"] == "session.close":
+            return [{"type": "session.closed", "usage": {"seconds": 3}}]
+        return []
+
+    async def recv(self):
+        return await anext(self)
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_live_reply_starts_on_a_preopened_connection_with_a_silence_burst(tmp_path, stale):
+    from bratan_ai.live_speech import SILENCE_BURST_FRAMES
+    from websockets.exceptions import ConnectionClosedError
+
+    async def run():
+        early, fresh = LiveFixture(), LiveFixture()
+        if stale:
+            async def closed(raw):
+                raise ConnectionClosedError(None, None)
+            early.send = closed
+        connections = []
+
+        async def connect(*args, **kwargs):
+            connections.append(fresh)
+            return fresh
+
+        marks, output = [], []
+
+        async def emit(pcm):
+            output.append(pcm)
+
+        clock = iter(range(100))
+        with (
+            patch("bratan_ai.live_speech.connect", connect),
+            patch("bratan_ai.live_speech.monotonic", lambda: next(clock)),
+        ):
+            await synthesize_live_reply(
+                Store(tmp_path), "fixture", "voice_fixture", "Голос.", "Готово.", emit,
+                lambda event, **fields: marks.append((event, fields)), socket=early,
+            )
+        used = fresh if stale else early
+        assert connections == ([fresh] if stale else [])  # no new connection unless stale
+        assert early.closed and used.closed
+        assert used.sent[0]["type"] == "session.start"
+        appended = [event for event in used.sent if event["type"] == "session.input_audio.append"]
+        # The burst is sent at once, before the first reply audio is handled.
+        assert len(appended) >= SILENCE_BURST_FRAMES
+        assert output[0] == LiveFixture.voiced
+        names = [name for name, _ in marks]
+        assert ("tts_preopened_stale" in names) is stale
+        assert dict(marks)["tts_opened"]["preopened"] is True
 
     asyncio.run(run())
 
@@ -366,3 +439,96 @@ def test_an_abandoned_agent_request_is_settled_from_its_prompt_size(tmp_path):
     usage = store.usage()
     assert usage["unsettled"] == 0
     assert 0 < usage["daily"] < 10_000  # not the one-cent reservation
+
+
+class PooledResponse:
+    status_code = 200
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def iter_lines(self, chunk_size):
+        yield b'data: {"type": "response.output_text.delta", "delta": "hi"}'
+        yield b"data: [DONE]"
+
+
+def test_model_requests_retry_only_a_pooled_connection_the_server_closed(monkeypatch):
+    import requests
+    from bratan_ai import provider
+    from urllib3.exceptions import ProtocolError
+
+    attempts = []
+
+    def post(url, **kwargs):
+        attempts.append(kwargs["headers"]["Authorization"])
+        if len(attempts) == 1:
+            raise requests.ConnectionError(ProtocolError("Connection aborted.", OSError()))
+        return PooledResponse()
+
+    monkeypatch.setattr(provider.HTTP, "post", post)
+    assert list(OpenAIProvider._events("key", {})) == [
+        {"type": "response.output_text.delta", "delta": "hi"}]
+    assert attempts == ["Bearer key", "Bearer key"]
+
+    attempts.clear()
+
+    def refused(url, **kwargs):
+        attempts.append(url)
+        raise requests.ConnectionError(OSError("refused"))
+
+    monkeypatch.setattr(provider.HTTP, "post", refused)
+    with pytest.raises(AppError, match="interrupted"):
+        list(OpenAIProvider._events("key", {}))
+    assert len(attempts) == 1
+
+
+def test_agent_warmup_opens_an_unauthenticated_connection_once_in_a_while(monkeypatch, tmp_path):
+    from bratan_ai import provider
+
+    class Closable:
+        def close(self):
+            pass
+
+    heads = []
+
+    class Thread:
+        def __init__(self, target, **kwargs):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    def head(url, **options):
+        heads.append((url, options))
+        return Closable()
+
+    monkeypatch.setattr(provider.HTTP, "head", head)
+    monkeypatch.setattr(provider.threading, "Thread", Thread)
+    monkeypatch.setattr(provider, "pool_warmed", 0.0)
+    model = OpenAIProvider(Store(tmp_path))
+    model.warm()
+    model.warm()
+    assert len(heads) == 1
+    url, options = heads[0]
+    assert url == provider.RESPONSES and "headers" not in options
+
+
+def test_a_failed_model_stream_is_raised_on_the_event_loop(tmp_path):
+    def events(key, body):
+        yield {"type": "response.output_text.delta", "delta": "Част"}
+        raise AppError("The connection to OpenAI was interrupted.", 502)
+
+    async def scenario():
+        model = OpenAIProvider(Store(tmp_path))
+        received = []
+        with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+                model, "_events", events):
+            with pytest.raises(AppError, match="interrupted"):
+                async for item in model.stream([{"role": "user", "content": "x"}], False):
+                    received.append(item)
+        assert received == ["Част"]
+
+    asyncio.run(scenario())

@@ -17,7 +17,7 @@ The reference client starts a call when invoked and closes its ALSA capture duri
 
 ## ESPHome speakers through Home Assistant
 
-The `bratan_voice` integration routes selected local wake words on ThirdReality V&M Assistant Dev Edition and Home Assistant Voice Preview Edition to Bratan's turn-based speaker mode. It uses native ESPHome voice events to close capture and play the response. The device’s local stop word ends playback. The bridge waits for native playback completion, then opens a follow-up in the same conversation. It uses the pause, idle and call limits from **Models** and the household voice history setting. Other wake words use their configured Assist pipelines.
+The `bratan_voice` integration routes selected local wake words on ThirdReality V&M Assistant Dev Edition and Home Assistant Voice Preview Edition to Bratan's turn-based speaker mode. It uses native ESPHome voice events to close capture and play the response. The device’s local stop word ends playback. Each reply asks the device to continue the conversation natively, so it reopens its microphone as soon as the reply has played (ThirdReality waits its **Continue Conversation Delay**, 0.5 s by default). After a local stop or failed playback, or if the device has not reopened within 1.5 seconds, the bridge opens the follow-up with a silent announcement instead. Either way the follow-up stays in the same conversation. It uses the pause, idle and call limits from **Models** and the household voice history setting. Other wake words use their configured Assist pipelines.
 
 Install on Home Assistant Core 2026.12 as follows.
 

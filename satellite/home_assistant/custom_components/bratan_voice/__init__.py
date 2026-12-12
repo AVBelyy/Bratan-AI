@@ -37,7 +37,7 @@ from .audio import (
     StreamingPlayback,
     announcement_format,
 )
-from .bridge import BridgeCall
+from .bridge import NATIVE_FOLLOW_UP_SECONDS, BridgeCall
 
 DOMAIN = "bratan_voice"
 _LOGGER = logging.getLogger(__name__)
@@ -304,7 +304,8 @@ class Speaker:
         mark("clip_published", format=extension, rate=clip.rate, channels=clip.channels,
              buffered_ms=pcm_bytes * 1000 // (LIVE_RATE * SAMPLE_BYTES),
              complete=not playback.streaming or playback.finished)
-        self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "0"})
+        # The device reopens its microphone itself once the reply has played.
+        self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "1"})
         self.event(EVENT.VOICE_ASSISTANT_TTS_START, {"text": self.text})
         sent = self.event(EVENT.VOICE_ASSISTANT_TTS_END, {
             "url": self.url(self.key, extension),
@@ -322,6 +323,8 @@ class Speaker:
             self.follow_up.cancel()
         if self.replaced:
             return
+        # Withdraw the native continuation so a reply still playing does not reopen the mic.
+        self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "0"})
         if playing:
             with suppress(APIConnectionError):
                 self.command(command=MediaPlayerCommand.STOP)
@@ -345,6 +348,7 @@ class Binding:
         self.wake_words = {value.strip().casefold() for value in options["wake_words"]}
         self.call = None
         self.preroll = 0
+        self.stale_follow_up_until = 0.0
         self.stock = (
             native.handle_pipeline_start, native.handle_pipeline_stop, native.handle_audio,
             native.handle_announcement_finished,
@@ -378,6 +382,11 @@ class Binding:
             self.call.speaker.replaced = True
             self.call.stopped.set()
             await self.task
+        elif ((not phrase or matched) and wake_audio is None
+              and monotonic() < self.stale_follow_up_until):
+            # The device is reopening its microphone for a conversation that already ended.
+            self.hass.loop.call_later(0.1, self.call_ended_event)
+            return 0
         if not matched:
             return await self.stock[0](
                 conversation, flags, audio_settings, wake_word, wake_audio,
@@ -403,6 +412,12 @@ class Binding:
             await call.run()
         finally:
             self.call = None
+            if call.phase in ("playing", "follow_up") and not call.speaker.replaced:
+                self.stale_follow_up_until = monotonic() + NATIVE_FOLLOW_UP_SECONDS
+
+    def call_ended_event(self):
+        with suppress(APIConnectionError):
+            self.native.cli.send_voice_assistant_event(EVENT.VOICE_ASSISTANT_RUN_END, None)
 
     async def stop(self, abort):
         if self.call is None:

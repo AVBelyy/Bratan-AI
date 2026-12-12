@@ -26,6 +26,9 @@ SILENCE_FRAME = json.dumps({
 START_TIMEOUT = 5
 SEGMENT_TIMEOUT = 32
 MAX_LEAD_BYTES = PCM_BYTES_PER_SECOND * 160 // 1000
+# Live starts speaking after it has heard about a second of input. Sending that silence at once
+# brought the first word ~0.5 s sooner without changing what was read.
+SILENCE_BURST_FRAMES = 10
 WORDS = re.compile(r"[^\W_]+", re.UNICODE)
 SCRIPT_INSTRUCTIONS = (
     "Read only the prepared reply aloud in its original language and at a natural pace. "
@@ -34,8 +37,18 @@ SCRIPT_INSTRUCTIONS = (
 )
 
 
+async def open_live_socket(key):
+    """Connect before the reply exists; the session starts once its script is known."""
+    return await connect(
+        LIVE_SPEECH_SOCKET, additional_headers={"Authorization": f"Bearer {key}"},
+        proxy=None, open_timeout=5, close_timeout=0.15, max_size=512 * 1024,
+    )
+
+
 async def advance_audio_clock(socket):
     """Feed synthetic silence so Live can generate speech without a microphone."""
+    for _ in range(SILENCE_BURST_FRAMES):
+        await socket.send(SILENCE_FRAME)
     while True:
         await socket.send(SILENCE_FRAME)
         await asyncio.sleep(0.1)
@@ -105,49 +118,70 @@ async def final_usage(socket):
                 return seconds if type(seconds) is int and seconds >= 0 else None
 
 
-async def synthesize_live_reply(store, key, voice_id, voice_prompt, script, emit, mark):
-    """Stream one bounded script over GPT-Live and settle the session's actual duration."""
+async def start_session(socket, start):
+    await socket.send(start)
+    async with asyncio.timeout(START_TIMEOUT):
+        return json.loads(await socket.recv())
+
+
+async def synthesize_live_reply(store, key, voice_id, voice_prompt, script, emit, mark,
+                                socket=None):
+    """Stream one bounded script over GPT-Live and settle the session's actual duration.
+
+    socket is an optional connection from open_live_socket without a started session."""
     receipt = store.reserve(voice_cost(SEGMENT_TIMEOUT + 2), billing="speech-reserved")
     started = monotonic()
     activated = None
     reported = None
+    preopened = socket is not None
+    start = json.dumps({"type": "session.start", "session": {
+        "model": LIVE_SPEECH_MODEL, "store": False,
+        "instructions": f"{voice_prompt}\n{SCRIPT_INSTRUCTIONS}",
+        "input": [{"type": "message", "role": "developer", "content": [{
+            "type": "input_text",
+            "text": ("Read this text aloud now, exactly once, in its original language. "
+                     "Then stay silent.\n<say>" + escape(script, quote=False) + "</say>"),
+        }]}],
+        "audio": {"format": {"type": "audio/pcm", "rate": SPEECH_RATE},
+                  "output": {"voice": {"id": voice_id}}},
+    }})
     try:
-        async with asyncio.timeout(SEGMENT_TIMEOUT), connect(
-            LIVE_SPEECH_SOCKET, additional_headers={"Authorization": f"Bearer {key}"},
-            proxy=None, open_timeout=5, close_timeout=0.15, max_size=512 * 1024,
-        ) as socket:
-            await socket.send(json.dumps({"type": "session.start", "session": {
-                "model": LIVE_SPEECH_MODEL, "store": False,
-                "instructions": f"{voice_prompt}\n{SCRIPT_INSTRUCTIONS}",
-                "input": [{"type": "message", "role": "developer", "content": [{
-                    "type": "input_text",
-                    "text": ("Read this text aloud now, exactly once, in its original language. "
-                             "Then stay silent.\n<say>"
-                             + escape(script, quote=False) + "</say>"),
-                }]}],
-                "audio": {"format": {"type": "audio/pcm", "rate": SPEECH_RATE},
-                          "output": {"voice": {"id": voice_id}}},
-            }}))
-            async with asyncio.timeout(START_TIMEOUT):
-                event = json.loads(await socket.recv())
-            if event["type"] != "session.started":
-                code = (event.get("error") or {}).get("code") or event.get("reason")
-                mark("tts_live_rejected", kind=event["type"], code=code or "start_failed")
-                raise AppError("The custom speech voice could not be opened.", 502)
-            activated = monotonic()
-            mark("tts_opened", backend="live", connect_ms=round((activated - started) * 1000))
-            clock = asyncio.create_task(advance_audio_clock(socket))
+        async with asyncio.timeout(SEGMENT_TIMEOUT):
+            if socket is None:
+                socket = await open_live_socket(key)
             try:
-                await collect_speech(
-                    socket, script, emit, lambda: mark(
-                        "tts_first_audio", ms=round((monotonic() - started) * 1000)),
-                )
+                try:
+                    event = await start_session(socket, start)
+                except (OSError, WebSocketException):
+                    if not preopened:
+                        raise
+                    # The early connection closed while the answer was being written.
+                    mark("tts_preopened_stale")
+                    await socket.close()
+                    socket = await open_live_socket(key)
+                    event = await start_session(socket, start)
+                if event["type"] != "session.started":
+                    code = (event.get("error") or {}).get("code") or event.get("reason")
+                    mark("tts_live_rejected", kind=event["type"], code=code or "start_failed")
+                    raise AppError("The custom speech voice could not be opened.", 502)
+                activated = monotonic()
+                mark("tts_opened", backend="live", preopened=preopened,
+                     connect_ms=round((activated - started) * 1000))
+                clock = asyncio.create_task(advance_audio_clock(socket))
+                try:
+                    await collect_speech(
+                        socket, script, emit, lambda: mark(
+                            "tts_first_audio", ms=round((monotonic() - started) * 1000)),
+                    )
+                finally:
+                    clock.cancel()
+                    await asyncio.gather(clock, return_exceptions=True)
+                    if not asyncio.current_task().cancelling():
+                        with suppress(TimeoutError, OSError, WebSocketException, ValueError):
+                            reported = await final_usage(socket)
             finally:
-                clock.cancel()
-                await asyncio.gather(clock, return_exceptions=True)
-                if not asyncio.current_task().cancelling():
-                    with suppress(TimeoutError, OSError, WebSocketException, ValueError):
-                        reported = await final_usage(socket)
+                with suppress(OSError, WebSocketException):
+                    await socket.close()
     finally:
         estimate = ceil(monotonic() - activated) if activated is not None else 0
         amount = voice_cost(estimate if reported is None else reported)
