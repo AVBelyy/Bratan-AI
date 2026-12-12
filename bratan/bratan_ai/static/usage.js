@@ -152,9 +152,17 @@ function renderUsage(period, { start, end, limit }, asOf, receipts) {
   const points = cumulativeUsage(receipts, from, now);
   const total = points.at(-1)?.amount ?? 0;
   const fraction = limit ? total / limit : 0;
-  el(period + "-percent").textContent = !limit ? "Paused" :
-    fraction > 0 && fraction < 0.0001 ? "<0.01%" : usagePercent.format(fraction);
-  el(period + "-cost").textContent = formatUsageCost(total) + " / " + usageMoney.format(limit / 1e6);
+  const remaining = limit - total;
+  el(period + "-remaining").textContent = !limit ? "Paused" :
+    remaining > 0 ? formatUsageCost(remaining) + " left" : "Limit reached";
+  const used = fraction > 0 && fraction < 0.0001 ? "<0.01%" : usagePercent.format(fraction);
+  el(period + "-cost").textContent = formatUsageCost(total) + " of " + usageMoney.format(limit / 1e6) +
+    " used" + (limit ? " · " + used : "");
+  const reset = new Date(until);
+  const time = reset.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", timeZoneName: "short" });
+  const date = period === "daily" ? "" : reset.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " ";
+  el(period + "-reset").textContent = "Resets " + date + "at " + time;
+  el(period + "-reset").title = reset.toISOString();
 
   const { width, height, left, right, top, bottom } = usagePlot;
   const x = (time) => (left + (right - left) * (time - from) / (until - from)).toFixed(2);
@@ -224,9 +232,40 @@ function renderUsageBreakdown(period, summary = {}) {
   breakdown.textContent = lines.map(([label, amount]) =>
     label + " " + formatUsageCost(amount)).join(" · ");
   breakdown.hidden = !lines.length;
+  const details = el(period + "-details");
+  if (details) details.hidden = !lines.length;
 }
 
 let usageRequest;
+const usageLimits = {};
+let editingLimit;
+
+function editLimit(period) {
+  editingLimit = period;
+  el("limit-title").textContent = "Edit " + period + " limit";
+  el("limit-amount").value = (usageLimits[period] / 1e6).toFixed(2);
+  showStatus("limit");
+  el("limit-dialog").showModal();
+}
+
+async function saveLimit(event) {
+  event.preventDefault();
+  const button = event.submitter;
+  const dialog = el("limit-dialog");
+  const cancel = el("limit-cancel");
+  button.disabled = cancel.disabled = true;
+  try {
+    await post("settings", { [editingLimit]: el("limit-amount").value });
+    dialog.close();
+    if (usageRequest) await usageRequest.catch(() => {});
+    await loadUsage().catch((error) => showStatus("spending", error.message));
+  } catch (error) {
+    showStatus("limit", error.message);
+  } finally {
+    button.disabled = cancel.disabled = false;
+  }
+}
+
 function loadUsage() {
   usageRequest ??= api("usage").then((response) => response.json())
     .then(({ as_of, daily, monthly, receipts, daily_breakdown, monthly_breakdown }) => {
@@ -236,6 +275,9 @@ function loadUsage() {
       renderUsage("monthly", monthly, asOf, dated);
       renderUsageBreakdown("daily", daily_breakdown);
       renderUsageBreakdown("monthly", monthly_breakdown);
+      usageLimits.daily = daily.limit;
+      usageLimits.monthly = monthly.limit;
+      for (const button of document.querySelectorAll("[data-limit]")) button.disabled = false;
       showStatus("spending");
     }).finally(() => { usageRequest = null; });
   return usageRequest;

@@ -4,7 +4,7 @@ const { readFileSync } = require("node:fs");
 const { resolve } = require("node:path");
 const vm = require("node:vm");
 
-test("dashboard startup opens saved history and Deleted can switch lists", async () => {
+test("dashboard opens saved history and Trash switches to the archived chat", async () => {
   function element() {
     return {
       children: [], checked: false, listeners: new Map(), textContent: "",
@@ -20,10 +20,10 @@ test("dashboard startup opens saved history and Deleted can switch lists", async
     if (!nodes.has(id)) nodes.set(id, element());
     return nodes.get(id);
   };
-  const thread = { id: "saved", title: "Saved conversation", updated: "2026-12-11T12:00:00Z" };
+  const thread = { id: "saved", title: "Saved conversation", updated: "2026-12-11T12:00:00Z", last_channel: "voice" };
   const created = "2026-12-11T11:59:50Z";
   const responseSentAt = thread.updated;
-  const deleted = { ...thread, id: "deleted", title: "Deleted conversation" };
+  const deleted = { ...thread, id: "deleted", title: "Deleted conversation", archived: 1, owner: "household" };
   const requests = [];
   const responses = {
     "api/status": { demo: false, has_key: true, settings: { model: "fixture" } },
@@ -34,6 +34,7 @@ test("dashboard startup opens saved history and Deleted can switch lists", async
       { user_text: "My older question", response: "My older answer", created, response_sent_at: null },
     ] },
     "api/threads?archived=1": [deleted],
+    "api/threads/deleted": { thread: deleted, turns: [] },
   };
   const context = vm.createContext({
     document: { getElementById: get, createElement: element, querySelectorAll: () => [] },
@@ -53,7 +54,8 @@ test("dashboard startup opens saved history and Deleted can switch lists", async
   }
   await new Promise(setImmediate);
 
-  assert.equal(get("thread-list").children[0].textContent, thread.title);
+  assert.equal(get("thread-list").children[0].children[0].textContent, thread.title);
+  assert.equal(get("thread-list").children[0].children[2].textContent, "Browser voice");
   assert.equal(get("thread-title").textContent, thread.title);
   const messages = get("messages").children.filter((node) => node.className?.startsWith("message "));
   assert.equal(messages[0].children[0].textContent, "My saved question");
@@ -64,15 +66,18 @@ test("dashboard startup opens saved history and Deleted can switch lists", async
   assert.equal(get("mic").disabled, false);
 
   const toggle = get("thread-archived");
-  toggle.checked = true;
-  await toggle.listeners.get("change")();
-  assert.equal(get("thread-list").children[0].textContent, deleted.title);
-  toggle.checked = false;
-  await toggle.listeners.get("change")();
-  assert.equal(get("thread-list").children[0].textContent, thread.title);
+  await toggle.listeners.get("click")();
+  assert.equal(get("thread-list").children[0].children[0].textContent, deleted.title);
+  assert.equal(get("thread-title").textContent, deleted.title);
+  assert.equal(get("thread-source").textContent, "Home speaker");
+  assert.equal(get("composer").hidden, true);
+  assert.equal(get("thread-restore-bar").hidden, false);
+  await toggle.listeners.get("click")();
+  assert.equal(get("thread-title").textContent, thread.title);
+  assert.equal(get("composer").hidden, false);
 
   vm.runInContext("voiceActive = true", context);
   const count = requests.length;
-  await toggle.listeners.get("change")();
+  await toggle.listeners.get("click")();
   assert.equal(requests.length, count);
 });

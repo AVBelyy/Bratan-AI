@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS turn (
     UNIQUE(thread_id, request_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_running_turn ON turn(thread_id) WHERE status = 'running';
+CREATE INDEX IF NOT EXISTS turn_thread_latest ON turn(thread_id, id DESC);
 CREATE TABLE IF NOT EXISTS home_clarification (
     turn_id INTEGER PRIMARY KEY REFERENCES turn(id) ON DELETE CASCADE,
     owner TEXT NOT NULL, payload TEXT NOT NULL
@@ -109,7 +110,10 @@ class Journal:
     def list(self, user: str, archived: bool = False) -> list[dict]:
         with self.store.connect() as db:
             return [dict(row) for row in db.execute("""
-                SELECT * FROM thread WHERE owner IN (?,?) AND archived=?
+                SELECT thread.*, (
+                    SELECT channel FROM turn WHERE turn.thread_id=thread.id ORDER BY turn.id DESC LIMIT 1
+                ) AS last_channel
+                FROM thread WHERE owner IN (?,?) AND archived=?
                 ORDER BY updated DESC LIMIT 200
             """, (user, HOUSEHOLD, archived))]
 

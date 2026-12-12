@@ -32,7 +32,7 @@ needs permission. A switch already on contributes no power change to the plan.
 
 ## Camera power controls
 
-In Inventory, expand a camera and select **Camera power control**, then save. The binding stores
+In **Devices → Inventory**, expand a camera and select **Camera power control**, then save. The binding stores
 the switch's stable registry identity in the installation's SQLite data and private TOML export.
 It supports template switches and switches from another HA integration without code changes.
 Execution still requires a registered, enabled individual switch with a supported turn-on action.

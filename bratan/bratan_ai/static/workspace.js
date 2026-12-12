@@ -8,22 +8,23 @@ let controlRules = [];
 let defaultTargets = {};
 let controlCandidates = [];
 let controlTypes = [];
-const CONTROL_MODES = [["allow", "Run immediately"], ["consent", "Accept explicit consent"],
-  ["confirm", "Always ask with a button"], ["block", "Disabled"]];
+const CONTROL_MODES = [["allow", "Run immediately"], ["consent", "Accept explicit consent in chat or voice"],
+  ["confirm", "Require a button in Chat"], ["block", "Block"]];
 
 function relativeTime(value, now = new Date()) {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "";
   const seconds = Math.max(0, Math.floor((now - date) / 1000));
   if (seconds < 10) return "now";
-  if (seconds < 60) return "less than a minute ago";
-  if (seconds < 3600) return new Intl.RelativeTimeFormat("en").format(-Math.floor(seconds / 60), "minute");
-  if (seconds < 86400) return new Intl.RelativeTimeFormat("en").format(-Math.floor(seconds / 3600), "hour");
+  if (seconds < 60) return "<1m";
+  if (seconds < 3600) return Math.floor(seconds / 60) + "m";
+  if (seconds < 86400) return Math.floor(seconds / 3600) + "h";
   const days = Math.floor(seconds / 86400);
   if (days === 1) return "yesterday";
-  const [amount, unit] = days < 7 ? [days, "day"] : days < 30 ? [Math.floor(days / 7), "week"] :
-    days < 365 ? [Math.floor(days / 30), "month"] : [Math.floor(days / 365), "year"];
-  return new Intl.RelativeTimeFormat("en").format(-amount, unit);
+  if (days < 7) return days + "d";
+  if (days < 30) return Math.floor(days / 7) + "w";
+  if (days < 365) return Math.floor(days / 30) + "mo";
+  return Math.floor(days / 365) + "y";
 }
 
 function updateThreadTimes() {
@@ -54,38 +55,66 @@ async function threadAction(action) {
   }
 }
 
+function threadSource(thread) {
+  if (thread.owner === "household") return "Home speaker";
+  if (["voice", "local_voice"].includes(thread.last_channel)) return "Browser voice";
+  return thread.last_channel === "text" ? "Text chat" : "";
+}
+
+let threadListSignature;
+let historyRequest = 0;
 async function refreshThreads() {
-  const archived = el("thread-archived").checked;
+  const archived = viewingTrash;
+  const request = ++historyRequest;
   const rows = await (await api(archived ? "threads?archived=1" : "threads")).json();
-  if (archived !== el("thread-archived").checked) return;
+  if (request !== historyRequest || archived !== viewingTrash) return;
+  const signature = JSON.stringify([archived, activeThreadId, rows]);
+  if (signature === threadListSignature) return rows;
+  threadListSignature = signature;
+
   const buttons = rows.map((thread) => {
-    const button = makeButton(thread.title, () => threadAction(() => openThread(thread.id)));
-    const metadata = document.createElement("small");
+    const button = makeButton(thread.title, () => threadAction(async () => {
+      await openThread(thread.id);
+      setHistoryOpen(false);
+    }));
+    const title = document.createElement("span");
+    title.className = "thread-label";
+    title.textContent = thread.title;
     const time = document.createElement("time");
     time.dateTime = thread.updated;
     time.textContent = relativeTime(thread.updated);
     time.title = new Date(thread.updated).toLocaleString(undefined, { dateStyle: "full", timeStyle: "long" });
-    metadata.append(time);
-    button.append(metadata);
+    const source = document.createElement("small");
+    source.textContent = threadSource(thread);
+    source.hidden = !source.textContent;
+    button.replaceChildren(title, time, source);
     if (thread.id === activeThreadId) button.setAttribute("aria-current", "true");
     return button;
   });
-  el("thread-list").replaceChildren(...(buttons.length ? buttons : [paragraph("No threads.")]));
-  if (threadData?.thread.id === activeThreadId) {
-    const current = rows.find((thread) => thread.id === activeThreadId);
-    if (current) el("thread-title").textContent = current.title;
+  el("thread-heading").textContent = archived ? "Trash" : "Recent chats";
+  el("thread-archived").textContent = archived ? "Back to recent chats" : "Trash";
+  el("thread-list").replaceChildren(...(buttons.length ? buttons : [paragraph(archived ? "Trash is empty." : "No chats yet.")]));
+  const current = rows.find((thread) => thread.id === activeThreadId);
+  if (current) {
+    el("thread-title").textContent = current.title;
+    el("thread-source").textContent = threadSource(current);
   }
   syncComposer();
   return rows;
 }
 
+function setHistoryOpen(open) {
+  el("chat-layout").classList.toggle("history-open", open);
+}
+
 function renderThread() {
   clearConversation();
   const thread = threadData?.thread;
-  el("thread-title").textContent = thread?.title ?? "New conversation";
-  el("thread-actions").hidden = !thread;
+  el("thread-title").textContent = thread?.title ?? (viewingTrash ? "Trash" : "New conversation");
+  el("thread-source").textContent = thread ? threadSource(thread) : "";
   el("thread-older").hidden = !threadData?.before;
-  el("thread-archive").textContent = threadArchived ? "Restore" : "Delete";
+  el("thread-archive").hidden = !thread || threadArchived;
+  el("empty").textContent = !thread && viewingTrash ? "Trash is empty." : "Ask about your home.";
   for (const turn of threadData?.turns ?? []) {
     addMessage("user", turn.user_text, turn.created);
     renderSavedTrace(thread.id, turn);
@@ -149,10 +178,33 @@ async function openThread(id) {
   await refreshThreads();
 }
 
-async function createThread() {
+async function refreshOpenThread() {
+  const id = activeThreadId;
+  if (!id || composerBusy()) return;
+  const latest = await (await api("threads/" + id)).json();
+  if (id !== activeThreadId || composerBusy()) return;
+  const messages = el("messages");
+  const distanceFromBottom = messages.scrollHeight - messages.clientHeight - messages.scrollTop;
+  const turns = new Map([...(threadData?.turns ?? []), ...latest.turns].map((turn) => [turn.id, turn]));
+  threadData = { ...latest, before: threadData?.before ?? latest.before, turns: [...turns.values()] };
+  renderThread();
+  messages.scrollTop = Math.max(0, messages.scrollHeight - messages.clientHeight - distanceFromBottom);
+}
+
+async function refreshVisibleHistory() {
+  const rows = await refreshThreads();
+  const active = rows?.find((row) => row.id === activeThreadId);
+  if (active?.owner === "household" && active.last_channel === "voice" && active.updated !== threadData?.thread.updated) {
+    await refreshOpenThread();
+  }
+}
+
+async function createThread(focusComposer = false) {
   const thread = await (await post("threads", {})).json();
-  el("thread-archived").checked = false;
+  viewingTrash = false;
   await openThread(thread.id);
+  setHistoryOpen(false);
+  if (focusComposer) el("message").focus({ preventScroll: true });
 }
 
 function initializeThreads() {
@@ -163,11 +215,41 @@ function initializeThreads() {
   });
 }
 
-el("thread-new").addEventListener("click", () => threadAction(createThread));
-el("thread-archived").addEventListener("change", () => threadAction(refreshThreads));
+async function openHistoryList() {
+  const rows = await refreshThreads();
+  if (rows?.length) await openThread(rows[0].id);
+  else {
+    activeThreadId = null;
+    threadData = null;
+    threadArchived = false;
+    if (viewingTrash) renderThread();
+    else await createThread();
+  }
+}
+
+el("history-open").addEventListener("click", () => {
+  setHistoryOpen(true);
+  el("history-close").focus();
+});
+el("history-close").addEventListener("click", () => {
+  setHistoryOpen(false);
+  el("history-open").focus();
+});
+el("thread-new").addEventListener("click", () => threadAction(() => createThread(true)));
+el("thread-archived").addEventListener("click", () => threadAction(async () => {
+  viewingTrash = !viewingTrash;
+  await openHistoryList();
+}));
 el("thread-archive").addEventListener("click", () => threadAction(async () => {
-  await post("threads/" + activeThreadId, { operation: threadArchived ? "restore" : "delete" });
-  el("thread-archived").checked = !threadArchived;
+  el("thread-actions").open = false;
+  await post("threads/" + activeThreadId, { operation: "delete" });
+  threadData = null;
+  activeThreadId = null;
+  await openHistoryList();
+}));
+el("thread-restore").addEventListener("click", () => threadAction(async () => {
+  await post("threads/" + activeThreadId, { operation: "restore" });
+  viewingTrash = false;
   await openThread(activeThreadId);
 }));
 el("thread-older").addEventListener("click", () => threadAction(async () => {
@@ -198,6 +280,7 @@ function renderInventory() {
   const overrides = new Map(inventoryData.overrides.map((entry) => [entry.identity, entry]));
   const present = new Set(inventoryData.discovered.map((entry) => entry.identity));
   const scope = el("inventory-scope").value;
+  const room = el("inventory-room").value;
   const live = new Map(homeData.entities.map((entry) => [entry.identity, entry]));
   const profiled = new Set(inventoryData.profile.flatMap((entry) => [...entry.entities, entry.power]));
   const relevant = (entry) => (profiled.has(entry.identity) || entry.dashboard?.length ||
@@ -208,34 +291,48 @@ function renderInventory() {
   const matches = rows.filter((item) => {
     const override = overrides.get(item.identity);
     if (scope === "edited" && !override) return false;
-    if (scope === "main" && !filter && !relevant(item) && !override) return false;
+    if (room && room !== (override?.area || item.area || "__unassigned__")) return false;
+    if (scope === "main" && !filter && !room && !relevant(item) && !override) return false;
     return [item.label, item.entity_id, item.area, item.device, item.integration,
       item.device_class, override?.label, override?.area, override?.note, ...(item.aliases ?? [])]
       .join(" ").toLocaleLowerCase().includes(filter);
   }).sort((left, right) => {
-    if (scope === "main" && relevant(left) !== relevant(right)) return relevant(left) ? -1 : 1;
+    if (scope === "main" && Boolean(relevant(left)) !== Boolean(relevant(right))) return relevant(left) ? -1 : 1;
     return (left.area ?? "").localeCompare(right.area ?? "") || left.label.localeCompare(right.label);
   });
-  el("inventory-summary").textContent = matches.length + " shown in filter · " + present.size + " discovered";
+  const count = matches.length;
+  el("inventory-summary").textContent = count + (count === 1 ? " result" : " results");
   const items = matches.slice(0, inventoryLimit).map((item, index) => {
     const current = overrides.get(item.identity);
     const row = document.createElement("details");
     const summary = document.createElement("summary");
     const metadata = document.createElement("small");
-    const description = current?.label || item.label;
-    summary.textContent = description;
-    metadata.textContent = [item.entity_id, current?.area || item.area, item.device, item.integration]
+    const name = document.createElement("strong");
+    const main = document.createElement("span");
+    name.textContent = current?.label || item.label;
+    metadata.textContent = [current?.area || item.area || "No room",
+      item.device_class?.replaceAll("_", " ") || item.entity_id?.split(".")[0].replaceAll("_", " ")]
       .filter(Boolean).join(" · ");
-    summary.append(metadata);
-    row.append(summary);
+    main.append(name, metadata);
+    summary.append(main);
     const currentState = live.get(item.identity);
     if (currentState) {
-      row.append(paragraph([currentState.state, currentState.unit].filter(Boolean).join(" ")));
+      const value = document.createElement("span");
+      value.className = "inventory-value";
+      value.textContent = [currentState.state, currentState.unit].filter(Boolean).join(" ");
+      summary.append(value);
+    }
+    row.append(summary);
+    const technical = [item.entity_id, item.device, item.integration].filter(Boolean).join(" · ");
+    if (technical) {
+      const note = paragraph(technical);
+      note.className = "muted";
+      row.append(note);
     }
     if (item.entity_id) {
       const form = document.createElement("form");
-      const label = editField(form, "inventory-label-" + index, "Label override", current?.label, 120);
-      const area = editField(form, "inventory-area-" + index, "Area override", current?.area, 80);
+      const label = editField(form, "inventory-label-" + index, "Name override for Братан", current?.label, 120);
+      const area = editField(form, "inventory-area-" + index, "Room override for Братан", current?.area, 80);
       const note = editField(form, "inventory-note-" + index, "Notes for entity matching", current?.note, 1000);
       let power;
       if (item.entity_id.startsWith("camera.")) {
@@ -257,7 +354,7 @@ function renderInventory() {
       const save = document.createElement("button");
       save.className = "primary";
       save.textContent = "Save override";
-      if (current) form.append(paragraph("Discovered: " + [item.label, item.area].filter(Boolean).join(" · ")));
+      form.append(paragraph("Home Assistant name and room · " + item.label + " · " + (item.area || "No room")));
       form.append(save);
       form.addEventListener("submit", (event) => {
         event.preventDefault();
@@ -279,19 +376,33 @@ function renderInventory() {
 }
 
 async function loadInventory() {
+  showStatus("inventory", "Loading devices…");
   await loadHome();
-  const [inventory, controls] = await Promise.all([
-    api("inventory").then((response) => response.json()),
+  inventoryData = await (await api("inventory")).json();
+  const overrides = new Map(inventoryData.overrides.map((entry) => [entry.identity, entry]));
+  const roomFilter = el("inventory-room");
+  const selected = roomFilter.value;
+  const rooms = [...new Set(inventoryData.discovered.map((item) => overrides.get(item.identity)?.area || item.area)
+    .filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  roomFilter.replaceChildren(option("", "All rooms"), ...rooms.map((room) => option(room, room)),
+    option("__unassigned__", "No room"));
+  roomFilter.value = rooms.includes(selected) || selected === "__unassigned__" ? selected : "";
+  renderInventory();
+  showStatus("inventory");
+}
+
+async function loadPermissions() {
+  showStatus("permissions", "Loading permissions…");
+  const [controls] = await Promise.all([
     api("control-permissions").then((response) => response.json()),
+    loadHome(),
   ]);
-  inventoryData = inventory;
   controlRules = controls.rules;
   defaultTargets = controls.defaults;
   controlCandidates = controls.targets;
   controlTypes = controls.types;
-  renderInventory();
   renderControlPermissions();
-
+  showStatus("permissions");
 }
 
 function selectedControlValue(domain, area) {
@@ -310,39 +421,57 @@ function syncControlException() {
   el("control-mode").value = selectedControlValue(el("control-domain").value, el("control-area").value);
 }
 
-async function saveControlPermission(domain, area, mode, control) {
+function controlLabel(domain) {
+  return domain[0].toUpperCase() + domain.slice(1).replaceAll("_", " ");
+}
+
+function controlRow(labelText, select, id, feedbackId) {
+  const row = document.createElement("div");
+  row.className = "setting-row";
+  const label = document.createElement("label");
+  label.htmlFor = select.id = id;
+  label.textContent = labelText;
+  if (feedbackId) {
+    const feedback = document.createElement("small");
+    feedback.id = feedbackId;
+    feedback.setAttribute("role", "status");
+    label.append(feedback);
+  }
+  row.append(label, select);
+  return row;
+}
+
+async function saveControlPermission(domain, area, mode, control, section) {
   control.disabled = true;
   try {
     await post("control-permissions", { domain, area, mode });
     controlRules = controlRules.filter((rule) => rule.domain !== domain || rule.area !== area);
     if (mode !== "inherit") controlRules.push({ domain, area, mode });
-    showStatus("home", "Control permission saved.");
+    if (area) renderControlExceptions();
+    showStatus(section, "Saved.");
   } catch (error) {
-    renderControlPermissions();
-    showStatus("home", error.message);
+    if (area) syncControlException();
+    else control.value = selectedControlValue(domain, area);
+    showStatus(section, error.message);
   } finally {
     control.disabled = false;
   }
 }
 
 function renderControlPermissions() {
-  const labelFor = (domain) => domain[0].toUpperCase() + domain.slice(1).replaceAll("_", " ");
   const defaults = controlTypes.map((domain) => {
-    const label = document.createElement("label");
     const select = document.createElement("select");
-    label.textContent = labelFor(domain);
+    const status = "permission-" + domain;
     select.replaceChildren(...controlOptions(false, domain));
     select.value = selectedControlValue(domain, "");
-    select.addEventListener("change", () => saveControlPermission(domain, "", select.value, select));
-    label.append(select);
-    return label;
+    select.addEventListener("change", () => saveControlPermission(domain, "", select.value, select, status));
+    return controlRow(controlLabel(domain), select, "control-default-" + domain, status + "-status");
   });
   el("control-defaults").replaceChildren(...defaults);
   const targets = controlTypes.filter((domain) => domain !== "camera").map((domain) => {
-    const label = document.createElement("label");
     const select = document.createElement("select");
     const candidates = controlCandidates.filter((item) => item.domain === domain);
-    label.textContent = labelFor(domain);
+    const status = "target-" + domain;
     select.replaceChildren(option("", "Use automatic discovery"),
       ...candidates.map((item) => option(item.identity, [item.name, item.area].filter(Boolean).join(" · "))));
     select.value = candidates.some((item) => item.identity === defaultTargets[domain]) ? defaultTargets[domain] : "";
@@ -351,29 +480,52 @@ function renderControlPermissions() {
       try {
         await post("control-permissions", { domain, default_target: select.value });
         defaultTargets[domain] = select.value;
-        showStatus("home", "Default target saved.");
+        showStatus(status, "Saved.");
       } catch (error) {
         select.value = defaultTargets[domain] ?? "";
-        showStatus("home", error.message);
+        showStatus(status, error.message);
       } finally {
         select.disabled = false;
       }
     });
-    label.append(select);
-    return label;
+    return controlRow(controlLabel(domain), select, "control-target-" + domain, status + "-status");
   });
   el("control-targets").replaceChildren(...targets);
-  const rooms = new Map(homeData.entities.filter((item) => item.area)
-    .map((item) => [item.area_id || item.area, item.area]));
+  const rooms = discoveredRooms();
   const area = el("control-area").value;
   const domain = el("control-domain").value;
   el("control-area").replaceChildren(...[...rooms].sort((a, b) => a[1].localeCompare(b[1]))
     .map(([id, name]) => option(id, name)));
   if (rooms.has(area)) el("control-area").value = area;
-  el("control-domain").replaceChildren(...controlTypes.map((value) => option(value, labelFor(value))));
+  el("control-domain").replaceChildren(...controlTypes.map((value) => option(value, controlLabel(value))));
   if (controlTypes.includes(domain)) el("control-domain").value = domain;
   el("control-mode").replaceChildren(...controlOptions(true));
   syncControlException();
+  renderControlExceptions();
+}
+
+function discoveredRooms() {
+  return new Map(homeData.entities.filter((item) => item.area)
+    .map((item) => [item.area_id || item.area, item.area]));
+}
+
+function renderControlExceptions() {
+  const rooms = discoveredRooms();
+  const rows = controlRules.filter((rule) => rule.area).map((rule) => {
+    const title = (rooms.get(rule.area) || rule.area) + " · " + controlLabel(rule.domain);
+    const mode = CONTROL_MODES.find(([value]) => value === rule.mode)?.[1] ?? rule.mode;
+    const entry = makeEntry(title, mode);
+    if (rooms.has(rule.area) && controlTypes.includes(rule.domain)) {
+      entry.actions.append(makeButton("Edit", () => {
+        el("control-area").value = rule.area;
+        el("control-domain").value = rule.domain;
+        syncControlException();
+        el("control-mode").focus();
+      }));
+    }
+    return entry.row;
+  });
+  el("control-exceptions").replaceChildren(...(rows.length ? rows : [paragraph("No room exceptions.")]));
 }
 
 for (const id of ["control-area", "control-domain"]) {
@@ -382,9 +534,9 @@ for (const id of ["control-area", "control-domain"]) {
 el("control-form").addEventListener("submit", (event) => {
   event.preventDefault();
   saveControlPermission(el("control-domain").value, el("control-area").value,
-    el("control-mode").value, event.submitter);
+    el("control-mode").value, event.submitter, "room-permission");
 });
-for (const id of ["inventory-filter", "inventory-scope"]) {
+for (const id of ["inventory-filter", "inventory-scope", "inventory-room"]) {
   el(id).addEventListener("input", () => {
     inventoryLimit = 24;
     renderInventory();
@@ -394,22 +546,23 @@ el("inventory-more").addEventListener("click", () => {
   inventoryLimit += 24;
   renderInventory();
 });
-el("inventory-refresh").addEventListener("click", () => loadInventory().catch((error) => showStatus("home", error.message)));
+el("inventory-refresh").addEventListener("click", () => loadInventory().catch((error) => showStatus("inventory", error.message)));
 
 function endMemoryEdit() {
   editedMemory = undefined;
   el("memory-form").reset();
-  el("memory-cancel").hidden = true;
+  el("memory-form").hidden = true;
 }
 
 async function knowledgeMutation(path, data, success, after = () => {}) {
+  const section = path === "tools" ? "tools" : "knowledge";
   try {
     await post(path, data);
     after();
     await loadKnowledge();
-    showStatus("knowledge", success);
+    showStatus(section, success);
   } catch (error) {
-    showStatus("knowledge", error.message);
+    showStatus(section, error.message);
   }
 }
 
@@ -421,7 +574,7 @@ async function loadKnowledge() {
     entry.actions.append(makeButton("Edit", () => {
       editedMemory = memory.id;
       el("memory-text").value = memory.body;
-      el("memory-cancel").hidden = false;
+      el("memory-form").hidden = false;
       el("memory-text").focus();
     }));
     if (!memory.approved) entry.actions.append(makeButton("Approve", () => knowledgeMutation(
@@ -451,7 +604,15 @@ async function loadKnowledge() {
   }));
 }
 
+el("memory-add").addEventListener("click", () => {
+  endMemoryEdit();
+  el("memory-form").hidden = false;
+  el("memory-text").focus();
+});
 el("memory-cancel").addEventListener("click", endMemoryEdit);
+el("tool-schemas").addEventListener("toggle", () => {
+  if (el("tool-schemas").open) loadKnowledge().catch((error) => showStatus("tools", error.message));
+});
 el("memory-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const text = el("memory-text").value;
@@ -459,82 +620,107 @@ el("memory-form").addEventListener("submit", (event) => {
     : { text };
   knowledgeMutation("memory", request, "Memory saved.", endMemoryEdit);
 });
+let pairingGeneration = 0;
+let speakerMutation = false;
+let speakerRequest = 0;
+
 function dismissPairing() {
+  pairingGeneration += 1;
   el("pairing-secret").value = "";
   el("satellite-token").hidden = true;
+  document.querySelectorAll("[data-pair-speaker]").forEach((button) => { button.disabled = speakerMutation; });
 }
 
-let speakerPairings = new Map();
-
-function syncSpeakerSelection() {
-  const selected = el("satellite-speaker").value;
-  const paired = speakerPairings.has(selected);
-  el("satellite-create").hidden = paired;
-  el("satellite-create").disabled = !selected;
-  el("satellite-revoke").hidden = !paired;
-  el("satellite-selection").textContent = selected;
-  el("satellite-selection").hidden = !selected;
-}
-
-async function revokePairing(id) {
+async function revokePairing(id, label, button) {
+  if (speakerMutation || !window.confirm("Revoke the pairing token for " + label + "?")) return;
+  speakerMutation = true;
+  button.disabled = true;
   try {
     await post("satellites", { revoke: id });
     dismissPairing();
     await loadSatellites();
-    showStatus("secrets", "Speaker access revoked.");
-  } catch (error) { showStatus("secrets", error.message); }
+    showStatus("speakers", "Pairing token revoked.");
+  } catch (error) {
+    showStatus("speakers", error.message);
+  } finally {
+    speakerMutation = false;
+    button.disabled = false;
+    document.querySelectorAll("[data-pair-speaker]").forEach((entry) => { entry.disabled = false; });
+  }
 }
 
 async function loadSatellites() {
+  const request = ++speakerRequest;
   const { enabled, paired, speakers = [] } = await (await api("satellites")).json();
-  const select = el("satellite-speaker");
-  const selected = select.value;
+  if (request !== speakerRequest) return enabled;
   const available = new Set(speakers.map((speaker) => speaker.entity_id));
-  speakerPairings = new Map(paired.map((speaker) => [speaker.speaker_entity, speaker.id]));
-  select.replaceChildren(option("", "Select a speaker"), ...speakers.map((speaker) => {
-    const status = speakerPairings.has(speaker.entity_id) ? "Token issued" : "Unpaired";
-    return option(speaker.entity_id, [speaker.name, speaker.room, status].filter(Boolean).join(" · "));
-  }));
-  select.value = available.has(selected) ? selected : "";
-  syncSpeakerSelection();
-  el("satellite-form").hidden = !enabled || !speakers.length;
+  const pairings = new Map(paired.map((speaker) => [speaker.speaker_entity, speaker.id]));
   el("satellite-disabled").hidden = enabled;
   el("satellite-empty").hidden = !enabled || speakers.length > 0;
   el("standalone-satellite").hidden = !enabled;
-  el("satellite-list").replaceChildren(...paired.filter((speaker) =>
-    !available.has(speaker.speaker_entity)).map((speaker) => {
-      const entry = makeEntry(speaker.label, speaker.speaker_entity ?? "Standalone pairing");
-      entry.actions.append(makeButton("Revoke", () => revokePairing(speaker.id)));
-      return entry.row;
-    }));
+
+  const entries = speakers.map((speaker) => {
+    const pairedId = pairings.get(speaker.entity_id);
+    const room = speaker.room || "No room";
+    const title = speaker.name + " · " + room;
+    const entry = makeEntry(speaker.name, room + (pairedId ? " · Token issued" : " · No token"));
+    if (pairedId) {
+      const revoke = makeButton("Revoke token", () => revokePairing(pairedId, title, revoke));
+      revoke.setAttribute("aria-label", "Revoke token for " + title);
+      entry.actions.append(revoke);
+    } else {
+      const pair = makeButton("Create pairing token", () => createPairing({ speaker_entity: speaker.entity_id }, pair,
+        "In Home Assistant, set this token for " + speaker.entity_id + " in bratan_voice."), true);
+      pair.dataset.pairSpeaker = "";
+      pair.disabled = speakerMutation || !el("satellite-token").hidden;
+      pair.setAttribute("aria-label", "Create pairing token for " + title);
+      entry.actions.append(pair);
+    }
+    return entry.row;
+  });
+  el("satellite-list").replaceChildren(...entries);
+
+  const otherPairings = paired.filter((speaker) => !available.has(speaker.speaker_entity));
+  const otherEntry = (speaker) => {
+    const entry = makeEntry(speaker.label, speaker.speaker_entity ?? "Token issued");
+    const revoke = makeButton("Revoke token", () => revokePairing(speaker.id, speaker.label, revoke));
+    entry.actions.append(revoke);
+    return entry.row;
+  };
+  const standalone = otherPairings.filter((speaker) => !speaker.speaker_entity);
+  const orphaned = otherPairings.filter((speaker) => speaker.speaker_entity);
+  el("standalone-list").replaceChildren(...standalone.map(otherEntry));
+  el("orphaned-satellite").hidden = !orphaned.length;
+  el("orphaned-list").replaceChildren(...orphaned.map(otherEntry));
   return enabled;
 }
 
 async function createPairing(request, button, note) {
+  if (speakerMutation || !el("satellite-token").hidden) return;
+  const generation = pairingGeneration;
+  speakerMutation = true;
   button.disabled = true;
   try {
     const { token } = await (await post("satellites", request)).json();
-    el("pairing-secret").value = token;
-    el("satellite-token-note").textContent = note + " This token is shown once.";
-    el("satellite-token").hidden = false;
+    if (generation === pairingGeneration) {
+      el("pairing-secret").value = token;
+      el("satellite-token-note").textContent = note + " Copy it now. It is shown once.";
+      el("satellite-token").hidden = false;
+      el("pairing-copy").focus();
+      showStatus("speakers");
+    } else showStatus("speakers", "Token issued while you were away. Revoke it to create a new one.");
     await loadSatellites();
-    showStatus("secrets");
   } catch (error) {
-    showStatus("secrets", error.message);
+    showStatus("speakers", error.message);
   } finally {
+    speakerMutation = false;
     button.disabled = false;
+    document.querySelectorAll("[data-pair-speaker]").forEach((entry) => {
+      entry.disabled = !el("satellite-token").hidden;
+    });
   }
 }
 
-el("satellite-speaker").addEventListener("change", syncSpeakerSelection);
-el("satellite-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  const speaker = el("satellite-speaker");
-  return createPairing({ speaker_entity: speaker.value }, event.submitter,
-    `In Home Assistant, set this token for ${speaker.value} in bratan_voice.`);
-});
-el("satellite-revoke").addEventListener("click", () =>
-  revokePairing(speakerPairings.get(el("satellite-speaker").value)));
 el("standalone-satellite-form").addEventListener("submit", (event) => {
   event.preventDefault();
   return createPairing({ label: el("satellite-name").value }, event.submitter,
@@ -544,8 +730,8 @@ el("pairing-dismiss").addEventListener("click", dismissPairing);
 el("pairing-copy").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(el("pairing-secret").value);
-    showStatus("secrets", "Pairing token copied.");
-  } catch (error) { showStatus("secrets", error.message); }
+    showStatus("speakers", "Pairing token copied.");
+  } catch (error) { showStatus("speakers", error.message); }
 });
 
 async function refreshHouseholdReviews() {
@@ -563,6 +749,9 @@ async function refreshHouseholdReviews() {
 }
 
 initializeThreads();
+setInterval(() => {
+  if (!document.hidden && !el("chat").hidden && !composerBusy()) refreshVisibleHistory().catch(() => {});
+}, 15000);
 loadSatellites().then((enabled) => {
   if (enabled) window.setInterval(() => refreshHouseholdReviews().catch(() => {}), 5000);
 }).catch(() => {});

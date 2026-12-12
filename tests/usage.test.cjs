@@ -47,6 +47,7 @@ test("spending breakdown groups costs and orders each period by amount", async (
   };
   const context = vm.createContext({
     window: { setInterval() {} },
+    document: { querySelectorAll: () => [] },
     el: (id) => elements[id],
     api: async () => ({ json: async () => usage }),
     showStatus() {},

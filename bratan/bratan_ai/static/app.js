@@ -4,6 +4,7 @@ const el = (id) => document.getElementById(id);
 let configuration;
 let activeThreadId = null;
 let threadArchived = false;
+let viewingTrash = false;
 let workspaceBusy = false;
 let homeData = { entities: [] };
 let requestController;
@@ -15,6 +16,11 @@ let playbackUrl;
 
 function showStatus(section, message = "") {
   el(section + "-status").textContent = message;
+  if (section === "chat") el("chat-usage").hidden = !isSpendingCap(message);
+}
+
+function isSpendingCap(message) {
+  return /^The (daily|monthly) OpenAI spending cap was reached\.$/.test(message ?? "");
 }
 
 async function api(path, options = {}) {
@@ -43,28 +49,28 @@ function composerBusy() {
 
 function syncComposer() {
   const busy = composerBusy();
-  for (const button of document.querySelectorAll(".thread-sidebar button, .thread-sidebar input, #thread-actions button, #thread-older")) {
+  for (const button of document.querySelectorAll("#thread-new, #thread-archived, #thread-list button, #thread-archive, #thread-restore, #thread-older")) {
     button.disabled = busy;
   }
-  el("composer").hidden = threadArchived;
+  el("composer").hidden = threadArchived || viewingTrash;
+  el("thread-restore-bar").hidden = !threadArchived;
   el("send").disabled = busy || !activeThreadId;
   el("stop").hidden = !requestController && !voiceReplyPlaying;
   el("mic").disabled = !(recording || voiceActive) && (busy || !activeThreadId);
-  el("mic").textContent = voiceActive ? "End voice" : recording ? "Stop recording" : "Record";
-  el("mic").title = "Start or end a voice conversation";
+  const idleLabel = configuration?.demo ? "Record" : "Start voice";
+  el("mic").textContent = voiceActive ? "End voice" : recording ? "Stop recording" : idleLabel;
 }
 
 async function refreshStatus() {
   configuration = await (await api("status")).json();
-  const { demo, has_key: hasKey, settings } = configuration;
-  el("connection").textContent = demo ? "Demo · synthetic devices and voice" :
-    "Home Assistant · " + (hasKey ? "OpenAI key configured" : "Add an OpenAI key in Secrets");
-  el("model").textContent = demo ? "Demo response engine" : settings.model;
+  const { demo, has_key: hasKey } = configuration;
+  el("connection").textContent = demo ? "Demo mode" : "Add a key in Settings → OpenAI";
+  el("connection").hidden = !demo && hasKey;
   el("key-panel").hidden = demo;
   el("demo-key-note").hidden = !demo;
-  el("voice-settings").hidden = demo;
-  el("key-status").textContent = hasKey ? "A key is configured." : "Add your project service-account key.";
-  el("key-clear").disabled = !hasKey;
+  el("key-status").textContent = hasKey ? "API key configured." : "Add your project service-account key.";
+  el("key-change").textContent = hasKey ? "Change key" : "Add key";
+  el("key-clear").hidden = !hasKey;
   syncComposer();
 }
 
@@ -76,6 +82,7 @@ function option(value, label) {
 }
 
 async function loadSettings() {
+  showStatus("settings", "Loading settings…");
   await refreshStatus();
   const settings = configuration.settings;
   el("text-model").replaceChildren(...configuration.models.map((name) => option(name, name)));
@@ -87,8 +94,7 @@ async function loadSettings() {
   el("deep-effort").value = settings.deep_effort;
   el("follow-up").value = settings.follow_up_minutes;
   el("save-household").checked = settings.save_household_voice;
-  el("daily").value = (settings.daily / 1e6).toFixed(2);
-  el("monthly").value = (settings.monthly / 1e6).toFixed(2);
+  el("follow-up-setting").hidden = !settings.save_household_voice;
   el("live-idle").value = settings.live_idle_seconds;
   el("live-pause").value = settings.live_pause_ms / 1000;
   el("live-max").value = settings.live_max_seconds / 60;
@@ -96,14 +102,18 @@ async function loadSettings() {
   el("parallel-tools").checked = settings.parallel_tools;
   const choices = await (await api("pipelines")).json();
   el("pipeline").replaceChildren(
-    option("", "Voice disabled"),
+    option("", "Off"),
     ...choices.map((pipe) => option(pipe.id, pipe.name + " · " + pipe.language)),
   );
   el("pipeline").value = choices.some((pipe) => pipe.id === settings.pipeline)
     ? settings.pipeline : "";
   el("pipeline-note").textContent = choices.length
     ? "Audio is processed by the selected Home Assistant speech engines."
-    : "Set up an Assist pipeline with local Whisper and Piper, then reopen Settings.";
+    : "Add a local Assist pipeline in Home Assistant to use text playback.";
+  for (const button of document.querySelectorAll("#voice-form [type=submit], #model-form [type=submit], #advanced-form [type=submit]")) {
+    button.disabled = false;
+  }
+  showStatus("settings");
 }
 
 function makeButton(label, callback, primary = false) {
@@ -134,9 +144,9 @@ async function homeMutation(path, body, button, success, reload = loadHome) {
   try {
     await post(path, body);
     await reload();
-    showStatus("home", success);
+    showStatus("inventory", success);
   } catch (error) {
-    showStatus("home", error.message);
+    showStatus("inventory", error.message);
   } finally {
     button.disabled = false;
   }
@@ -156,12 +166,20 @@ function addMessage(role, text, timestamp, timestampLabel) {
   container.className = "message " + role;
   container.setAttribute("aria-label", role === "user" ? "You" : "Братан AI");
   const body = document.createElement("div");
+  body.className = "message-body";
+  const time = document.createElement("time");
+  time.className = "message-time";
+  time.hidden = true;
   let source = "";
   function setTimestamp(value, label = "") {
     if (!value) return;
     const date = new Date(value);
     if (Number.isFinite(date.getTime())) {
       container.title = label + date.toLocaleString(undefined, { dateStyle: "full", timeStyle: "long" });
+      time.dateTime = date.toISOString();
+      time.textContent = date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+      time.title = container.title;
+      time.hidden = false;
     }
   }
   function setText(value) {
@@ -172,7 +190,7 @@ function addMessage(role, text, timestamp, timestampLabel) {
   }
   setText(text);
   setTimestamp(timestamp, timestampLabel);
-  container.append(body);
+  container.append(body, time);
   el("messages").append(container);
   scrollConversation();
   return { container, setText, setTimestamp, appendText: (delta) => setText(source + delta) };
@@ -260,7 +278,7 @@ function addReview(review, target = el("messages")) {
 
 async function playSpeech(text) {
   if (!configuration?.settings.pipeline) {
-    showStatus("chat", "Set a local voice pipeline in Settings first.");
+    showStatus("chat", "Choose a local playback pipeline in Settings → Voice.");
     return;
   }
   try {
@@ -346,6 +364,7 @@ async function sendMessage(text, spoken = false) {
       showStatus("chat", "The assistant returned no text.");
     }
   } catch (error) {
+    if (!spoken && isSpendingCap(error.message) && !el("message").value) el("message").value = text;
     showStatus("chat", error.name === "AbortError" ? "Reply stopped." : error.message);
   } finally {
     requestController = undefined;
@@ -428,24 +447,80 @@ async function beginRecording() {
   }
 }
 
-document.querySelectorAll("[data-view]").forEach((button) => {
-  button.addEventListener("click", async () => {
-    const view = button.dataset.view;
-    for (const item of document.querySelectorAll("[data-view]")) {
-      if (item === button) item.setAttribute("aria-current", "page");
-      else item.removeAttribute("aria-current");
-      el(item.dataset.view).hidden = item !== button;
-    }
-    try {
-      if (view === "home") await loadInventory();
-      if (view === "settings") await loadSettings();
-      if (view === "secrets") await Promise.all([refreshStatus(), loadSatellites()]);
-      if (view === "spending") await loadUsage();
-      if (view !== "secrets") dismissPairing();
-      if (view === "knowledge") await loadKnowledge();
-      if (view === "chat" && !activeThreadId) await initializeThreads();
-    } catch (error) { showStatus(view, error.message); }
+let settingsRequest;
+let deviceView = "inventory";
+let settingsView = "voice-settings";
+
+function showPanel(attribute, id) {
+  for (const button of document.querySelectorAll("[" + attribute + "]")) {
+    const panel = button.getAttribute(attribute);
+    el(panel).hidden = panel !== id;
+    if (panel === id) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+}
+
+function showDevices(id) {
+  deviceView = id;
+  showPanel("data-device-view", id);
+  if (id !== "speakers") dismissPairing();
+  const load = { inventory: loadInventory, permissions: loadPermissions, speakers: loadSatellites }[id];
+  return load().catch((error) => showStatus(id, error.message));
+}
+
+function showSettings(id) {
+  settingsView = id;
+  showPanel("data-settings-view", id);
+  if (id !== "secrets") closeKeyForm();
+  if (id === "knowledge") return loadKnowledge().catch((error) => showStatus("knowledge", error.message));
+  if (id === "secrets") return refreshStatus().catch((error) => showStatus("secrets", error.message));
+  if (id === "advanced-settings" && el("tool-schemas").open) {
+    loadKnowledge().catch((error) => showStatus("tools", error.message));
+  }
+  settingsRequest ??= loadSettings().catch((error) => {
+    settingsRequest = undefined;
+    showStatus("settings", error.message);
   });
+  return settingsRequest;
+}
+
+function showView(id) {
+  showPanel("data-view", id);
+  if (id !== "home") dismissPairing();
+  if (id !== "settings") closeKeyForm();
+  if (id === "home") return showDevices(deviceView);
+  if (id === "settings") return showSettings(settingsView);
+  if (id === "spending") return loadUsage().catch((error) => showStatus("spending", error.message));
+  if (id === "chat" && !composerBusy()) return refreshVisibleHistory().catch((error) => showStatus("thread", error.message));
+}
+
+for (const [attribute, show] of [["data-view", showView], ["data-device-view", showDevices], ["data-settings-view", showSettings]]) {
+  for (const button of document.querySelectorAll("[" + attribute + "]")) {
+    button.addEventListener("click", () => show(button.getAttribute(attribute)));
+  }
+}
+
+el("chat-usage").addEventListener("click", () => showView("spending"));
+for (const button of document.querySelectorAll("[data-limit]")) {
+  button.addEventListener("click", () => editLimit(button.dataset.limit));
+}
+el("limit-form").addEventListener("submit", (event) => saveLimit(event));
+el("limit-cancel").addEventListener("click", () => el("limit-dialog").close());
+el("limit-dialog").addEventListener("cancel", (event) => {
+  if (el("limit-cancel").disabled) event.preventDefault();
+});
+
+window.addEventListener("click", (event) => {
+  for (const menu of document.querySelectorAll(".action-menu[open]")) {
+    if (!menu.contains(event.target)) menu.open = false;
+  }
+});
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  for (const menu of document.querySelectorAll(".action-menu[open]")) {
+    menu.open = false;
+    if (menu.contains(document.activeElement)) menu.querySelector("summary").focus();
+  }
 });
 
 el("composer").addEventListener("submit", (event) => {
@@ -463,14 +538,16 @@ el("message").addEventListener("keydown", (event) => {
   }
 });
 el("debug").addEventListener("change", () => {
-  el("messages").classList.toggle("debug-visible", el("debug").checked);
+  const enabled = el("debug").checked;
+  el("messages").classList.toggle("debug-visible", enabled);
+  if (enabled) refreshOpenThread().catch((error) => showStatus("thread", error.message));
 });
 el("mic").addEventListener("click", () => {
   if (voiceActive) return endVoice();
   if (recording) return endRecording();
   if (configuration?.demo) return beginRecording();
   if (configuration?.has_key) return startVoice();
-  showStatus("chat", "Add an OpenAI API key in Secrets first.");
+  showStatus("chat", "Add an OpenAI API key in Settings → OpenAI.");
 });
 el("stop").addEventListener("click", () => {
   if (voiceReplyPlaying) stopVoiceReply();
@@ -479,28 +556,60 @@ el("stop").addEventListener("click", () => {
 function clearConversation() {
   el("playback").pause();
   el("playback").hidden = true;
-  el("messages").replaceChildren(el("empty"));
+  el("messages").replaceChildren(el("thread-older"), el("empty"));
   el("empty").hidden = false;
   showStatus("chat");
 }
-el("settings-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  try {
-    await post("settings", {
-      pipeline: el("pipeline").value, daily: el("daily").value, monthly: el("monthly").value,
-      model: el("text-model").value,
-      live_idle_seconds: Number(el("live-idle").value),
-      live_pause_ms: Math.round(Number(el("live-pause").value) * 1000),
-      live_max_seconds: Number(el("live-max").value) * 60,
-      effort: el("effort").value, deep_effort: el("deep-effort").value,
-      follow_up_minutes: Number(el("follow-up").value),
-      save_household_voice: el("save-household").checked,
-      text_prompt: el("text-prompt").value,
-      parallel_tools: el("parallel-tools").checked,
-    });
-    await refreshStatus();
-    showStatus("settings", "Settings saved.");
-  } catch (error) { showStatus("settings", error.message); }
+function saveSettingsForm(section, settingsBody) {
+  el(section + "-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = event.submitter;
+    button.disabled = true;
+    try {
+      await post("settings", settingsBody());
+      await refreshStatus();
+      showStatus(section, "Saved.");
+    } catch (error) {
+      showStatus(section, error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+saveSettingsForm("voice", () => ({
+  pipeline: el("pipeline").value,
+  live_idle_seconds: Number(el("live-idle").value),
+  live_pause_ms: Math.round(Number(el("live-pause").value) * 1000),
+  live_max_seconds: Number(el("live-max").value) * 60,
+  follow_up_minutes: Number(el("follow-up").value),
+  save_household_voice: el("save-household").checked,
+}));
+saveSettingsForm("model", () => ({
+  model: el("text-model").value,
+  effort: el("effort").value,
+  deep_effort: el("deep-effort").value,
+}));
+saveSettingsForm("advanced", () => ({
+  text_prompt: el("text-prompt").value,
+  parallel_tools: el("parallel-tools").checked,
+}));
+el("save-household").addEventListener("change", () => {
+  el("follow-up-setting").hidden = !el("save-household").checked;
+});
+
+function closeKeyForm() {
+  el("key").value = "";
+  el("key-form").hidden = true;
+}
+
+el("key-change").addEventListener("click", () => {
+  el("key-form").hidden = false;
+  el("key").focus();
+});
+el("key-cancel").addEventListener("click", () => {
+  closeKeyForm();
+  el("key-change").focus();
 });
 el("key-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -509,6 +618,7 @@ el("key-form").addEventListener("submit", async (event) => {
   input.value = "";
   try {
     await post("key", { key });
+    closeKeyForm();
     await refreshStatus();
     showStatus("secrets", "Key saved on this Home Assistant installation.");
   } catch (error) { showStatus("secrets", error.message); }
@@ -516,10 +626,10 @@ el("key-form").addEventListener("submit", async (event) => {
 el("key-clear").addEventListener("click", async () => {
   try {
     await post("key", { clear: true });
+    closeKeyForm();
     await refreshStatus();
     showStatus("secrets", "Key removed.");
   } catch (error) { showStatus("secrets", error.message); }
 });
 
-syncComposer();
 refreshStatus().catch((error) => showStatus("chat", error.message));

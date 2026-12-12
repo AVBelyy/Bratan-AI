@@ -19,233 +19,300 @@
   <header class="shell header">
     <div>
       <h1>Братан AI</h1>
-      <p id="connection">Connecting…</p>
+      <p id="connection" role="status">Connecting…</p>
     </div>
     <nav aria-label="Братан AI">
       <button type="button" data-view="chat" aria-current="page">Chat</button>
-      <button type="button" data-view="home">Inventory</button>
-      <button type="button" data-view="settings">Models</button>
-      <button type="button" data-view="secrets">Secrets</button>
-      <button type="button" data-view="knowledge">Knowledge</button>
+      <button type="button" data-view="home">Devices</button>
       <button type="button" data-view="spending">Usage</button>
+      <button type="button" data-view="settings">Settings</button>
     </nav>
   </header>
   <main class="shell">
     <section id="chat" aria-label="Chat">
-      <div class="chat-layout">
-      <aside class="panel thread-sidebar" aria-label="Thread history">
-        <h2>Threads</h2>
-        <div class="button-row">
-          <button type="button" id="thread-new" class="primary">New thread</button>
-        </div>
-        <label class="thread-archive"><input type="checkbox" id="thread-archived"> Deleted</label>
-        <div id="thread-list" class="thread-list"></div>
-        <p id="thread-status" class="status" role="status"></p>
-      </aside>
-      <div class="conversation">
-        <div class="conversation-header">
-          <div><strong id="thread-title">New conversation</strong><p id="model">Connecting…</p></div>
-          <div id="thread-actions" class="button-row" hidden>
-            <button type="button" id="thread-archive">Delete</button>
+      <div class="chat-layout" id="chat-layout">
+        <aside class="thread-sidebar" aria-label="Chat history">
+          <div class="thread-header">
+            <button type="button" id="thread-new" class="primary">+ New chat</button>
+            <div class="heading-row">
+              <h2 id="thread-heading">Recent chats</h2>
+              <button type="button" id="history-close" class="mobile-history" aria-label="Close history">Close</button>
+            </div>
           </div>
-        </div>
-        <button type="button" id="thread-older" hidden>Load earlier turns</button>
-        <div id="messages" aria-label="Conversation">
-          <p id="empty">Ask about your home.</p>
-        </div>
-        <aside id="household-reviews" aria-label="Household voice requests" hidden></aside>
-        <p id="chat-status" class="status" role="status"></p>
-        <audio id="playback" controls hidden></audio>
-        <form id="composer">
-          <label class="visually-hidden" for="message">Message</label>
-          <textarea id="message" rows="2" maxlength="2000" placeholder="Message Братан AI" required></textarea>
-          <div class="composer-actions">
-            <button type="button" id="mic">Record</button>
-            <label><input type="checkbox" id="deep"> Think deeper</label>
-            <label><input type="checkbox" id="debug"> Debug mode</label>
-            <button type="button" id="stop" hidden>Stop reply</button>
-            <button type="submit" class="primary" id="send">Send</button>
+          <div id="thread-list" class="thread-list"></div>
+          <p id="thread-status" class="status" role="status"></p>
+          <div class="thread-footer"><button type="button" id="thread-archived">Trash</button></div>
+        </aside>
+        <div class="conversation">
+          <div class="conversation-header">
+            <button type="button" id="history-open" class="mobile-history">History</button>
+            <div class="conversation-title">
+              <strong id="thread-title">New conversation</strong>
+              <p id="thread-source" class="muted"></p>
+            </div>
+            <details class="action-menu" id="thread-actions">
+              <summary aria-label="Conversation options" title="Conversation options">⋯</summary>
+              <div>
+                <label><input type="checkbox" id="debug" aria-label="Show debug traces"> Show debug traces</label>
+                <button type="button" id="thread-archive" aria-label="Move to Trash" hidden>Move to Trash</button>
+              </div>
+            </details>
           </div>
-        </form>
-      </div>
-      </div>
-    </section>
-    <section id="home" aria-labelledby="home-title" hidden>
-      <div class="panel">
-        <h2>Control permissions</h2>
-        <p>Applies to every chat and voice session. Explicit consent is checked independently for the exact plan. Cameras default to this mode. “Always ask with a button” requires a click.</p>
-        <div id="control-defaults" class="field-pair"></div>
-        <details>
-          <summary>Default devices or groups</summary>
-          <p>Used when you ask for a device type without naming a room.</p>
-          <div id="control-targets" class="field-pair"></div>
-        </details>
-        <details>
-          <summary>Room exceptions</summary>
-          <form id="control-form">
-            <label for="control-area">Room</label>
-            <select id="control-area" required></select>
-            <label for="control-domain">Device type</label>
-            <select id="control-domain"></select>
-            <label for="control-mode">Permission</label>
-            <select id="control-mode"></select>
-            <button type="submit">Save room permission</button>
+          <div id="messages" aria-label="Conversation">
+            <button type="button" id="thread-older" hidden>Load earlier turns</button>
+            <p id="empty">Ask about your home.</p>
+          </div>
+          <aside id="household-reviews" aria-label="Home speaker requests" hidden></aside>
+          <div class="chat-feedback">
+            <p id="chat-status" class="status" role="status"></p>
+            <button type="button" id="chat-usage" hidden>Open Usage</button>
+            <audio id="playback" controls hidden></audio>
+          </div>
+          <form id="composer">
+            <label class="visually-hidden" for="message">Message</label>
+            <textarea id="message" rows="2" maxlength="2000" placeholder="Message Братан AI" required></textarea>
+            <div class="composer-actions">
+              <button type="button" id="mic">Start voice</button>
+              <label><input type="checkbox" id="deep" title="Use more reasoning for the next request"> Think deeper</label>
+              <button type="button" id="stop" hidden>Stop reply</button>
+              <button type="submit" class="primary" id="send">Send</button>
+            </div>
           </form>
-        </details>
-      </div>
-      <div class="panel">
-        <div class="heading-row">
-          <h2 id="home-title">Home Assistant inventory</h2>
-          <div class="button-row">
-            <button type="button" id="inventory-refresh">Reload view</button>
-            <a href="api/inventory?format=toml" download>Download TOML</a>
+          <div id="thread-restore-bar" class="heading-row" hidden>
+            <p>This conversation is in Trash.</p>
+            <button type="button" id="thread-restore">Restore chat</button>
           </div>
         </div>
-        <p id="inventory-summary"></p>
-        <label for="inventory-filter">Search entities, devices, or rooms</label>
-        <input type="search" id="inventory-filter" placeholder="Light, battery, bedroom…">
-        <label for="inventory-scope">Show</label>
-        <select id="inventory-scope">
-          <option value="main">Home controls and readings</option>
-          <option value="edited">Edited entities</option>
-          <option value="all">All entities</option>
-        </select>
-        <div id="inventory-list" class="entries"></div>
-        <button type="button" id="inventory-more" hidden>Show more</button>
       </div>
-      <p id="home-status" class="status" role="status"></p>
     </section>
-    <section id="settings" aria-labelledby="settings-title" hidden>
-      <div class="panel">
-        <h2 id="settings-title">Models and voice</h2>
-        <form id="settings-form">
-          <label for="text-model">Text model</label>
-          <select id="text-model"></select>
-          <div class="field-pair">
-            <div><label for="effort">Reasoning effort</label><select id="effort"></select></div>
-            <div><label for="deep-effort">Think deeper</label><select id="deep-effort"></select></div>
-          </div>
-          <label for="follow-up">Speaker conversation follow-up window (minutes)</label>
-          <input id="follow-up" type="number" min="0" max="30" required>
-          <label><input id="save-household" type="checkbox" aria-describedby="save-household-note"> Save conversations from home speakers</label>
-          <p id="save-household-note">Applies to paired speakers activated by a wake word.
-            When off, their conversations are not saved in Chat. Memories remain available
-            in text chat and through both microphones. Dashboard voice saves in the open thread.</p>
-          <label for="pipeline">Local playback for text replies</label>
-          <select id="pipeline"></select>
-          <p id="pipeline-note">An optional Assist pipeline with Whisper and Piper.</p>
-          <div id="voice-settings" hidden>
-            <label for="live-pause">Wait through speech pauses (seconds)</label>
-            <input id="live-pause" type="number" min="0.5" max="15" step="0.5" required>
-            <p>This pause applies to the dashboard and paired speakers.
-              On paired speakers, say the device’s stop word during a reply.</p>
-            <div class="field-pair">
-              <div><label for="live-idle">End after silence (seconds)</label>
-                <input id="live-idle" type="number" min="5" max="300" required></div>
-              <div><label for="live-max">Maximum call (minutes)</label>
-                <input id="live-max" type="number" min="1" max="30" required></div>
-            </div>
-            <p>The silence timer starts when the microphone reopens after the reply.</p>
-          </div>
-          <div class="field-pair">
+
+    <section id="home" aria-labelledby="devices-title" hidden>
+      <h2 class="page-title" id="devices-title">Devices</h2>
+      <nav class="subnav" aria-label="Device sections">
+        <button type="button" data-device-view="inventory" aria-current="page">Inventory</button>
+        <button type="button" data-device-view="speakers">Speakers</button>
+        <button type="button" data-device-view="permissions">Permissions</button>
+      </nav>
+      <section class="panel" id="inventory" aria-label="Inventory">
+        <div class="inventory-filters">
+          <label class="visually-hidden" for="inventory-filter">Search entities, devices, or rooms</label>
+          <input type="search" id="inventory-filter" placeholder="Search devices, readings, or rooms">
+          <label class="visually-hidden" for="inventory-room">Room</label>
+          <select id="inventory-room"><option value="">All rooms</option></select>
+          <label class="visually-hidden" for="inventory-scope">Show</label>
+          <select id="inventory-scope">
+            <option value="main">Home controls and readings</option>
+            <option value="edited">Edited entities</option>
+            <option value="all">All entities</option>
+          </select>
+        </div>
+        <div class="heading-row inventory-heading">
+          <h3 id="inventory-summary"></h3>
+          <details class="action-menu">
+            <summary aria-label="Inventory options" title="Inventory options">⋯</summary>
             <div>
-              <label for="daily">Daily cap (USD)</label>
-              <input type="number" id="daily" min="0" max="10" step=".01" required>
+              <button type="button" id="inventory-refresh">Refresh list</button>
+              <a href="api/inventory?format=toml" download>Download TOML</a>
             </div>
-            <div>
-              <label for="monthly">Monthly cap (USD)</label>
-              <input type="number" id="monthly" min="0" max="10" step=".01" required>
-            </div>
-          </div>
-          <details>
-            <summary>System prompts and tools</summary>
-            <label for="text-prompt">Text system prompt</label>
-            <textarea id="text-prompt" rows="9" maxlength="6000" required></textarea>
-            <label><input id="parallel-tools" type="checkbox"> Allow parallel tool calls</label>
           </details>
-          <button type="submit" class="primary">Save settings</button>
-        </form>
-      </div>
-      <p id="settings-status" class="status" role="status"></p>
-    </section>
-    <section id="secrets" aria-label="Secrets" hidden>
-      <p id="demo-key-note" hidden>Demo mode uses synthetic responses.</p>
-      <div id="key-panel" class="panel">
-        <h2 id="secrets-title">OpenAI API key</h2>
-        <p id="key-status"></p>
-        <form id="key-form" autocomplete="off">
-          <label for="key">New key</label>
-          <input id="key" type="password" autocomplete="new-password" spellcheck="false" required>
-          <button type="submit" class="primary">Save key</button>
-          <button type="button" id="key-clear">Remove key</button>
-        </form>
-      </div>
-      <div id="satellite-panel" class="panel">
-        <h2>Home speakers</h2>
-        <p id="satellite-disabled">Enable the TLS listener in the Home Assistant app configuration to pair a speaker.</p>
-        <p id="satellite-empty" hidden>Pair an ESPHome voice speaker with Home Assistant to select it here.</p>
-        <form id="satellite-form" hidden>
-          <label for="satellite-speaker">Home Assistant speaker</label>
-          <select id="satellite-speaker" required></select>
-          <button id="satellite-create" type="submit" class="primary">Create pairing token</button>
-          <button id="satellite-revoke" type="button" hidden>Revoke token</button>
-          <p id="satellite-selection" class="muted" hidden></p>
-        </form>
-        <div id="satellite-token" hidden><p id="satellite-token-note"></p>
-          <label class="visually-hidden" for="pairing-secret">Satellite pairing token</label>
-          <input id="pairing-secret" type="password" readonly autocomplete="off">
-          <button type="button" id="pairing-copy">Copy</button>
-          <button type="button" id="pairing-dismiss">Dismiss</button>
         </div>
-        <div id="satellite-list" class="entries"></div>
+        <p id="inventory-status" class="status" role="status"></p>
+        <div id="inventory-list" class="inventory-list"></div>
+        <button type="button" id="inventory-more" hidden>Show more</button>
+      </section>
+      <section id="speakers" class="panel" aria-labelledby="speakers-title" hidden>
+        <h3 id="speakers-title">Home speakers</h3>
+        <p id="satellite-disabled" hidden>Enable the TLS listener in the Home Assistant app configuration to pair a speaker.</p>
+        <p id="satellite-empty" hidden>Add an ESPHome voice speaker in Home Assistant to pair it here.</p>
+        <div id="satellite-token" class="token-panel" hidden>
+          <p id="satellite-token-note"></p>
+          <label class="visually-hidden" for="pairing-secret">Pairing token</label>
+          <div class="button-row">
+            <input id="pairing-secret" type="password" readonly autocomplete="off">
+            <button type="button" id="pairing-copy">Copy</button>
+            <button type="button" id="pairing-dismiss">Dismiss</button>
+          </div>
+        </div>
+        <p id="speakers-status" class="status" role="status"></p>
+        <div id="satellite-list"></div>
         <details id="standalone-satellite" hidden>
-          <summary>Pair a standalone client</summary>
+          <summary>Standalone clients</summary>
+          <div id="standalone-list"></div>
           <form id="standalone-satellite-form">
             <label for="satellite-name">Client name</label>
             <input id="satellite-name" maxlength="80" required>
             <button type="submit">Create pairing token</button>
           </form>
         </details>
-      </div>
-      <p id="secrets-status" class="status" role="status"></p>
+        <details id="orphaned-satellite" hidden>
+          <summary>Speakers missing from Home Assistant</summary>
+          <div id="orphaned-list"></div>
+        </details>
+      </section>
+      <section class="panel settings-panel" id="permissions" aria-label="Permissions" hidden>
+        <h3>Home defaults</h3>
+        <p>Applies to chat and voice. Cameras require permission to send a frame to OpenAI.</p>
+        <p id="permissions-status" class="status" role="status"></p>
+        <div id="control-defaults"></div>
+        <details>
+          <summary>Default devices or groups</summary>
+          <p>Used when you ask for a device type without naming a room.</p>
+          <div id="control-targets"></div>
+        </details>
+        <details>
+          <summary>Room exceptions</summary>
+          <div id="control-exceptions"></div>
+          <form id="control-form">
+            <div class="field-pair">
+              <div><label for="control-area">Room</label><select id="control-area" required></select></div>
+              <div><label for="control-domain">Device type</label><select id="control-domain" required></select></div>
+            </div>
+            <label for="control-mode">Permission</label>
+            <select id="control-mode"></select>
+            <div class="button-row">
+              <button type="submit">Save room permission</button>
+              <p id="room-permission-status" class="status" role="status"></p>
+            </div>
+          </form>
+        </details>
+      </section>
     </section>
-    <section id="knowledge" aria-label="Memories and tools" hidden>
-      <div class="panel">
-        <h2>Memories</h2>
-        <p>Shared across text chat and voice.</p>
-        <form id="memory-form">
+
+    <section id="spending" aria-labelledby="spending-title" hidden>
+      <h2 class="page-title" id="spending-title">Usage</h2>
+      <p id="spending-status" class="status" role="status"></p>
+      <div class="usage-grid">
+        <article class="panel usage-panel">
+          <div class="heading-row"><h3>Daily limit</h3><button type="button" data-limit="daily" aria-label="Edit daily limit" disabled>Edit limit</button></div>
+          <p class="usage-summary"><strong id="daily-remaining"></strong></p>
+          <p class="usage-cost" id="daily-cost"></p>
+          <p class="muted" id="daily-reset"></p>
+          <div id="daily-chart" class="usage-chart"></div>
+          <details id="daily-details" hidden><summary>Cost breakdown</summary><p class="hint" id="daily-breakdown" hidden></p></details>
+        </article>
+        <article class="panel usage-panel">
+          <div class="heading-row"><h3>Monthly limit</h3><button type="button" data-limit="monthly" aria-label="Edit monthly limit" disabled>Edit limit</button></div>
+          <p class="usage-summary"><strong id="monthly-remaining"></strong></p>
+          <p class="usage-cost" id="monthly-cost"></p>
+          <p class="muted" id="monthly-reset"></p>
+          <div id="monthly-chart" class="usage-chart"></div>
+          <details id="monthly-details" hidden><summary>Cost breakdown</summary><p class="hint" id="monthly-breakdown" hidden></p></details>
+        </article>
+      </div>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title" hidden>
+      <h2 class="page-title" id="settings-title">Settings</h2>
+      <nav class="subnav" aria-label="Settings sections">
+        <button type="button" data-settings-view="voice-settings" aria-current="page">Voice</button>
+        <button type="button" data-settings-view="model-settings">Models</button>
+        <button type="button" data-settings-view="knowledge">Memories</button>
+        <button type="button" data-settings-view="secrets">OpenAI</button>
+        <button type="button" data-settings-view="advanced-settings">Advanced</button>
+      </nav>
+      <p id="settings-status" class="status" role="status"></p>
+      <section class="panel settings-panel" id="voice-settings" aria-label="Voice">
+        <form id="voice-form">
+          <h3>During a voice conversation</h3>
+          <div class="setting-row">
+            <label for="live-pause">Wait through a pause <small>Time for a pause while you’re speaking.</small></label>
+            <div class="number-field"><input id="live-pause" type="number" min="0.5" max="15" step="0.5" required aria-label="Wait through a pause in seconds"> sec</div>
+          </div>
+          <div class="setting-row">
+            <label for="live-idle">Listen after a reply <small>Time to start speaking again after Братан finishes.</small></label>
+            <div class="number-field"><input id="live-idle" type="number" min="5" max="300" required aria-label="Listen after a reply in seconds"> sec</div>
+          </div>
+          <div class="setting-row">
+            <label for="live-max">Maximum call length</label>
+            <div class="number-field"><input id="live-max" type="number" min="1" max="30" required aria-label="Maximum call length in minutes"> min</div>
+          </div>
+          <h3>Speaker history</h3>
+          <label class="setting-row"><span>Save conversations from home speakers <small>Saved conversations appear in Chat.</small></span><input id="save-household" type="checkbox"></label>
+          <div class="setting-row" id="follow-up-setting">
+            <label for="follow-up">Resume a saved speaker chat within <small>Applies when a new wake-up sounds like a follow-up.</small></label>
+            <div class="number-field"><input id="follow-up" type="number" min="0" max="30" required aria-label="Resume a saved speaker chat within this many minutes"> min</div>
+          </div>
+          <h3>Text replies</h3>
+          <div class="setting-row">
+            <label for="pipeline">Read text replies aloud <small id="pipeline-note">Uses a local Home Assistant Assist pipeline.</small></label>
+            <select id="pipeline"></select>
+          </div>
+          <div class="button-row"><button type="submit" class="primary" disabled>Save voice settings</button><p id="voice-status" class="status" role="status"></p></div>
+        </form>
+      </section>
+      <section class="panel settings-panel" id="model-settings" aria-label="Models" hidden>
+        <form id="model-form">
+          <h3>Text model</h3>
+          <div class="setting-row"><label for="text-model">Model</label><select id="text-model"></select></div>
+          <div class="setting-row"><label for="effort">Reasoning effort</label><select id="effort"></select></div>
+          <div class="setting-row"><label for="deep-effort">Think deeper effort</label><select id="deep-effort"></select></div>
+          <div class="button-row"><button type="submit" class="primary" disabled>Save model settings</button><p id="model-status" class="status" role="status"></p></div>
+        </form>
+      </section>
+      <section class="panel settings-panel" id="knowledge" aria-labelledby="memories-title" hidden>
+        <div class="heading-row">
+          <div><h3 id="memories-title">Memories</h3><p class="muted">Shared across chat and voice.</p></div>
+          <button type="button" id="memory-add" class="primary">Add memory</button>
+        </div>
+        <form id="memory-form" hidden>
           <label for="memory-text">Memory</label>
           <textarea id="memory-text" maxlength="2000" rows="3" required></textarea>
           <div class="button-row">
             <button type="submit" class="primary">Save memory</button>
-            <button type="button" id="memory-cancel" hidden>Cancel edit</button>
+            <button type="button" id="memory-cancel">Cancel</button>
           </div>
         </form>
-        <div id="memory-list" class="entries"></div>
-      </div>
-      <div class="panel">
-        <h2>Tools</h2>
-        <div id="tool-list"></div>
-      </div>
-      <p id="knowledge-status" class="status" role="status"></p>
-    </section>
-    <section id="spending" aria-label="Usage" hidden>
-      <div class="usage-grid">
-        <div class="panel usage-panel">
-          <h2>Daily limit</h2>
-          <p class="usage-summary"><strong id="daily-percent"></strong><span id="daily-cost"></span></p>
-          <p class="hint" id="daily-breakdown" hidden></p>
-          <div id="daily-chart" class="usage-chart"></div>
+        <p id="knowledge-status" class="status" role="status"></p>
+        <div id="memory-list"></div>
+      </section>
+      <section class="panel settings-panel" id="secrets" aria-labelledby="secrets-title" hidden>
+        <h3 id="secrets-title">OpenAI API key</h3>
+        <p id="demo-key-note" hidden>Demo mode uses synthetic responses.</p>
+        <div id="key-panel">
+          <div class="heading-row">
+            <p id="key-status"></p>
+            <button type="button" id="key-change">Add key</button>
+          </div>
+          <form id="key-form" autocomplete="off" hidden>
+            <label for="key">New key</label>
+            <input id="key" type="password" autocomplete="new-password" spellcheck="false" required>
+            <div class="button-row">
+              <button type="submit" class="primary">Save key</button>
+              <button type="button" id="key-cancel">Cancel</button>
+              <button type="button" id="key-clear">Remove key</button>
+            </div>
+          </form>
         </div>
-        <div class="panel usage-panel">
-          <h2>Monthly limit</h2>
-          <p class="usage-summary"><strong id="monthly-percent"></strong><span id="monthly-cost"></span></p>
-          <p class="hint" id="monthly-breakdown" hidden></p>
-          <div id="monthly-chart" class="usage-chart"></div>
-        </div>
-      </div>
-      <p id="spending-status" class="status" role="status"></p>
+        <p id="secrets-status" class="status" role="status"></p>
+      </section>
+      <section class="panel settings-panel" id="advanced-settings" aria-label="Advanced" hidden>
+        <form id="advanced-form">
+          <h3>Agent instructions</h3>
+          <label for="text-prompt">System prompt</label>
+          <textarea id="text-prompt" rows="9" maxlength="6000" required></textarea>
+          <label class="check-label"><input id="parallel-tools" type="checkbox"> Allow parallel tool calls</label>
+          <div class="button-row"><button type="submit" class="primary" disabled>Save advanced settings</button><p id="advanced-status" class="status" role="status"></p></div>
+        </form>
+        <details id="tool-schemas">
+          <summary>Tools and schemas</summary>
+          <div id="tool-list"></div>
+          <p id="tools-status" class="status" role="status"></p>
+        </details>
+      </section>
     </section>
   </main>
+  <dialog id="limit-dialog" aria-labelledby="limit-title">
+    <h2 id="limit-title">Edit limit</h2>
+    <form id="limit-form">
+      <label for="limit-amount">Limit (USD)</label>
+      <input type="number" id="limit-amount" min="0" max="10" step=".01" required>
+      <p class="muted">A limit of $0 pauses requests.</p>
+      <p id="limit-status" class="status" role="status"></p>
+      <div class="button-row">
+        <button type="button" id="limit-cancel">Cancel</button>
+        <button type="submit" class="primary">Save limit</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

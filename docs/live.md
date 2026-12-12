@@ -1,7 +1,7 @@
 # Voice conversation lifecycle
 
 Dashboard voice and paired speakers use the same turn-based session. The dashboard opens
-the selected thread with **Record**. A paired speaker opens a household session with its wake word.
+the selected thread with **Start voice**. A paired speaker opens a household session with its wake word.
 Turns stay strictly in order: the assistant never talks over the user, and the microphone is
 closed while a reply plays.
 

@@ -120,7 +120,7 @@ availability, feature support and postconditions are checked again by the exact
 HA executor. Multi-device execution is not atomic: failures after dispatch are
 reported per device and are not retried blindly.
 
-Ordinary controls inherit Inventory's allow/confirm/block rules. Security-oriented
+Ordinary controls inherit the rules in **Devices → Permissions**. Security-oriented
 domains, scripts/automations and garage/door/gate covers are outside this facade.
 HA integrations and user-created automations can themselves have effects beyond
 the service target; the agent does not analyze their implementation.
