@@ -24,3 +24,5 @@ options:
   satellite_listener: false
 schema:
   satellite_listener: bool
+  reply_voice_id: str?
+  reply_voice_prompt: str?

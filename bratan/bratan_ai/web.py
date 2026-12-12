@@ -33,6 +33,7 @@ from .knowledge import Knowledge
 from .provider import EFFORTS, MODELS, OpenAIProvider, tool_definitions
 from .satellite import Satellites, satellite_listener
 from .store import Store
+from .vault import Vault
 from .voice_session import VoiceSession
 
 STATIC = Path(__file__).with_name("static")
@@ -87,6 +88,9 @@ class Runtime:
     audio_slot: asyncio.Lock
     voice_slot: asyncio.Lock
     satellites: Satellites
+    reply_voice_id: str = ""
+    reply_voice_prompt: str = ""
+    reply_voice_key: str = ""
 
 
 class DemoHome:
@@ -771,10 +775,23 @@ async def unexpected_error(_: Request, error: Exception) -> Response:
 
 
 def create_app(directory: Path, token: str = "", *, demo: bool = False,
-               satellite_tls: tuple[Path, Path] | None = None) -> Starlette:
+               satellite_tls: tuple[Path, Path] | None = None,
+               reply_voice_id: str = "", reply_voice_prompt: str = "",
+               reply_voice_key_import: Path | None = None) -> Starlette:
     @asynccontextmanager
     async def lifespan(app: Starlette):
         store = Store(directory)
+        reply_voice_key = ""
+        if reply_voice_id and not demo:
+            speech_vault = Vault(directory / "reply-voice")
+            try:
+                if reply_voice_key_import is not None and reply_voice_key_import.is_file():
+                    speech_vault.directory.mkdir(mode=0o700, exist_ok=True)
+                    speech_vault.save(reply_voice_key_import.read_text().strip())
+                    LOGGER.info("Imported the dedicated reply voice credential")
+                reply_voice_key = speech_vault.read()
+            except (AppError, OSError):
+                LOGGER.warning("The dedicated reply voice credential could not be loaded")
         if demo and not store.settings()["pipeline"]:
             current = store.settings()
             store.save_settings("demo", current["daily"], current["monthly"])
@@ -794,6 +811,8 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             tickets=VoiceTickets(), demo=demo, text_slots=asyncio.Semaphore(2),
             audio_slot=asyncio.Lock(), voice_slot=asyncio.Lock(),
             satellites=Satellites(store, enabled=satellite_tls is not None and not demo),
+            reply_voice_id=reply_voice_id, reply_voice_prompt=reply_voice_prompt,
+            reply_voice_key=reply_voice_key,
         )
         watcher = None if demo else asyncio.create_task(home.watch())
         try:

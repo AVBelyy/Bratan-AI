@@ -19,16 +19,19 @@ def main() -> None:
         parser.error("Run inside Home Assistant Supervisor, or use --demo.")
     options = Path("/data/options.json")
     satellite_tls = None
-    if not args.demo and options.exists():
-        if json.loads(options.read_text()).get("satellite_listener") is True:
-            cert = Path("/ssl/bratan-satellite.pem")
-            satellite_tls = (
-                (cert, Path("/ssl/bratan-satellite.key")) if cert.is_file()
-                else (Path("/ssl/fullchain.pem"), Path("/ssl/privkey.pem"))
-            )
+    config = json.loads(options.read_text()) if not args.demo and options.exists() else {}
+    if config.get("satellite_listener") is True:
+        cert = Path("/ssl/bratan-satellite.pem")
+        satellite_tls = (
+            (cert, Path("/ssl/bratan-satellite.key")) if cert.is_file()
+            else (Path("/ssl/fullchain.pem"), Path("/ssl/privkey.pem"))
+        )
     uvicorn.run(
         create_app(args.data or Path(".local" if args.demo else "/data"), token or "",
-                   demo=args.demo, satellite_tls=satellite_tls),
+                   demo=args.demo, satellite_tls=satellite_tls,
+                   reply_voice_id=config.get("reply_voice_id", ""),
+                   reply_voice_prompt=config.get("reply_voice_prompt", ""),
+                   reply_voice_key_import=Path("/ssl/bratan-reply-voice-import.key")),
         host="127.0.0.1" if args.demo else "0.0.0.0",
         port=args.port or (8080 if args.demo else 8099),
         proxy_headers=False,
