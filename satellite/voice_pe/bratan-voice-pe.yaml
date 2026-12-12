@@ -64,10 +64,10 @@ script:
             - micro_wake_word.disable_model: stop
 
 voice_assistant:
+  # Stays enabled while the answer is prepared; the stock reply script takes over during the
+  # reply and turns it off at the end, and the next listening turn enables it again.
   on_listening:
     - script.execute: listen_for_stop
-  on_stt_vad_end:
-    - script.execute: stop_listening_for_stop
   on_end:
     - script.execute: stop_listening_for_stop
 

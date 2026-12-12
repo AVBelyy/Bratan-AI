@@ -425,7 +425,9 @@ class Binding:
             await self.stock[1](abort)
         else:
             self.call.mark("device_stop_received", abort=abort, phase=self.call.phase)
-            if self.call.phase == "listening" or (abort and self.call.phase == "processing"):
+            # A stop word while the answer is prepared or buffered ends the call as well.
+            if self.call.phase == "listening" or (
+                    abort and self.call.phase in ("processing", "buffering")):
                 self.call.stopped.set()
 
     @callback
