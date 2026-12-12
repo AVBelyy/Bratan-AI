@@ -2,17 +2,28 @@
 # Build Home Assistant Voice PE firmware that adds a Bratan microWakeWord model to the
 # official release, and optionally flash it over the network with ESPHome OTA.
 #
-#   satellite/voice_pe/build.sh MODEL.json [--upload DEVICE_ADDRESS]
+#   satellite/voice_pe/build.sh MODEL.json [--upload ESPHOME_NODE_NAME]
 #
 # MODEL.json is a microWakeWord manifest next to its .tflite. VOICE_PE_TAG selects the
 # release (default 26.9.0); its build workflow names the ESPHome version. Needs uv, curl and
 # python3. The toolchain and build cache live in BRATAN_VOICE_PE_CACHE.
 set -eu
 
-usage() { echo "usage: $0 MODEL.json [--upload DEVICE_ADDRESS]" >&2; exit 2; }
+usage() { echo "usage: $0 MODEL.json [--upload ESPHOME_NODE_NAME]" >&2; exit 2; }
 [ $# -eq 1 ] || { [ $# -eq 3 ] && [ "$2" = "--upload" ]; } || usage
 model=$1
-upload=${3:-}
+case "$model" in ''|-*) usage ;; esac
+device=
+if [ $# -eq 3 ]; then
+  node=$3
+  case "$node" in
+    ''|-*|*-|*[!a-z0-9-]*)
+      echo 'Pass the exact ESPHome node name, without the .local suffix.' >&2
+      usage
+      ;;
+  esac
+  device=${node}.local
+fi
 tag=${VOICE_PE_TAG:-26.9.0}
 cache=${BRATAN_VOICE_PE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/bratan-voice-pe}
 work=$cache/build-$tag
@@ -59,8 +70,8 @@ fi
 export ESPHOME_DATA_DIR="$cache/data" PLATFORMIO_CORE_DIR="$cache/platformio"
 cd "$work"
 "$venv/bin/esphome" -s firmware_version "$tag+bratan" compile bratan-voice-pe.yaml
-if [ -n "$upload" ]; then
+if [ -n "$device" ]; then
   "$venv/bin/esphome" -s firmware_version "$tag+bratan" upload bratan-voice-pe.yaml \
-    --device "$upload"
+    --device "$device"
 fi
 echo "Firmware: $ESPHOME_DATA_DIR/build/home-assistant-voice/.pioenvs/home-assistant-voice/firmware.ota.bin"

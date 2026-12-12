@@ -30,12 +30,16 @@ bratan_voice:
   url: wss://127.0.0.1:8102/audio
   ca_file: /config/bratan-satellite-ca.crt
   speakers:
-    - satellite: assist_satellite.example_room
-      player: media_player.example_room
-      token: !secret bratan_room_token
-      wake_words: [Братан, ru_bratan_mww]
-      # stream: auto  # auto (default), flac or wav
-      # prime_ms: 1600  # audio buffered before a streamed reply starts
+    - satellite: assist_satellite.example_living_room_voice
+      player: media_player.example_living_room_voice
+      token: !secret bratan_living_room_token
+      wake_words: ["Эй Братан"]
+      prime_ms: 400
+    - satellite: assist_satellite.example_office_voice
+      player: media_player.example_office_voice
+      token: !secret bratan_office_token
+      wake_words: ["Эй Братан"]
+      prime_ms: 400
 ```
 
 4. Restart Core. Say «Братан», ask a question, and ask a follow-up after the listening indicator returns. Say `stop` to end the conversation. With a publicly trusted certificate, omit `ca_file` and use the certificate's hostname in `url`. The speaker must be able to reach the internal Home Assistant URL for the audio announcement.
@@ -56,11 +60,13 @@ ThirdReality firmware v1.2.6 starts its native stream after the wake chime and t
 
 ### Voice PE firmware with a Bratan wake word
 
-`voice_pe/build.sh` builds the official Voice PE release with one extra microWakeWord model and can flash it over the network. Pass the model's `.json` manifest; its `.tflite` must be next to it. The script needs `uv`, `curl` and `python3`, and caches the toolchain in `~/.cache/bratan-voice-pe`.
+`voice_pe/build.sh` builds the official Voice PE release with one extra microWakeWord model and can flash it over the network. Pass the model's `.json` manifest with its `.tflite` next to it. The script needs `uv`, `curl` and `python3`, and caches the toolchain in `~/.cache/bratan-voice-pe`.
 
 ```sh
-satellite/voice_pe/build.sh path/to/model.json --upload DEVICE_ADDRESS
+satellite/voice_pe/build.sh path/to/model.json --upload home-assistant-voice-abcdef
 ```
+
+Use the exact ESPHome node name of the Voice PE, with its device-specific suffix and without `.local`. The script uploads only to that node's `.local` hostname. To update another Voice PE on the same Home Assistant instance, use its own node name. Omit `--upload` to build an image for later use.
 
 `VOICE_PE_TAG` selects the release (default `26.9.0`), and the release's build workflow names the ESPHome version. The script pins the release's `dev` references to that tag. The firmware keeps the device name, Wi-Fi and the encryption key that Home Assistant set, so the device stays paired. On the first connection after flashing it makes the Bratan model the active wake word. The stock firmware hears `stop` only while it speaks; this build also hears it while listening, from a second after listening starts. After that, changes made in Home Assistant persist. The model keeps its manifest cutoff, and **Wake word sensitivity** applies to the stock models only. The build removes the stock firmware update entity, because installing Nabu Casa's build would remove the Bratan wake word. Rebuild with a newer `VOICE_PE_TAG` instead. To return to stock firmware, flash the release's `home-assistant-voice-esp32s3.ota.bin` with ESPHome OTA.
 
