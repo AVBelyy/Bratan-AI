@@ -14,6 +14,7 @@ reply text, and each turn ends with one `event=turn_summary` line.
 import asyncio
 import logging
 import os
+import re
 import struct
 from collections import Counter, deque
 from contextlib import suppress
@@ -55,6 +56,8 @@ SYNTHESIS_TIMEOUT = 45
 PLAYBACK_TIMEOUT = SYNTHESIS_TIMEOUT + MAX_SPEECH_BYTES // (SPEECH_RATE * 2) + 10
 FOLLOW_UP_TIMEOUT = 7
 SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
+# A turn that only says "stop" ends the conversation, like a speaker's local stop word.
+STOP_COMMAND = re.compile(r"^\W*(?:стоп|stop)(?:\W+(?:стоп|stop))*\W*$", re.I)
 
 
 class TurnDetector:
@@ -612,6 +615,10 @@ class VoiceSession(VoiceConversation):
                     await self.send("no_speech", "I didn't catch that. Please try again.")
                     async with asyncio.timeout(FOLLOW_UP_TIMEOUT):
                         await self.expect("listen")
+                elif STOP_COMMAND.match(speculation.transcript):
+                    await speculation.cancel("stop_command")  # Nothing was saved or changed.
+                    self.mark("turn_summary", outcome="stop_command")
+                    raise EndCall("stopped")
                 elif not await self.respond(speculation):
                     return
         finally:

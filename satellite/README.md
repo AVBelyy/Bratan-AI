@@ -17,7 +17,7 @@ The reference client starts a call when invoked and closes its ALSA capture duri
 
 ## ESPHome speakers through Home Assistant
 
-The `bratan_voice` integration routes selected local wake words on ThirdReality V&M Assistant Dev Edition and Home Assistant Voice Preview Edition to Bratan's turn-based speaker mode. It uses native ESPHome voice events to close capture and play the response. The device’s local stop word ends playback. Each reply asks the device to continue the conversation natively, so it reopens its microphone as soon as the reply has played (ThirdReality waits its **Continue Conversation Delay**, 0.5 s by default). After a local stop or failed playback, or if the device has not reopened within 1.5 seconds, the bridge opens the follow-up with a silent announcement instead. Either way the follow-up stays in the same conversation. It uses the pause, idle and call limits from **Models** and the household voice history setting. Other wake words use their configured Assist pipelines.
+The `bratan_voice` integration routes selected local wake words on ThirdReality V&M Assistant Dev Edition and Home Assistant Voice Preview Edition to Bratan's turn-based speaker mode. It uses native ESPHome voice events to close capture and play the response. The device’s local stop word ends the conversation, during a reply or while the device listens; Voice PE needs the [Bratan firmware](#voice-pe-firmware-with-a-bratan-wake-word) to hear it while listening. Each reply asks the device to continue the conversation natively, so it reopens its microphone as soon as the reply has played (ThirdReality waits its **Continue Conversation Delay**, 0.5 s by default). If playback failed or the device has not reopened within 1.5 seconds, the bridge reopens it with a silent announcement. The follow-up stays in the same conversation. It uses the pause, idle and call limits from **Models** and the household voice history setting. Other wake words use their configured Assist pipelines.
 
 Install on Home Assistant Core 2026.12 as follows.
 
@@ -38,7 +38,7 @@ bratan_voice:
       # prime_ms: 1600  # audio buffered before a streamed reply starts
 ```
 
-4. Restart Core. Say «Братан», ask a question, then say `stop` during the answer. Ask a follow-up after the listening indicator returns. With a publicly trusted certificate, omit `ca_file` and use the certificate's hostname in `url`. The speaker must be able to reach the internal Home Assistant URL for the audio announcement.
+4. Restart Core. Say «Братан», ask a question, and ask a follow-up after the listening indicator returns. Say `stop` to end the conversation. With a publicly trusted certificate, omit `ca_file` and use the certificate's hostname in `url`. The speaker must be able to reach the internal Home Assistant URL for the audio announcement.
 
 The integration uses the native ESPHome Assist subscription in Home Assistant Core 2026.12. Check it after a Core or device firmware update. Other ESPHome speakers can use the same path if they expose native TCP microphone audio and a separate announcement player, and report native voice announcement completion. Add each speaker as another entry under `speakers` with its own pairing token.
 
@@ -62,7 +62,7 @@ ThirdReality firmware v1.2.6 starts its native stream after the wake chime and t
 satellite/voice_pe/build.sh path/to/model.json --upload DEVICE_ADDRESS
 ```
 
-`VOICE_PE_TAG` selects the release (default `26.9.0`), and the release's build workflow names the ESPHome version. The script pins the release's `dev` references to that tag. The firmware keeps the device name, Wi-Fi and the encryption key that Home Assistant set, so the device stays paired. On the first connection after flashing it makes the Bratan model the active wake word. After that, changes made in Home Assistant persist. The model keeps its manifest cutoff, and **Wake word sensitivity** applies to the stock models only. The build removes the stock firmware update entity, because installing Nabu Casa's build would remove the Bratan wake word. Rebuild with a newer `VOICE_PE_TAG` instead. To return to stock firmware, flash the release's `home-assistant-voice-esp32s3.ota.bin` with ESPHome OTA.
+`VOICE_PE_TAG` selects the release (default `26.9.0`), and the release's build workflow names the ESPHome version. The script pins the release's `dev` references to that tag. The firmware keeps the device name, Wi-Fi and the encryption key that Home Assistant set, so the device stays paired. On the first connection after flashing it makes the Bratan model the active wake word. The stock firmware hears `stop` only while it speaks; this build also hears it while listening, from a second after listening starts. After that, changes made in Home Assistant persist. The model keeps its manifest cutoff, and **Wake word sensitivity** applies to the stock models only. The build removes the stock firmware update entity, because installing Nabu Casa's build would remove the Bratan wake word. Rebuild with a newer `VOICE_PE_TAG` instead. To return to stock firmware, flash the release's `home-assistant-voice-esp32s3.ota.bin` with ESPHome OTA.
 
 ## Satellite audio protocol
 

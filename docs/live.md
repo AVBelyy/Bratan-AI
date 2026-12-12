@@ -26,11 +26,12 @@ closed while a reply plays.
    again before the pause ends, the speculative work is discarded without side effects and the
    whole utterance is transcribed again as one recording.
 4. Bratan saves the canonical answer, actions and debug trace in the selected thread. The
-   microphone reopens after playback finishes or is stopped. Use **Stop reply** in the dashboard
-   or the device's local stop word. This keeps the conversation open for a follow-up; an answer
-   that is still running completes and is saved. A paired speaker reopens its microphone itself
-   once the reply has played; after a local stop or failed playback, or if it has not reopened
-   within 1.5 seconds, Home Assistant reopens it with a silent announcement.
+   microphone reopens after playback finishes. **Stop reply** in the dashboard ends the reply and
+   keeps the conversation open for a follow-up. A speaker's local stop word, during a reply or
+   while it listens, ends the conversation, and so does a turn that only says «стоп» or "stop";
+   an answer that is still running completes and is saved. A paired speaker reopens its
+   microphone itself once the reply has played; if playback failed or it has not reopened within
+   1.5 seconds, Home Assistant reopens it with a silent announcement.
 
 The speech pause bounds how quickly a reply can start, and it is what prevents replies to an
 unfinished sentence. Shortening it makes replies faster for complete requests and cuts off users
@@ -67,7 +68,7 @@ generation replaces an abandoned one. Each turn ends with one `event=turn_summar
 
 | Field | Meaning |
 | --- | --- |
-| `outcome` | `answered`, `stopped`, `not_delivered`, `commit_failed` or `no_speech` |
+| `outcome` | `answered`, `stopped`, `not_delivered`, `commit_failed`, `no_speech` or `stop_command` |
 | `ttfu_ms` | End of the user's speech to the first reply audio sent to the client |
 | `stt` | `live`, `upload` (after resumed speech) or `upload_after_live_failure` |
 | `speculations`, `cancelled` | Speculative attempts and how many were discarded |
@@ -95,8 +96,9 @@ Home Assistant records the submitted TTS event, the reply format chosen for the 
 (`clip_published format=flac|wav`), the player's HTTP request, the first streamed bytes,
 transport stalls (`stream_stall`), the end of the stream, reported player state changes,
 announcement success and how the microphone reopened: `follow_up_native_wait` then
-`microphone_reopened` when the device continued itself, or `follow_up_announcement
-reason=native_timeout|stopped|playback_failed`. Each turn also logs `mic_levels ch0=… ch1=…`:
+`microphone_reopened` when the device continued itself, `follow_up_announcement
+reason=native_timeout|playback_failed`, or `reply_stopped_on_device` when a local stop ended the
+conversation. Each turn also logs `mic_levels ch0=… ch1=…`:
 the RMS of every half second of each microphone channel, without the audio. The announcement
 success flag comes from the device. The HTTP write and the player state alone do not confirm audible playback.
 

@@ -41,6 +41,36 @@ api:
           - micro_wake_word.enable_model: bratan_wake_word
           - lambda: id(bratan_wake_word_selected) = true;
 
+# The stock firmware hears "stop" only while it speaks or a timer rings. As on ThirdReality,
+# "stop" also ends a conversation while the device listens, from a second after listening
+# starts, when the wake chime and the wake phrase are over.
+script:
+  - id: listen_for_stop
+    mode: restart
+    then:
+      - delay: 1s
+      - if:
+          condition:
+            voice_assistant.is_running:
+          then:
+            - micro_wake_word.enable_model: stop
+  - id: stop_listening_for_stop
+    then:
+      - script.stop: listen_for_stop
+      - if:
+          condition:
+            lambda: return !id(timer_ringing).state;  # a ringing timer keeps its stop word
+          then:
+            - micro_wake_word.disable_model: stop
+
+voice_assistant:
+  on_listening:
+    - script.execute: listen_for_stop
+  on_stt_vad_end:
+    - script.execute: stop_listening_for_stop
+  on_end:
+    - script.execute: stop_listening_for_stop
+
 # The stock update entity would install Nabu Casa's build, which has no Bratan wake word.
 # Rebuild from a newer release tag instead.
 update: !remove

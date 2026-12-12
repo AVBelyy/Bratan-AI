@@ -748,3 +748,38 @@ def test_brief_noise_does_not_hold_a_pause_open():
     # A click every 200 ms used to restart the pause, so the turn never ended.
     assert detector.feed((background(90, 9) + click) * 10) == ["tentative"]
     assert detector.feed(background(90, 20)) == ["confirmed"]
+
+
+def test_stop_command_matches_only_a_turn_that_says_stop():
+    from bratan_ai.voice_session import STOP_COMMAND
+
+    for text in ("Стоп.", "stop", "Stop, stop!", " стоп стоп "):
+        assert STOP_COMMAND.match(text), text
+    for text in ("стопка", "Стоп, сколько градусов?", "не стоп", ""):
+        assert not STOP_COMMAND.match(text), text
+
+
+def test_saying_stop_ends_the_conversation_without_a_turn(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, spoken = services(["Стоп."])
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                assert (await socket.event("closed"))["reason"] == "stopped"
+                await call
+            assert "reply" not in socket.kinds() and not socket.audio
+            assert not runtime.journal.list("dashboard-admin")  # nothing saved
+
+    asyncio.run(scenario())

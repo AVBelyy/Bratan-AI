@@ -85,17 +85,24 @@ def test_a_device_that_does_not_continue_gets_the_follow_up_announcement(bridge,
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(("seconds", "complete", "success"), [
-    (1.0, True, True),  # a local stop a second into a three-second reply
-    (3.4, False, True),  # playback ended before the reply was fully received
-    (3.4, True, False),  # the player failed
+@pytest.mark.parametrize(("seconds", "complete"), [
+    (1.0, True),  # a local stop a second into a three-second reply
+    (3.4, False),  # playback ended before the reply was fully received
 ])
-def test_a_stopped_or_failed_reply_reopens_the_microphone_at_once(
-        bridge, monkeypatch, seconds, complete, success):
+def test_a_reply_stopped_on_the_device_ends_the_conversation(
+        bridge, monkeypatch, seconds, complete):
     async def scenario():
-        _, speaker = played(bridge, monkeypatch, audio_ms=3000, seconds=seconds,
-                            complete=complete, success=success)
-        assert speaker.follow_ups == 1
+        call, speaker = played(bridge, monkeypatch, audio_ms=3000, seconds=seconds,
+                               complete=complete)
+        assert call.stopped.is_set() and speaker.follow_ups == 0
+
+    asyncio.run(scenario())
+
+
+def test_failed_playback_reopens_the_microphone_at_once(bridge, monkeypatch):
+    async def scenario():
+        call, speaker = played(bridge, monkeypatch, audio_ms=3000, seconds=3.4, success=False)
+        assert speaker.follow_ups == 1 and not call.stopped.is_set()
 
     asyncio.run(scenario())
 

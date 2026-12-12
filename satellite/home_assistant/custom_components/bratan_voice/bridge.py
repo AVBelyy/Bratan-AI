@@ -19,8 +19,8 @@ CONNECT_TIMEOUT = 8
 READY_TIMEOUT = 15
 BUFFER_SECONDS = CONNECT_TIMEOUT + READY_TIMEOUT + 1
 # Replies ask the device to continue the conversation itself, which reopens its microphone right
-# after playback (ThirdReality waits 0.5 s by default). A local stop clears that request, so a
-# silent announcement reopens the microphone if the device has not done so by then.
+# after playback (ThirdReality waits 0.5 s by default). If the device has not done so by then, a
+# silent announcement reopens it.
 NATIVE_FOLLOW_UP_SECONDS = 1.5
 # Playback that ends this much before the reply's length was stopped on the device.
 EARLY_STOP_MS = 500
@@ -121,7 +121,9 @@ class BridgeCall:
         if not success:
             self.request_follow_up("playback_failed")
         elif not self.reply_complete or played_ms < audio_ms - EARLY_STOP_MS:
-            self.request_follow_up("stopped")
+            # A local stop (stop word, button or wake word during the reply) ends the call.
+            self.mark("reply_stopped_on_device", played_ms=played_ms, audio_ms=audio_ms)
+            self.stopped.set()
         else:
             self.mark("follow_up_native_wait", played_ms=played_ms, audio_ms=audio_ms)
             self.follow_up_timer = asyncio.get_running_loop().call_later(
