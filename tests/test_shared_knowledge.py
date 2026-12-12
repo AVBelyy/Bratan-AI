@@ -37,7 +37,7 @@ def test_upgrade_migrates_aliases_once_and_retires_skill_context(tmp_path):
     assert len(Knowledge(Store(tmp_path)).view(HOUSEHOLD)["memories"]) == 1
 
     async def read_from_another_channel():
-        tools = HomeTools(home, store, HOUSEHOLD, False, knowledge=knowledge)
+        tools = HomeTools(home, store, HOUSEHOLD, knowledge=knowledge)
         for arguments in ({"reference": migrated[0]["id"]}, {"reference": None}):
             result = await tools.run("read_knowledge", arguments)
             memory = result["items"][0] if "items" in result else result
@@ -64,7 +64,7 @@ def test_every_agent_receives_legacy_and_new_memories_without_private_threads(tm
     journal.finish(turn, "Private answer", completed=True)
 
     class InspectProvider:
-        async def stream(self, items, deep, allowed, **kwargs):
+        async def stream(self, items, allowed, **kwargs):
             contexts = [
                 item["content"] if isinstance(item["content"], str)
                 else "".join(part["text"] for part in item["content"])
@@ -80,9 +80,9 @@ def test_every_agent_receives_legacy_and_new_memories_without_private_threads(tm
             yield ModelResult([])
 
     async def scenario():
-        tools = HomeTools(home, store, actor, False, knowledge=knowledge)
+        tools = HomeTools(home, store, actor, knowledge=knowledge)
         async for _ in reply(
-            InspectProvider(), tools, [{"role": "user", "content": "Which sensor?"}], False
+            InspectProvider(), tools, [{"role": "user", "content": "Which sensor?"}]
         ):
             pass
         saved = await tools.run("propose_memory", {"text": "Prefer concise sensor readings."})

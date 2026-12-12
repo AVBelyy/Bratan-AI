@@ -123,8 +123,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             journal = app.state.runtime.journal
             with self.assertRaises(AppError):
                 journal.page(identifier, HOUSEHOLD)
-            self.assertEqual(journal.voice_thread("What about yesterday?", 10)["id"], room["id"])
-            self.assertNotEqual(journal.voice_thread("New conversation", 10)["id"], room["id"])
+            self.assertEqual([row["id"] for row in journal.list(HOUSEHOLD)], [room["id"]])
 
     async def test_memory_is_shared_across_text_live_and_speakers(self):
         knowledge = Knowledge(self.store)

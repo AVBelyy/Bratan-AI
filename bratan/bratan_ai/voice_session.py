@@ -160,7 +160,8 @@ class Speculation:
         self.agent_task = None
         self.speaker_task = None
         self.answering = asyncio.Event()
-        self.speech = SpeechStream(session.app.store, key, self.mark, session.reply_voice)
+        self.speech = SpeechStream(session.app.store, key, self.mark, session.reply_voice,
+                                   model=session.tts_model)
         self.opening = None if session.reply_voice_id else asyncio.create_task(self.open_speech())
         # A Live voice session needs the finished script, but its connection can open now.
         self.voice_key = session.reply_voice_key or key
@@ -209,7 +210,7 @@ class Speculation:
                 self.mark("stt_fallback", reason=type(error).__name__)
                 self.stt_mode = "upload_after_live_failure"
         self.mark("stt_commit", mode="upload", audio_ms=len(self.audio) * 500 // MIC_RATE)
-        return await transcribe(session.app.store, self.key, self.audio, MIC_RATE)
+        return await transcribe(session.app.store, self.key, self.audio, MIC_RATE, model=session.upload_stt_model)
 
     async def run(self):
         session = self.session
@@ -223,7 +224,7 @@ class Speculation:
                       ms=round((monotonic() - started) * 1000), usable=bool(self.transcript))
             if not self.transcript:
                 return
-            self.turn = session.begin(VoiceTurn(text=self.transcript, deep=session.deep))
+            self.turn = session.begin(VoiceTurn(text=self.transcript))
             if self.turn.tools is not None:
                 self.turn.tools.on_write_wait = lambda tool: self.mark("write_gate_wait", tool=tool)
             await self.answer()
@@ -297,7 +298,7 @@ class Speculation:
                         await synthesize_live_reply(
                             self.session.app.store, self.voice_key, self.session.reply_voice_id,
                             self.session.reply_voice_prompt, part, self.emit, self.mark,
-                            socket=socket,
+                            socket=socket, model=self.session.live_tts_model,
                         )
                 else:
                     await self.speech.speak(segment, self.emit)
@@ -312,7 +313,7 @@ class Speculation:
                 rest.append(segment)
             try:
                 await stream_reply(self.session.app.store, self.key, " ".join(rest), self.emit,
-                                   self.session.reply_voice)
+                                   self.session.reply_voice, model=self.session.tts_model)
             except SPEECH_ERRORS as fallback:
                 self.speech_failure = (
                     str(fallback) if isinstance(fallback, AppError)
@@ -356,18 +357,21 @@ class Speculation:
 
 class VoiceSession(VoiceConversation):
     def __init__(
-        self, socket, app, user, *, thread_id=None, household=False, debug=False, deep=False,
+        self, socket, app, user, *, thread_id=None, household=False, debug=False,
         call_id=None, speaker_entity=None, wake_sound_ms=0,
     ):
         super().__init__(socket, app, user, thread_id=thread_id, household=household, debug=debug,
                          speaker_entity=speaker_entity)
-        self.deep = deep
         settings = app.store.settings()
         self.reply_voice_id = getattr(app, "reply_voice_id", None) or ""
         self.reply_voice_prompt = getattr(app, "reply_voice_prompt", None) or ""
         self.reply_voice_key = getattr(app, "reply_voice_key", None) or ""
         self.pause_ms = settings["live_pause_ms"]
         self.reply_voice = settings["reply_voice"]
+        self.live_stt_model = settings["live_stt_model"]
+        self.upload_stt_model = settings["upload_stt_model"]
+        self.tts_model = settings["tts_model"]
+        self.live_tts_model = settings["live_tts_model"]
         self.wake_sound_ms = wake_sound_ms  # Applies to the first turn of the call only.
         self.idle_seconds = settings["live_idle_seconds"]
         self.max_seconds = settings["live_max_seconds"]
@@ -414,7 +418,7 @@ class VoiceSession(VoiceConversation):
             return
         if self.stt is not None:
             await self.stt.close()  # Already failed: closing does not wait for the server.
-        self.stt = LiveTranscriber(self.app.store, key, self.mark)
+        self.stt = LiveTranscriber(self.app.store, key, self.mark, model=self.live_stt_model)
         self.stt_opening = asyncio.create_task(self.stt.open())
 
     async def capture_turn(self, key):
@@ -546,7 +550,6 @@ class VoiceSession(VoiceConversation):
             self.summarize(speculation, "commit_failed")
             await self.send("error", str(error))
             return False
-        self.deep = False
         self.mark("turn_committed", gen=speculation.generation)
         finisher = asyncio.create_task(self.save_when_answered(speculation))
         render = asyncio.create_task(self.deliver(speculation))

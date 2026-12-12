@@ -95,7 +95,7 @@ def services(transcripts, spoken=None, *, commit_error=None, speak_error=None):
     transcribers = []
 
     class Transcriber:
-        def __init__(self, store, key, mark):
+        def __init__(self, store, key, mark, *, model):
             self.available = False
             self.failure = None
             self.audio = bytearray()
@@ -124,7 +124,7 @@ def services(transcripts, spoken=None, *, commit_error=None, speak_error=None):
             pass
 
     class Speech:
-        def __init__(self, store, key, mark, voice="cedar"):
+        def __init__(self, store, key, mark, voice="cedar", *, model):
             self.mark = mark
             self.voice = voice
 
@@ -156,6 +156,54 @@ def session_app(tmp_path):
 
 def configure(runtime, **settings):
     runtime.store.save_settings("", 1_000_000, 10_000_000, live_pause_ms=2000, **settings)
+
+
+@pytest.mark.parametrize("end_reason", ["stopped", "idle"])
+def test_new_wake_has_no_context_from_a_closed_speaker_call(tmp_path, end_reason):
+    class Provider:
+        def __init__(self):
+            self.user_messages = []
+
+        async def stream(self, items, allowed, **kwargs):
+            self.user_messages.append([item["content"] for item in items if item.get("role") == "user"])
+            yield "Готово."
+            yield ModelResult([])
+
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            runtime.provider = Provider()
+            transcript = ["Какая была температура в спальне?", "А вчера?"]
+            Transcriber, Speech, transcribers, _ = services(transcript.copy())
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                for number, reason in enumerate((end_reason, "stopped")):
+                    socket = SpeakerSocket()
+                    speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+                    speaker.idle_seconds = 0.25
+                    call = asyncio.create_task(speaker.run())
+                    await socket.event("ready")
+                    await wait_for(lambda: len(transcribers) > number and transcribers[number].available)
+                    socket.speak()
+                    await socket.event("audio_end")
+                    socket.put(command="playback_finished")
+                    socket.put(command="listen")
+                    if reason == "stopped":
+                        socket.put(command="stop")
+                    assert (await socket.event("closed"))["reason"] == reason
+                    await call
+
+            assert runtime.provider.user_messages == [[transcript[0]], [transcript[1]]]
+            threads = runtime.journal.list(HOUSEHOLD)
+            assert len(threads) == 2
+            assert {thread["title"] for thread in threads} == set(transcript)
+
+    asyncio.run(scenario())
 
 
 def test_two_household_turns_stream_replies_and_ignore_echo(tmp_path, caplog):
@@ -423,7 +471,7 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, _ = services(["Привет"], speak_error=fail)
 
-            async def full_reply(_store, _key, text, emit, _voice=None):
+            async def full_reply(_store, _key, text, emit, _voice=None, *, model):
                 await emit(b"cd" * len(text))
 
             with (
@@ -641,7 +689,7 @@ def live_voice(opened, used):
         opened.append(Connection())
         return opened[-1]
 
-    async def synthesize(store, key, voice, prompt, script, emit, mark, socket=None):
+    async def synthesize(store, key, voice, prompt, script, emit, mark, socket=None, *, model):
         used.append(socket)
         await emit(b"ab" * len(script))
 

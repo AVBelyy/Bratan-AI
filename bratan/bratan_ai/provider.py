@@ -10,7 +10,7 @@ from urllib3.exceptions import ProtocolError
 
 from .errors import AppError
 from .history import HISTORY_TOOLS
-from .store import Store
+from .store import DEFAULT_MODELS, Store
 
 RESPONSES = "https://api.openai.com/v1/responses"
 # One keep-alive pool for all model requests: on HA Green a new TLS connection to OpenAI takes
@@ -21,9 +21,8 @@ HTTP.trust_env = False
 IDLE_SECONDS = 50
 WARM_SECONDS = 20
 pool_used = pool_warmed = 0.0
-MODEL = "gpt-6-luna"
-MODELS = (MODEL, "gpt-6.2-sol")
-EFFORTS = ("low", "medium", "high")
+EXPLICIT_CACHE_MODELS = {DEFAULT_MODELS["model"], "gpt-6.2-sol"}
+EFFORTS = ("low", "medium", "high", "default")
 
 
 def function(name, description, properties, *, required=None):
@@ -324,7 +323,6 @@ class OpenAIProvider:
     async def stream(
         self,
         items: list[dict],
-        deep: bool,
         allowed: set | None = None,
         *,
         debug=False,
@@ -335,7 +333,7 @@ class OpenAIProvider:
         model = settings["model"]
         key = self.store.read_key() or os.getenv("OPENAI_API_KEY")
         if not key:
-            raise AppError("Add an OpenAI API key in Secrets first.")
+            raise AppError("Add an OpenAI API key in Settings → OpenAI first.")
         body = {
             "model": model,
             "input": [{"role": "system", "content": settings["text_prompt"]
@@ -352,20 +350,31 @@ class OpenAIProvider:
             ],
             "tool_choice": "auto",
             "parallel_tool_calls": settings["parallel_tools"],
-            "reasoning": {"effort": settings["deep_effort"] if deep else settings["effort"]},
-            "max_output_tokens": 800 if deep or allowed and "analyze_history" in allowed else 400,
+            "max_output_tokens": 800 if allowed and "analyze_history" in allowed else 400,
             "service_tier": "default",
             "prompt_cache_key": "bratan-ai-v2",
             "store": False,
             "include": ["reasoning.encrypted_content"],
             "stream": True,
         }
-        if any(
-            isinstance(item.get("content"), list)
-            and any("prompt_cache_breakpoint" in part for part in item["content"])
-            for item in items
-        ):
-            body["prompt_cache_options"] = {"mode": "explicit"}
+        if settings["effort"] != "default":
+            body["reasoning"] = {"effort": settings["effort"]}
+        if model in EXPLICIT_CACHE_MODELS:
+            if any(
+                isinstance(item.get("content"), list)
+                and any("prompt_cache_breakpoint" in part for part in item["content"])
+                for item in items
+            ):
+                body["prompt_cache_options"] = {"mode": "explicit"}
+        else:
+            # Preserve the shared context while dropping provider-specific cache hints.
+            body["input"] = [
+                {**item, "content": [
+                    {key: value for key, value in part.items() if key != "prompt_cache_breakpoint"}
+                    for part in item["content"]
+                ]} if isinstance(item.get("content"), list) else item
+                for item in body["input"]
+            ]
         size = len(json.dumps(body, ensure_ascii=False).encode())
         has_image = any(
             isinstance(item.get("content"), list)
@@ -375,7 +384,7 @@ class OpenAIProvider:
         if size > (1_500_000 if has_image else 256_000):
             raise AppError("The conversation is too long. Start a new chat and try again.", 413)
         receipt = (
-            self.store.reserve(100_000) if model != MODEL or has_image else self.store.reserve()
+            self.store.reserve(100_000) if model != DEFAULT_MODELS["model"] or has_image else self.store.reserve()
         )
         if debug:
             yield DebugFrame("OpenAI Responses request", body)

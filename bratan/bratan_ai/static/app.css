@@ -147,7 +147,6 @@ form { display: grid; gap: .55rem; }
 #composer { padding: .75rem 1rem; border-top: 1px solid var(--line); }
 #message { min-height: 3.25rem; max-height: 8rem; background: var(--canvas); }
 .composer-actions { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; }
-.composer-actions label { margin: 0; color: var(--muted); }
 #send { margin-inline-start: auto; }
 #thread-restore-bar { border-top: 1px solid var(--line); padding: .55rem 1rem; }
 label { display: block; font-size: .87rem; font-weight: 570; }
@@ -246,6 +245,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--canvas);
 .setting-row label, .setting-row > span { min-width: 0; }
 .setting-row small { display: block; margin-top: .18rem; color: var(--muted); font-weight: 400; }
 .setting-row select { max-width: min(58%, 25rem); }
+#model-form input[type="text"] { width: min(52%, 24rem); min-width: 0; }
 .setting-row .number-field { display: flex; align-items: center; gap: .35rem; color: var(--muted); }
 .setting-row input[type="number"] { width: 5rem; }
 .setting-row input[type="text"] { width: min(58%, 12rem); }
@@ -326,6 +326,7 @@ dialog::backdrop { background: #0008; }
   .entry-controls { flex-wrap: wrap; }
   .setting-row { flex-wrap: wrap; }
   .setting-row select { max-width: 100%; }
+  #model-form input[type="text"] { width: 100%; }
 }
 @media (max-width: 560px) {
   .usage-grid { grid-template-columns: minmax(0, 1fr); }

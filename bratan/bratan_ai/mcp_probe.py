@@ -156,7 +156,7 @@ async def model_experiments(app):
         error = None
         try:
             async with app.text_slots:
-                async for event in app.provider.stream(items, False, definitions=[SELECT]):
+                async for event in app.provider.stream(items, definitions=[SELECT]):
                     if isinstance(event, ModelResult):
                         calls = [row for row in event.output if row.get("type") == "function_call"]
                         if len(calls) == 1 and calls[0].get("name") == "select_context":
@@ -205,7 +205,7 @@ async def native_model_experiment(app, endpoint):
         calls, output = [], []
         async with app.text_slots:
             async for event in app.provider.stream(
-                items, False, definitions=client.function_definitions()
+                items, definitions=client.function_definitions()
             ):
                 if isinstance(event, ModelResult):
                     output = event.output
@@ -229,7 +229,7 @@ async def native_model_experiment(app, endpoint):
                 }
             )
             answer = ""
-            async for event in app.provider.stream(items, False, set(), definitions=[]):
+            async for event in app.provider.stream(items, set(), definitions=[]):
                 if isinstance(event, str):
                     answer += event
         return {
@@ -337,7 +337,6 @@ async def native_dry_runs(app, endpoint, *, unified=False):
                 async with app.text_slots:
                     async for event in app.provider.stream(
                         items,
-                        False,
                         definitions=definitions,
                     ):
                         if isinstance(event, ModelResult):
@@ -395,7 +394,7 @@ async def run_probe(app, *, models=False):
             )
         from .assistant import HomeTools
 
-        home_context = HomeTools(app.home, app.store, "probe", False).home_context(profile)
+        home_context = HomeTools(app.home, app.store, "probe").home_context(profile)
         report = {
             "revision": 4,
             "endpoints": reports,

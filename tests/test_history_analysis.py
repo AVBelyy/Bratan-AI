@@ -458,10 +458,10 @@ def test_tool_loop_replays_query_provenance_without_debug_enabled(tmp_path):
         turn, context = journal.start(
             thread, "reader", "text", "Show the biggest daily spreads", "one"
         )
-        tools = HomeTools(home, store, "reader", False, journal=journal, thread_id=thread)
+        tools = HomeTools(home, store, "reader", journal=journal, thread_id=thread)
 
         class Model:
-            async def stream(self, context, deep, allowed, *, debug, definitions=None):
+            async def stream(self, context, allowed, *, debug, definitions=None):
                 if not any(m.get("type") == "function_call_output" for m in context):
                     yield ModelResult(
                         [
@@ -479,7 +479,7 @@ def test_tool_loop_replays_query_provenance_without_debug_enabled(tmp_path):
                     yield "The biggest daily spreads were 9 and 8 degrees."
                     yield ModelResult([])
 
-        events = [event async for event in reply(Model(), tools, context, False)]
+        events = [event async for event in reply(Model(), tools, context)]
         journal.finish(turn, events[-1][1], completed=True, observations=tools.observations)
         journal = Journal(Store(tmp_path))
         _, context = journal.start(thread, "reader", "text", "Actually show seven", "two")
@@ -487,7 +487,7 @@ def test_tool_loop_replays_query_provenance_without_debug_enabled(tmp_path):
         ref = tools.observations[-1]["data"]["result"]["result_ref"]
         assert ref in evidence and "previous_result" in evidence and "spread" in evidence
         corrected = await HomeTools(
-            home, store, "reader", False, journal=journal, thread_id=thread
+            home, store, "reader", journal=journal, thread_id=thread
         ).run("analyze_history", follow(ref, transforms=ranking(7)))
         assert corrected["row_count"] == 7
         home.analysis_statistics.assert_awaited_once()
@@ -830,7 +830,7 @@ def test_unrecorded_live_delegations_replay_query_evidence_before_the_followup(t
         contexts = []
 
         class Model:
-            async def stream(self, context, deep, allowed, *, debug, definitions=None):
+            async def stream(self, context, allowed, *, debug, definitions=None):
                 if any(m.get("type") == "function_call_output" for m in context):
                     yield "The historical calculation is complete."
                     yield ModelResult([])

@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from .assistant import DEEP_PHRASE, HomeTools, reply
+from .assistant import HomeTools, reply
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .provider import DebugFrame
@@ -37,7 +37,6 @@ NOT_HEARD = "I didn't catch which home device you meant. Please ask again."
 class VoiceTurn:
     id: str = field(default_factory=lambda: uuid4().hex)
     text: str = ""
-    deep: bool = False
     result: str | None = None
     answer_source: str = "local"
     created: str = field(default_factory=utcnow)
@@ -56,7 +55,6 @@ class SpokenTurn:
         self.new_thread = False
         self.tools = None
         self.messages = []
-        self.deep = False
         self.turn_id = None
         self.committed = False
         self.result = ""
@@ -92,32 +90,23 @@ class VoiceConversation:
             with suppress(WebSocketDisconnect, OSError):
                 await self.browser.send_json({"type": kind, "value": value})
 
-    def resolve_thread(self, text: str) -> tuple[str | None, bool]:
-        """The thread for this utterance and whether commit() must create it."""
-        if not self.household or not self.app.store.settings()["save_household_voice"]:
-            return self.thread_id, False
-        minutes = self.app.store.settings()["follow_up_minutes"]
-        thread = self.app.journal.voice_thread(text, minutes, self.thread_id or "", create=False)
-        return (thread["id"], False) if thread else (None, True)
-
     def begin(self, work: VoiceTurn) -> SpokenTurn:
         """Prepare tools and context. Reads only: nothing is persisted before commit()."""
         turn = SpokenTurn(work)
         text = work.text
         if not text:
             return turn
-        try:
-            turn.thread_id, turn.new_thread = self.resolve_thread(text)
-        except AppError as error:
-            turn.failure = str(error)
-            return turn
-        reconsidering = bool(DEEP_PHRASE.match(text))
-        turn.deep = work.deep or reconsidering
+        turn.thread_id = self.thread_id
+        # A paired speaker gets a new VoiceConversation on each wake. Only a confirmed
+        # first turn creates its journal thread; later turns reuse it within this call.
+        turn.new_thread = (
+            self.household and self.thread_id is None
+            and self.app.store.settings()["save_household_voice"]
+        )
         tools = HomeTools(
             self.app.home,
             self.app.store,
             self.user,
-            reconsidering=reconsidering,
             knowledge=self.app.knowledge,
             request_text=text,
             allow_memory=turn.saved,
@@ -189,7 +178,6 @@ class VoiceConversation:
                         self.app.provider,
                         turn.tools,
                         [SPOKEN_REPLY, *turn.messages],
-                        turn.deep,
                         debug=self.debug or turn.saved,
                     ):
                         if kind == "delta":

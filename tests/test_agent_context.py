@@ -49,9 +49,9 @@ def test_speaker_room_tracks_home_assistant_and_is_scoped_to_the_current_turn(tm
         ]
         for source, expected in ((entity_id, "\"Study\""), (None, None), ("unknown", "null")):
             home._registry[entity_id]["area_id"] = "study"
-            tools = HomeTools(home, store, "household", False, speaker_entity=source)
+            tools = HomeTools(home, store, "household", speaker_entity=source)
             messages = [{"role": "user", "content": "Какая здесь температура?"}]
-            assert [event async for event in reply(provider, tools, messages, False)] == []
+            assert [event async for event in reply(provider, tools, messages)] == []
             assert provider.room == expected
             if source == entity_id:
                 assert tools.consent.speaker_room == "Study"
@@ -61,7 +61,7 @@ def test_speaker_room_tracks_home_assistant_and_is_scoped_to_the_current_turn(tm
 def test_exact_read_does_not_depend_on_exposure_or_mcp(tmp_path):
     async def scenario():
         home = Home()
-        tools = HomeTools(home, Store(tmp_path), "reader", False)
+        tools = HomeTools(home, Store(tmp_path), "reader")
         result = await tools.run(
             "read_home", {"targets": [entity_handle(home.item)], "room": None, "entity_type": None}
         )
@@ -80,7 +80,7 @@ def test_exposed_context_coverage_and_registry_fallback_are_explicit(tmp_path):
             "coverage": "HA exposed entities only",
             "context": [],
         }
-        tools = HomeTools(home, Store(tmp_path), "reader", False)
+        tools = HomeTools(home, Store(tmp_path), "reader")
         arguments = {"targets": None, "room": "Study", "entity_type": "sensor"}
         assert (await tools.run("read_home", arguments))["coverage"] == "HA exposed entities only"
         home.mcp.read.assert_awaited_once_with({"area": "Study", "domain": "sensor"})
@@ -192,7 +192,7 @@ def test_fresh_timestamps_are_rendered_in_ha_timezone_with_dst_offsets():
 def test_large_installations_do_not_expand_the_control_schema_without_bound(tmp_path):
     async def scenario():
         home = Home()
-        tools = HomeTools(home, Store(tmp_path), "reader", False)
+        tools = HomeTools(home, Store(tmp_path), "reader")
         tools.entities = [
             Entity(
                 "light." + "example_" + str(i),

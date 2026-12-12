@@ -154,7 +154,6 @@ class ConsentEvaluator:
                             ),
                         }
                     ],
-                    False,
                     {"record_consent"},
                     debug=True,
                     definitions=[DEFINITION],

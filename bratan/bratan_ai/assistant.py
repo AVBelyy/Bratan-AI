@@ -19,7 +19,6 @@ from .provider import TOOLS, DebugFrame, ModelResult
 from .setup import SETUP_TOOLS, SETUP_WRITES, HomeSetup
 from .store import Store
 
-DEEP_PHRASE = re.compile(r"^\s*(подумай[ -]+ещ[её]|think (?:deeper|harder))\b", re.IGNORECASE)
 WRITE_TOOLS = {"control_home", "request_camera", "propose_memory", *SETUP_WRITES}
 
 
@@ -225,7 +224,6 @@ class HomeTools:
         home,
         store: Store,
         user: str,
-        reconsidering: bool,
         *,
         knowledge=None,
         request_text: str = "",
@@ -237,7 +235,7 @@ class HomeTools:
         speaker_entity=None,
     ):
         self.home, self.store, self.user = home, store, user
-        self.reconsidering, self.knowledge = reconsidering, knowledge
+        self.knowledge = knowledge
         self.request_text, self.allow_memory = request_text, allow_memory
         self.journal, self.thread_id = journal, thread_id
         self.speaker_entity = speaker_entity
@@ -278,7 +276,7 @@ class HomeTools:
             self.home, "analysis_segments"
         ):
             names.difference_update({"analyze_history", "read_history_result"})
-        if self.reconsidering or self.proposal is not None or self.action_issued:
+        if self.proposal is not None or self.action_issued:
             names.difference_update({"control_home", "request_camera"} | SETUP_WRITES)
         if self.setup is None:
             names.difference_update(SETUP_TOOLS)
@@ -834,7 +832,7 @@ def cache_breakpoint(message):
 
 
 async def reply(
-    provider, tools: HomeTools, messages: list[dict], deep: bool, *, debug=False
+    provider, tools: HomeTools, messages: list[dict], *, debug=False
 ) -> AsyncIterator:
     # Stable instructions and catalog precede changing conversation/time for prompt caching.
     speaker_room = None
@@ -1040,7 +1038,7 @@ async def reply(
         result = None
         allowed = tools.allowed() if round_number < 5 else set()
         async for event in provider.stream(
-            context, deep, allowed, debug=debug, definitions=tools.definitions()
+            context, allowed, debug=debug, definitions=tools.definitions()
         ):
             if isinstance(event, str):
                 yield "delta", event
@@ -1158,9 +1156,9 @@ class DemoProvider:
     """A deterministic demo using the same tool loop with synthetic devices."""
 
     async def stream(
-        self, items: list[dict], deep: bool, allowed=None, *, debug=False, definitions=None
+        self, items: list[dict], allowed=None, *, debug=False, definitions=None
     ):
-        del deep, allowed
+        del allowed
         if debug:
             yield DebugFrame("Demo request", {"input": items})
         prompt = next(item["content"] for item in reversed(items) if item.get("role") == "user")

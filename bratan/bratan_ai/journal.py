@@ -1,7 +1,6 @@
 """Durable threads and action receipts, scoped to HA users and household voice."""
 
 import json
-import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -12,11 +11,6 @@ HOUSEHOLD = "household"
 CONTEXT_BYTES = 12_000
 OBSERVATION_BYTES = 12_000
 IMAGE_BYTES = 1_340_000
-FOLLOW_UP = re.compile(r"^(?:а\s+(?:вчера|сегодня|сейчас|там|утром|вечером)|а\s+если|"
-                       r"что насч[её]т|and (?:yesterday|today|now|there)|what about)\b", re.I)
-NEW_THREAD = re.compile(r"^(?:новый (?:разговор|чат)|начни новый разговор|"
-                        r"(?:start a )?new (?:thread|conversation|chat))\b", re.I)
-RESUME = re.compile(r"^(?:продолжи(?: разговор| чат)?(?: про)?|resume(?: the thread)?)\b", re.I)
 
 DDL = """
 CREATE TABLE IF NOT EXISTS thread (
@@ -240,31 +234,6 @@ class Journal:
                 actor, payload = clarification
                 db.execute("INSERT INTO home_clarification VALUES (?,?,?)",
                            (turn_id, actor, json.dumps(payload, ensure_ascii=False)))
-
-    def voice_thread(self, utterance: str, minutes: int, selected: str = "", *,
-                     create: bool = True) -> dict | None:
-        """Only household history is eligible for unauthenticated paired voice.
-
-        With create=False a decision to start a new thread returns None instead of creating it.
-        """
-        if NEW_THREAD.match(utterance.strip()):
-            return self.create(HOUSEHOLD) if create else None
-        explicit = RESUME.match(utterance.strip())
-        if explicit:
-            title = re.sub(RESUME, "", utterance.strip(), count=1).strip(" «»\"?.")
-            visible = [row for row in self.list(HOUSEHOLD) if not title or title.casefold() in row["title"].casefold()]
-            if (title and len(visible) == 1) or (not title and visible):
-                return visible[0]
-            raise AppError("Say the title of a saved household conversation.", 409)
-        if selected:
-            with self.store.connect() as db:
-                return dict(self.access(db, selected, HOUSEHOLD, active=True))
-        if minutes and FOLLOW_UP.match(utterance.strip()):
-            since = (datetime.now(UTC) - timedelta(minutes=minutes)).isoformat()
-            recent = [row for row in self.list(HOUSEHOLD) if row["updated"] > since]
-            if len(recent) == 1:
-                return recent[0]
-        return self.create(HOUSEHOLD) if create else None
 
     def add_review(self, proposal, turn_id: int | None) -> dict:
         from dataclasses import asdict

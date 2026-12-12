@@ -171,9 +171,10 @@ def test_live_reply_starts_on_a_preopened_connection_with_a_silence_burst(tmp_pa
         ):
             await synthesize_live_reply(
                 Store(tmp_path), "fixture", "voice_fixture", "Голос.", "Готово.", emit,
-                lambda event, **fields: marks.append((event, fields)), socket=early,
+                lambda event, **fields: marks.append((event, fields)), socket=early, model="custom-live-model",
             )
         used = fresh if stale else early
+        assert used.sent[0]["session"]["model"] == "custom-live-model"
         assert connections == ([fresh] if stale else [])  # no new connection unless stale
         assert early.closed and used.closed
         assert used.sent[0]["type"] == "session.start"
@@ -262,8 +263,11 @@ def test_cancelled_commit_keeps_later_commits_aligned(tmp_path):
         store = Store(tmp_path)
         socket = Socket()
         with patch("bratan_ai.streaming.connect", connected(socket)):
-            transcriber = LiveTranscriber(store, "fixture", lambda *a, **f: None)
+            transcriber = LiveTranscriber(store, "fixture", lambda *a, **f: None, model="alternate-stt")
             await transcriber.open()
+            settings = socket.sent[0]["session"]["audio"]["input"]["transcription"]
+            assert settings["model"] == "alternate-stt"
+            assert "delay" not in settings
             stale = asyncio.create_task(transcriber.commit())
             await asyncio.sleep(0)
             stale.cancel()
@@ -373,11 +377,11 @@ def test_agent_requests_cache_the_stable_prefix_explicitly(tmp_path):
             "output": []}}
 
     async def scenario():
-        tools = HomeTools(Home(), store, "reader", False, knowledge=knowledge)
+        tools = HomeTools(Home(), store, "reader", knowledge=knowledge)
         provider = OpenAIProvider(store)
         with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
                 provider, "_events", events):
-            async for _ in reply(provider, tools, [{"role": "user", "content": "Привет"}], False):
+            async for _ in reply(provider, tools, [{"role": "user", "content": "Привет"}]):
                 pass
 
     asyncio.run(scenario())
@@ -400,7 +404,7 @@ def test_agent_requests_cache_the_stable_prefix_explicitly(tmp_path):
         provider = OpenAIProvider(store)
         with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
                 provider, "_events", plain_events):
-            async for _ in provider.stream([{"role": "user", "content": "x"}], False):
+            async for _ in provider.stream([{"role": "user", "content": "x"}]):
                 pass
 
     asyncio.run(consent_like())
@@ -426,7 +430,7 @@ def test_an_abandoned_agent_request_is_settled_from_its_prompt_size(tmp_path):
         with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
                 provider, "_events", events):
             async def consume():
-                async for _ in provider.stream([{"role": "user", "content": "x" * 4000}], False):
+                async for _ in provider.stream([{"role": "user", "content": "x" * 4000}]):
                     pass
             task = asyncio.create_task(consume())
             while not started.is_set():
@@ -527,7 +531,7 @@ def test_a_failed_model_stream_is_raised_on_the_event_loop(tmp_path):
         with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
                 model, "_events", events):
             with pytest.raises(AppError, match="interrupted"):
-                async for item in model.stream([{"role": "user", "content": "x"}], False):
+                async for item in model.stream([{"role": "user", "content": "x"}]):
                     received.append(item)
         assert received == ["Част"]
 

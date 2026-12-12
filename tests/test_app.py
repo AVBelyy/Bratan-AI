@@ -82,9 +82,28 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 403)
         self.assertEqual(self.app.state.runtime.home.lamp.state, "off")
 
-    async def test_reconsidering_never_proposes_a_write(self):
-        events = await self.http.ask("Think deeper and turn on the lamp")
-        self.assertNotIn("review", [event["type"] for event in events])
+    async def test_free_form_model_settings_are_saved_independently(self):
+        _, body = await self.http.request("/api/status")
+        self.assertEqual(json.loads(body)["settings"]["model"], "gpt-6-luna")
+        models = {
+            "model": "ft:gpt-example:team::abc",
+            "live_stt_model": "live-recognizer-test",
+            "upload_stt_model": "upload-recognizer-test",
+            "tts_model": "realtime-speaker-test",
+            "live_tts_model": "custom-live-speaker-test",
+        }
+        status, _ = await self.http.post("/api/settings", {**models, "effort": "default"})
+        self.assertEqual(status, 200)
+        status, _ = await self.http.post("/api/settings", {"live_idle_seconds": 5})
+        self.assertEqual(status, 200)
+        status, _ = await self.http.post("/api/settings", {"tts_model": "two words", "daily": "0"})
+        self.assertEqual(status, 400)
+        _, body = await self.http.request("/api/status")
+        saved = json.loads(body)["settings"]
+        self.assertEqual({name: saved[name] for name in models}, models)
+        self.assertEqual(saved["effort"], "default")
+        self.assertEqual(saved["live_idle_seconds"], 5)
+        self.assertGreater(saved["daily"], 0)
 
     async def test_local_voice_and_audio_validation(self):
         headers = (

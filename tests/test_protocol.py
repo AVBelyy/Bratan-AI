@@ -10,8 +10,8 @@ from unittest.mock import patch
 
 from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant
-from bratan_ai.provider import MODEL, OpenAIProvider
-from bratan_ai.store import Store
+from bratan_ai.provider import OpenAIProvider
+from bratan_ai.store import DEFAULT_MODELS, Store
 from bratan_ai.web import VoiceTickets
 
 
@@ -88,11 +88,11 @@ class StoreTests(unittest.TestCase):
 
     def test_voice_ticket_is_user_bound_and_single_use(self):
         tickets = VoiceTickets()
-        token = tickets.issue("example-admin", "example-thread", debug=True, deep=True)
+        token = tickets.issue("example-admin", "example-thread", debug=True)
         self.assertIsNone(tickets.consume(token, "other-admin"))
         ticket = tickets.consume(token, "example-admin")
         self.assertEqual(ticket.thread_id, "example-thread")
-        self.assertTrue(ticket.debug and ticket.deep)
+        self.assertTrue(ticket.debug)
         self.assertIsNone(tickets.consume(token, "example-admin"))
 
 
@@ -136,13 +136,39 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 provider, "_events", fixture,
             ):
                 events = [event async for event in provider.stream(
-                    [{"role": "user", "content": "Hi"}], deep=True,
+                    [{"role": "user", "content": "Hi"}],
                 )]
             self.assertEqual(events[0], "Hello")
-            self.assertEqual(captured["model"], MODEL)
+            self.assertEqual(captured["model"], DEFAULT_MODELS["model"])
             self.assertFalse(captured["store"])
-            self.assertEqual(captured["reasoning"], {"effort": "high"})
+            self.assertEqual(captured["reasoning"], {"effort": "low"})
             self.assertEqual(db.usage()["input"], 200)
+
+    async def test_custom_text_model_uses_provider_default_and_standard_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Store(Path(directory))
+            db.save_settings(model="ft:example:team::id", effort="default")
+            provider = OpenAIProvider(db)
+            captured = {}
+            part = {"type": "input_text", "text": "Home details", "prompt_cache_breakpoint": {"mode": "explicit"}}
+
+            def fixture(key, body):
+                captured.update(body)
+                yield {"type": "response.completed", "response": {
+                    "usage": {"input_tokens": 200, "output_tokens": 5}, "output": [],
+                }}
+
+            with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+                provider, "_events", fixture,
+            ):
+                async for _ in provider.stream([{"role": "developer", "content": [part]}]):
+                    pass
+            self.assertEqual(captured["model"], "ft:example:team::id")
+            self.assertNotIn("reasoning", captured)
+            self.assertNotIn("prompt_cache_options", captured)
+            self.assertNotIn("prompt_cache_breakpoint", captured["input"][1]["content"][0])
+            self.assertIn("prompt_cache_breakpoint", part)
+            self.assertEqual(db.usage()["unsettled"], 0)
 
     async def test_assist_stt_uses_pcm_frames_and_explicit_pipeline(self):
         ws = FakeSocket()

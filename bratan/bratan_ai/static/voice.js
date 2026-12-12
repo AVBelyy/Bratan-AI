@@ -162,7 +162,6 @@ function handleVoiceEvent(call, { type, value }) {
       break;
     case "input":
       call.turn = { id: value.id, input: addMessage("user", value.text, value.created), frames: [] };
-      el("deep").checked = false;
       scrollConversation();
       break;
     case "turn_result":
@@ -245,7 +244,7 @@ async function startVoice() {
     await context.audioWorklet.addModule("static/recorder.js");
     if (voiceCall !== call) return;
     const { ticket } = await (await post("voice-ticket", {
-      thread_id: activeThreadId, debug: el("debug").checked, deep: el("deep").checked,
+      thread_id: activeThreadId, debug: el("debug").checked,
     })).json();
     if (voiceCall !== call) return;
 
