@@ -40,13 +40,17 @@ function paragraph(text) {
   return node;
 }
 
-async function threadAction(action) {
+async function threadAction(action, historyMethod) {
   if (composerBusy()) return;
+  const address = urlWindow.location.href;
   workspaceBusy = true;
   syncComposer();
   try {
-    await action();
-    showStatus("thread");
+    const status = await action();
+    if (historyMethod && !chatNavigationPending && address === urlWindow.location.href && !el("chat").hidden) {
+      recordChatSelection(historyMethod);
+    }
+    showStatus("thread", status);
   } catch (error) {
     showStatus("thread", error.message);
   } finally {
@@ -76,7 +80,7 @@ async function refreshThreads() {
     const button = makeButton(thread.title, () => threadAction(async () => {
       await openThread(thread.id);
       setHistoryOpen(false);
-    }));
+    }, "pushState"));
     const title = document.createElement("span");
     title.className = "thread-label";
     title.textContent = thread.title;
@@ -174,6 +178,7 @@ async function openThread(id) {
   threadData = await (await api("threads/" + id)).json();
   activeThreadId = id;
   threadArchived = Boolean(threadData.thread.archived);
+  viewingTrash = threadArchived;
   renderThread();
   await refreshThreads();
 }
@@ -207,12 +212,29 @@ async function createThread(focusComposer = false) {
   if (focusComposer) el("message").focus({ preventScroll: true });
 }
 
-function initializeThreads() {
+function openChatRoute(target) {
+  const trash = target === "trash";
+  const id = trash ? undefined : target;
+  if (activeThreadId && (id ? id === activeThreadId : viewingTrash === trash)) {
+    if (!id) recordChatSelection("replaceState");
+    if (!composerBusy()) return refreshVisibleHistory().catch((error) => showStatus("thread", error.message));
+    return;
+  }
   return threadAction(async () => {
-    const rows = await refreshThreads();
-    if (rows?.length) await openThread(rows[0].id);
-    else await createThread();
-  });
+    let message;
+    if (id) {
+      try {
+        await openThread(id);
+        return;
+      } catch (error) {
+        if (error.status !== 404) throw error;
+        message = error.message;
+      }
+    }
+    viewingTrash = trash;
+    await openHistoryList();
+    return message;
+  }, "replaceState");
 }
 
 async function openHistoryList() {
@@ -235,18 +257,18 @@ el("history-close").addEventListener("click", () => {
   setHistoryOpen(false);
   el("history-open").focus();
 });
-el("thread-new").addEventListener("click", () => threadAction(() => createThread(true)));
+el("thread-new").addEventListener("click", () => threadAction(() => createThread(true), "pushState"));
 el("thread-archived").addEventListener("click", () => threadAction(async () => {
   viewingTrash = !viewingTrash;
   await openHistoryList();
-}));
+}, "pushState"));
 el("thread-archive").addEventListener("click", () => threadAction(async () => {
   el("thread-actions").open = false;
   await post("threads/" + activeThreadId, { operation: "delete" });
   threadData = null;
   activeThreadId = null;
   await openHistoryList();
-}));
+}, "replaceState"));
 el("thread-restore").addEventListener("click", () => threadAction(async () => {
   await post("threads/" + activeThreadId, { operation: "restore" });
   viewingTrash = false;

@@ -13,6 +13,7 @@ let activeThreadId = null;
 let threadArchived = false;
 let viewingTrash = false;
 let workspaceBusy = false;
+let chatNavigationPending = false;
 let homeData = { entities: [] };
 let requestController;
 let recording;
@@ -36,7 +37,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     let message;
     try { message = (await response.json()).error; } catch { /* Show generic errors. */ }
-    throw new Error(message || "The app could not complete the request.");
+    throw Object.assign(new Error(message || "The app could not complete the request."), { status: response.status });
   }
   return response;
 }
@@ -66,6 +67,10 @@ function syncComposer() {
   el("mic").disabled = !(recording || voiceActive) && (busy || !activeThreadId);
   const idleLabel = configuration?.demo ? "Record" : "Start voice";
   el("mic").textContent = voiceActive ? "End voice" : recording ? "Stop recording" : idleLabel;
+  if (!busy && chatNavigationPending) {
+    chatNavigationPending = false;
+    queueMicrotask(restoreDashboardRoute);
+  }
 }
 
 async function refreshStatus() {
@@ -472,22 +477,49 @@ let activeRoute;
 function restoreDashboardRoute() {
   if (urlWindow.location.pathname !== dashboardPathname) return;
   const path = urlWindow.location.hash.slice(1);
+  const chatTarget = /^chat\/([a-f0-9]{32}|trash)$/.exec(path)?.[1];
   const section = path.split("/", 1)[0];
   const defaultPath = section === "devices" ? "devices/inventory" :
     section === "settings" ? "settings/voice" : "chat";
-  const route = dashboardRoutes.get(path) ?? dashboardRoutes.get(defaultPath);
-  if (activeRoute === route) return;
-  activeRoute = route;
+  const routePath = chatTarget || dashboardRoutes.has(path) ? path : defaultPath;
+  const route = chatTarget ? ["chat", chatTarget] : dashboardRoutes.get(routePath);
+  if (activeRoute === routePath) {
+    chatNavigationPending = false;
+    return;
+  }
+  if (route[0] === "chat" && composerBusy() && (workspaceBusy || chatTarget !== activeThreadId)) {
+    chatNavigationPending = true;
+    return;
+  }
+  chatNavigationPending = false;
+  activeRoute = routePath;
   return showView(...route);
 }
 
+function updateDashboardPath(path, historyMethod) {
+  if (urlWindow.location.hash === "#" + path) return;
+  const url = new URL(urlWindow.location.href);
+  url.hash = path;
+  urlWindow.history[historyMethod](urlWindow.history.state, "", url);
+}
+
+function chatPath() {
+  if (activeThreadId) return "chat/" + activeThreadId;
+  return viewingTrash ? "chat/trash" : "chat";
+}
+
+function recordChatSelection(historyMethod) {
+  const path = chatPath();
+  updateDashboardPath(path, historyMethod);
+  activeRoute = path;
+}
+
 function navigateDashboard(view, panel) {
-  const destination = panel ?? ({ home: deviceView, settings: settingsView })[view];
-  const [path] = [...dashboardRoutes].find(([, [id, child]]) => id === view && child === destination);
-  if (urlWindow.location.hash !== "#" + path) {
-    const url = new URL(urlWindow.location.href);
-    url.hash = path;
-    urlWindow.history.pushState(urlWindow.history.state, "", url);
+  if (view === "chat") updateDashboardPath(chatPath(), "pushState");
+  else {
+    const destination = panel ?? ({ home: deviceView, settings: settingsView })[view];
+    const [path] = [...dashboardRoutes].find(([, [id, child]]) => id === view && child === destination);
+    updateDashboardPath(path, "pushState");
   }
   return restoreDashboardRoute();
 }
@@ -543,8 +575,7 @@ function showView(id, panel) {
   if (id === "home") return showDevices(panel);
   if (id === "settings") return showSettings(panel);
   if (id === "spending") return loadUsage().catch((error) => showStatus("spending", error.message));
-  if (!activeThreadId) return initializeThreads();
-  if (!composerBusy()) return refreshVisibleHistory().catch((error) => showStatus("thread", error.message));
+  return openChatRoute(panel);
 }
 
 for (const button of document.querySelectorAll("[data-view]")) {

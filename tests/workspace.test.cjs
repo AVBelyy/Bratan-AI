@@ -4,13 +4,39 @@ const { readFileSync } = require("node:fs");
 const { resolve } = require("node:path");
 const vm = require("node:vm");
 
-test("dashboard opens saved history and Trash switches to the archived chat", async () => {
+function createWindow(address) {
+  const location = new URL(address);
+  const listeners = new Map();
+  const previous = [];
+  const state = { homeAssistant: true };
+  return {
+    location, listeners, previous,
+    history: {
+      state,
+      replaceState(currentState, _title, url) {
+        assert.equal(currentState, state);
+        location.href = url.href;
+      },
+      pushState(currentState, _title, url) {
+        assert.equal(currentState, state);
+        previous.push(location.href);
+        location.href = url.href;
+      },
+    },
+    addEventListener(name, callback) { listeners.set(name, callback); },
+    removeEventListener(name) { listeners.delete(name); },
+  };
+}
+
+test("dashboard restores the thread from the URL and tracks thread changes", async () => {
   function element() {
     return {
       children: [], checked: false, listeners: new Map(), textContent: "",
       append(...children) { this.children.push(...children); },
       replaceChildren(...children) { this.children = children; },
       setAttribute() {},
+      classList: { toggle() {} },
+      focus() {},
       addEventListener(event, listener) { this.listeners.set(event, listener); },
       pause() {},
     };
@@ -20,29 +46,42 @@ test("dashboard opens saved history and Trash switches to the archived chat", as
     if (!nodes.has(id)) nodes.set(id, element());
     return nodes.get(id);
   };
-  const thread = { id: "saved", title: "Saved conversation", updated: "2026-12-11T12:00:00Z", last_channel: "voice" };
+  const thread = { id: "a".repeat(32), title: "Saved conversation", updated: "2026-12-11T12:00:00Z", last_channel: "voice" };
+  const latest = { ...thread, id: "b".repeat(32), title: "Latest conversation", updated: "2026-12-11T12:05:00Z" };
+  const newThread = { ...thread, id: "c".repeat(32), title: "New conversation" };
+  const missing = "d".repeat(32);
   const created = "2026-12-11T11:59:50Z";
   const responseSentAt = thread.updated;
-  const deleted = { ...thread, id: "deleted", title: "Deleted conversation", archived: 1, owner: "household" };
+  const deleted = { ...thread, id: "e".repeat(32), title: "Deleted conversation", archived: 1, owner: "household" };
   const requests = [];
   const responses = {
     "api/status": { demo: false, has_key: true, settings: { model: "fixture" } },
     "api/satellites": { enabled: false, paired: [] },
-    "api/threads": [thread],
-    "api/threads/saved": { thread, turns: [
+    "api/threads": [latest, thread],
+    ["api/threads/" + latest.id]: { thread: latest, turns: [] },
+    ["api/threads/" + newThread.id]: { thread: newThread, turns: [] },
+    ["api/threads/" + thread.id]: { thread, turns: [
       { user_text: "My saved question", response: "My saved answer", created, response_sent_at: responseSentAt },
       { user_text: "My older question", response: "My older answer", created, response_sent_at: null },
     ] },
     "api/threads?archived=1": [deleted],
-    "api/threads/deleted": { thread: deleted, turns: [] },
+    ["api/threads/" + deleted.id]: { thread: deleted, turns: [] },
   };
+  const window = createWindow("https://example.test/#chat/" + thread.id);
   const context = vm.createContext({
     document: { getElementById: get, createElement: element, querySelectorAll: () => [] },
-    window: { location: { hash: "" }, addEventListener() {} },
+    URL, window, queueMicrotask,
     renderMarkdown(node, text) { node.textContent = text; },
     setInterval() {},
     async fetch(path, options) {
       requests.push(path);
+      if (path === "api/threads/" + missing) {
+        return { ok: false, status: 404, async json() { return { error: "This conversation is unavailable." }; } };
+      }
+      if (path === "api/threads" && options.method === "POST") {
+        responses[path].unshift(newThread);
+        return { ok: true, async json() { return newThread; } };
+      }
       assert.equal(options.method, undefined);
       assert.ok(path in responses, `Unexpected request ${path}`);
       return { ok: true, async json() { return responses[path]; } };
@@ -54,8 +93,8 @@ test("dashboard opens saved history and Trash switches to the archived chat", as
   }
   await new Promise(setImmediate);
 
-  assert.equal(get("thread-list").children[0].children[0].textContent, thread.title);
-  assert.equal(get("thread-list").children[0].children[2].textContent, "Browser voice");
+  assert.equal(get("thread-list").children[0].children[0].textContent, latest.title);
+  assert.equal(get("thread-list").children[1].children[2].textContent, "Browser voice");
   assert.equal(get("thread-title").textContent, thread.title);
   const messages = get("messages").children.filter((node) => node.className?.startsWith("message "));
   assert.equal(messages[0].children[0].textContent, "My saved question");
@@ -65,16 +104,41 @@ test("dashboard opens saved history and Trash switches to the archived chat", as
   ]);
   assert.equal(get("mic").disabled, false);
 
+  await get("thread-list").children[0].listeners.get("click")();
+  assert.equal(window.location.hash, "#chat/" + latest.id);
+  assert.equal(get("thread-title").textContent, latest.title);
+  const forward = window.location.href;
+  window.location.href = window.previous.pop();
+  await window.listeners.get("popstate")();
+  assert.equal(get("thread-title").textContent, thread.title);
+
+  vm.runInContext("voiceActive = true", context);
+  window.location.href = forward;
+  await window.listeners.get("popstate")();
+  assert.equal(get("thread-title").textContent, thread.title);
+  vm.runInContext("voiceActive = false; syncComposer()", context);
+  await new Promise(setImmediate);
+  assert.equal(get("thread-title").textContent, latest.title);
+
   const toggle = get("thread-archived");
   await toggle.listeners.get("click")();
+  assert.equal(window.location.hash, "#chat/" + deleted.id);
   assert.equal(get("thread-list").children[0].children[0].textContent, deleted.title);
   assert.equal(get("thread-title").textContent, deleted.title);
   assert.equal(get("thread-source").textContent, "Home speaker");
   assert.equal(get("composer").hidden, true);
   assert.equal(get("thread-restore-bar").hidden, false);
   await toggle.listeners.get("click")();
-  assert.equal(get("thread-title").textContent, thread.title);
+  assert.equal(window.location.hash, "#chat/" + latest.id);
   assert.equal(get("composer").hidden, false);
+
+  await get("thread-new").listeners.get("click")();
+  assert.equal(window.location.hash, "#chat/" + newThread.id);
+  assert.equal(get("thread-title").textContent, newThread.title);
+  window.location.hash = "#chat/" + missing;
+  await window.listeners.get("hashchange")();
+  assert.equal(window.location.hash, "#chat/" + newThread.id);
+  assert.equal(get("thread-status").textContent, "This conversation is unavailable.");
 
   vm.runInContext("voiceActive = true", context);
   const count = requests.length;
@@ -84,25 +148,6 @@ test("dashboard opens saved history and Trash switches to the archived chat", as
 
 test("dashboard routes use the Home Assistant address bar and restore subtabs on navigation", async () => {
   const source = readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/app.js"), "utf8");
-  const createWindow = (address) => {
-    const location = new URL(address);
-    const listeners = new Map();
-    const previous = [];
-    const state = { homeAssistant: true };
-    return {
-      location, listeners, previous,
-      history: {
-        state,
-        pushState(currentState, _title, url) {
-          assert.equal(currentState, state);
-          previous.push(location.href);
-          location.href = url.href;
-        },
-      },
-      addEventListener(name, callback) { listeners.set(name, callback); },
-      removeEventListener(name) { listeners.delete(name); },
-    };
-  };
   const host = createWindow("https://example.test/my-dashboard?mode=full#devices/speakers");
   const child = createWindow("https://example.test/ingress/");
   child.parent = host;
