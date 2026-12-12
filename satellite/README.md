@@ -21,7 +21,7 @@ The `bratan_voice` integration routes selected local wake words on ThirdReality 
 
 Install on Home Assistant Core 2026.12 as follows.
 
-1. Pair each speaker with Home Assistant through ESPHome. Select a Bratan MicroWakeWord model on the device page. On Voice PE versions that accept custom wake words, place the MicroWakeWord `.json` and matching `.tflite` files in `custom_wake_words/` under the Home Assistant configuration directory, restart Core, and select the model. ThirdReality can also load a model installed on the device. If ThirdReality offers a **Speech Processing** select, choose **Home Assistant** so it sends microphone audio to HA.
+1. Pair each speaker with Home Assistant through ESPHome. Select a Bratan MicroWakeWord model on the device page. Voice PE runs only the models compiled into its firmware, so build it with the model as described in [Voice PE firmware](#voice-pe-firmware-with-a-bratan-wake-word). Home Assistant also offers models from `custom_wake_words/` in the Voice PE wake word list, but the stock firmware cannot run them, and selecting one leaves the device without a wake word. ThirdReality can also load a model installed on the device. If ThirdReality offers a **Speech Processing** select, choose **Home Assistant** so it sends microphone audio to HA.
 2. Enable `satellite_listener` in the Bratan app, assign host port `8102`, and restart the app. The listener accepts `/ssl/bratan-satellite.pem` and `/ssl/bratan-satellite.key`, or the existing `/ssl/fullchain.pem` and `/ssl/privkey.pem`. For a local self-signed certificate, include `IP:127.0.0.1` as a subject alternative name on HAOS and copy the public certificate to the Core configuration directory. Keep the private key in `/ssl`.
 3. Create a token for each device under **Bratan AI → Secrets → Voice satellites**. Copy `home_assistant/custom_components/bratan_voice` from this directory into the `custom_components` directory under the HA configuration directory. Configure the paired speaker with its `assist_satellite` entity and native ESPHome media player from the same device. Store the token in `secrets.yaml`.
 
@@ -35,13 +35,14 @@ bratan_voice:
       token: !secret bratan_room_token
       wake_words: [Братан, ru_bratan_mww]
       # stream: auto  # auto (default), flac or wav
+      # prime_ms: 1600  # audio buffered before a streamed reply starts
 ```
 
 4. Restart Core. Say «Братан», ask a question, then say `stop` during the answer. Ask a follow-up after the listening indicator returns. With a publicly trusted certificate, omit `ca_file` and use the certificate's hostname in `url`. The speaker must be able to reach the internal Home Assistant URL for the audio announcement.
 
 The integration uses the native ESPHome Assist subscription in Home Assistant Core 2026.12. Check it after a Core or device firmware update. Other ESPHome speakers can use the same path if they expose native TCP microphone audio and a separate announcement player, and report native voice announcement completion. Add each speaker as another entry under `speakers` with its own pairing token.
 
-Home Assistant streams each reply to the player as FLAC while Bratan is still synthesizing it. It hands the URL to the player once 1.6 seconds of audio are buffered, or when a shorter reply is complete; the stock ThirdReality player played through a 1.5-second transport stall with that much buffered. The format follows the announcement format the player declares to Home Assistant: Voice PE declares 48 kHz FLAC. Players that declare nothing, such as the ThirdReality, and players that only declare other formats receive the complete reply as a finite WAV file, as does any speaker configured with `stream: wav`. `stream: flac` forces 24 kHz streamed FLAC; on the stock ThirdReality player (libmpv 0.35.1 with FFmpeg 4.4.4) it ended with an error after the first buffered second and also failed the next announcement. Avoid streamed CAF on the ThirdReality: larger CAF replies failed to play. The device can fetch the URL again while the announcement is active. Home Assistant removes the URL when playback ends or is stopped. The integration logs each speaker's chosen format when it attaches.
+Home Assistant streams each reply to the player as FLAC while Bratan is still synthesizing it. It hands the URL to the player once `prime_ms` of audio (1.6 seconds by default) is buffered, or when a shorter reply is complete; the stock ThirdReality player played through a 1.5-second transport stall with that much buffered. Voice PE 26.9.0 started playing 0.4–0.85 seconds after receiving the URL. After an underrun it waited for more audio and finished the reply, and with `prime_ms: 400` it played a reply arriving at real-time speed in full. The format follows the announcement format the player declares to Home Assistant: Voice PE declares 48 kHz FLAC. Players that declare nothing, such as the ThirdReality, and players that only declare other formats receive the complete reply as a finite WAV file, as does any speaker configured with `stream: wav`. `stream: flac` forces 24 kHz streamed FLAC; on the stock ThirdReality player (libmpv 0.35.1 with FFmpeg 4.4.4) it ended with an error after the first buffered second and also failed the next announcement. Avoid streamed CAF on the ThirdReality: larger CAF replies failed to play. The device can fetch the URL again while the announcement is active. Home Assistant removes the URL when playback ends or is stopped. The integration logs each speaker's chosen format when it attaches.
 
 Speech is transcribed live while the user talks, and the shared text agent starts speculatively after a short pause. Bratan saves the turn, allows home changes and releases the reply only after the configured speech pause; see the [voice lifecycle](../docs/live.md). The Usage view shows the estimated transcription cost and the reply synthesis charge alongside text. The dashboard uses the same voice session.
 
@@ -52,6 +53,16 @@ Speech is transcribed live while the user talks, and the shared text agent start
 Home Assistant starts queuing microphone packets as soon as it receives them after the wake request. It holds up to 24 seconds in memory while the local connection starts, then forwards the oldest queued audio first without imposing a playback-speed delay. On ESPHome devices that supply buffered wake audio, the bridge accepts the trigger immediately and strips the tagged wake-word prefix while keeping subsequent audio. Enable debug logging for `custom_components.bratan_voice` to see connection time and queued audio duration.
 
 ThirdReality firmware v1.2.6 starts its native stream after the wake chime and the player's drain interval. Home Assistant receives microphone audio from that point forward. The Bratan integration works with the stock firmware.
+
+### Voice PE firmware with a Bratan wake word
+
+`voice_pe/build.sh` builds the official Voice PE release with one extra microWakeWord model and can flash it over the network. Pass the model's `.json` manifest; its `.tflite` must be next to it. The script needs `uv`, `curl` and `python3`, and caches the toolchain in `~/.cache/bratan-voice-pe`.
+
+```sh
+satellite/voice_pe/build.sh path/to/model.json --upload DEVICE_ADDRESS
+```
+
+`VOICE_PE_TAG` selects the release (default `26.9.0`), and the release's build workflow names the ESPHome version. The script pins the release's `dev` references to that tag. The firmware keeps the device name, Wi-Fi and the encryption key that Home Assistant set, so the device stays paired. On the first connection after flashing it makes the Bratan model the active wake word. After that, changes made in Home Assistant persist. The model keeps its manifest cutoff, and **Wake word sensitivity** applies to the stock models only. The build removes the stock firmware update entity, because installing Nabu Casa's build would remove the Bratan wake word. Rebuild with a newer `VOICE_PE_TAG` instead. To return to stock firmware, flash the release's `home-assistant-voice-esp32s3.ota.bin` with ESPHome OTA.
 
 ## Satellite audio protocol
 

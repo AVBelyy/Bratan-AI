@@ -1,0 +1,49 @@
+# Home Assistant Voice PE firmware with a Bratan microWakeWord model: the official release
+# build (home-assistant-voice.factory.yaml) plus one compiled-in model. build.sh fetches the
+# release into stock/, pins its moving `dev` references to the release tag and copies the
+# model to wake_words/bratan.json.
+
+substitutions:
+  firmware_version: bratan
+
+packages:
+  stock: !include stock/home-assistant-voice.factory.yaml
+
+esphome:
+  project:
+    name: Nabu Casa.Home Assistant Voice PE
+    version: ${firmware_version}
+
+micro_wake_word:
+  models:
+    # The model keeps its manifest cutoff; Wake word sensitivity tunes the stock models only.
+    - model: wake_words/bratan.json
+      id: bratan_wake_word
+
+globals:
+  - id: bratan_wake_word_selected
+    type: bool
+    restore_value: true
+    initial_value: "false"
+
+api:
+  on_client_connected:
+    # Only on the first connection after flashing: make the Bratan model the active wake word
+    # before Home Assistant reads the voice configuration. Later choices in Home Assistant's
+    # Wake word select persist as usual.
+    - if:
+        condition:
+          lambda: return !id(bratan_wake_word_selected);
+        then:
+          - micro_wake_word.disable_model: okay_nabu
+          - micro_wake_word.disable_model: hey_jarvis
+          - micro_wake_word.disable_model: hey_mycroft
+          - micro_wake_word.enable_model: bratan_wake_word
+          - lambda: id(bratan_wake_word_selected) = true;
+
+# The stock update entity would install Nabu Casa's build, which has no Bratan wake word.
+# Rebuild from a newer release tag instead.
+update: !remove
+dashboard_import: !remove
+switch:
+  - id: !remove beta_firmware

@@ -1,0 +1,66 @@
+#!/bin/sh
+# Build Home Assistant Voice PE firmware that adds a Bratan microWakeWord model to the
+# official release, and optionally flash it over the network with ESPHome OTA.
+#
+#   satellite/voice_pe/build.sh MODEL.json [--upload DEVICE_ADDRESS]
+#
+# MODEL.json is a microWakeWord manifest next to its .tflite. VOICE_PE_TAG selects the
+# release (default 26.9.0); its build workflow names the ESPHome version. Needs uv, curl and
+# python3. The toolchain and build cache live in BRATAN_VOICE_PE_CACHE.
+set -eu
+
+usage() { echo "usage: $0 MODEL.json [--upload DEVICE_ADDRESS]" >&2; exit 2; }
+[ $# -eq 1 ] || { [ $# -eq 3 ] && [ "$2" = "--upload" ]; } || usage
+model=$1
+upload=${3:-}
+tag=${VOICE_PE_TAG:-26.9.0}
+cache=${BRATAN_VOICE_PE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/bratan-voice-pe}
+work=$cache/build-$tag
+release=https://raw.githubusercontent.com/esphome/home-assistant-voice-pe/$tag
+here=$(cd "$(dirname "$0")" && pwd)
+
+mkdir -p "$work/stock" "$work/wake_words"
+for name in home-assistant-voice.yaml home-assistant-voice.factory.yaml; do
+  curl -fsSL "$release/$name" -o "$work/stock/$name"
+done
+# The release pulls its voice_kit component and sounds from the moving dev branch.
+sed -i.orig -e "s#/raw/dev/sounds/#/raw/$tag/sounds/#" -e "s#^      ref: dev\$#      ref: $tag#" \
+  "$work/stock/home-assistant-voice.yaml"
+if grep -n -e "ref: dev" -e "/raw/dev/" "$work/stock/home-assistant-voice.yaml"; then
+  echo "The release has another dev reference; pin it before building." >&2
+  exit 1
+fi
+esphome_version=$(curl -fsSL "$release/.github/workflows/build.yml" |
+  sed -n 's/^ *esphome-version: *//p')
+[ -n "$esphome_version" ] || { echo "No ESPHome version in the $tag build workflow." >&2; exit 1; }
+
+python3 - "$model" "$work/wake_words" <<'EOF'
+import json
+import shutil
+import sys
+from pathlib import Path
+
+source, target = Path(sys.argv[1]), Path(sys.argv[2])
+manifest = json.loads(source.read_text())
+if manifest.get("type") != "micro":
+    sys.exit("Expected a microWakeWord manifest.")
+shutil.copyfile(source.parent / manifest["model"], target / "bratan.tflite")
+manifest["model"] = "bratan.tflite"
+(target / "bratan.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+print(f"Wake word {manifest['wake_word']!r}, cutoff {manifest['micro']['probability_cutoff']}")
+EOF
+cp "$here/bratan-voice-pe.yaml" "$work/"
+
+venv=$cache/esphome-$esphome_version
+if [ ! -x "$venv/bin/esphome" ]; then
+  uv venv --python 3.13 "$venv"
+  uv pip install --python "$venv/bin/python" "esphome==$esphome_version"
+fi
+export ESPHOME_DATA_DIR="$cache/data" PLATFORMIO_CORE_DIR="$cache/platformio"
+cd "$work"
+"$venv/bin/esphome" -s firmware_version "$tag+bratan" compile bratan-voice-pe.yaml
+if [ -n "$upload" ]; then
+  "$venv/bin/esphome" -s firmware_version "$tag+bratan" upload bratan-voice-pe.yaml \
+    --device "$upload"
+fi
+echo "Firmware: $ESPHOME_DATA_DIR/build/home-assistant-voice/.pioenvs/home-assistant-voice/firmware.ota.bin"

@@ -45,6 +45,7 @@ EVENT = VoiceAssistantEventType
 PLAYBACK_PATH = "/api/bratan_voice/playback"
 # Publish a streamed reply once this much audio is buffered (or the reply is complete). The
 # stock ThirdReality player played streamed FLAC through a 1.5 s transport stall with 1.6 s.
+# Voice PE waits through an underrun and resumes, so it can start from a smaller buffer.
 PRIME_MS = 1600
 STALL_LOG_MS = 500
 STALL_ABANDON_SECONDS = 30
@@ -76,6 +77,8 @@ CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({
         # auto: FLAC streaming in the player's announcement format, or a finite WAV reply if the
         # player only declares other formats. wav always waits for the complete reply.
         vol.Optional("stream", default="auto"): vol.In(["auto", "flac", "wav"]),
+        # Streamed replies only: how much audio to buffer before handing the URL to the player.
+        vol.Optional("prime_ms", default=PRIME_MS): vol.All(cv.positive_int, vol.Range(max=10_000)),
     })]),
 })}, extra=vol.ALLOW_EXTRA)
 
@@ -189,11 +192,12 @@ class AudioView(HomeAssistantView):
 
 
 class Speaker:
-    def __init__(self, hass, native, player, view, stream="auto"):
+    def __init__(self, hass, native, player, view, stream="auto", prime_ms=PRIME_MS):
         self.hass = hass
         self.native = native
         self.player = player
         self.view = view
+        self.prime_ms = prime_ms
         self.base_url = get_url(hass, allow_external=False).rstrip("/")
         self.format, self.rate, self.channels = announcement_format(
             getattr(player._static_info, "supported_formats", None), stream)
@@ -248,7 +252,7 @@ class Speaker:
     def ready(self):
         """A streamed reply can start before it is complete."""
         return (self.key is None and self.playback is not None and self.playback.streaming
-                and self.playback.duration_ms >= PRIME_MS)
+                and self.playback.duration_ms >= self.prime_ms)
 
     def end_reply(self):
         if self.playback is not None and self.playback.streaming:
@@ -383,7 +387,7 @@ class Binding:
             return 0
         try:
             speaker = Speaker(self.hass, self.native, self.player, self.view,
-                              self.options["stream"])
+                              self.options["stream"], self.options["prime_ms"])
         except NoURLAvailableError:
             _LOGGER.warning("Bratan Live requires an internal Home Assistant URL for playback")
             return None
@@ -478,8 +482,9 @@ async def async_setup(hass, config):
                     f"{getattr(item, 'num_channels', 0)}/{getattr(item, 'purpose', '?')}"
                     for item in getattr(player._static_info, "supported_formats", None) or []
                 ]
-                _LOGGER.info("Bratan Live attached to %s: replies as %s %d Hz %d ch "
+                _LOGGER.info("Bratan Live attached to %s: replies as %s %d Hz %d ch%s "
                              "(declared formats: %s)", name, kind, rate, channels,
+                             f", streamed after {options['prime_ms']} ms" if kind == "flac" else "",
                              ", ".join(declared) or "none")
 
     async def started(event):
