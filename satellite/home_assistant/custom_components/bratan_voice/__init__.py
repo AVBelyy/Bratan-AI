@@ -299,7 +299,7 @@ class Speaker:
         self.view.streams[self.key] = clip
         mark("clip_published", format=extension, rate=clip.rate, channels=clip.channels,
              buffered_ms=pcm_bytes * 1000 // (LIVE_RATE * SAMPLE_BYTES),
-             complete=not self.receiving)
+             complete=not playback.streaming or playback.finished)
         self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "0"})
         self.event(EVENT.VOICE_ASSISTANT_TTS_START, {"text": self.text})
         sent = self.event(EVENT.VOICE_ASSISTANT_TTS_END, {

@@ -163,7 +163,8 @@ class StreamingAudioTest(unittest.IsolatedAsyncioTestCase):
         voice_pe = [Format(format="flac", sample_rate=48000, num_channels=2, purpose=0),
                     Format(format="flac", sample_rate=48000, num_channels=1, purpose=1)]
         self.assertEqual(audio.announcement_format(voice_pe), ("flac", 48000, 1))
-        self.assertEqual(audio.announcement_format([]), ("flac", 24000, 1))  # ThirdReality
+        self.assertEqual(audio.announcement_format([]), ("wav", 24000, 1))  # ThirdReality
+        self.assertEqual(audio.announcement_format([], "flac"), ("flac", 24000, 1))
         mp3_only = [Format(format="mp3", sample_rate=44100, num_channels=1, purpose=1)]
         self.assertEqual(audio.announcement_format(mp3_only), ("wav", 24000, 1))
         self.assertEqual(audio.announcement_format(mp3_only, "flac"), ("flac", 24000, 1))

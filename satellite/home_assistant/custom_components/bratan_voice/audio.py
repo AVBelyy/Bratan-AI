@@ -28,9 +28,11 @@ def announcement_format(declared, option="auto"):
         rate = getattr(flac, "sample_rate", 0) or LIVE_RATE
         channels = min(max(getattr(flac, "num_channels", 1) or 1, 1), 2)
         return "flac", rate if rate in FLAC_RATE_CODES else LIVE_RATE, channels
-    if not formats or option == "flac":
-        # Players that declare nothing (ThirdReality) decode FLAC with their media library.
+    if option == "flac":
         return "flac", LIVE_RATE, 1
+    # Players that declare nothing get the finite WAV known to play to the end. The stock
+    # ThirdReality player (libmpv 0.35.1, FFmpeg 4.4.4) ended this streamed FLAC with an error
+    # after its first buffered frames, then also failed the next announcement.
     return "wav", LIVE_RATE, 1
 
 
