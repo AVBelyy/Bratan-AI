@@ -442,6 +442,68 @@ let settingsRequest;
 let deviceView = "inventory";
 let settingsView = "voice-settings";
 
+const dashboardRoutes = new Map([
+  ["chat", ["chat"]],
+  ["usage", ["spending"]],
+  ["devices/inventory", ["home", "inventory"]],
+  ["devices/speakers", ["home", "speakers"]],
+  ["devices/permissions", ["home", "permissions"]],
+  ["settings/voice", ["settings", "voice-settings"]],
+  ["settings/openai", ["settings", "secrets"]],
+  ["settings/memories", ["settings", "knowledge"]],
+  ["settings/prompt-and-tools", ["settings", "advanced-settings"]],
+]);
+
+function dashboardUrlWindow() {
+  // Home Assistant reloads the ingress iframe with a fresh URL. Keep the route in its
+  // address bar when the dashboard is embedded in Home Assistant on the same origin.
+  try {
+    if (window.frameElement?.ownerDocument.querySelector("home-assistant")) return window.parent;
+  } catch {
+    // A cross-origin embed can only update its own URL.
+  }
+  return window;
+}
+
+const urlWindow = dashboardUrlWindow();
+const dashboardPathname = urlWindow.location.pathname;
+let activeRoute;
+
+function restoreDashboardRoute() {
+  if (urlWindow.location.pathname !== dashboardPathname) return;
+  const path = urlWindow.location.hash.slice(1);
+  const section = path.split("/", 1)[0];
+  const defaultPath = section === "devices" ? "devices/inventory" :
+    section === "settings" ? "settings/voice" : "chat";
+  const route = dashboardRoutes.get(path) ?? dashboardRoutes.get(defaultPath);
+  if (activeRoute === route) return;
+  activeRoute = route;
+  return showView(...route);
+}
+
+function navigateDashboard(view, panel) {
+  const destination = panel ?? ({ home: deviceView, settings: settingsView })[view];
+  const [path] = [...dashboardRoutes].find(([, [id, child]]) => id === view && child === destination);
+  if (urlWindow.location.hash !== "#" + path) {
+    const url = new URL(urlWindow.location.href);
+    url.hash = path;
+    urlWindow.history.pushState(urlWindow.history.state, "", url);
+  }
+  return restoreDashboardRoute();
+}
+
+function startDashboardNavigation() {
+  urlWindow.addEventListener("popstate", restoreDashboardRoute);
+  urlWindow.addEventListener("hashchange", restoreDashboardRoute);
+  return restoreDashboardRoute();
+}
+
+window.addEventListener("pageshow", startDashboardNavigation);
+window.addEventListener("pagehide", () => {
+  urlWindow.removeEventListener("popstate", restoreDashboardRoute);
+  urlWindow.removeEventListener("hashchange", restoreDashboardRoute);
+});
+
 function showPanel(attribute, id) {
   for (const button of document.querySelectorAll("[" + attribute + "]")) {
     const panel = button.getAttribute(attribute);
@@ -474,23 +536,27 @@ function showSettings(id) {
   return settingsRequest;
 }
 
-function showView(id) {
+function showView(id, panel) {
   showPanel("data-view", id);
   if (id !== "home") dismissPairing();
   if (id !== "settings") closeKeyForm();
-  if (id === "home") return showDevices(deviceView);
-  if (id === "settings") return showSettings(settingsView);
+  if (id === "home") return showDevices(panel);
+  if (id === "settings") return showSettings(panel);
   if (id === "spending") return loadUsage().catch((error) => showStatus("spending", error.message));
-  if (id === "chat" && !composerBusy()) return refreshVisibleHistory().catch((error) => showStatus("thread", error.message));
+  if (!activeThreadId) return initializeThreads();
+  if (!composerBusy()) return refreshVisibleHistory().catch((error) => showStatus("thread", error.message));
 }
 
-for (const [attribute, show] of [["data-view", showView], ["data-device-view", showDevices], ["data-settings-view", showSettings]]) {
+for (const button of document.querySelectorAll("[data-view]")) {
+  button.addEventListener("click", () => navigateDashboard(button.dataset.view));
+}
+for (const [attribute, view] of [["data-device-view", "home"], ["data-settings-view", "settings"]]) {
   for (const button of document.querySelectorAll("[" + attribute + "]")) {
-    button.addEventListener("click", () => show(button.getAttribute(attribute)));
+    button.addEventListener("click", () => navigateDashboard(view, button.getAttribute(attribute)));
   }
 }
 
-el("chat-usage").addEventListener("click", () => showView("spending"));
+el("chat-usage").addEventListener("click", () => navigateDashboard("spending"));
 for (const button of document.querySelectorAll("[data-limit]")) {
   button.addEventListener("click", () => editLimit(button.dataset.limit));
 }

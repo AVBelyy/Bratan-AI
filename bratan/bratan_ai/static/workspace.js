@@ -748,7 +748,7 @@ async function refreshHouseholdReviews() {
   target.hidden = target.children.length === 0;
 }
 
-initializeThreads();
+startDashboardNavigation();
 setInterval(() => {
   if (!document.hidden && !el("chat").hidden && !composerBusy()) refreshVisibleHistory().catch(() => {});
 }, 15000);

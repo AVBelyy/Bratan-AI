@@ -38,7 +38,7 @@ test("dashboard opens saved history and Trash switches to the archived chat", as
   };
   const context = vm.createContext({
     document: { getElementById: get, createElement: element, querySelectorAll: () => [] },
-    window: { addEventListener() {} },
+    window: { location: { hash: "" }, addEventListener() {} },
     renderMarkdown(node, text) { node.textContent = text; },
     setInterval() {},
     async fetch(path, options) {
@@ -80,4 +80,84 @@ test("dashboard opens saved history and Trash switches to the archived chat", as
   const count = requests.length;
   await toggle.listeners.get("click")();
   assert.equal(requests.length, count);
+});
+
+test("dashboard routes use the Home Assistant address bar and restore subtabs on navigation", async () => {
+  const source = readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/app.js"), "utf8");
+  const createWindow = (address) => {
+    const location = new URL(address);
+    const listeners = new Map();
+    const previous = [];
+    const state = { homeAssistant: true };
+    return {
+      location, listeners, previous,
+      history: {
+        state,
+        pushState(currentState, _title, url) {
+          assert.equal(currentState, state);
+          previous.push(location.href);
+          location.href = url.href;
+        },
+      },
+      addEventListener(name, callback) { listeners.set(name, callback); },
+      removeEventListener(name) { listeners.delete(name); },
+    };
+  };
+  const host = createWindow("https://example.test/my-dashboard?mode=full#devices/speakers");
+  const child = createWindow("https://example.test/ingress/");
+  child.parent = host;
+  child.frameElement = { ownerDocument: { querySelector: () => ({}) } };
+
+  async function openDashboard(window) {
+    const nodes = new Map();
+    const context = vm.createContext({
+      URL, window,
+      document: {
+        getElementById(id) {
+          if (!nodes.has(id)) nodes.set(id, { addEventListener() {} });
+          return nodes.get(id);
+        },
+        querySelectorAll: () => [],
+      },
+      async fetch() {
+        return { ok: true, async json() { return { has_key: true }; } };
+      },
+    });
+    const views = [];
+    vm.runInContext(source, context, { filename: "app.js" });
+    context.showView = (...view) => views.push(view);
+    vm.runInContext("startDashboardNavigation()", context);
+    await new Promise(setImmediate);
+    return { context, views };
+  }
+
+  const { context, views } = await openDashboard(child);
+  assert.deepEqual(views, [["home", "speakers"]]);
+  vm.runInContext('navigateDashboard("settings", "secrets")', context);
+  assert.equal(host.location.href, "https://example.test/my-dashboard?mode=full#settings/openai");
+  assert.equal(child.location.href, "https://example.test/ingress/");
+  assert.deepEqual(views.at(-1), ["settings", "secrets"]);
+
+  vm.runInContext('navigateDashboard("settings", "secrets")', context);
+  assert.equal(host.previous.length, 1);
+  host.location.href = host.previous.pop();
+  host.listeners.get("popstate")();
+  host.listeners.get("hashchange")();
+  assert.deepEqual(views, [["home", "speakers"], ["settings", "secrets"], ["home", "speakers"]]);
+  const dashboardUrl = host.location.href;
+  host.location.href = "https://example.test/another-panel#usage";
+  host.listeners.get("popstate")();
+  assert.equal(views.length, 3);
+  host.location.href = dashboardUrl;
+  child.listeners.get("pagehide")();
+  assert.equal(host.listeners.size, 0);
+
+  const reloaded = await openDashboard(child);
+  assert.deepEqual(reloaded.views, [["home", "speakers"]]);
+
+  const standalone = createWindow("https://example.test/#settings");
+  const standaloneDashboard = await openDashboard(standalone);
+  assert.deepEqual(standaloneDashboard.views, [["settings", "voice-settings"]]);
+  vm.runInContext('navigateDashboard("spending")', standaloneDashboard.context);
+  assert.equal(standalone.location.hash, "#usage");
 });
