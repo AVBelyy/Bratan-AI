@@ -215,6 +215,10 @@
         <form id="voice-form">
           <h3>During a voice conversation</h3>
           <div class="setting-row">
+            <label for="reply-voice">Reply voice <small>An OpenAI realtime voice, such as cedar or marin. Checked with OpenAI when you save.</small></label>
+            <input id="reply-voice" type="text" required maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off">
+          </div>
+          <div class="setting-row">
             <label for="live-pause">Wait through a pause <small>Time for a pause while you’re speaking.</small></label>
             <div class="number-field"><input id="live-pause" type="number" min="0.5" max="15" step="0.5" required aria-label="Wait through a pause in seconds"> sec</div>
           </div>

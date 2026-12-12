@@ -248,6 +248,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--canvas);
 .setting-row select { max-width: min(58%, 25rem); }
 .setting-row .number-field { display: flex; align-items: center; gap: .35rem; color: var(--muted); }
 .setting-row input[type="number"] { width: 5rem; }
+.setting-row input[type="text"] { width: min(58%, 12rem); }
 #memory-list, #control-exceptions, #satellite-list { margin-top: .7rem; }
 #tool-list details, #standalone-satellite, #orphaned-satellite, #tool-schemas { border-top: 1px solid var(--line); }
 .token-panel { background: var(--canvas); border: 1px solid var(--line); border-radius: 9px; padding: .65rem; }

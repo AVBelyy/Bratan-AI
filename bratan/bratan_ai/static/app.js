@@ -97,6 +97,7 @@ async function loadSettings() {
   el("follow-up-setting").hidden = !settings.save_household_voice;
   el("live-idle").value = settings.live_idle_seconds;
   el("live-pause").value = settings.live_pause_ms / 1000;
+  el("reply-voice").value = settings.reply_voice;
   el("live-max").value = settings.live_max_seconds / 60;
   el("text-prompt").value = settings.text_prompt;
   el("parallel-tools").checked = settings.parallel_tools;
@@ -579,6 +580,7 @@ function saveSettingsForm(section, settingsBody) {
 
 saveSettingsForm("voice", () => ({
   pipeline: el("pipeline").value,
+  reply_voice: el("reply-voice").value.trim(),
   live_idle_seconds: Number(el("live-idle").value),
   live_pause_ms: Math.round(Number(el("live-pause").value) * 1000),
   live_max_seconds: Number(el("live-max").value) * 60,
