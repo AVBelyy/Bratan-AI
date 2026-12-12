@@ -124,8 +124,9 @@ def services(transcripts, spoken=None, *, commit_error=None, speak_error=None):
             pass
 
     class Speech:
-        def __init__(self, store, key, mark):
+        def __init__(self, store, key, mark, voice="cedar"):
             self.mark = mark
+            self.voice = voice
 
         async def open(self):
             pass
@@ -422,7 +423,7 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, _ = services(["Привет"], speak_error=fail)
 
-            async def full_reply(_store, _key, text, emit):
+            async def full_reply(_store, _key, text, emit, _voice=None):
                 await emit(b"cd" * len(text))
 
             with (
@@ -450,7 +451,7 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
     assert any(f"event={expected}" in r.getMessage() for r in caplog.records)
 
 
-def test_unusable_speech_reopens_the_microphone_without_a_turn(tmp_path):
+def test_sound_without_words_keeps_the_microphone_open(tmp_path):
     async def scenario():
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
@@ -458,7 +459,7 @@ def test_unusable_speech_reopens_the_microphone_without_a_turn(tmp_path):
             configure(runtime, save_household_voice=1)
             socket = SpeakerSocket()
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
-            Transcriber, Speech, transcribers, spoken = services([""])
+            Transcriber, Speech, transcribers, spoken = services(["", "Привет"])
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
@@ -467,14 +468,18 @@ def test_unusable_speech_reopens_the_microphone_without_a_turn(tmp_path):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
                 await wait_for(lambda: transcribers and transcribers[0].available)
-                socket.speak()
-                await socket.event("no_speech")
-                socket.put(command="listen")
-                await wait_for(lambda: speaker.phase == "listening")
+                socket.speak()  # a noise transcribed as nothing
+                await wait_for(lambda: transcribers[0].commits == 1)
+                socket.speak()  # the request that follows on the same stream
+                await socket.event("audio_end")
                 socket.put(command="stop")
                 await call
-            assert spoken == [] and not socket.audio
-            assert runtime.journal.list("dashboard-admin") == []
+            # "processing" closes a speaker's microphone; only the real request sent it.
+            assert socket.kinds().count("processing") == 1 and "no_speech" not in socket.kinds()
+            assert spoken == ["Привет, братан. Я на связи."]
+            [thread] = runtime.journal.list("dashboard-admin")
+            page = runtime.journal.page(thread["id"], "dashboard-admin")
+            assert [turn["user_text"] for turn in page["turns"]] == ["Привет"]
 
     asyncio.run(scenario())
 

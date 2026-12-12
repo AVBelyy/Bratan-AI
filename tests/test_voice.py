@@ -236,3 +236,67 @@ def test_backend_exception_reports_terminal_result_and_next_turn_keeps_request(t
     asyncio.run(scenario())
 
 
+
+
+def test_reply_voice_is_checked_with_openai_when_it_changes(tmp_path):
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            app.state.runtime.demo = False  # the demo skips the OpenAI check
+            http = HTTP(app)
+            checks = []
+
+            async def check_voice(key, voice):
+                checks.append(voice)
+                if voice != "marin":
+                    return "Invalid value: 'onyx'. Supported values are: 'marin' and 'cedar'."
+                return None
+
+            with (
+                patch("bratan_ai.web.check_voice", check_voice),
+                patch("bratan_ai.web.os.getenv", return_value="fixture"),
+            ):
+                status, content = await http.post("/api/settings", {"reply_voice": "onyx"})
+                assert status == 400
+                assert "Supported values are: 'marin' and 'cedar'" in json.loads(content)["error"]
+                assert (await http.post("/api/settings", {"reply_voice": " Marin "}))[0] == 200
+                assert (await http.post("/api/settings", {"live_pause_ms": 2000}))[0] == 200
+                assert (await http.post("/api/settings", {"reply_voice": "two words"}))[0] == 400
+            assert checks == ["onyx", "marin"]  # unchanged and malformed names are not sent
+        assert Store(tmp_path).settings()["reply_voice"] == "marin"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("reply", "reason"), [
+    ({"type": "session.updated"}, None),
+    ({"type": "error", "error": {"code": "invalid_value", "message": "Invalid value: 'onyx'."}},
+     "Invalid value: 'onyx'."),
+])
+def test_check_voice_asks_openai_without_requesting_audio(reply, reason):
+    from bratan_ai.speech import check_voice
+
+    class Socket:
+        def __init__(self):
+            self.sent = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def recv(self):
+            return json.dumps({"type": "session.created"})
+
+        async def send(self, raw):
+            self.sent.append(json.loads(raw))
+
+        async def __aiter__(self):
+            yield json.dumps(reply)
+
+    socket = Socket()
+    with patch("bratan_ai.speech.connect", lambda *args, **kwargs: socket):
+        assert asyncio.run(check_voice("fixture", "onyx")) == reason
+    assert [event["type"] for event in socket.sent] == ["session.update"]
+    assert socket.sent[0]["session"]["audio"]["output"]["voice"] == "onyx"

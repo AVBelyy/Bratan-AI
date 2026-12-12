@@ -229,8 +229,8 @@ class SpeechStream:
     """A Realtime socket opened before the reply text exists; each segment's PCM is forwarded
     as soon as it is generated."""
 
-    def __init__(self, store, key: str, mark):
-        self.store, self.key, self.mark = store, key, mark
+    def __init__(self, store, key: str, mark, voice: str = SPEECH_VOICE):
+        self.store, self.key, self.mark, self.voice = store, key, mark, voice
         self.socket = None
         self.segments = 0
         self.truncated = 0
@@ -260,7 +260,7 @@ class SpeechStream:
                 "input": [{"type": "message", "role": "user",
                            "content": [{"type": "input_text", "text": script}]}],
                 "audio": {"output": {"format": {"type": "audio/pcm", "rate": SPEECH_RATE},
-                                     "voice": SPEECH_VOICE}},
+                                     "voice": self.voice}},
             }}))
             requested = True
             async with asyncio.timeout(SEGMENT_TIMEOUT):

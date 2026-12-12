@@ -12,6 +12,7 @@ from textwrap import wrap
 
 import requests
 from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
 
 from .errors import AppError
 
@@ -44,12 +45,36 @@ def reported_cost(usage):
     return (6 * input_tokens + 24 * (output_tokens - audio_tokens) + 200 * audio_tokens + 9) // 10
 
 
-async def stream_reply(store, key: str, reply: str, emit):
+async def check_voice(key: str, voice: str) -> str | None:
+    """OpenAI's reason the reply model cannot use this voice, or None when it can.
+
+    Setting the voice on a fresh session generates no audio and costs nothing."""
+    try:
+        async with asyncio.timeout(10), connect(
+            SPEECH_SOCKET, additional_headers={"Authorization": f"Bearer {key}"},
+            proxy=None, open_timeout=5, close_timeout=0.15,
+        ) as socket:
+            await socket.recv()  # session.created
+            await socket.send(json.dumps({"type": "session.update", "session": {
+                "type": "realtime", "audio": {"output": {"voice": voice}}}}))
+            async for raw in socket:
+                event = json.loads(raw)
+                if event.get("type") == "session.updated":
+                    return None
+                if event.get("type") == "error":
+                    error = event.get("error") or {}
+                    return str(error.get("message") or error.get("code") or "Unknown voice.")
+    except (OSError, TimeoutError, ValueError, WebSocketException) as error:
+        raise AppError("OpenAI could not be reached to check the reply voice.", 502) from error
+    raise AppError("OpenAI closed the connection while checking the reply voice.", 502)
+
+
+async def stream_reply(store, key: str, reply: str, emit, voice: str = SPEECH_VOICE):
     for script in speech_parts(reply):
         limit = 280 + len(script) * 3
-        pcm = await synthesize_part(store, key, script, limit)
+        pcm = await synthesize_part(store, key, script, limit, voice)
         if pcm is None:
-            pcm = await synthesize_part(store, key, script, limit * 2)
+            pcm = await synthesize_part(store, key, script, limit * 2, voice)
         if pcm is None:
             raise AppError("The speech service ran out of room to finish the reply.", 502)
         await emit(pcm)
@@ -67,7 +92,7 @@ def speech_parts(reply):
         yield part
 
 
-async def synthesize_part(store, key, script, limit):
+async def synthesize_part(store, key, script, limit, voice=SPEECH_VOICE):
     input_budget = ceil((len(script.encode()) + len(SPEECH_INSTRUCTIONS) + 512) * 0.6)
     receipt = store.reserve(input_budget + limit * 20, billing="speech-reserved")
     requested = False
@@ -93,7 +118,7 @@ async def synthesize_part(store, key, script, limit):
                     }],
                     "audio": {"output": {
                         "format": {"type": "audio/pcm", "rate": SPEECH_RATE},
-                        "voice": SPEECH_VOICE,
+                        "voice": voice,
                     }},
                 },
             }))

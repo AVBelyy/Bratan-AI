@@ -152,7 +152,7 @@ class Speculation:
         self.agent_task = None
         self.speaker_task = None
         self.answering = asyncio.Event()
-        self.speech = SpeechStream(session.app.store, key, self.mark)
+        self.speech = SpeechStream(session.app.store, key, self.mark, session.reply_voice)
         self.opening = None if session.reply_voice_id else asyncio.create_task(self.open_speech())
         # A Live voice session needs the finished script, but its connection can open now.
         self.voice_key = session.reply_voice_key or key
@@ -303,7 +303,8 @@ class Speculation:
             while (segment := await segments.get()) is not None:
                 rest.append(segment)
             try:
-                await stream_reply(self.session.app.store, self.key, " ".join(rest), self.emit)
+                await stream_reply(self.session.app.store, self.key, " ".join(rest), self.emit,
+                                   self.session.reply_voice)
             except SPEECH_ERRORS as fallback:
                 self.speech_failure = (
                     str(fallback) if isinstance(fallback, AppError)
@@ -358,6 +359,7 @@ class VoiceSession(VoiceConversation):
         self.reply_voice_prompt = getattr(app, "reply_voice_prompt", None) or ""
         self.reply_voice_key = getattr(app, "reply_voice_key", None) or ""
         self.pause_ms = settings["live_pause_ms"]
+        self.reply_voice = settings["reply_voice"]
         self.idle_seconds = settings["live_idle_seconds"]
         self.max_seconds = settings["live_max_seconds"]
         self.call_id = call_id or uuid4().hex[:16]
@@ -407,7 +409,7 @@ class VoiceSession(VoiceConversation):
         self.stt_opening = asyncio.create_task(self.stt.open())
 
     async def capture_turn(self, key):
-        """Listen until a confirmed end of speech; returns its speculation, None for no speech."""
+        """Listen until a confirmed end of speech with words; returns its speculation."""
         await self.ensure_transcriber(key)
         detector = TurnDetector(self.pause_ms, TENTATIVE_MS if SPECULATIVE else self.pause_ms,
                                 self.levels)
@@ -467,16 +469,22 @@ class VoiceSession(VoiceConversation):
                     elif event == "confirmed":
                         self.mark("confirmed", gen=generation, pause_ms=self.pause_ms)
                         self.timeline["speech_end"] = self.timeline["confirmed"] - self.pause_ms
-                        self.phase = "processing"
-                        await self.send("processing")
+                        # "processing" closes a speaker's microphone, so it waits for a usable
+                        # transcript. Sound without words keeps listening on the same stream.
                         await speculation.transcribed.wait()
                         if speculation.transcript is None:
                             # Re-raise the transcription error from the speculation.
                             await asyncio.gather(speculation.task)
                         if not speculation.transcript:
-                            confirmed, speculation = speculation, None
-                            await confirmed.cancel("no_speech")
-                            return None
+                            heard, speculation = speculation, None
+                            await heard.cancel("no_speech")
+                            self.mark("turn_summary", outcome="no_speech")
+                            detector = TurnDetector(self.pause_ms, TENTATIVE_MS if SPECULATIVE
+                                                    else self.pause_ms, self.levels)
+                            generation, resumed, streamed, live_turn = 0, False, 0, False
+                            continue
+                        self.phase = "processing"
+                        await self.send("processing")
                         await speculation.prepared.wait()
                         if speculation.turn is None:
                             await asyncio.gather(speculation.task)  # Raises the failure.
@@ -610,13 +618,7 @@ class VoiceSession(VoiceConversation):
                 self.phase = "listening"
                 self.mark("listening")
                 speculation = await self.capture_turn(key)
-                if speculation is None:
-                    self.mark("turn_summary", outcome="no_speech")
-                    self.phase = "reopening_microphone"
-                    await self.send("no_speech", "I didn't catch that. Please try again.")
-                    async with asyncio.timeout(FOLLOW_UP_TIMEOUT):
-                        await self.expect("listen")
-                elif STOP_COMMAND.match(speculation.transcript):
+                if STOP_COMMAND.match(speculation.transcript):
                     await speculation.cancel("stop_command")  # Nothing was saved or changed.
                     self.mark("turn_summary", outcome="stop_command")
                     raise EndCall("stopped")

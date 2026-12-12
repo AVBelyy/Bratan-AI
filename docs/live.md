@@ -15,16 +15,18 @@ closed while a reply plays.
 2. After 0.6 seconds of quiet, Bratan commits the audio and receives the final transcript about
    half a second later. The shared text agent then starts on it speculatively, with the
    conversation's tools and permissions, and `gpt-realtime-2.1-mini` begins rendering the answer
-   with Cedar sentence by sentence. Reads run immediately. Tools that change the home, Home
-   Assistant setup or memories wait, and nothing is saved yet. A custom reply voice reads the
-   finished answer in a GPT-Live session; its connection opens at this point and the session
-   starts once the answer is complete. The agent's connection to OpenAI is opened when speech
-   starts and kept alive between requests.
-3. The configured speech pause (**Wait through speech pauses**) confirms the turn. Bratan then
-   saves the transcript in the thread, lets waiting home changes run and sends the reply audio,
-   which streams to the client while it is still being synthesized. If the user starts speaking
-   again before the pause ends, the speculative work is discarded without side effects and the
-   whole utterance is transcribed again as one recording.
+   sentence by sentence in the reply voice setting (`reply_voice`, Cedar by default; a new
+   value is checked with OpenAI when saved). Reads run immediately. Tools that change the home,
+   Home Assistant setup or memories wait, and nothing is saved yet. A custom voice
+   (`reply_voice_id`) instead reads the finished answer in a GPT-Live session; its connection
+   opens at this point and the session starts once the answer is complete. The agent's
+   connection to OpenAI is opened when speech starts and kept alive between requests.
+3. The configured speech pause (**Wait through speech pauses**) confirms the turn. If the
+   transcript has no words, Bratan keeps listening on the same microphone stream. Otherwise it
+   closes the microphone, saves the transcript in the thread, lets waiting home changes run and
+   sends the reply audio, which streams to the client while it is still being synthesized. If
+   the user starts speaking again before the pause ends, the speculative work is discarded
+   without side effects and the whole utterance is transcribed again as one recording.
 4. Bratan saves the canonical answer, actions and debug trace in the selected thread. The
    microphone reopens after playback finishes. **Stop reply** in the dashboard ends the reply and
    keeps the conversation open for a follow-up. A speaker's local stop word, during a reply or

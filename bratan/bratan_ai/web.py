@@ -32,6 +32,7 @@ from .journal import HOUSEHOLD, Journal, utcnow
 from .knowledge import Knowledge
 from .provider import EFFORTS, MODELS, OpenAIProvider, tool_definitions
 from .satellite import Satellites, satellite_listener
+from .speech import check_voice
 from .store import Store
 from .vault import Vault
 from .voice_session import VoiceSession
@@ -317,13 +318,24 @@ async def settings(request: Request) -> Response:
         raise AppError("Choose a supported model and reasoning effort.")
     if type(minutes) is not int or not 0 <= minutes <= 30 or type(save_voice) is not bool:
         raise AppError("Choose a follow-up window from zero to 30 minutes.")
+    reply_voice = body.get("reply_voice", prior["reply_voice"])
+    if not isinstance(reply_voice, str) or not re.fullmatch(r"[\w.-]{1,64}", reply_voice.strip()):
+        raise AppError("Enter the name of an OpenAI voice for spoken replies.")
+    reply_voice = reply_voice.strip().lower()
+    if reply_voice != prior["reply_voice"] and not app.demo:
+        # OpenAI decides which voices exist; ask it instead of keeping a list here.
+        key = app.store.read_key() or os.getenv("OPENAI_API_KEY")
+        if not key:
+            raise AppError("Add an OpenAI API key in Secrets before choosing a reply voice.")
+        if reason := await check_voice(key, reply_voice):
+            raise AppError(f"OpenAI cannot speak replies with voice “{reply_voice}”: {reason}")
     app.store.save_settings(pipeline,
                             to_micro_dollars(body["daily"]) if "daily" in body else prior["daily"],
                             to_micro_dollars(body["monthly"]) if "monthly" in body else prior["monthly"],
                             model=model, effort=effort, deep_effort=deep_effort,
                             follow_up_minutes=minutes, save_household_voice=int(save_voice),
                             live_idle_seconds=live_idle, live_max_seconds=live_max,
-                            live_pause_ms=live_pause,
+                            live_pause_ms=live_pause, reply_voice=reply_voice,
                             parallel_tools=int(parallel), text_prompt=prompt)
     return await overview(request)
 

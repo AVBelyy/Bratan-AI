@@ -78,6 +78,7 @@ class Store:
             "live_idle_seconds": int(values.get("live_idle_seconds", "15")),
             "live_max_seconds": int(values.get("live_max_seconds", "600")),
             "live_pause_ms": int(values.get("live_pause_ms", "3000")),
+            "reply_voice": values.get("reply_voice", "cedar"),
             "text_prompt": values["text_prompt"],
             "parallel_tools": values["parallel_tools"] == "1",
             "daily": int(values.get("daily", DEFAULT_DAILY)),
