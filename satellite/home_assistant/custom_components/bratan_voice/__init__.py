@@ -33,7 +33,6 @@ from .audio import (
     SILENCE,
     FlacEncoder,
     Playback,
-    Resampler,
     StreamingPlayback,
     announcement_format,
 )
@@ -144,7 +143,6 @@ class AudioView(HomeAssistantView):
         response.enable_chunked_encoding()
         await response.prepare(request)
         encoder = FlacEncoder(clip.rate, clip.channels)
-        resampler = Resampler(LIVE_RATE, clip.rate) if clip.rate != LIVE_RATE else None
         offset, sent, stalls, stalled_ms = 0, 0, 0, 0
         last_write = None
         try:
@@ -166,7 +164,7 @@ class AudioView(HomeAssistantView):
                 if not pcm:
                     break
                 offset += len(pcm)
-                data = encoder.encode(resampler.convert(pcm) if resampler else pcm)
+                data = encoder.encode(pcm)
                 if data:
                     await response.write(data)
                     sent += len(data)
@@ -445,8 +443,7 @@ class Binding:
         if self.call is not None:
             skip = min(self.preroll, len(pcm))
             self.preroll -= skip
-            pcm = pcm[skip:]
-            self.call.feed(pcm)  # Channel 0 is the satellite's enhanced microphone.
+            self.call.feed(pcm[skip:], None if other is None else other[skip:])
         else:
             await self.stock[2](pcm, other)
 

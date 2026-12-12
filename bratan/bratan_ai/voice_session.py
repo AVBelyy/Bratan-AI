@@ -43,6 +43,10 @@ MAX_REQUEST_BLOCKS = 25 * 50
 # it at the room's level while the user speaks, so a steady background is not taken for speech.
 FLOOR_BLOCKS = 150
 FLOOR_MIN_BLOCKS = 10
+# Speech starts above 4x the background and ends below 3x. Voice PE's enhanced channel idles
+# at ~90 RMS with block-to-block swings past 1.5x, against speech at 1000-2400 RMS.
+ONSET_RATIO = 4
+QUIET_RATIO = 3
 # A tentative end of speech starts speculative work; the configured pause confirms the turn.
 TENTATIVE_MS = 600
 SPECULATIVE = True
@@ -99,21 +103,20 @@ class TurnDetector:
             self.levels.append(rms)
             if not self.audio:
                 self.lead_in.append(block)
-                loud = rms > max(120, self.noise * 2.5)
+                loud = rms > max(120, self.noise * ONSET_RATIO)
                 self.onset = self.onset + 1 if loud else max(0, self.onset - 1)
                 if self.onset >= ONSET_BLOCKS:
                     self.audio.extend(b"".join(self.lead_in))
                     events.append("onset")
                 continue
             self.audio.extend(block)
-            if rms > max(90, self.noise * 1.6):
+            if rms > max(90, self.noise * QUIET_RATIO):
                 self.loud_run += 1
-                if self.quiet < self.tentative_blocks:
+                if self.loud_run >= RESUME_BLOCKS:
+                    # A click or a brief noise does not end a pause; sustained sound does.
+                    if self.quiet >= self.tentative_blocks:
+                        events.append("resumed")
                     self.quiet = 0
-                elif self.loud_run >= RESUME_BLOCKS:
-                    # A single click after a tentative end is not renewed speech.
-                    self.quiet = 0
-                    events.append("resumed")
             else:
                 self.loud_run = 0
                 self.quiet += 1

@@ -96,8 +96,9 @@ Home Assistant records the submitted TTS event, the reply format chosen for the 
 transport stalls (`stream_stall`), the end of the stream, reported player state changes,
 announcement success and how the microphone reopened: `follow_up_native_wait` then
 `microphone_reopened` when the device continued itself, or `follow_up_announcement
-reason=native_timeout|stopped|playback_failed`. The announcement success flag comes from the
-device. The HTTP write and the player state alone do not confirm audible playback.
+reason=native_timeout|stopped|playback_failed`. Each turn also logs `mic_levels ch0=… ch1=…`:
+the RMS of every half second of each microphone channel, without the audio. The announcement
+success flag comes from the device. The HTTP write and the player state alone do not confirm audible playback.
 
 These entries use the host journal's existing rotation and retention. The instrumentation logs
 voice milestones and the first three HTTP attempts for each clip. It stores no recordings,

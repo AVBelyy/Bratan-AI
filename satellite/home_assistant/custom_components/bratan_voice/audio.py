@@ -22,13 +22,10 @@ def announcement_format(declared, option="auto"):
         return "wav", LIVE_RATE, 1
     declared = list(declared or [])
     formats = [item for item in declared if getattr(item, "purpose", 0) == ANNOUNCEMENT] or declared
-    flac = next((item for item in formats if str(getattr(item, "format", "")).lower() == "flac"),
-                None)
-    if flac is not None:
-        rate = getattr(flac, "sample_rate", 0) or LIVE_RATE
-        channels = min(max(getattr(flac, "num_channels", 1) or 1, 1), 2)
-        return "flac", rate if rate in FLAC_RATE_CODES else LIVE_RATE, channels
-    if option == "flac":
+    if option == "flac" or any(str(getattr(item, "format", "")).lower() == "flac"
+                               for item in formats):
+        # The reply's own 24 kHz mono: the player resamples it with a proper filter, whereas
+        # linear upsampling here dulled Voice PE's speech. Declared rates are for HA's proxy.
         return "flac", LIVE_RATE, 1
     # Players that declare nothing get the finite WAV known to play to the end. The stock
     # ThirdReality player (libmpv 0.35.1, FFmpeg 4.4.4) ended this streamed FLAC with an error
@@ -44,6 +41,35 @@ def wav_header(length: int) -> bytes:
 
 
 SILENCE = wav_header(FRAME) + bytes(FRAME)
+
+
+class LevelMeter:
+    """RMS of each half second of microphone audio, logged instead of the audio itself."""
+
+    WINDOW = CAPTURE_RATE // 2
+    LIMIT = 60
+
+    def __init__(self):
+        self.values = []
+        self.squares = 0
+        self.samples = 0
+
+    def add(self, pcm: bytes) -> None:
+        if len(self.values) >= self.LIMIT:
+            return
+        samples = array("h")
+        samples.frombytes(pcm[:len(pcm) // 2 * 2])
+        if sys.byteorder != "little":
+            samples.byteswap()
+        self.squares += sum(sample * sample for sample in samples)
+        self.samples += len(samples)
+        if self.samples >= self.WINDOW:
+            self.values.append(round((self.squares / self.samples) ** 0.5))
+            self.squares = self.samples = 0
+
+    def report(self) -> str:
+        values, self.values, self.squares, self.samples = self.values, [], 0, 0
+        return "/".join(map(str, values)) or "-"
 
 
 class CaptureBuffer:
@@ -140,38 +166,6 @@ class StreamingPlayback(Playback):
                 return b""
             async with asyncio.timeout(timeout):
                 await self.updated.wait()
-
-
-class Resampler:
-    """Stateful linear resampler for mono PCM16 that keeps continuity across chunks."""
-
-    def __init__(self, source: int, target: int):
-        self.step = source / target
-        self.position = 0.0
-        self.previous = None
-
-    def convert(self, pcm: bytes) -> bytes:
-        samples = array("h")
-        samples.frombytes(pcm)
-        if sys.byteorder != "little":
-            samples.byteswap()
-        if not samples:
-            return b""
-        if self.previous is None:
-            self.previous, self.position = samples[0], 1.0  # start at the first real sample
-        data = [self.previous, *samples]
-        out = array("h")
-        position, limit, step = self.position, len(data) - 1, self.step
-        while position < limit:
-            index = int(position)
-            first = data[index]
-            out.append(int(first + (data[index + 1] - first) * (position - index)))
-            position += step
-        self.position = position - limit
-        self.previous = data[limit]
-        if sys.byteorder != "little":
-            out.byteswap()
-        return out.tobytes()
 
 
 def _crc8(data: bytes) -> int:

@@ -43,8 +43,10 @@ def test_detector_resumes_only_on_sustained_speech_after_a_tentative_end():
 
 
 def test_capture_rejects_overlong_utterance_before_transcribing_partial_command():
-    # Speech-like: loud syllables with short dips (a constant level would be background).
-    talk = (pack("<h", 3000) * (MIC_BLOCK // 2) * 4 + VOICE) * (MAX_REQUEST_BLOCKS // 5 + 1)
+    # Speech-like: loud syllables with short dips to the room's level (a constant level would be
+    # background).
+    dip = pack("<h", 100) * (MIC_BLOCK // 2)
+    talk = (pack("<h", 3000) * (MIC_BLOCK // 2) * 4 + dip) * (MAX_REQUEST_BLOCKS // 5 + 1)
     with pytest.raises(AppError, match="shorter request"):
         TurnDetector(2000).feed(talk)
 
@@ -736,3 +738,13 @@ def test_the_background_level_carries_over_to_the_next_turn():
     assert following.feed(background(300, 50)) == []  # the room alone does not start a turn
     # Without that history the room starts a turn until its level has been learned.
     assert TurnDetector(2000, 600).feed(background(300, 50))[0] == "onset"
+
+
+def test_brief_noise_does_not_hold_a_pause_open():
+    loud_voice = pack("<h", 4000) * (MIC_BLOCK // 2)
+    click = pack("<h", 2000) * (MIC_BLOCK // 2)
+    detector = TurnDetector(2000, 600)
+    assert detector.feed(background(90, 15) + loud_voice * 20) == ["onset"]
+    # A click every 200 ms used to restart the pause, so the turn never ended.
+    assert detector.feed((background(90, 9) + click) * 10) == ["tentative"]
+    assert detector.feed(background(90, 20)) == ["confirmed"]

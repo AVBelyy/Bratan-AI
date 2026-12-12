@@ -11,7 +11,7 @@ from uuid import uuid4
 import aiohttp
 from aioesphomeapi import APIConnectionError
 
-from .audio import CaptureBuffer
+from .audio import CaptureBuffer, LevelMeter
 
 _LOGGER = logging.getLogger(__name__)
 PROTOCOL = "bratan-satellite.v2"
@@ -45,6 +45,7 @@ class BridgeCall:
         self.reply_complete = False
         self.published = None
         self.follow_up_timer = None
+        self.meters = (LevelMeter(), LevelMeter())
         self.mark("wake_received")
 
     def mark(self, event, *, turn=None, **fields):
@@ -55,16 +56,25 @@ class BridgeCall:
             event, details,
         )
 
-    def feed(self, pcm):
+    def feed(self, pcm, other=None):
+        """Forward the enhanced microphone channel; also meter the second one if present.
+        Voice PE's second channel carries speech at only ~10 RMS, too quiet to transcribe."""
         if self.phase != "listening" or self.stopped.is_set() or not pcm:
             return
         if not self.first_packet:
             self.first_packet = True
-            self.mark("microphone_pcm", turn=self.turn + 1)
+            self.mark("microphone_pcm", turn=self.turn + 1, channels=1 if other is None else 2)
+        self.meters[0].add(pcm)
+        if other is not None:
+            self.meters[1].add(other)
         if not self.audio.offer(pcm):
             self.mark("microphone_buffer_rejected", bytes=len(pcm))
             self.speaker.error()
             self.stopped.set()
+
+    def report_levels(self):
+        """Half-second RMS of both microphone channels for the turn, without the audio."""
+        self.mark("mic_levels", ch0=self.meters[0].report(), ch1=self.meters[1].report())
 
     def resume(self):
         if self.phase != "follow_up" or self.stopped.is_set():
@@ -150,6 +160,7 @@ class BridgeCall:
                     case "processing":
                         self.phase = "processing"
                         self.mark("processing")
+                        self.report_levels()
                         self.audio.clear()
                         self.speaker.processing()
                     case "reply":
@@ -168,6 +179,7 @@ class BridgeCall:
                     case "no_speech":
                         self.phase = "follow_up"
                         self.mark("no_speech")
+                        self.report_levels()
                         self.speaker.request_follow_up(partial(self.mark, turn=self.turn))
                     case "error":
                         self.speaker.error()
@@ -234,5 +246,7 @@ class BridgeCall:
             for task in (exchange, stop):
                 task.cancel()
             await asyncio.gather(exchange, stop, return_exceptions=True)
+            if self.phase == "listening":
+                self.report_levels()
             self.mark("bridge_closed", phase=self.phase)
             self.speaker.finish()

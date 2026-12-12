@@ -98,3 +98,23 @@ def test_a_stopped_or_failed_reply_reopens_the_microphone_at_once(
         assert speaker.follow_ups == 1
 
     asyncio.run(scenario())
+
+
+def test_a_two_channel_satellite_is_heard_on_its_enhanced_channel(bridge):
+    async def scenario():
+        call = bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, Speaker())
+        enhanced, unprocessed = b"\x10\x00" * 8000, b"\x02\x00" * 8000
+        call.feed(enhanced, unprocessed)
+        assert call.audio.packets.get_nowait() == enhanced
+        assert call.meters[0].report() == "16" and call.meters[1].report() == "2"
+
+    asyncio.run(scenario())
+
+
+def test_level_meter_reports_half_second_rms_without_audio(bridge):
+    audio = sys.modules["bratan_voice_under_test.audio"]
+    meter = audio.LevelMeter()
+    meter.add((b"\xe8\x03\x18\xfc") * 4000)  # ±1000 for half a second
+    meter.add(bytes(16_000))
+    assert meter.report() == "1000/0"
+    assert meter.report() == "-"
