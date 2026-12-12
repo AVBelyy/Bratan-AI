@@ -12,6 +12,13 @@ RESERVATION = 10_000
 DEFAULT_DAILY = 1_000_000
 DEFAULT_MONTHLY = 10_000_000
 LIVE_MICRO_USD_PER_MINUTE = 50_000
+DEFAULT_MODELS = {
+    "model": "gpt-6-luna",
+    "live_stt_model": "gpt-live-transcribe",
+    "upload_stt_model": "gpt-transcribe",
+    "tts_model": "gpt-realtime-2.1-mini",
+    "live_tts_model": "gpt-live-1.1",
+}
 
 
 def voice_cost(seconds: int) -> int:
@@ -70,10 +77,8 @@ class Store:
             values = dict(db.execute("SELECT name, value FROM setting"))
         return {
             "pipeline": values.get("pipeline", ""),
-            "model": values.get("model", "gpt-6-luna"),
+            **{name: values.get(name, default) for name, default in DEFAULT_MODELS.items()},
             "effort": values.get("effort", "low"),
-            "deep_effort": values.get("deep_effort", "high"),
-            "follow_up_minutes": int(values.get("follow_up_minutes", "10")),
             "save_household_voice": values.get("save_household_voice", "0") == "1",
             "live_idle_seconds": int(values.get("live_idle_seconds", "15")),
             "live_max_seconds": int(values.get("live_max_seconds", "600")),
@@ -85,12 +90,13 @@ class Store:
             "monthly": int(values.get("monthly", DEFAULT_MONTHLY)),
         }
 
-    def save_settings(self, pipeline: str, daily: int, monthly: int, **extra) -> None:
+    def save_settings(self, pipeline: str | None = None, daily: int | None = None,
+                      monthly: int | None = None, **extra) -> None:
+        changes = {"pipeline": pipeline, "daily": daily, "monthly": monthly, **extra}
         with self.connect() as db:
             db.executemany(
                 "INSERT OR REPLACE INTO setting VALUES (?, ?)",
-                (("pipeline", pipeline), ("daily", str(daily)), ("monthly", str(monthly)),
-                 *((name, str(value)) for name, value in extra.items())),
+                ((name, str(value)) for name, value in changes.items() if value is not None),
             )
 
     def grants(self) -> set[str]:
@@ -234,9 +240,10 @@ class Store:
 
     def settle(self, receipt: int, input_tokens: int, output_tokens: int,
                cache_read: int | None = None, cache_write: int | None = None,
-               model: str = "gpt-6-luna") -> None:
+               model: str = DEFAULT_MODELS["model"]) -> None:
+        # Keep the higher of the built-in text estimates for unfamiliar model IDs.
         ordinary_rate, read_rate, write_rate, output_rate = (
-            (2000, 100, 2500, 10_000) if model == "gpt-6.2-sol" else (100, 10, 125, 500)
+            (100, 10, 125, 500) if model == DEFAULT_MODELS["model"] else (2000, 100, 2500, 10_000)
         )
         if cache_read is None or cache_write is None:
             # Older receipts do not distinguish cache writes from ordinary input.

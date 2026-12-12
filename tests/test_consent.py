@@ -24,7 +24,7 @@ class Judge:
         self.approved, self.quote, self.mutate, self.fail = approved, quote, mutate, fail
         self.inputs = []
 
-    async def stream(self, items, deep, allowed, *, debug, definitions, system_prompt):
+    async def stream(self, items, allowed, *, debug, definitions, system_prompt):
         assert allowed == {"record_consent"}
         assert len(items) == 1 and items[0]["role"] == "user"
         assert "CURRENT" in system_prompt
@@ -81,7 +81,7 @@ class Home:
 
 def tools_for(tmp_path, judge, text="Show a new frame; I permit turning on the camera."):
     store, home = Store(tmp_path), Home()
-    tools = HomeTools(home, store, "reader", False, request_text=text)
+    tools = HomeTools(home, store, "reader", request_text=text)
     tools.consent = ConsentEvaluator(judge, "reader", text)
     return tools, home, store
 
@@ -306,9 +306,9 @@ def test_power_on_is_not_included_when_already_enabled_and_binding_is_rechecked(
 
 
 class RoutedModel(Judge):
-    async def stream(self, items, deep, allowed, **kwargs):
+    async def stream(self, items, allowed, **kwargs):
         if allowed == {"record_consent"}:
-            async for event in super().stream(items, deep, allowed, **kwargs):
+            async for event in super().stream(items, allowed, **kwargs):
                 yield event
         elif "request_camera" not in allowed and not any(
             item.get("type") == "function_call_output" for item in items

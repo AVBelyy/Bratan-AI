@@ -73,7 +73,6 @@
             <textarea id="message" rows="2" maxlength="2000" placeholder="Message Братан AI" required></textarea>
             <div class="composer-actions">
               <button type="button" id="mic">Start voice</button>
-              <label><input type="checkbox" id="deep" title="Use more reasoning for the next request"> Think deeper</label>
               <button type="button" id="stop" hidden>Stop reply</button>
               <button type="submit" class="primary" id="send">Send</button>
             </div>
@@ -205,19 +204,14 @@
       <h2 class="page-title" id="settings-title">Settings</h2>
       <nav class="subnav" aria-label="Settings sections">
         <button type="button" data-settings-view="voice-settings" aria-current="page">Voice</button>
-        <button type="button" data-settings-view="model-settings">Models</button>
-        <button type="button" data-settings-view="knowledge">Memories</button>
         <button type="button" data-settings-view="secrets">OpenAI</button>
-        <button type="button" data-settings-view="advanced-settings">Advanced</button>
+        <button type="button" data-settings-view="knowledge">Memories</button>
+        <button type="button" data-settings-view="advanced-settings">Prompt and tools</button>
       </nav>
       <p id="settings-status" class="status" role="status"></p>
       <section class="panel settings-panel" id="voice-settings" aria-label="Voice">
         <form id="voice-form">
           <h3>During a voice conversation</h3>
-          <div class="setting-row">
-            <label for="reply-voice">Reply voice <small>An OpenAI realtime voice, such as cedar or marin. Checked with OpenAI when you save.</small></label>
-            <input id="reply-voice" type="text" required maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off">
-          </div>
           <div class="setting-row">
             <label for="live-pause">Wait through a pause <small>Time for a pause while you’re speaking.</small></label>
             <div class="number-field"><input id="live-pause" type="number" min="0.5" max="15" step="0.5" required aria-label="Wait through a pause in seconds"> sec</div>
@@ -231,26 +225,8 @@
             <div class="number-field"><input id="live-max" type="number" min="1" max="30" required aria-label="Maximum call length in minutes"> min</div>
           </div>
           <h3>Speaker history</h3>
-          <label class="setting-row"><span>Save conversations from home speakers <small>Saved conversations appear in Chat.</small></span><input id="save-household" type="checkbox"></label>
-          <div class="setting-row" id="follow-up-setting">
-            <label for="follow-up">Resume a saved speaker chat within <small>Applies when a new wake-up sounds like a follow-up.</small></label>
-            <div class="number-field"><input id="follow-up" type="number" min="0" max="30" required aria-label="Resume a saved speaker chat within this many minutes"> min</div>
-          </div>
-          <h3>Text replies</h3>
-          <div class="setting-row">
-            <label for="pipeline">Read text replies aloud <small id="pipeline-note">Uses a local Home Assistant Assist pipeline.</small></label>
-            <select id="pipeline"></select>
-          </div>
+          <label class="setting-row"><span>Save conversations from home speakers <small>Saved conversations appear in Chat. Each new wake after a call ends starts a new chat.</small></span><input id="save-household" type="checkbox"></label>
           <div class="button-row"><button type="submit" class="primary" disabled>Save voice settings</button><p id="voice-status" class="status" role="status"></p></div>
-        </form>
-      </section>
-      <section class="panel settings-panel" id="model-settings" aria-label="Models" hidden>
-        <form id="model-form">
-          <h3>Text model</h3>
-          <div class="setting-row"><label for="text-model">Model</label><select id="text-model"></select></div>
-          <div class="setting-row"><label for="effort">Reasoning effort</label><select id="effort"></select></div>
-          <div class="setting-row"><label for="deep-effort">Think deeper effort</label><select id="deep-effort"></select></div>
-          <div class="button-row"><button type="submit" class="primary" disabled>Save model settings</button><p id="model-status" class="status" role="status"></p></div>
         </form>
       </section>
       <section class="panel settings-panel" id="knowledge" aria-labelledby="memories-title" hidden>
@@ -288,14 +264,47 @@
           </form>
         </div>
         <p id="secrets-status" class="status" role="status"></p>
+        <form id="model-form">
+          <h3>Models</h3>
+          <div class="setting-row">
+            <label for="text-model">Text model <small>Used for chat and voice answers.</small></label>
+            <input id="text-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
+          </div>
+          <div class="setting-row">
+            <label for="effort">Reasoning effort <small>Use Provider default for models that choose their own reasoning settings.</small></label>
+            <select id="effort"></select>
+          </div>
+          <div class="setting-row">
+            <label for="live-stt-model">Live transcription (STT) <small>Used while you speak.</small></label>
+            <input id="live-stt-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
+          </div>
+          <div class="setting-row">
+            <label for="upload-stt-model">Fallback transcription (STT) <small>Used when live transcription is unavailable.</small></label>
+            <input id="upload-stt-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
+          </div>
+          <div class="setting-row">
+            <label for="tts-model">Speech model (TTS) <small>Used to speak the reply.</small></label>
+            <input id="tts-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
+          </div>
+          <div class="setting-row">
+            <label for="reply-voice">Reply voice <small>For the speech model above, such as cedar or marin.</small></label>
+            <input id="reply-voice" type="text" required maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off">
+          </div>
+          <div class="setting-row">
+            <label for="live-tts-model">Custom GPT-Live speech model <small>Used when a custom voice ID is configured in the Home Assistant app.</small></label>
+            <input id="live-tts-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
+          </div>
+          <p class="muted">Usage estimates for custom model IDs use built-in rates.</p>
+          <div class="button-row"><button type="submit" class="primary" disabled>Save model settings</button><p id="model-status" class="status" role="status"></p></div>
+        </form>
       </section>
-      <section class="panel settings-panel" id="advanced-settings" aria-label="Advanced" hidden>
+      <section class="panel settings-panel" id="advanced-settings" aria-label="Prompt and tools" hidden>
         <form id="advanced-form">
           <h3>Agent instructions</h3>
           <label for="text-prompt">System prompt</label>
           <textarea id="text-prompt" rows="9" maxlength="6000" required></textarea>
           <label class="check-label"><input id="parallel-tools" type="checkbox"> Allow parallel tool calls</label>
-          <div class="button-row"><button type="submit" class="primary" disabled>Save advanced settings</button><p id="advanced-status" class="status" role="status"></p></div>
+          <div class="button-row"><button type="submit" class="primary" disabled>Save prompt and tool settings</button><p id="advanced-status" class="status" role="status"></p></div>
         </form>
         <details id="tool-schemas">
           <summary>Tools and schemas</summary>

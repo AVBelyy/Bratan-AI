@@ -160,7 +160,7 @@ def test_model_adapter_uses_only_explicit_native_definitions(tmp_path, monkeypat
 
     async def scenario():
         for definitions in ([native], []):
-            async for _ in provider.stream([], False, definitions=definitions):
+            async for _ in provider.stream([], definitions=definitions):
                 pass
 
     asyncio.run(scenario())

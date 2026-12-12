@@ -177,7 +177,7 @@ def test_history_requires_an_explicit_window_in_tool_and_backend(tmp_path):
         home, item = home_with_statistics()
         home.catalog = AsyncMock(return_value=[item])
         home.discovery_profile = AsyncMock(return_value=DiscoveryProfile(await home.catalog()))
-        tools = HomeTools(home, Store(tmp_path), "reader", False)
+        tools = HomeTools(home, Store(tmp_path), "reader")
         handle = entity_handle(item)
         for period in (
             {},
@@ -206,10 +206,10 @@ def test_all_time_tool_result_survives_followup_and_obeys_tool_permissions(tmp_p
             thread, "reader", "text", "Temperature extrema for all time?", "one"
         )
         home.discovery_profile = AsyncMock(return_value=DiscoveryProfile(await home.catalog()))
-        tools = HomeTools(home, store, "reader", False, journal=journal, thread_id=thread)
+        tools = HomeTools(home, store, "reader", journal=journal, thread_id=thread)
 
         class Model:
-            async def stream(self, context, deep, allowed, *, debug, definitions=None):
+            async def stream(self, context, allowed, *, debug, definitions=None):
                 assert "read_statistics" in allowed
                 if not any(m.get("type") == "function_call_output" for m in context):
                     yield ModelResult(
@@ -240,7 +240,7 @@ def test_all_time_tool_result_survives_followup_and_obeys_tool_permissions(tmp_p
                     yield "12 to 29 °C across retained statistics."
                     yield ModelResult([])
 
-        events = [event async for event in reply(Model(), tools, context, False)]
+        events = [event async for event in reply(Model(), tools, context)]
         journal.finish(turn, events[-1][1], completed=True, observations=tools.observations)
         _, context = Journal(Store(tmp_path)).start(
             thread, "reader", "text", "Repeat the minimum", "two"
@@ -251,7 +251,7 @@ def test_all_time_tool_result_survives_followup_and_obeys_tool_permissions(tmp_p
         with store.connect() as db:
             db.execute("INSERT INTO tool_permission VALUES ('read_statistics', 0)")
         home.discovery_profile = AsyncMock(return_value=DiscoveryProfile(await home.catalog()))
-        tools = HomeTools(home, store, "reader", False, knowledge=knowledge)
+        tools = HomeTools(home, store, "reader", knowledge=knowledge)
         assert "error" in await tools.run(
             "read_statistics",
             {

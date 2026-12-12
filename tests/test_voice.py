@@ -71,12 +71,13 @@ def test_realtime_renderer_delivers_audio_and_settles_usage(tmp_path):
         }})
 
         @asynccontextmanager
-        async def connect(*_args, **_kwargs):
+        async def connect(url, **_kwargs):
+            assert url.endswith("?model=custom%3Arealtime")
             yield upstream
 
         emit = AsyncMock()
         with patch("bratan_ai.speech.connect", connect):
-            await stream_reply(store, "fixture", "Привет.", emit)
+            await stream_reply(store, "fixture", "Привет.", emit, model="custom:realtime")
         emit.assert_awaited_once_with(b"abcd")
         request = json.loads(upstream.sent[0])["response"]
         assert request["conversation"] == "none"
@@ -146,8 +147,12 @@ def test_transcription_preserves_languages_and_pcm_with_a_soft_prior(tmp_path, d
     with patch("bratan_ai.speech.requests.Session") as session:
         client = session.return_value.__enter__.return_value
         client.post.return_value = response
-        assert _transcribe(store, "fixture", pcm, 16000) == text
-    request = client.post.call_args.kwargs
+        assert _transcribe(store, "fixture", pcm, 16000, "gpt-transcribe") == text
+        assert _transcribe(store, "fixture", pcm, 16000, "different-transcriber") == text
+        alternate = client.post.call_args.kwargs["data"]
+        assert alternate["model"] == "different-transcriber"
+        assert "languages[]" not in alternate
+    request = client.post.call_args_list[0].kwargs
     assert request["data"]["languages[]"] == ("ru", "en")
     assert "language" not in request["data"]
     assert "Russian and English are common" in request["data"]["prompt"]
@@ -246,8 +251,8 @@ def test_reply_voice_is_checked_with_openai_when_it_changes(tmp_path):
             http = HTTP(app)
             checks = []
 
-            async def check_voice(key, voice):
-                checks.append(voice)
+            async def check_voice(key, voice, *, model):
+                checks.append((voice, model))
                 if voice != "marin":
                     return "Invalid value: 'onyx'. Supported values are: 'marin' and 'cedar'."
                 return None
@@ -260,9 +265,13 @@ def test_reply_voice_is_checked_with_openai_when_it_changes(tmp_path):
                 assert status == 400
                 assert "Supported values are: 'marin' and 'cedar'" in json.loads(content)["error"]
                 assert (await http.post("/api/settings", {"reply_voice": " Marin "}))[0] == 200
+                assert (await http.post("/api/settings", {"tts_model": "other-realtime"}))[0] == 200
                 assert (await http.post("/api/settings", {"live_pause_ms": 2000}))[0] == 200
                 assert (await http.post("/api/settings", {"reply_voice": "two words"}))[0] == 400
-            assert checks == ["onyx", "marin"]  # unchanged and malformed names are not sent
+            assert checks == [
+                ("onyx", "gpt-realtime-2.1-mini"), ("marin", "gpt-realtime-2.1-mini"),
+                ("marin", "other-realtime"),
+            ]
         assert Store(tmp_path).settings()["reply_voice"] == "marin"
 
     asyncio.run(scenario())

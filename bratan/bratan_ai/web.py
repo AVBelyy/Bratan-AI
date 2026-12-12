@@ -23,14 +23,14 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
-from .assistant import DEEP_PHRASE, DemoProvider, HomeTools, capture_camera_frame, change_batch, reply
+from .assistant import DemoProvider, HomeTools, capture_camera_frame, change_batch, reply
 from .discovery import control_domain
 from .errors import AppError
 from .home import Entity, HomeAssistant
 from .inventory import Inventory
 from .journal import HOUSEHOLD, Journal, utcnow
 from .knowledge import Knowledge
-from .provider import EFFORTS, MODELS, OpenAIProvider, tool_definitions
+from .provider import EFFORTS, OpenAIProvider, tool_definitions
 from .satellite import Satellites, satellite_listener
 from .speech import check_voice
 from .store import Store
@@ -50,7 +50,6 @@ class VoiceTicket:
     user: str
     thread_id: str
     debug: bool
-    deep: bool
     expires: float
 
 
@@ -58,13 +57,13 @@ class VoiceTickets:
     def __init__(self):
         self.pending: dict[str, VoiceTicket] = {}
 
-    def issue(self, user, thread_id, *, debug=False, deep=False):
+    def issue(self, user, thread_id, *, debug=False):
         now = monotonic()
         self.pending = {key: ticket for key, ticket in self.pending.items() if ticket.expires > now}
         if len(self.pending) >= 20:
             raise AppError("Too many voice sessions are waiting to connect.", 429)
         key = secrets.token_urlsafe(24)
-        self.pending[key] = VoiceTicket(user, thread_id, debug, deep, now + 25)
+        self.pending[key] = VoiceTicket(user, thread_id, debug, now + 25)
         return key
 
     def consume(self, key, user):
@@ -272,9 +271,10 @@ async def mcp_prototype(request: Request) -> Response:
 
 async def overview(request: Request) -> Response:
     app = runtime(request)
+    current = app.store.settings()
     return JSONResponse({
-        "demo": app.demo, "model": app.store.settings()["model"], "models": MODELS,
-        "efforts": EFFORTS, "settings": app.store.settings(),
+        "demo": app.demo, "model": current["model"],
+        "efforts": EFFORTS, "settings": current,
         "has_key": bool(app.store.vault.envelope.exists() or app.store.vault.legacy.exists()
                         or os.getenv("OPENAI_API_KEY")),
         "usage": app.store.usage(),
@@ -289,54 +289,83 @@ async def settings(request: Request) -> Response:
     app = runtime(request)
     body = await json_body(request, maximum=64_000)
     prior = app.store.settings()
-    pipeline = body.get("pipeline", prior["pipeline"])
-    if not isinstance(pipeline, str) or len(pipeline) > 128:
-        raise AppError("Select a valid local pipeline.")
-    if pipeline and not any(pipeline == row["id"] for row in await app.home.local_pipelines()):
-        raise AppError("Select an Assist pipeline that uses local Wyoming speech engines.")
-    model = body.get("model", prior["model"])
-    effort = body.get("effort", prior["effort"])
-    deep_effort = body.get("deep_effort", prior["deep_effort"])
-    minutes = body.get("follow_up_minutes", prior["follow_up_minutes"])
-    save_voice = body.get("save_household_voice", prior["save_household_voice"])
-    parallel = body.get("parallel_tools", prior["parallel_tools"])
-    live_idle = body.get("live_idle_seconds", prior["live_idle_seconds"])
-    live_max = body.get("live_max_seconds", prior["live_max_seconds"])
-    live_pause = body.get("live_pause_ms", prior["live_pause_ms"])
-    if type(live_pause) is not int or not 500 <= live_pause <= 15000:
-        raise AppError("Choose a voice speech pause from 0.5 to 15 seconds.")
-    if type(live_idle) is not int or not 5 <= live_idle <= 300:
-        raise AppError("Choose a voice inactivity timeout from 5 to 300 seconds.")
-    if type(live_max) is not int or live_max % 60 or not 60 <= live_max <= 1800:
-        raise AppError("Choose a voice call limit from 1 to 30 whole minutes.")
-    prompt = body.get("text_prompt", prior["text_prompt"])
-    if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 6000:
-        raise AppError("The system prompt must contain 1–6,000 characters.")
-    if type(parallel) is not bool:
-        raise AppError("Choose whether to enable parallel read tools.")
-    if model not in MODELS or effort not in EFFORTS or deep_effort not in EFFORTS:
-        raise AppError("Choose a supported model and reasoning effort.")
-    if type(minutes) is not int or not 0 <= minutes <= 30 or type(save_voice) is not bool:
-        raise AppError("Choose a follow-up window from zero to 30 minutes.")
-    reply_voice = body.get("reply_voice", prior["reply_voice"])
-    if not isinstance(reply_voice, str) or not re.fullmatch(r"[\w.-]{1,64}", reply_voice.strip()):
-        raise AppError("Enter the name of an OpenAI voice for spoken replies.")
-    reply_voice = reply_voice.strip().lower()
-    if reply_voice != prior["reply_voice"] and not app.demo:
-        # OpenAI decides which voices exist; ask it instead of keeping a list here.
-        key = app.store.read_key() or os.getenv("OPENAI_API_KEY")
-        if not key:
-            raise AppError("Add an OpenAI API key in Secrets before choosing a reply voice.")
-        if reason := await check_voice(key, reply_voice):
-            raise AppError(f"OpenAI cannot speak replies with voice “{reply_voice}”: {reason}")
-    app.store.save_settings(pipeline,
-                            to_micro_dollars(body["daily"]) if "daily" in body else prior["daily"],
-                            to_micro_dollars(body["monthly"]) if "monthly" in body else prior["monthly"],
-                            model=model, effort=effort, deep_effort=deep_effort,
-                            follow_up_minutes=minutes, save_household_voice=int(save_voice),
-                            live_idle_seconds=live_idle, live_max_seconds=live_max,
-                            live_pause_ms=live_pause, reply_voice=reply_voice,
-                            parallel_tools=int(parallel), text_prompt=prompt)
+    changed = {}
+    if "pipeline" in body:
+        pipeline = body["pipeline"]
+        if not isinstance(pipeline, str) or len(pipeline) > 128:
+            raise AppError("Select a valid local pipeline.")
+        if pipeline and not any(pipeline == row["id"] for row in await app.home.local_pipelines()):
+            raise AppError("Select an Assist pipeline that uses local Wyoming speech engines.")
+        changed["pipeline"] = pipeline
+
+    model_labels = {
+        "model": "text",
+        "live_stt_model": "live transcription",
+        "upload_stt_model": "fallback transcription",
+        "tts_model": "reply speech",
+        "live_tts_model": "custom GPT-Live speech",
+    }
+    for name, label in model_labels.items():
+        if name in body:
+            model = body[name]
+            if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}", model.strip()):
+                raise AppError(f"Enter a valid {label} model ID.")
+            changed[name] = model.strip()
+
+    if "effort" in body:
+        effort = body["effort"]
+        if effort not in EFFORTS:
+            raise AppError("Choose a supported reasoning effort.")
+        changed["effort"] = effort
+
+    for name, message in (
+        ("save_household_voice", "Choose whether to save home speaker conversations."),
+        ("parallel_tools", "Choose whether to enable parallel read tools."),
+    ):
+        if name in body:
+            if type(body[name]) is not bool:
+                raise AppError(message)
+            changed[name] = int(body[name])
+
+    for name, minimum, maximum, step, message in (
+        ("live_pause_ms", 500, 15000, 1, "Choose a voice speech pause from 0.5 to 15 seconds."),
+        ("live_idle_seconds", 5, 300, 1, "Choose a voice inactivity timeout from 5 to 300 seconds."),
+        ("live_max_seconds", 60, 1800, 60, "Choose a voice call limit from 1 to 30 whole minutes."),
+    ):
+        if name in body:
+            value = body[name]
+            if type(value) is not int or not minimum <= value <= maximum or value % step:
+                raise AppError(message)
+            changed[name] = value
+
+    if "text_prompt" in body:
+        prompt = body["text_prompt"]
+        if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 6000:
+            raise AppError("The system prompt must contain 1–6,000 characters.")
+        changed["text_prompt"] = prompt
+
+    for period in ("daily", "monthly"):
+        if period in body:
+            changed[period] = to_micro_dollars(body[period])
+
+    if "reply_voice" in body or "tts_model" in changed:
+        reply_voice = body.get("reply_voice", prior["reply_voice"])
+        if not isinstance(reply_voice, str) or not re.fullmatch(r"[\w.-]{1,64}", reply_voice.strip()):
+            raise AppError("Enter the name of an OpenAI voice for spoken replies.")
+        reply_voice = reply_voice.strip().lower()
+        tts_model = changed.get("tts_model", prior["tts_model"])
+        if (reply_voice, tts_model) != (prior["reply_voice"], prior["tts_model"]) and not app.demo:
+            key = app.store.read_key() or os.getenv("OPENAI_API_KEY")
+            if key:
+                if reason := await check_voice(key, reply_voice, model=tts_model):
+                    raise AppError(f"OpenAI cannot speak replies with {tts_model} and voice “{reply_voice}”: {reason}")
+            elif reply_voice != prior["reply_voice"]:
+                raise AppError("Add an OpenAI API key in Settings → OpenAI before choosing a reply voice.")
+            changed.update(reply_voice=reply_voice, tts_model=tts_model)
+        else:
+            if "reply_voice" in body:
+                changed["reply_voice"] = reply_voice
+    app.store.save_settings(**changed)
     return await overview(request)
 
 
@@ -464,7 +493,7 @@ async def review(request: Request) -> Response:
 
 async def review_camera(app, camera, power, question, *, turn_id=None, debug=False):
     if not (app.store.read_key() or os.getenv("OPENAI_API_KEY")):
-        raise AppError("Add an OpenAI API key in Secrets first.")
+        raise AppError("Add an OpenAI API key in Settings → OpenAI first.")
     if app.text_slots.locked():
         raise AppError("The assistant is busy. Try the camera request again.", 429)
     try:
@@ -572,9 +601,7 @@ async def chat(request: Request) -> Response:
     else:
         messages = parse_messages(body.get("messages"))
     text = messages[-1]["content"]
-    match = DEEP_PHRASE.match(text)
-    deeper = bool(match) or body.get("deep") is True
-    tools = HomeTools(app.home, app.store, actor, reconsidering=bool(match),
+    tools = HomeTools(app.home, app.store, actor,
                       knowledge=app.knowledge, request_text=text, allow_memory=thread_id is not None,
                       journal=app.journal, thread_id=thread_id, admin_setup=True)
     if app.text_slots.locked():
@@ -597,7 +624,7 @@ async def chat(request: Request) -> Response:
                     tools.turn_id = turn_id
                     tools.pending_clarification = app.journal.pending_home_clarification(turn_id, actor)
                 show_trace = body.get("debug") is True
-                async for kind, value in reply(app.provider, tools, context, deeper,
+                async for kind, value in reply(app.provider, tools, context,
                                                debug=show_trace or turn_id is not None):
                     if kind == "delta":
                         answer += value
@@ -695,7 +722,7 @@ async def describe_frame(app, frame, question, *, debug=False, turn_id=None, cam
             "content": content[1:],
         })
     answer, trace = [], []
-    async for item in app.provider.stream([{"role": "user", "content": content}], False, set(),
+    async for item in app.provider.stream([{"role": "user", "content": content}], set(),
                                           debug=debug or turn_id is not None):
         if isinstance(item, str):
             answer.append(item)
@@ -713,7 +740,7 @@ async def voice_ticket(request: Request) -> Response:
     if app.demo:
         raise AppError("The demo uses a local voice fixture.")
     if not (app.store.read_key() or os.getenv("OPENAI_API_KEY")):
-        raise AppError("Add an OpenAI API key in Secrets first.")
+        raise AppError("Add an OpenAI API key in Settings → OpenAI first.")
     body = await json_body(request)
     thread_id = body.get("thread_id")
     if not isinstance(thread_id, str):
@@ -721,7 +748,7 @@ async def voice_ticket(request: Request) -> Response:
     with app.store.connect() as db:
         app.journal.access(db, thread_id, request.state.user, active=True)
     ticket = app.tickets.issue(
-        request.state.user, thread_id, debug=body.get("debug") is True, deep=body.get("deep") is True,
+        request.state.user, thread_id, debug=body.get("debug") is True,
     )
     return JSONResponse({"ticket": ticket})
 
@@ -752,7 +779,7 @@ async def voice_audio(socket: WebSocket) -> None:
 
     await socket.accept(subprotocol=VOICE_PROTOCOL)
     session = VoiceSession(
-        socket, app, user, thread_id=ticket.thread_id, debug=ticket.debug, deep=ticket.deep,
+        socket, app, user, thread_id=ticket.thread_id, debug=ticket.debug,
     )
     try:
         if app.voice_slot.locked():

@@ -119,7 +119,6 @@ async def run_agent_checks(app):
                 home,
                 store,
                 "fixture",
-                False,
                 knowledge=knowledge,
                 request_text=question,
                 journal=journal,
@@ -129,7 +128,7 @@ async def run_agent_checks(app):
             started, answer, error = time.monotonic(), "", None
             try:
                 async with app.text_slots:
-                    async for kind, value in reply(app.provider, tools, messages, False):
+                    async for kind, value in reply(app.provider, tools, messages):
                         if kind == "delta":
                             answer += value
             except Exception as failure:
@@ -165,7 +164,6 @@ async def run_agent_checks(app):
                     home,
                     store,
                     "fixture",
-                    False,
                     knowledge=knowledge,
                     request_text=follow_question,
                     journal=journal,
@@ -176,7 +174,7 @@ async def run_agent_checks(app):
                 answer, error = "", None
                 try:
                     async with app.text_slots:
-                        async for kind, value in reply(app.provider, follow, messages, False):
+                        async for kind, value in reply(app.provider, follow, messages):
                             if kind == "delta":
                                 answer += value
                 except Exception as failure:

@@ -14,10 +14,9 @@ from websockets.exceptions import WebSocketException
 
 from .errors import AppError
 from .speech import SPEECH_RATE
-from .store import voice_cost
+from .store import DEFAULT_MODELS, voice_cost
 
 LIVE_SPEECH_SOCKET = "wss://api.openai.com/v1/live/sessions"
-LIVE_SPEECH_MODEL = "gpt-live-1.1"
 PCM_BYTES_PER_SECOND = SPEECH_RATE * 2
 SILENCE_FRAME = json.dumps({
     "type": "session.input_audio.append",
@@ -125,7 +124,7 @@ async def start_session(socket, start):
 
 
 async def synthesize_live_reply(store, key, voice_id, voice_prompt, script, emit, mark,
-                                socket=None):
+                                socket=None, *, model: str = DEFAULT_MODELS["live_tts_model"]):
     """Stream one bounded script over GPT-Live and settle the session's actual duration.
 
     socket is an optional connection from open_live_socket without a started session."""
@@ -135,7 +134,7 @@ async def synthesize_live_reply(store, key, voice_id, voice_prompt, script, emit
     reported = None
     preopened = socket is not None
     start = json.dumps({"type": "session.start", "session": {
-        "model": LIVE_SPEECH_MODEL, "store": False,
+        "model": model, "store": False,
         "instructions": f"{voice_prompt}\n{SCRIPT_INSTRUCTIONS}",
         "input": [{"type": "message", "role": "developer", "content": [{
             "type": "input_text",

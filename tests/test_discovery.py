@@ -153,7 +153,7 @@ def test_specific_lamp_never_expands_to_room_and_power_preserves_brightness(tmp_
         desk, ceiling = lamp(), lamp("ceiling", "Ceiling light")
         home, store = Home(desk, ceiling), Store(tmp_path)
         tools = HomeTools(
-            home, store, "reader", False, request_text="Включи только настольную лампу"
+            home, store, "reader", request_text="Включи только настольную лампу"
         )
         result = await tools.run("control_home", plan(desk))
         assert len(result["applied"]) == 1
@@ -175,7 +175,7 @@ def test_control_uses_only_the_requested_property(tmp_path, action, value, desir
     async def scenario():
         item = lamp()
         home = Home(item)
-        await HomeTools(home, Store(tmp_path), "reader", False).run(
+        await HomeTools(home, Store(tmp_path), "reader").run(
             "control_home", plan(item, action, value)
         )
         assert home.change.await_args.args[1] == desired
@@ -199,7 +199,7 @@ def test_invalid_plans_never_dispatch(tmp_path, changes):
         text = json.dumps(changes).replace("ENTITY", entity_handle(item))
         home = Home(item)
         with pytest.raises(AppError):
-            await HomeTools(home, store, "reader", False).run(
+            await HomeTools(home, store, "reader").run(
                 "control_home", {"changes": json.loads(text)}
             )
         home.change.assert_not_awaited()
@@ -215,7 +215,7 @@ def test_all_changes_are_validated_before_any_write(tmp_path):
             {"targets": ["missing"], "action": "turn_off", "value": None}
         ]
         with pytest.raises(AppError):
-            await HomeTools(home, Store(tmp_path), "reader", False).run(
+            await HomeTools(home, Store(tmp_path), "reader").run(
                 "control_home", {"changes": changes}
             )
         home.change.assert_not_awaited()
@@ -227,20 +227,20 @@ def test_pending_plan_requires_model_resolution_and_never_runs_for_new_question(
     async def scenario():
         item, store = lamp(), Store(tmp_path)
         home = Home(item)
-        first = HomeTools(home, store, "reader", False, request_text="Включи лампу")
+        first = HomeTools(home, store, "reader", request_text="Включи лампу")
         result = await first.run("control_home", plan(None))
         assert result["status"] == "needs_target" and first.clarification
         home.change.assert_not_awaited()
 
         class Model:
-            async def stream(self, context, deep, allowed, **kwargs):
+            async def stream(self, context, allowed, **kwargs):
                 assert "pending_home_action" in json.dumps(context)
                 yield "There are two lamps."
                 yield ModelResult([])
 
-        follow = HomeTools(home, store, "reader", False, request_text="How many lamps are there?")
+        follow = HomeTools(home, store, "reader", request_text="How many lamps are there?")
         follow.pending_clarification = first.clarification
-        events = [e async for e in reply(Model(), follow, [], False)]
+        events = [e async for e in reply(Model(), follow, [])]
         assert events[-1] == ("delta", "There are two lamps.")
         home.change.assert_not_awaited()
 
@@ -255,7 +255,7 @@ def test_confirm_rechecks_permissions_and_freezes_group_targets(tmp_path):
         group = lamp("group", "Room lights", members=(desk.id,))
         home, store = Home(desk, group), Store(tmp_path)
         store.save_control_permission("light", "study", "confirm")
-        tools = HomeTools(home, store, "reader", False)
+        tools = HomeTools(home, store, "reader")
         result = await tools.run("control_home", plan(group))
         assert result["status"] == "waiting_for_user_confirmation"
         home.change.assert_not_awaited()
@@ -279,12 +279,12 @@ def test_groups_obey_member_permissions_and_cannot_overlap(tmp_path):
         group = lamp("group", members=(desk.id, child.id))
         store, home = Store(tmp_path), Home(desk, child, group)
         store.save_control_permission("light", "other", "block")
-        result = await HomeTools(home, store, "reader", False).run("control_home", plan(group))
+        result = await HomeTools(home, store, "reader").run("control_home", plan(group))
         assert result["blocked"]
         store.save_control_permission("light", "other", "allow")
         changes = plan(group)["changes"] + plan(desk)["changes"]
         with pytest.raises(AppError, match="Overlapping"):
-            await HomeTools(home, store, "reader", False).run("control_home", {"changes": changes})
+            await HomeTools(home, store, "reader").run("control_home", {"changes": changes})
         home.change.assert_not_awaited()
 
     asyncio.run(scenario())

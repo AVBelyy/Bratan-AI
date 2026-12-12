@@ -47,7 +47,7 @@ def test_custom_measurements_are_discoverable_and_readable_across_turns(tmp_path
     async def scenario():
         store, item = Store(tmp_path), measurement()
         home = Home(item)
-        first = HomeTools(home, store, "reader", False)
+        first = HomeTools(home, store, "reader")
         context = first.home_context(await home.discovery_profile())
         assert context["entities"][0][0] == entity_handle(item)
         assert context["entities"][0][1] == item.name
@@ -55,7 +55,7 @@ def test_custom_measurements_are_discoverable_and_readable_across_turns(tmp_path
         assert found["total"] == 1
         handle = found["matches"][0]["handle"]
         assert (await first.run("find_entities", {"query": "pet-care"}))["total"] == 1
-        second = HomeTools(home, store, "reader", False)
+        second = HomeTools(home, store, "reader")
         home.entities = [Entity(item.id, item.identity, item.name, "4", unit="visits")]
         reading = await second.run("read_state", {"handle": handle})
         assert reading["state"] == "4"
@@ -69,8 +69,8 @@ def test_chat_replays_original_tool_data_with_debug_disabled(tmp_path):
     item = measurement()
 
     class Model:
-        async def stream(self, context, deep, allowed, *, debug, definitions=None):
-            del deep, debug
+        async def stream(self, context, allowed, *, debug, definitions=None):
+            del debug
             question = next(m["content"] for m in reversed(context)
                             if m.get("role") == "user" and isinstance(m.get("content"), str))
             if question == "And what was that exact value?":
@@ -120,7 +120,7 @@ def test_camera_follow_up_gets_same_image_after_restart_without_new_capture(tmp_
         journal.finish(turn, "Please confirm the frame.", completed=True)
 
         class CameraModel:
-            async def stream(self, context, deep, allowed, *, debug, definitions=None):
+            async def stream(self, context, allowed, *, debug, definitions=None):
                 yield "An animal is on the rug."
                 yield ModelResult([])
 
@@ -130,11 +130,11 @@ def test_camera_follow_up_gets_same_image_after_restart_without_new_capture(tmp_
         question = "What is the animal doing in the camera, asleep or sitting?"
         next_turn, context = reopened.start(thread, "reader", "text", question, "two")
         camera = Entity("camera.example", "camera-id", "Example camera", "idle")
-        tools = HomeTools(Home(camera), store, "reader", False, request_text=question,
+        tools = HomeTools(Home(camera), store, "reader", request_text=question,
                           journal=reopened, thread_id=thread)
 
         class FollowUpModel:
-            async def stream(self, context, deep, allowed, *, debug, definitions=None):
+            async def stream(self, context, allowed, *, debug, definitions=None):
                 frames = [p for m in context if isinstance(m.get("content"), list)
                           for p in m["content"] if p["type"] == "input_image"]
                 assert len(frames) == 1
@@ -142,7 +142,7 @@ def test_camera_follow_up_gets_same_image_after_restart_without_new_capture(tmp_
                 yield "It is sitting in the saved frame."
                 yield ModelResult([])
 
-        events = [event async for event in reply(FollowUpModel(), tools, context, False)]
+        events = [event async for event in reply(FollowUpModel(), tools, context)]
         assert events[-1] == ("delta", "It is sitting in the saved frame.")
         assert tools.proposal is None
         reopened.finish(next_turn, events[-1][1], completed=True)
@@ -168,7 +168,7 @@ def test_recalling_an_older_image_replaces_the_automatically_included_frame(tmp_
         _, context = journal.start(thread, "reader", "text", "Look at the earlier frame", "follow-up")
 
         class Model:
-            async def stream(self, context, deep, allowed, *, debug, definitions=None):
+            async def stream(self, context, allowed, *, debug, definitions=None):
                 if not any(m.get("type") == "function_call_output" for m in context):
                     yield ModelResult([{"type": "function_call", "name": "recall_context",
                                         "call_id": "recall", "arguments": json.dumps({
@@ -182,8 +182,8 @@ def test_recalling_an_older_image_replaces_the_automatically_included_frame(tmp_
                     yield "The earlier frame."
                     yield ModelResult([])
 
-        tools = HomeTools(Home(), store, "reader", False, journal=journal, thread_id=thread)
-        events = [event async for event in reply(Model(), tools, context, False)]
+        tools = HomeTools(Home(), store, "reader", journal=journal, thread_id=thread)
+        events = [event async for event in reply(Model(), tools, context)]
         assert events[-1] == ("delta", "The earlier frame.")
 
     run(scenario())
@@ -193,7 +193,7 @@ def test_partial_search_never_authorizes_a_device_change(tmp_path):
     async def scenario():
         light = Entity("light.example_lamp", "lamp-id", "Example lamp", "off",
                        actions=(("on", "turn_on"), ("off", "turn_off")))
-        tools = HomeTools(Home(light), Store(tmp_path), "reader", False,
+        tools = HomeTools(Home(light), Store(tmp_path), "reader",
                           request_text="Turn on the missing lamp")
         results = await tools.run("find_entities", {"query": "missing lamp"})
         assert results["total"] == 0
@@ -211,7 +211,7 @@ def test_partial_search_never_authorizes_a_device_change(tmp_path):
 def test_model_can_request_a_new_camera_frame_but_only_as_a_review(tmp_path):
     async def scenario():
         camera = Entity("camera.example", "camera-id", "Example camera", "idle")
-        tools = HomeTools(Home(camera), Store(tmp_path), "reader", False,
+        tools = HomeTools(Home(camera), Store(tmp_path), "reader",
                           request_text="Take a new frame")
         result = await tools.run("request_camera", {"handle": entity_handle(camera)})
         assert result["status"] == "waiting_for_user_confirmation"
@@ -234,7 +234,7 @@ def test_older_evidence_can_be_recalled_with_thread_access_checks(tmp_path):
     assert "recall_context" in json.dumps(context)
     assert len(json.dumps(context)) < 30_000
     identifier = journal.recall(thread, "reader")["observations"][0]["id"]
-    tools = HomeTools(Home(item), store, "reader", False, journal=journal, thread_id=thread)
+    tools = HomeTools(Home(item), store, "reader", journal=journal, thread_id=thread)
     result = run(tools.run("recall_context", {"observation_id": identifier}))
     assert result["result"] == history
     other = journal.create("reader")["id"]

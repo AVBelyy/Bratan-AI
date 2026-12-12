@@ -1,6 +1,13 @@
 "use strict";
 
 const el = (id) => document.getElementById(id);
+const modelFields = {
+  model: "text-model",
+  live_stt_model: "live-stt-model",
+  upload_stt_model: "upload-stt-model",
+  tts_model: "tts-model",
+  live_tts_model: "live-tts-model",
+};
 let configuration;
 let activeThreadId = null;
 let threadArchived = false;
@@ -85,32 +92,17 @@ async function loadSettings() {
   showStatus("settings", "Loading settings…");
   await refreshStatus();
   const settings = configuration.settings;
-  el("text-model").replaceChildren(...configuration.models.map((name) => option(name, name)));
-  el("text-model").value = settings.model;
-  for (const id of ["effort", "deep-effort"]) {
-    el(id).replaceChildren(...configuration.efforts.map((effort) => option(effort, effort)));
-  }
+  for (const [name, id] of Object.entries(modelFields)) el(id).value = settings[name];
+  el("effort").replaceChildren(...configuration.efforts.map((effort) =>
+    option(effort, effort === "default" ? "Provider default" : effort)));
   el("effort").value = settings.effort;
-  el("deep-effort").value = settings.deep_effort;
-  el("follow-up").value = settings.follow_up_minutes;
   el("save-household").checked = settings.save_household_voice;
-  el("follow-up-setting").hidden = !settings.save_household_voice;
   el("live-idle").value = settings.live_idle_seconds;
   el("live-pause").value = settings.live_pause_ms / 1000;
   el("reply-voice").value = settings.reply_voice;
   el("live-max").value = settings.live_max_seconds / 60;
   el("text-prompt").value = settings.text_prompt;
   el("parallel-tools").checked = settings.parallel_tools;
-  const choices = await (await api("pipelines")).json();
-  el("pipeline").replaceChildren(
-    option("", "Off"),
-    ...choices.map((pipe) => option(pipe.id, pipe.name + " · " + pipe.language)),
-  );
-  el("pipeline").value = choices.some((pipe) => pipe.id === settings.pipeline)
-    ? settings.pipeline : "";
-  el("pipeline-note").textContent = choices.length
-    ? "Audio is processed by the selected Home Assistant speech engines."
-    : "Add a local Assist pipeline in Home Assistant to use text playback.";
   for (const button of document.querySelectorAll("#voice-form [type=submit], #model-form [type=submit], #advanced-form [type=submit]")) {
     button.disabled = false;
   }
@@ -279,7 +271,7 @@ function addReview(review, target = el("messages")) {
 
 async function playSpeech(text) {
   if (!configuration?.settings.pipeline) {
-    showStatus("chat", "Choose a local playback pipeline in Settings → Voice.");
+    showStatus("chat", "Local reply playback is unavailable.");
     return;
   }
   try {
@@ -302,8 +294,6 @@ async function sendMessage(text, spoken = false) {
   if (!text || !activeThreadId || requestController || workspaceBusy || threadArchived) return;
   const controller = new AbortController();
   requestController = controller;
-  const deeper = el("deep").checked;
-  el("deep").checked = false;
   syncComposer();
   showStatus("chat", "Waiting for reply…");
   const input = addMessage("user", text, new Date());
@@ -338,7 +328,7 @@ async function sendMessage(text, spoken = false) {
       thread_id: activeThreadId, text,
       request_id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
         byte.toString(16).padStart(2, "0")).join(""),
-      channel: spoken ? "local_voice" : "text", deep: deeper, debug: el("debug").checked,
+      channel: spoken ? "local_voice" : "text", debug: el("debug").checked,
     }, controller.signal);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
@@ -474,7 +464,6 @@ function showSettings(id) {
   showPanel("data-settings-view", id);
   if (id !== "secrets") closeKeyForm();
   if (id === "knowledge") return loadKnowledge().catch((error) => showStatus("knowledge", error.message));
-  if (id === "secrets") return refreshStatus().catch((error) => showStatus("secrets", error.message));
   if (id === "advanced-settings" && el("tool-schemas").open) {
     loadKnowledge().catch((error) => showStatus("tools", error.message));
   }
@@ -579,27 +568,20 @@ function saveSettingsForm(section, settingsBody) {
 }
 
 saveSettingsForm("voice", () => ({
-  pipeline: el("pipeline").value,
-  reply_voice: el("reply-voice").value.trim(),
   live_idle_seconds: Number(el("live-idle").value),
   live_pause_ms: Math.round(Number(el("live-pause").value) * 1000),
   live_max_seconds: Number(el("live-max").value) * 60,
-  follow_up_minutes: Number(el("follow-up").value),
   save_household_voice: el("save-household").checked,
 }));
 saveSettingsForm("model", () => ({
-  model: el("text-model").value,
+  ...Object.fromEntries(Object.entries(modelFields).map(([name, id]) => [name, el(id).value.trim()])),
   effort: el("effort").value,
-  deep_effort: el("deep-effort").value,
+  reply_voice: el("reply-voice").value.trim(),
 }));
 saveSettingsForm("advanced", () => ({
   text_prompt: el("text-prompt").value,
   parallel_tools: el("parallel-tools").checked,
 }));
-el("save-household").addEventListener("change", () => {
-  el("follow-up-setting").hidden = !el("save-household").checked;
-});
-
 function closeKeyForm() {
   el("key").value = "";
   el("key-form").hidden = true;

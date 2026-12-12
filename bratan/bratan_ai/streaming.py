@@ -17,15 +17,15 @@ from .speech import (
     SPEECH_INSTRUCTIONS,
     SPEECH_PART_LIMIT,
     SPEECH_RATE,
-    SPEECH_SOCKET,
     SPEECH_VOICE,
     TRANSCRIPTION_LANGUAGE_HINTS,
     TRANSCRIPTION_PROMPT,
     reported_cost,
+    speech_socket,
 )
+from .store import DEFAULT_MODELS
 
 LIVE_TRANSCRIPTION_SOCKET = "wss://api.openai.com/v1/realtime?intent=transcription"
-LIVE_TRANSCRIPTION_MODEL = "gpt-live-transcribe"
 # Measured on Russian/English requests: "minimal" changed words in complex sentences; "medium"
 # kept them with the same ~0.5 s from commit to the final transcript.
 LIVE_TRANSCRIPTION_DELAY = "medium"
@@ -73,8 +73,9 @@ class LiveTranscriber:
     """One gpt-live-transcribe session per call. Audio streams while the user speaks; a commit
     returns the final transcript of everything appended since the previous commit or clear."""
 
-    def __init__(self, store, key: str, mark, *, rate: int = 16_000):
-        self.store, self.key, self.mark = store, key, mark
+    def __init__(self, store, key: str, mark, *, rate: int = 16_000,
+                 model: str = DEFAULT_MODELS["live_stt_model"]):
+        self.store, self.key, self.mark, self.model = store, key, mark, model
         self.resampler = Resampler(rate, LIVE_TRANSCRIPTION_RATE)
         self.rate = rate
         self.socket = None
@@ -97,15 +98,14 @@ class LiveTranscriber:
                 additional_headers={"Authorization": f"Bearer {self.key}"},
                 proxy=None, open_timeout=5, close_timeout=0.2, max_size=1024 * 1024,
             )
+            transcription = {"model": self.model, "prompt": TRANSCRIPTION_PROMPT}
+            if self.model.startswith(DEFAULT_MODELS["live_stt_model"]):
+                transcription.update(delay=LIVE_TRANSCRIPTION_DELAY, languages=list(TRANSCRIPTION_LANGUAGE_HINTS))
             await self.socket.send(json.dumps({"type": "session.update", "session": {
                 "type": "transcription",
                 "audio": {"input": {
                     "format": {"type": "audio/pcm", "rate": LIVE_TRANSCRIPTION_RATE},
-                    "transcription": {
-                        "model": LIVE_TRANSCRIPTION_MODEL, "delay": LIVE_TRANSCRIPTION_DELAY,
-                        "languages": list(TRANSCRIPTION_LANGUAGE_HINTS),
-                        "prompt": TRANSCRIPTION_PROMPT,
-                    },
+                    "transcription": transcription,
                     "turn_detection": None,
                 }},
             }}))
@@ -229,8 +229,10 @@ class SpeechStream:
     """A Realtime socket opened before the reply text exists; each segment's PCM is forwarded
     as soon as it is generated."""
 
-    def __init__(self, store, key: str, mark, voice: str = SPEECH_VOICE):
+    def __init__(self, store, key: str, mark, voice: str = SPEECH_VOICE,
+                 *, model: str = DEFAULT_MODELS["tts_model"]):
         self.store, self.key, self.mark, self.voice = store, key, mark, voice
+        self.model = model
         self.socket = None
         self.segments = 0
         self.truncated = 0
@@ -238,7 +240,7 @@ class SpeechStream:
     async def open(self) -> None:
         started = monotonic()
         self.socket = await connect(
-            SPEECH_SOCKET, additional_headers={"Authorization": f"Bearer {self.key}"},
+            speech_socket(self.model), additional_headers={"Authorization": f"Bearer {self.key}"},
             proxy=None, open_timeout=5, close_timeout=0.15, max_size=512 * 1024,
         )
         self.mark("tts_opened", connect_ms=round((monotonic() - started) * 1000))

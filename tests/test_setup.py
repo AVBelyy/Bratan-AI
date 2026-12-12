@@ -144,7 +144,7 @@ class Judge:
         self.during_check = during_check
         self.plans = []
 
-    async def stream(self, items, deep, allowed, **kwargs):
+    async def stream(self, items, allowed, **kwargs):
         assert allowed == {"record_consent"}
         data = json.loads(items[0]["content"])
         self.plans.append(data["plan"])
@@ -163,7 +163,7 @@ class Judge:
 
 def tools_for(home, tmp_path, request="Перенеси глазок в зал", judge=None, **options):
     tools = HomeTools(
-        home, Store(tmp_path), "admin", False, request_text=request, admin_setup=True, **options
+        home, Store(tmp_path), "admin", request_text=request, admin_setup=True, **options
     )
     tools.consent = ConsentEvaluator(judge or Judge(), tools.user, request)
     return tools
@@ -287,16 +287,13 @@ def test_setup_does_not_guess_or_replay_writes(tmp_path, failure):
             assert "error" in await tools.run("update_device_setup", args)
         else:
             assert not home.setup_mcp.writes
-        assert not (HomeTools(home, tools.store, "speaker", False).allowed() & SETUP_TOOLS)
-        assert not (
-            HomeTools(home, tools.store, "admin", True, admin_setup=True).allowed() & SETUP_WRITES
-        )
+        assert not (HomeTools(home, tools.store, "speaker").allowed() & SETUP_TOOLS)
 
     asyncio.run(scenario())
 
 
 class DiagnosticModel:
-    async def stream(self, items, deep, allowed, **kwargs):
+    async def stream(self, items, allowed, **kwargs):
         outputs = [
             json.loads(item["output"])
             for item in items
@@ -338,7 +335,6 @@ def test_automation_tools_compose_with_existing_search_and_scope_trace_ids(tmp_p
                 DiagnosticModel(),
                 tools,
                 [{"role": "user", "content": "Почему не сработали вечерние шторы?"}],
-                False,
             )
         ]
         assert steps == [("delta", "Не прошло условие.")]

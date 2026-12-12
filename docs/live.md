@@ -5,7 +5,7 @@ the selected thread with **Start voice**. A paired speaker opens a household ses
 Turns stay strictly in order: the assistant never talks over the user, and the microphone is
 closed while a reply plays.
 
-1. While the user speaks, Bratan streams the 16 kHz microphone audio to `gpt-live-transcribe`,
+1. While the user speaks, Bratan streams the 16 kHz microphone audio to the configured live transcription model (default `gpt-live-transcribe`),
    with Russian and English as hints for ambiguous audio. It keeps up to half a second before
    speech onset. The end-of-speech threshold is more sensitive than the onset threshold so quiet
    endings stay in the recording. Both follow the room's background level: the quietest tenth
@@ -15,14 +15,14 @@ closed while a reply plays.
    the recording but neither starts the turn nor counts as background.
 2. After 0.6 seconds of quiet, Bratan commits the audio and receives the final transcript about
    half a second later. The shared text agent then starts on it speculatively, with the
-   conversation's tools and permissions, and `gpt-realtime-2.1-mini` begins rendering the answer
+   conversation's tools and permissions, and the selected speech model (default `gpt-realtime-2.1-mini`) begins rendering the answer
    sentence by sentence in the reply voice setting (`reply_voice`, Cedar by default; a new
    value is checked with OpenAI when saved). Reads run immediately. Tools that change the home,
    Home Assistant setup or memories wait, and nothing is saved yet. A custom voice
    (`reply_voice_id`) instead reads the finished answer in a GPT-Live session; its connection
    opens at this point and the session starts once the answer is complete. The agent's
    connection to OpenAI is opened when speech starts and kept alive between requests.
-3. The configured speech pause (**Wait through speech pauses**) confirms the turn. If the
+3. The configured speech pause (**Wait through a pause**) confirms the turn. If the
    transcript has no words, Bratan keeps listening on the same microphone stream. Otherwise it
    closes the microphone, saves the transcript in the thread, lets waiting home changes run and
    sends the reply audio, which streams to the client while it is still being synthesized. If
@@ -40,20 +40,20 @@ The speech pause bounds how quickly a reply can start, and it is what prevents r
 unfinished sentence. Shortening it makes replies faster for complete requests and cuts off users
 who pause to think.
 
-If live transcription is unavailable, Bratan uploads the recording to `gpt-transcribe` instead.
+If live transcription is unavailable, Bratan uses the configured fallback transcription model (default `gpt-transcribe`). Edit model IDs and the reply voice in **Settings → OpenAI**.
 If the reply synthesis socket fails before any audio, Bratan renders the reply with separate
 requests. Both fallbacks are logged.
 
 The dashboard uses an expiring, single-use WebSocket ticket tied to the authenticated
 Home Assistant user and the open thread. Paired speakers authenticate with their own token.
 See [speaker setup and audio protocol](../satellite/README.md) for device-specific details.
-When household recording is off, follow-ups use bounded in-memory context.
+A new speaker wake starts a fresh conversation once the prior call ends. When household recording is off, context lives in memory for the duration of the call.
 
 | Setting | Default | Allowed range |
 | --- | --- | --- |
-| Wait through speech pauses | 3 seconds | 0.5–15 seconds |
-| End after silence | 15 seconds | 5–300 seconds |
-| Maximum call | 10 minutes | 1–30 whole minutes |
+| Wait through a pause | 3 seconds | 0.5–15 seconds |
+| Listen after a reply | 15 seconds | 5–300 seconds |
+| Maximum call length | 10 minutes | 1–30 whole minutes |
 
 The idle timer starts when the microphone opens. It waits during recognition, backend work
 and playback. The call limit applies across turns. Ending the call preserves the result of an
