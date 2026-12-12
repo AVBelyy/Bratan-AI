@@ -11,6 +11,7 @@ import pytest
 from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.errors import AppError
 from bratan_ai.knowledge import Knowledge
+from bratan_ai.live_speech import synthesize_live_reply
 from bratan_ai.provider import OpenAIProvider
 from bratan_ai.store import Store
 from bratan_ai.streaming import LiveTranscriber, Resampler, SentenceChunker, SpeechStream
@@ -51,6 +52,67 @@ def connected(socket):
     async def connect(*args, **kwargs):
         return socket
     return connect
+
+
+def test_live_reply_streams_with_the_saved_voice_and_settles_reported_duration(tmp_path):
+    async def run():
+        from contextlib import asynccontextmanager
+
+        frame = array("h", [1200] * 480).tobytes()
+        quiet = bytes(48_000)
+        output = []
+        log = []
+
+        def audio(pcm):
+            return {"type": "session.output_audio.delta", "delta": base64.b64encode(pcm).decode()}
+
+        def respond(event):
+            if event["type"] == "session.start":
+                return [
+                    {"type": "session.started"}, audio(frame),
+                    {"type": "session.output_transcript.delta", "delta": "Всё в порядке."},
+                    audio(quiet), audio(quiet),
+                ]
+            if event["type"] == "session.close":
+                assert output[0] == frame
+                return [{"type": "session.closed", "usage": {"seconds": 5}}]
+            return []
+
+        class LiveSocket(Socket):
+            async def recv(self):
+                return await anext(self)
+
+        socket = LiveSocket(respond)
+
+        @asynccontextmanager
+        async def connection(*args, **kwargs):
+            yield socket
+
+        async def emit(packet):
+            output.append(packet)
+            assert all(event["type"] != "session.close" for event in socket.sent)
+
+        timestamp = iter(range(100))
+        store = Store(tmp_path)
+        with (
+            patch("bratan_ai.live_speech.connect", connection),
+            patch("bratan_ai.live_speech.monotonic", lambda: next(timestamp)),
+        ):
+            await synthesize_live_reply(
+                store, "fixture", "voice_fixture", "Тёплый бас-баритон.",
+                "Всё в порядке.", emit, lambda event, **kwargs: log.append(event),
+            )
+        config = socket.sent[0]["session"]
+        assert config["audio"]["output"]["voice"] == {"id": "voice_fixture"}
+        assert "Тёплый бас-баритон." in config["instructions"]
+        assert "<say>Всё в порядке.</say>" in config["input"][0]["content"][0]["text"]
+        assert output == [frame, quiet]
+        assert "tts_first_audio" in log
+        with store.connect() as db:
+            usage = db.execute("SELECT micro_usd, billing, settled FROM usage").fetchone()
+        assert tuple(usage) == (4167, "speech", 1)
+
+    asyncio.run(run())
 
 
 def test_resampler_keeps_length_and_continuity_across_chunks():

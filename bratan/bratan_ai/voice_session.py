@@ -24,8 +24,9 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .errors import AppError
+from .live_speech import synthesize_live_reply
 from .provider import DebugFrame
-from .speech import MAX_SPEECH_BYTES, SPEECH_RATE, stream_reply, transcribe
+from .speech import MAX_SPEECH_BYTES, SPEECH_RATE, speech_parts, stream_reply, transcribe
 from .streaming import LiveTranscriber, SentenceChunker, SpeechStream
 from .voice import VOICE_REQUEST_SECONDS, VoiceConversation, VoiceTurn
 
@@ -135,7 +136,7 @@ class Speculation:
         self.speaker_task = None
         self.answering = asyncio.Event()
         self.speech = SpeechStream(session.app.store, key, self.mark)
-        self.opening = asyncio.create_task(self.open_speech())
+        self.opening = None if session.reply_voice_id else asyncio.create_task(self.open_speech())
         self.task = asyncio.create_task(self.run())
 
     def mark(self, event, **fields):
@@ -181,7 +182,9 @@ class Speculation:
             self.answering.set()
 
     async def answer(self):
-        chunker = SentenceChunker()
+        # A Live voice renders a bounded, complete script with a fresh session. Give it
+        # the whole short answer so it can sustain the accent and delivery across sentences.
+        chunker = None if self.session.reply_voice_id else SentenceChunker()
         segments = asyncio.Queue()
         self.speaker_task = asyncio.create_task(self.speak(segments))
         fed = []
@@ -191,8 +194,9 @@ class Speculation:
             if not fed:
                 self.mark("agent_first_text", ms=round((monotonic() - first) * 1000))
             fed.append(text)
-            for segment in chunker.feed(text):
-                segments.put_nowait(segment)
+            if chunker is not None:
+                for segment in chunker.feed(text):
+                    segments.put_nowait(segment)
 
         self.mark("agent_started")
         self.agent_task = asyncio.create_task(self.session.answer(self.turn, on_delta))
@@ -214,7 +218,7 @@ class Speculation:
             self.mark("agent_finished", source=turn.work.answer_source, complete=turn.complete,
                       chars=len(turn.result), ms=round((monotonic() - first) * 1000))
             streamed = "".join(fed)
-            if not streamed:
+            if chunker is None or not streamed:
                 segments.put_nowait(turn.result)
             else:
                 for segment in chunker.flush():
@@ -228,10 +232,19 @@ class Speculation:
 
     async def speak(self, segments):
         try:
-            await self.opening
+            if self.opening:
+                await self.opening
             while (segment := await segments.get()) is not None:
                 self.spoken_text.append(segment)
-                await self.speech.speak(segment, self.emit)
+                if self.session.reply_voice_id:
+                    for part in speech_parts(segment):
+                        await synthesize_live_reply(
+                            self.session.app.store, self.session.reply_voice_key or self.key,
+                            self.session.reply_voice_id,
+                            self.session.reply_voice_prompt, part, self.emit, self.mark,
+                        )
+                else:
+                    await self.speech.speak(segment, self.emit)
         except SPEECH_ERRORS as error:
             if self.pcm_bytes:
                 self.speech_failure = "midstream"
@@ -265,8 +278,10 @@ class Speculation:
                  else "answering" if self.agent_task and not self.agent_task.done()
                  else "speaking")
         self.mark("speculation_cancelled", reason=reason, stage=stage)
-        tasks = [self.task, self.opening, *(
-            task for task in (self.agent_task, self.speaker_task) if task is not None)]
+        tasks = [
+            task for task in (self.task, self.opening, self.agent_task, self.speaker_task)
+            if task is not None
+        ]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -288,6 +303,9 @@ class VoiceSession(VoiceConversation):
         super().__init__(socket, app, user, thread_id=thread_id, household=household, debug=debug)
         self.deep = deep
         settings = app.store.settings()
+        self.reply_voice_id = getattr(app, "reply_voice_id", None) or ""
+        self.reply_voice_prompt = getattr(app, "reply_voice_prompt", None) or ""
+        self.reply_voice_key = getattr(app, "reply_voice_key", None) or ""
         self.pause_ms = settings["live_pause_ms"]
         self.idle_seconds = settings["live_idle_seconds"]
         self.max_seconds = settings["live_max_seconds"]
