@@ -1,11 +1,11 @@
 # Room speakers
 
-The app has a TLS WebSocket listener for satellites. It accepts wake metadata before audio, picks one speaker in a 220 ms window, then opens one turn-based conversation. A pairing token grants household voice access. Personal dashboard threads and provider credentials stay on the HA host.
+The app has a TLS WebSocket listener for satellites. It accepts wake metadata before audio, picks one speaker in a 220 ms window, then opens one turn-based conversation. The highest reported score wins, with first arrival breaking ties. The ESPHome bridge reports a fixed score, so competing ESPHome speakers are currently ordered by arrival. The app logs the candidates and the decision. A pairing token grants household voice access. Personal dashboard threads and provider credentials stay on the HA host.
 
 ## Try the bridge from Linux
 
 1. Give HA a TLS certificate trusted by the satellite. Place the certificate and key in the HA SSL share as `fullchain.pem` and `privkey.pem`. In the app configuration, enable `satellite_listener` and expose TCP port 8102 on the LAN.
-2. Start the app, add an OpenAI API key and create a speaker token under **Secrets → Voice satellites**. Save it in a mode-0600 file on that device. Enable **Save household satellite conversations** to share thread history across rooms.
+2. Start the app, add an OpenAI API key and create a token under **Secrets → Home speakers → Pair a standalone client**. Save it in a mode-0600 file on that device. Enable **Save conversations from home speakers** to share thread history across rooms.
 3. On Linux with ALSA tools installed and the repo’s Python dependencies available, start a test call.
 
 ```sh
@@ -23,7 +23,7 @@ Install on Home Assistant Core 2026.12 as follows.
 
 1. Pair each speaker with Home Assistant through ESPHome. Select a Bratan MicroWakeWord model on the device page. Voice PE runs only the models compiled into its firmware, so build it with the model as described in [Voice PE firmware](#voice-pe-firmware-with-a-bratan-wake-word). Home Assistant also offers models from `custom_wake_words/` in the Voice PE wake word list, but the stock firmware cannot run them, and selecting one leaves the device without a wake word. ThirdReality can also load a model installed on the device. If ThirdReality offers a **Speech Processing** select, choose **Home Assistant** so it sends microphone audio to HA.
 2. Enable `satellite_listener` in the Bratan app, assign host port `8102`, and restart the app. The listener accepts `/ssl/bratan-satellite.pem` and `/ssl/bratan-satellite.key`, or the existing `/ssl/fullchain.pem` and `/ssl/privkey.pem`. For a local self-signed certificate, include `IP:127.0.0.1` as a subject alternative name on HAOS and copy the public certificate to the Core configuration directory. Keep the private key in `/ssl`.
-3. Create a token for each device under **Bratan AI → Secrets → Voice satellites**. Copy `home_assistant/custom_components/bratan_voice` from this directory into the `custom_components` directory under the HA configuration directory. Configure the paired speaker with its `assist_satellite` entity and native ESPHome media player from the same device. Store the token in `secrets.yaml`.
+3. In **Bratan AI → Secrets → Home speakers**, select each speaker by its Home Assistant name and room and create its token. Each token is shown once and only works for the selected `assist_satellite` entity. Store each in a separate entry in `secrets.yaml`. Copy `home_assistant/custom_components/bratan_voice` into the `custom_components` directory under the HA configuration directory. Configure each speaker with its `assist_satellite` entity and native ESPHome media player from the same device. When upgrading an existing bridge, update the app first, then issue the new speaker tokens before restarting Core with the updated bridge.
 
 ```yaml
 bratan_voice:
@@ -43,6 +43,8 @@ bratan_voice:
 ```
 
 4. Restart Core. Say «Братан», ask a question, and ask a follow-up after the listening indicator returns. Say `stop` to end the conversation. With a publicly trusted certificate, omit `ca_file` and use the certificate's hostname in `url`. The speaker must be able to reach the internal Home Assistant URL for the audio announcement.
+
+Assign the speaker's room in Home Assistant to use requests such as “what's the temperature in here?” Bratan uses the `assist_satellite` entity's assigned room, falling back to the device room. Household thread selection remains shared across speakers. Renaming the device or changing its room keeps its pairing. If you change the `assist_satellite` entity ID, issue a token for the new ID and update the bridge configuration.
 
 The integration uses the native ESPHome Assist subscription in Home Assistant Core 2026.12. Check it after a Core or device firmware update. Other ESPHome speakers can use the same path if they expose native TCP microphone audio and a separate announcement player, and report native voice announcement completion. Add each speaker as another entry under `speakers` with its own pairing token.
 
@@ -75,7 +77,7 @@ Use the exact ESPHome node name of the Voice PE, with its device-specific suffix
 | Step | Wire format |
 | --- | --- |
 | Connect | `wss://<host>:8102/audio`, subprotocol `bratan-satellite.v2`, header `Authorization: Bearer <pairing token>` |
-| Nominate | One JSON text frame `{"type":"wake","confidence":720}`. Confidence is an integer 0–1000. |
+| Nominate | One JSON text frame `{"type":"wake","confidence":720}`. Confidence is an integer 0–1000. For a Home Assistant speaker, include `speaker_entity` set to the `assist_satellite` entity tied to its token. |
 | Wait | `skip` means close silently. `ready` means begin sending audio. Keep a short post-wake buffer on device and flush it only after `ready`. |
 | Listen | Send mono 16 kHz signed PCM16 little-endian. Prefer 20–40 ms per frame. On `processing`, stop sending microphone audio. |
 | Reply | After `reply`, mono 24 kHz signed PCM16 little-endian frames arrive while the reply is synthesized. Playback may start before `audio_end`, which marks the end of the reply. |

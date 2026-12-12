@@ -348,9 +348,10 @@ class Speculation:
 class VoiceSession(VoiceConversation):
     def __init__(
         self, socket, app, user, *, thread_id=None, household=False, debug=False, deep=False,
-        call_id=None,
+        call_id=None, speaker_entity=None,
     ):
-        super().__init__(socket, app, user, thread_id=thread_id, household=household, debug=debug)
+        super().__init__(socket, app, user, thread_id=thread_id, household=household, debug=debug,
+                         speaker_entity=speaker_entity)
         self.deep = deep
         settings = app.store.settings()
         self.reply_voice_id = getattr(app, "reply_voice_id", None) or ""

@@ -755,14 +755,27 @@ async def voice_audio(socket: WebSocket) -> None:
 
 
 async def satellites_view(request: Request) -> Response:
-    satellites = runtime(request).satellites
+    app = runtime(request)
+    satellites = app.satellites
     if request.method == "POST":
         body = await json_body(request)
         if "revoke" in body:
             await satellites.revoke(body["revoke"])
             return Response(status_code=204)
-        return JSONResponse(satellites.pair(body.get("label")), status_code=201)
-    return JSONResponse({"enabled": satellites.enabled, "paired": satellites.paired()})
+        entity_id = body.get("speaker_entity")
+        if entity_id is None:
+            return JSONResponse(satellites.pair(body.get("label")), status_code=201)
+        if not satellites.enabled:
+            raise AppError("Enable the satellite listener in the Home Assistant app options.")
+        speaker = next((item for item in await app.home.voice_speakers()
+                        if item["entity_id"] == entity_id), None)
+        if speaker is None:
+            raise AppError("Choose a discovered Home Assistant voice speaker.", 404)
+        return JSONResponse(satellites.pair(speaker["name"][:80], speaker_entity=entity_id),
+                            status_code=201)
+    speakers = await app.home.voice_speakers() if satellites.enabled else []
+    return JSONResponse({"enabled": satellites.enabled, "paired": satellites.paired(),
+                         "speakers": speakers})
 
 
 async def public_error(_: Request, error: AppError) -> Response:

@@ -349,6 +349,31 @@ class HomeAssistant:
         profile = await self.discovery_profile()
         return [self.current_value(item) for item in profile.entities if item.id in self._states]
 
+    def speaker_room(self, entity_id: str) -> str | None:
+        """Use the current registry snapshot, including entities hidden from the agent catalog."""
+        entity = self._registry.get(entity_id, {})
+        device = self._devices.get(entity.get("device_id"), {})
+        area = self._areas.get(entity.get("area_id") or device.get("area_id"), {})
+        return area.get("name")
+
+    async def voice_speakers(self) -> list[dict]:
+        await self.refresh()
+        speakers = []
+        for entity_id, entry in self._registry.items():
+            if (not entity_id.startswith("assist_satellite.") or entry.get("platform") != "esphome"
+                    or entry.get("disabled_by")):
+                continue
+            device = self._devices.get(entry.get("device_id"), {})
+            speakers.append({
+                "entity_id": entity_id,
+                "name": device.get("name_by_user") or device.get("name") or entry.get("name")
+                or entry.get("original_name") or entity_id,
+                "room": self.speaker_room(entity_id),
+            })
+        return sorted(speakers, key=lambda item: (
+            (item["room"] or "").casefold(), item["name"].casefold(), item["entity_id"],
+        ))
+
     async def discovery_profile(self):
         await self.refresh()
         await self.refresh_dashboards()

@@ -3,11 +3,14 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import secrets
 import ssl
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from sqlite3 import IntegrityError, Row
 from uuid import uuid4
 
 from starlette.websockets import WebSocketDisconnect, WebSocketState
@@ -19,15 +22,26 @@ from .journal import HOUSEHOLD, utcnow
 from .voice_session import VoiceSession
 
 AUTH_PREFIX = "Bearer "
+LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 SUBPROTOCOL = "bratan-satellite.v2"
+SPEAKER_ENTITY = re.compile(r"assist_satellite\.[a-z0-9_]{1,238}\Z")
 ELECTION_SECONDS = .22
 SATELLITE_PORT = 8102
 SATELLITE_DDL = """
 CREATE TABLE IF NOT EXISTS satellite (
     id TEXT PRIMARY KEY, label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
-    created TEXT NOT NULL
+    created TEXT NOT NULL, speaker_entity TEXT
 );
 """
+
+
+@dataclass(slots=True)
+class WakeCandidate:
+    confidence: int
+    call_id: str
+    speaker_entity: str | None
+    received_at: float
+    result: asyncio.Future
 
 
 class Satellites:
@@ -40,22 +54,38 @@ class Satellites:
         self.active_socket = None
         with store.connect() as db:
             db.executescript(SATELLITE_DDL)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(satellite)")}
+            if "speaker_entity" not in columns:
+                db.execute("ALTER TABLE satellite ADD COLUMN speaker_entity TEXT")
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS satellite_speaker ON satellite(speaker_entity)"
+            )
 
     def paired(self) -> list[dict]:
         with self.store.connect() as db:
             return [dict(row) for row in db.execute(
-                "SELECT id,label,created FROM satellite ORDER BY label"
+                "SELECT id,label,created,speaker_entity FROM satellite ORDER BY label"
             )]
 
-    def pair(self, label: str) -> dict:
+    def pair(self, label: str, *, speaker_entity: str | None = None) -> dict:
         if not self.enabled:
             raise AppError("Enable the satellite listener in the Home Assistant app options.")
         if not isinstance(label, str) or not 1 <= len(label.strip()) <= 80:
             raise AppError("Enter a short satellite name.")
+        if speaker_entity is not None and not SPEAKER_ENTITY.fullmatch(speaker_entity):
+            raise AppError("Choose a Home Assistant voice speaker.")
         identifier, token = uuid4().hex, secrets.token_urlsafe(32)
-        with self.store.connect() as db:
-            db.execute("INSERT INTO satellite VALUES (?,?,?,?)",
-                       (identifier, label.strip(), self.digest(token), utcnow()))
+        try:
+            with self.store.connect() as db:
+                db.execute(
+                    "INSERT INTO satellite (id,label,token_hash,created,speaker_entity) "
+                    "VALUES (?,?,?,?,?)",
+                    (identifier, label.strip(), self.digest(token), utcnow(), speaker_entity),
+                )
+        except IntegrityError as error:
+            raise AppError(
+                "Revoke the speaker's existing token before creating another.", 409,
+            ) from error
         return {"id": identifier, "token": token}
 
     async def revoke(self, identifier: str):
@@ -70,17 +100,16 @@ class Satellites:
     def digest(token: str) -> str:
         return hashlib.sha256(token.encode("ascii")).hexdigest()
 
-    def authenticate(self, header: str) -> str | None:
+    def authenticate(self, header: str) -> Row | None:
         if not header.startswith(AUTH_PREFIX):
             return None
         token = header.removeprefix(AUTH_PREFIX)
         if not re.fullmatch(r"[\w-]{43}", token, re.ASCII):
             return None
         with self.store.connect() as db:
-            row = db.execute(
-                "SELECT id FROM satellite WHERE token_hash=?", (self.digest(token),),
+            return db.execute(
+                "SELECT id,speaker_entity FROM satellite WHERE token_hash=?", (self.digest(token),),
             ).fetchone()
-        return row["id"] if row else None
 
     async def choose_winner(self):
         await asyncio.sleep(ELECTION_SECONDS)
@@ -88,34 +117,65 @@ class Satellites:
         self.election_task = None
         if not candidates:
             return
-        winner = min(candidates, key=lambda key: (-candidates[key][0], key))
         with self.store.connect() as db:
             valid = {row[0] for row in db.execute("SELECT id FROM satellite")}
-        if winner not in valid:
-            winner = min(valid & candidates.keys(),
-                         key=lambda key: (-candidates[key][0], key), default=None)
-        for identifier, (_, result) in candidates.items():
-            if not result.done():
-                result.set_result(identifier == winner)
+        eligible = [key for key, entry in candidates.items()
+                    if key in valid and not entry.result.done()]
+        # Dict order is arrival order. Equal scores therefore favor the first nomination.
+        winner = max(eligible, key=lambda key: candidates[key].confidence, default=None)
+        leader = candidates[winner] if winner is not None else None
+        reason = "no_eligible_candidate"
+        if len(eligible) == 1:
+            reason = "only_candidate"
+        elif leader is not None:
+            tied = sum(candidates[key].confidence == leader.confidence for key in eligible) > 1
+            reason = "first_arrival" if tied else "highest_confidence"
+        first = next(iter(candidates.values())).received_at
+        summary = [
+            {
+                "call": entry.call_id, "speaker": entry.speaker_entity or key[:8],
+                "confidence": entry.confidence,
+                "arrival_ms": round((entry.received_at - first) * 1000),
+                "eligible": key in eligible,
+            }
+            for key, entry in candidates.items()
+        ]
+        LOGGER.info("speaker election winner=%s reason=%s candidates=%s",
+                    leader.call_id if leader else None, reason, json.dumps(summary))
         self.active_id = winner
+        for identifier, entry in candidates.items():
+            if not entry.result.done():
+                entry.result.set_result(identifier == winner)
 
-    async def elect(self, identifier: str, confidence: int) -> bool:
+    async def elect(self, identifier, confidence, *, call_id=None, speaker_entity=None) -> bool:
         if self.active_id or identifier in self.candidates:
+            LOGGER.info("speaker skipped call=%s speaker=%s reason=%s",
+                        call_id, speaker_entity or identifier[:8],
+                        "voice_active" if self.active_id else "same_pairing")
             return False
-        result = asyncio.get_running_loop().create_future()
-        self.candidates[identifier] = (confidence, result)
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+        candidate = self.candidates[identifier] = WakeCandidate(
+            confidence, call_id or identifier, speaker_entity, loop.time(), result,
+        )
         if self.election_task is None:
             self.election_task = asyncio.create_task(self.choose_winner())
         try:
             return await result
+        except asyncio.CancelledError:
+            if self.active_id == identifier and self.active_socket is None:
+                self.active_id = None
+            raise
         finally:
-            self.candidates.pop(identifier, None)
+            if self.candidates.get(identifier) is candidate:
+                del self.candidates[identifier]
 
     async def handle(self, socket, app):
-        user = self.authenticate(socket.request.headers.get("Authorization", ""))
-        if user is None or socket.request.path != "/audio" or socket.subprotocol != SUBPROTOCOL:
+        pairing = self.authenticate(socket.request.headers.get("Authorization", ""))
+        if pairing is None or socket.request.path != "/audio" or socket.subprotocol != SUBPROTOCOL:
             await socket.close(code=1008)
             return
+        identifier = pairing["id"]
         try:
             async with asyncio.timeout(3):
                 payload = json.loads(await socket.recv())
@@ -128,18 +188,33 @@ class Satellites:
                 return
             call_id = payload.get("call_id")
             if not isinstance(call_id, str) or not re.fullmatch("[a-f0-9]{16}", call_id):
-                call_id = None
-            if app.voice_slot.locked() or not await self.elect(user, confidence):
+                call_id = uuid4().hex[:16]
+            speaker_entity = payload.get("speaker_entity")
+            if speaker_entity != pairing["speaker_entity"]:
+                LOGGER.warning("speaker rejected call=%s pairing=%s reason=wrong_speaker",
+                               call_id, identifier[:8])
+                await socket.close(code=1008, reason="Use a token paired to this HA speaker")
+                return
+            if app.voice_slot.locked():
+                LOGGER.info("speaker skipped call=%s speaker=%s reason=voice_active",
+                            call_id, speaker_entity or identifier[:8])
+                await socket.send('{"type":"skip","value":null}')
+                return
+            if not await self.elect(identifier, confidence, call_id=call_id,
+                                    speaker_entity=speaker_entity):
                 await socket.send('{"type":"skip","value":null}')
                 return
             self.active_socket = socket
             try:
                 if app.voice_slot.locked():
+                    LOGGER.info("speaker skipped call=%s speaker=%s reason=voice_active",
+                                call_id, speaker_entity or identifier[:8])
                     await socket.send('{"type":"skip","value":null}')
                     return
                 async with app.voice_slot:
                     await VoiceSession(
                         AudioSocket(socket), app, HOUSEHOLD, household=True, call_id=call_id,
+                        speaker_entity=speaker_entity,
                     ).run()
             finally:
                 self.active_id = self.active_socket = None

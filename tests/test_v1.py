@@ -7,14 +7,15 @@ import tomllib
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant
 from bratan_ai.inventory import Inventory
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.knowledge import Knowledge
-from bratan_ai.satellite import Satellites
+from bratan_ai.satellite import SUBPROTOCOL, Satellites
 from bratan_ai.store import Store
 from bratan_ai.web import create_app
 
@@ -143,13 +144,78 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_satellite_election_is_household_wide_and_tokens_are_revocable(self):
         satellites = Satellites(self.store, enabled=True)
         one, two = satellites.pair("First speaker"), satellites.pair("Second speaker")
-        self.assertEqual(satellites.authenticate("Bearer " + one["token"]), one["id"])
+        self.assertEqual(satellites.authenticate("Bearer " + one["token"])["id"], one["id"])
         self.assertNotIn(one["token"].encode(), self.store.path.read_bytes())
         results = await asyncio.gather(satellites.elect(one["id"], 600), satellites.elect(two["id"], 900))
         self.assertEqual(results, [False, True])
         self.assertFalse(await satellites.elect(one["id"], 1000))
         await satellites.revoke(two["id"])
         self.assertIsNone(satellites.authenticate("Bearer " + two["token"]))
+
+    async def test_each_ha_speaker_has_its_own_token_and_first_arrival_breaks_ties(self):
+        satellites = Satellites(self.store, enabled=True)
+        first, second = sorted(
+            [satellites.pair(name, speaker_entity=f"assist_satellite.{name}")
+             for name in ("bedroom", "study")],
+            key=lambda pairing: pairing["id"], reverse=True,
+        )
+        first_entity = satellites.authenticate("Bearer " + first["token"])["speaker_entity"]
+        second_entity = satellites.authenticate("Bearer " + second["token"])["speaker_entity"]
+        with self.assertRaises(AppError):
+            satellites.pair("Duplicate", speaker_entity=first_entity)
+
+        def sock(pairing, entity):
+            return SimpleNamespace(
+                request=SimpleNamespace(path="/audio", headers={
+                    "Authorization": "Bearer " + pairing["token"],
+                }),
+                subprotocol=SUBPROTOCOL,
+                recv=AsyncMock(return_value=json.dumps({
+                    "type": "wake", "confidence": 500, "speaker_entity": entity,
+                })),
+                close=AsyncMock(), send=AsyncMock(),
+            )
+
+        app = SimpleNamespace(voice_slot=asyncio.Lock())
+        mismatch = sock(first, second_entity)
+        await satellites.handle(mismatch, app)
+        self.assertEqual(mismatch.close.await_args.kwargs["code"], 1008)
+        first_socket, second_socket = sock(first, first_entity), sock(second, second_entity)
+        with patch("bratan_ai.satellite.VoiceSession") as voice:
+            voice.return_value.run = AsyncMock()
+            winner = asyncio.create_task(satellites.handle(first_socket, app))
+            await asyncio.sleep(0)
+            await asyncio.gather(winner, satellites.handle(second_socket, app))
+            voice.assert_called_once()
+            self.assertIs(voice.call_args.args[0].socket, first_socket)
+            self.assertEqual(voice.call_args.kwargs["speaker_entity"], first_entity)
+            self.assertEqual(voice.call_args.args[2], HOUSEHOLD)
+        self.assertEqual(json.loads(second_socket.send.await_args.args[0])["type"], "skip")
+
+    async def test_dashboard_pairs_only_a_discovered_ha_speaker(self):
+        app = create_app(self.path, demo=True)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            runtime.satellites.enabled = True
+            speaker = {"entity_id": "assist_satellite.bedroom", "name": "Voice PE", "room": "Bedroom"}
+            runtime.home.voice_speakers = AsyncMock(return_value=[speaker])
+            client = HTTP(app)
+            status, body = await client.request("/api/satellites")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["speakers"], [speaker])
+            self.assertEqual((await client.post("/api/satellites", {
+                "speaker_entity": "assist_satellite.unknown",
+            }))[0], 404)
+            choice = {"speaker_entity": speaker["entity_id"]}
+            status, body = await client.post("/api/satellites", choice)
+            self.assertEqual(status, 201)
+            created = json.loads(body)
+            status, listed = await client.request("/api/satellites")
+            self.assertEqual(status, 200)
+            self.assertNotIn(created["token"].encode(), listed)
+            self.assertEqual(json.loads(listed)["paired"][0]["speaker_entity"], choice["speaker_entity"])
+            self.assertEqual((await client.post("/api/satellites", choice))[0], 409)
+            self.assertEqual((await client.post("/api/satellites", {"revoke": created["id"]}))[0], 204)
 
     async def test_removed_manual_camera_endpoint_cannot_capture_frames(self):
         app = create_app(self.path, token="supervisor")

@@ -70,13 +70,17 @@ class SpokenTurn:
 
 
 class VoiceConversation:
-    def __init__(self, browser, app, user, *, thread_id=None, household=False, debug=False):
+    def __init__(
+        self, browser, app, user, *, thread_id=None, household=False, debug=False,
+        speaker_entity=None,
+    ):
         self.browser = browser
         self.app = app
         self.user = user
         self.thread_id = thread_id
         self.household = household
         self.debug = debug
+        self.speaker_entity = speaker_entity
         self.pending_review_id = None
         self.pending_review_text = ""
         self.history = deque(maxlen=100)
@@ -121,6 +125,7 @@ class VoiceConversation:
             thread_id=turn.thread_id,
             history_memory=self.history_results,
             admin_setup=not self.household,
+            speaker_entity=self.speaker_entity,
         )
         tools.write_gate = turn.gate
         if not turn.saved and self.pending_review_id:

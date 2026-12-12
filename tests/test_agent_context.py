@@ -2,13 +2,14 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
-from bratan_ai.assistant import HomeTools, entity_handle
+from bratan_ai.assistant import HomeTools, entity_handle, reply
 from bratan_ai.controls import capabilities
 from bratan_ai.errors import AppError
-from bratan_ai.home import Entity
+from bratan_ai.home import Entity, HomeAssistant
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.mcp import HomeContextMCP
 from bratan_ai.prompts import PREVIOUS_TEXT_PROMPT, TEXT_PROMPT
+from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
 
 
@@ -23,6 +24,39 @@ class Home:
     async def catalog(self):
         return [self.item]
 
+
+def test_speaker_room_tracks_home_assistant_and_is_scoped_to_the_current_turn(tmp_path):
+    async def scenario():
+        entity_id = "assist_satellite.example"
+        home = HomeAssistant("fixture")
+        home.catalog = AsyncMock(return_value=[])
+        home.discovery_profile = AsyncMock(return_value=None)
+        home.refresh = AsyncMock()
+        home._registry[entity_id] = {"platform": "esphome", "device_id": "speaker"}
+        home._devices["speaker"] = {"name": "Voice PE", "area_id": "bedroom"}
+        home._areas = {"bedroom": {"name": "Bedroom"}, "study": {"name": "Study"}}
+
+        class Provider:
+            async def stream(self, messages, *_args, **_kwargs):
+                self.room = next((item["content"].rsplit("Speaker room: ", 1)[1]
+                                  for item in messages
+                                  if "Speaker room: " in str(item["content"])), None)
+                yield ModelResult([])
+
+        provider, store = Provider(), Store(tmp_path)
+        assert await home.voice_speakers() == [
+            {"entity_id": entity_id, "name": "Voice PE", "room": "Bedroom"},
+        ]
+        for source, expected in ((entity_id, "\"Study\""), (None, None), ("unknown", "null")):
+            home._registry[entity_id]["area_id"] = "study"
+            tools = HomeTools(home, store, "household", False, speaker_entity=source)
+            messages = [{"role": "user", "content": "Какая здесь температура?"}]
+            assert [event async for event in reply(provider, tools, messages, False)] == []
+            assert provider.room == expected
+            if source == entity_id:
+                assert tools.consent.speaker_room == "Study"
+
+    asyncio.run(scenario())
 
 def test_exact_read_does_not_depend_on_exposure_or_mcp(tmp_path):
     async def scenario():

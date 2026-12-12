@@ -183,18 +183,29 @@
       <div id="satellite-panel" class="panel">
         <h2>Home speakers</h2>
         <p id="satellite-disabled">Enable the TLS listener in the Home Assistant app configuration to pair a speaker.</p>
+        <p id="satellite-empty" hidden>Pair an ESPHome voice speaker with Home Assistant to select it here.</p>
         <form id="satellite-form" hidden>
-          <label for="satellite-name">Speaker name</label>
-          <input id="satellite-name" maxlength="80" required>
-          <button type="submit" class="primary">Create pairing token</button>
+          <label for="satellite-speaker">Home Assistant speaker</label>
+          <select id="satellite-speaker" required></select>
+          <button id="satellite-create" type="submit" class="primary">Create pairing token</button>
+          <button id="satellite-revoke" type="button" hidden>Revoke token</button>
+          <p id="satellite-selection" class="muted" hidden></p>
         </form>
-        <div id="satellite-token" hidden><p>Copy this token to the speaker. It appears once.</p>
+        <div id="satellite-token" hidden><p id="satellite-token-note"></p>
           <label class="visually-hidden" for="pairing-secret">Satellite pairing token</label>
           <input id="pairing-secret" type="password" readonly autocomplete="off">
           <button type="button" id="pairing-copy">Copy</button>
           <button type="button" id="pairing-dismiss">Dismiss</button>
         </div>
         <div id="satellite-list" class="entries"></div>
+        <details id="standalone-satellite" hidden>
+          <summary>Pair a standalone client</summary>
+          <form id="standalone-satellite-form">
+            <label for="satellite-name">Client name</label>
+            <input id="satellite-name" maxlength="80" required>
+            <button type="submit">Create pairing token</button>
+          </form>
+        </details>
       </div>
       <p id="secrets-status" class="status" role="status"></p>
     </section>

@@ -1,3 +1,3 @@
 # TODO
 
-- Allow a paired voice endpoint to reference a Home Assistant area so phrases such as “this room” resolve relative to the currently active endpoint. Keep thread selection shared across eligible voice endpoints.
+- Measure competing wake detections from speakers in different rooms. If first arrival regularly selects the worse microphone, compare a short buffered sample from each candidate for speech above its background and measure any added wake latency.

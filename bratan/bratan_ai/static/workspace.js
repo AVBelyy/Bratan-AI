@@ -464,32 +464,58 @@ function dismissPairing() {
   el("satellite-token").hidden = true;
 }
 
+let speakerPairings = new Map();
+
+function syncSpeakerSelection() {
+  const selected = el("satellite-speaker").value;
+  const paired = speakerPairings.has(selected);
+  el("satellite-create").hidden = paired;
+  el("satellite-create").disabled = !selected;
+  el("satellite-revoke").hidden = !paired;
+  el("satellite-selection").textContent = selected;
+  el("satellite-selection").hidden = !selected;
+}
+
+async function revokePairing(id) {
+  try {
+    await post("satellites", { revoke: id });
+    dismissPairing();
+    await loadSatellites();
+    showStatus("secrets", "Speaker access revoked.");
+  } catch (error) { showStatus("secrets", error.message); }
+}
+
 async function loadSatellites() {
-  const { enabled, paired } = await (await api("satellites")).json();
-  el("satellite-form").hidden = !enabled;
-  el("satellite-disabled").hidden = enabled;
-  el("satellite-list").replaceChildren(...paired.map((speaker) => {
-    const entry = makeEntry(speaker.label, "Paired speaker");
-    entry.actions.append(makeButton("Revoke", async () => {
-      try {
-        await post("satellites", { revoke: speaker.id });
-        await loadSatellites();
-        showStatus("secrets", "Speaker access revoked.");
-      } catch (error) { showStatus("secrets", error.message); }
-    }));
-    return entry.row;
+  const { enabled, paired, speakers = [] } = await (await api("satellites")).json();
+  const select = el("satellite-speaker");
+  const selected = select.value;
+  const available = new Set(speakers.map((speaker) => speaker.entity_id));
+  speakerPairings = new Map(paired.map((speaker) => [speaker.speaker_entity, speaker.id]));
+  select.replaceChildren(option("", "Select a speaker"), ...speakers.map((speaker) => {
+    const status = speakerPairings.has(speaker.entity_id) ? "Token issued" : "Unpaired";
+    return option(speaker.entity_id, [speaker.name, speaker.room, status].filter(Boolean).join(" · "));
   }));
+  select.value = available.has(selected) ? selected : "";
+  syncSpeakerSelection();
+  el("satellite-form").hidden = !enabled || !speakers.length;
+  el("satellite-disabled").hidden = enabled;
+  el("satellite-empty").hidden = !enabled || speakers.length > 0;
+  el("standalone-satellite").hidden = !enabled;
+  el("satellite-list").replaceChildren(...paired.filter((speaker) =>
+    !available.has(speaker.speaker_entity)).map((speaker) => {
+      const entry = makeEntry(speaker.label, speaker.speaker_entity ?? "Standalone pairing");
+      entry.actions.append(makeButton("Revoke", () => revokePairing(speaker.id)));
+      return entry.row;
+    }));
   return enabled;
 }
 
-el("satellite-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const button = event.submitter;
+async function createPairing(request, button, note) {
   button.disabled = true;
   try {
-    const { token } = await (await post("satellites", { label: el("satellite-name").value })).json();
-    el("satellite-form").reset();
+    const { token } = await (await post("satellites", request)).json();
     el("pairing-secret").value = token;
+    el("satellite-token-note").textContent = note + " This token is shown once.";
     el("satellite-token").hidden = false;
     await loadSatellites();
     showStatus("secrets");
@@ -498,6 +524,21 @@ el("satellite-form").addEventListener("submit", async (event) => {
   } finally {
     button.disabled = false;
   }
+}
+
+el("satellite-speaker").addEventListener("change", syncSpeakerSelection);
+el("satellite-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const speaker = el("satellite-speaker");
+  return createPairing({ speaker_entity: speaker.value }, event.submitter,
+    `In Home Assistant, set this token for ${speaker.value} in bratan_voice.`);
+});
+el("satellite-revoke").addEventListener("click", () =>
+  revokePairing(speakerPairings.get(el("satellite-speaker").value)));
+el("standalone-satellite-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  return createPairing({ label: el("satellite-name").value }, event.submitter,
+    "Copy this token to the standalone client.");
 });
 el("pairing-dismiss").addEventListener("click", dismissPairing);
 el("pairing-copy").addEventListener("click", async () => {

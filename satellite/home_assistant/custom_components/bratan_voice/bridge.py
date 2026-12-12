@@ -27,12 +27,13 @@ EARLY_STOP_MS = 500
 
 
 class BridgeCall:
-    def __init__(self, client, url, token, tls, speaker):
+    def __init__(self, client, url, token, tls, speaker, *, speaker_entity):
         self.client = client
         self.url = url
         self.token = token
         self.tls = tls
         self.speaker = speaker
+        self.speaker_entity = speaker_entity
         self.started = monotonic()
         self.call_id = uuid4().hex[:16]
         self.turn = 0
@@ -203,6 +204,7 @@ class BridgeCall:
         try:
             await socket.send_json({
                 "type": "wake", "confidence": 500, "call_id": self.call_id,
+                "speaker_entity": self.speaker_entity,
             })
             event = await socket.receive_json(timeout=READY_TIMEOUT)
             if event.get("type") == "skip":

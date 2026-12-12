@@ -53,7 +53,8 @@ def played(bridge, monkeypatch, *, audio_ms, seconds, complete=True, success=Tru
     monkeypatch.setattr(bridge, "monotonic", lambda: clock[0])
     monkeypatch.setattr(bridge, "NATIVE_FOLLOW_UP_SECONDS", 0.05)
     speaker = Speaker()
-    call = bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, speaker)
+    call = bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, speaker,
+                             speaker_entity="assist_satellite.example")
     call.phase = "buffering"
     call.reply_bytes = audio_ms * 48  # 24 kHz mono PCM16
     call.reply_complete = complete
@@ -109,7 +110,8 @@ def test_failed_playback_reopens_the_microphone_at_once(bridge, monkeypatch):
 
 def test_a_two_channel_satellite_is_heard_on_its_enhanced_channel(bridge):
     async def scenario():
-        call = bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, Speaker())
+        call = bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, Speaker(),
+                                 speaker_entity="assist_satellite.example")
         enhanced, unprocessed = b"\x10\x00" * 8000, b"\x02\x00" * 8000
         call.feed(enhanced, unprocessed)
         assert call.audio.packets.get_nowait() == enhanced

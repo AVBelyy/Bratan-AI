@@ -402,7 +402,8 @@ class Binding:
             return None
         client, url, tls = self.endpoint
         self.preroll = wake_audio.audio_bytes if wake_audio is not None else 0
-        self.call = BridgeCall(client, url, self.options["token"], tls, speaker)
+        self.call = BridgeCall(client, url, self.options["token"], tls, speaker,
+                               speaker_entity=self.options["satellite"])
         speaker.start(buffered_wake=wake_audio is not None)
         self.task = self.hass.async_create_task(self.run(self.call), "Bratan Live satellite")
         return 0
@@ -462,6 +463,9 @@ async def async_setup(hass, config):
     speakers = {item["satellite"]: item for item in settings["speakers"]}
     if len(speakers) != len(settings["speakers"]):
         _LOGGER.error("Configure each Bratan Live satellite once")
+        return False
+    if len({item["token"] for item in speakers.values()}) != len(speakers):
+        _LOGGER.error("Pair each Bratan speaker with its own token in Secrets → Home speakers")
         return False
     tls = await hass.async_add_executor_job(
         lambda: ssl.create_default_context(cafile=settings.get("ca_file")),
