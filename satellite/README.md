@@ -35,11 +35,13 @@ bratan_voice:
       token: !secret bratan_living_room_token
       wake_words: ["Эй Братан"]
       prime_ms: 400
+      wake_sound_ms: 700
     - satellite: assist_satellite.example_office_voice
       player: media_player.example_office_voice
       token: !secret bratan_office_token
       wake_words: ["Эй Братан"]
       prime_ms: 400
+      wake_sound_ms: 700
 ```
 
 4. Restart Core. Say «Братан», ask a question, and ask a follow-up after the listening indicator returns. Say `stop` to end the conversation. With a publicly trusted certificate, omit `ca_file` and use the certificate's hostname in `url`. The speaker must be able to reach the internal Home Assistant URL for the audio announcement.
@@ -57,6 +59,8 @@ Speech is transcribed live while the user talks, and the shared text agent start
 ### Audio at wake-up
 
 Home Assistant starts queuing microphone packets as soon as it receives them after the wake request. It holds up to 24 seconds in memory while the local connection starts, then forwards the oldest queued audio first without imposing a playback-speed delay. On ESPHome devices that supply buffered wake audio, the bridge accepts the trigger immediately and strips the tagged wake-word prefix while keeping subsequent audio. Enable debug logging for `custom_components.bratan_voice` to see connection time and queued audio duration.
+
+Voice PE starts streaming 300 ms into its 0.95-second wake sound, so the sound is in the first ~0.65 s of the stream despite echo cancellation. Set `wake_sound_ms: 700` for such a speaker: in the first turn Bratan neither starts the turn nor learns the room's background level from that audio, but keeps it, so a question begun over the wake sound is transcribed whole. Leave it at 0 if the wake sound is turned off.
 
 ThirdReality firmware v1.2.6 starts its native stream after the wake chime and the player's drain interval. Home Assistant receives microphone audio from that point forward. The Bratan integration works with the stock firmware.
 

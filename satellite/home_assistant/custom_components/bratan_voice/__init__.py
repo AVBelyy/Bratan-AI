@@ -78,6 +78,8 @@ CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({
         vol.Optional("stream", default="auto"): vol.In(["auto", "flac", "wav"]),
         # Streamed replies only: how much audio to buffer before handing the URL to the player.
         vol.Optional("prime_ms", default=PRIME_MS): vol.All(cv.positive_int, vol.Range(max=10_000)),
+        # How long the device's wake sound plays over the start of the microphone stream.
+        vol.Optional("wake_sound_ms", default=0): vol.All(cv.positive_int, vol.Range(max=3000)),
     })]),
 })}, extra=vol.ALLOW_EXTRA)
 
@@ -403,7 +405,8 @@ class Binding:
         client, url, tls = self.endpoint
         self.preroll = wake_audio.audio_bytes if wake_audio is not None else 0
         self.call = BridgeCall(client, url, self.options["token"], tls, speaker,
-                               speaker_entity=self.options["satellite"])
+                               speaker_entity=self.options["satellite"],
+                               wake_sound_ms=self.options["wake_sound_ms"])
         speaker.start(buffered_wake=wake_audio is not None)
         self.task = self.hass.async_create_task(self.run(self.call), "Bratan Live satellite")
         return 0

@@ -69,10 +69,14 @@ class TurnDetector:
     sensitive than the onset threshold so quiet endings stay in the recording. Both thresholds
     follow the background level, which `levels` can carry over from the previous turn."""
 
-    def __init__(self, pause_ms: int, tentative_ms: int = TENTATIVE_MS, levels=None):
+    def __init__(self, pause_ms: int, tentative_ms: int = TENTATIVE_MS, levels=None,
+                 wake_sound_ms: int = 0):
         self.pause_blocks = max(1, (pause_ms + 19) // 20)
         self.tentative_blocks = min(max(1, (tentative_ms + 19) // 20), self.pause_blocks)
-        self.lead_in = deque(maxlen=LEAD_IN_BLOCKS)
+        # The speaker's wake sound plays over the start of the stream: it neither starts a turn
+        # nor counts as background, but speech over it stays in the recording.
+        self.wake_sound_blocks = (wake_sound_ms + 19) // 20
+        self.lead_in = deque(maxlen=LEAD_IN_BLOCKS + self.wake_sound_blocks)
         self.remainder = bytearray()
         self.audio = bytearray()
         self.onset = 0
@@ -103,6 +107,10 @@ class TurnDetector:
             del self.remainder[:MIC_BLOCK]
             samples = struct.unpack("<320h", block)
             rms = sqrt(sum(sample * sample for sample in samples) / len(samples))
+            if self.wake_sound_blocks:
+                self.wake_sound_blocks -= 1
+                self.lead_in.append(block)
+                continue
             self.levels.append(rms)
             if not self.audio:
                 self.lead_in.append(block)
@@ -349,7 +357,7 @@ class Speculation:
 class VoiceSession(VoiceConversation):
     def __init__(
         self, socket, app, user, *, thread_id=None, household=False, debug=False, deep=False,
-        call_id=None, speaker_entity=None,
+        call_id=None, speaker_entity=None, wake_sound_ms=0,
     ):
         super().__init__(socket, app, user, thread_id=thread_id, household=household, debug=debug,
                          speaker_entity=speaker_entity)
@@ -360,6 +368,7 @@ class VoiceSession(VoiceConversation):
         self.reply_voice_key = getattr(app, "reply_voice_key", None) or ""
         self.pause_ms = settings["live_pause_ms"]
         self.reply_voice = settings["reply_voice"]
+        self.wake_sound_ms = wake_sound_ms  # Applies to the first turn of the call only.
         self.idle_seconds = settings["live_idle_seconds"]
         self.max_seconds = settings["live_max_seconds"]
         self.call_id = call_id or uuid4().hex[:16]
@@ -412,7 +421,8 @@ class VoiceSession(VoiceConversation):
         """Listen until a confirmed end of speech with words; returns its speculation."""
         await self.ensure_transcriber(key)
         detector = TurnDetector(self.pause_ms, TENTATIVE_MS if SPECULATIVE else self.pause_ms,
-                                self.levels)
+                                self.levels, wake_sound_ms=self.wake_sound_ms)
+        self.wake_sound_ms = 0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.idle_seconds
         speculation, generation, resumed, streamed, live_turn = None, 0, False, 0, False

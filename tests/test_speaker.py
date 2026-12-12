@@ -788,3 +788,52 @@ def test_saying_stop_ends_the_conversation_without_a_turn(tmp_path):
             assert not runtime.journal.list("dashboard-admin")  # nothing saved
 
     asyncio.run(scenario())
+
+
+def test_the_wake_sound_neither_starts_a_turn_nor_sets_the_background():
+    chime = background(2000, 35)  # 700 ms of the speaker's own wake sound
+    detector = TurnDetector(2000, 600, wake_sound_ms=700)
+    assert detector.feed(chime + background(90, 50)) == []  # the room after it is quiet too
+    assert detector.noise < 120  # the chime is not taken for the room's level
+    # Without the window the same chime starts a turn at once.
+    assert TurnDetector(2000, 600).feed(chime)[0] == "onset"
+
+
+def test_speech_over_the_wake_sound_stays_in_the_recording():
+    voice = pack("<2h", 4000, -4000) * (MIC_BLOCK // 4)
+    detector = TurnDetector(2000, 600, wake_sound_ms=700)
+    # The question starts 400 ms into the stream, while the wake sound still plays.
+    events = detector.feed(background(2000, 20) + voice * 15 + voice * 20)
+    assert events == ["onset"]
+    assert detector.audio.count(voice) == 35  # nothing said over the wake sound is lost
+    assert detector.feed(background(90, PAUSE_QUIET)) == ["tentative", "confirmed"]
+
+
+def test_only_the_first_turn_waits_out_the_wake_sound(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True, wake_sound_ms=700)
+            assert speaker.wake_sound_ms == 700
+            Transcriber, Speech, transcribers, spoken = services(["Привет"])
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                for blocks in (10, 10, 10, 5):  # the wake sound alone, 700 ms
+                    socket.put(pcm=background(2000, blocks))
+                socket.speak()
+                await socket.event("audio_end")
+                assert speaker.wake_sound_ms == 0  # later turns listen from the first block
+                socket.put(command="stop")
+                await call
+            assert spoken == ["Привет, братан. Я на связи."]
+
+    asyncio.run(scenario())

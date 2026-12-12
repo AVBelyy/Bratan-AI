@@ -189,6 +189,10 @@ class Satellites:
             call_id = payload.get("call_id")
             if not isinstance(call_id, str) or not re.fullmatch("[a-f0-9]{16}", call_id):
                 call_id = uuid4().hex[:16]
+            # A speaker that plays a wake sound while its microphone streams says for how long.
+            wake_sound_ms = payload.get("wake_sound_ms", 0)
+            if type(wake_sound_ms) is not int or not 0 <= wake_sound_ms <= 3000:
+                wake_sound_ms = 0
             speaker_entity = payload.get("speaker_entity")
             if speaker_entity != pairing["speaker_entity"]:
                 LOGGER.warning("speaker rejected call=%s pairing=%s reason=wrong_speaker",
@@ -214,7 +218,7 @@ class Satellites:
                 async with app.voice_slot:
                     await VoiceSession(
                         AudioSocket(socket), app, HOUSEHOLD, household=True, call_id=call_id,
-                        speaker_entity=speaker_entity,
+                        speaker_entity=speaker_entity, wake_sound_ms=wake_sound_ms,
                     ).run()
             finally:
                 self.active_id = self.active_socket = None

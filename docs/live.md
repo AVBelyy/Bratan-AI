@@ -11,7 +11,8 @@ closed while a reply plays.
    endings stay in the recording. Both follow the room's background level: the quietest tenth
    of the last three seconds, carried over between turns of a call. Gaps between words keep it
    at the room's level, so steady noise or a microphone's automatic gain does not hold a turn
-   open.
+   open. A speaker's own wake sound at the start of the first turn (`wake_sound_ms`) is kept in
+   the recording but neither starts the turn nor counts as background.
 2. After 0.6 seconds of quiet, Bratan commits the audio and receives the final transcript about
    half a second later. The shared text agent then starts on it speculatively, with the
    conversation's tools and permissions, and `gpt-realtime-2.1-mini` begins rendering the answer
