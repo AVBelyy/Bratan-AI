@@ -228,7 +228,9 @@ TOOLS = [
     ),
     function(
         "create_reminder",
-        "Schedule a reminder when the user asks to be reminded. It arrives as a push on the "
+        "Schedule a reminder when the user asks to be reminded. A reminder fires once: there "
+        "are no repeating reminders, so for 'каждый день' or 'по будням' create only the next "
+        "one and say plainly that it will not repeat. It arrives as a push on the "
         "recipient's phone. It is said on a home speaker instead only when the user names the "
         "room to say it in (room) or asks for the speaker, e.g. 'на колонке' (delivery speaker; "
         "from a speaker that means this speaker). A room where the task happens, as in 'полить "
