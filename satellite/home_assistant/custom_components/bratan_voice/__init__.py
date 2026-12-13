@@ -13,7 +13,12 @@ from urllib.parse import urlsplit
 
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
-from aioesphomeapi import APIConnectionError, MediaPlayerCommand, VoiceAssistantEventType
+from aioesphomeapi import (
+    APIConnectionError,
+    LogLevel,
+    MediaPlayerCommand,
+    VoiceAssistantEventType,
+)
 from aiohttp import web
 from homeassistant.components.assist_satellite.const import DATA_COMPONENT as SATELLITES
 from homeassistant.components.esphome.assist_satellite import EsphomeAssistSatellite
@@ -36,7 +41,7 @@ from .audio import (
     StreamingPlayback,
     announcement_format,
 )
-from .bridge import NATIVE_FOLLOW_UP_SECONDS, BridgeCall
+from .bridge import NATIVE_FOLLOW_UP_SECONDS, BridgeCall, device_detection, heard_wake_word
 
 DOMAIN = "bratan_voice"
 _LOGGER = logging.getLogger(__name__)
@@ -350,6 +355,9 @@ class Binding:
         self.wake_words = {value.strip().casefold() for value in options["wake_words"]}
         self.call = None
         self.stale_follow_up_until = 0.0
+        # When the device last logged a word outside a call, and which: usually the wake word of
+        # the call it is about to start.
+        self.heard = None
         self.stock = (
             native.handle_pipeline_start, native.handle_pipeline_stop, native.handle_audio,
             native.handle_announcement_finished,
@@ -359,6 +367,13 @@ class Binding:
         self.unsubscribe_player = async_track_state_change_event(
             hass, [options["player"]], self.player_state_changed,
         )
+        # The device's debug log says which word its wake word models heard, and how surely.
+        try:
+            self.unsubscribe_logs = native.cli.subscribe_logs(
+                self.device_log, LogLevel.LOG_LEVEL_DEBUG, dump_config=False,
+            )
+        except APIConnectionError:
+            self.unsubscribe_logs = None
 
     def rewire(self, handlers):
         native = self.native
@@ -371,6 +386,7 @@ class Binding:
     async def start(self, conversation, flags, audio_settings, wake_word, wake_audio=None):
         phrase = wake_word or (wake_audio.wake_word_id if wake_audio is not None else "")
         matched = phrase.strip().casefold() in self.wake_words
+        heard, self.heard = self.heard, None
         if self.call is not None:
             # Native follow-ups have no fresh wake audio. ThirdReality can
             # repeat the original phrase, whereas Voice PE can omit it.
@@ -404,7 +420,8 @@ class Binding:
         client, url, tls = self.endpoint
         self.call = BridgeCall(client, url, self.options["token"], tls, speaker,
                                speaker_entity=self.options["satellite"],
-                               wake_sound_ms=self.options["wake_sound_ms"], wake_audio=wake_audio)
+                               wake_sound_ms=self.options["wake_sound_ms"], wake_audio=wake_audio,
+                               wake_detection=heard_wake_word(heard, phrase))
         speaker.start(buffered_wake=wake_audio is not None)
         self.task = self.hass.async_create_task(self.run(self.call), "Bratan Live satellite")
         return 0
@@ -431,6 +448,15 @@ class Binding:
                     abort and self.call.phase in ("processing", "buffering")):
                 self.call.stopped.set()
 
+    def device_log(self, message):
+        detection = device_detection(message.message)
+        if detection is None:
+            return
+        if self.call is not None:
+            self.call.device_word(detection)
+        elif not detection.vad_blocked:
+            self.heard = monotonic(), detection
+
     @callback
     def player_state_changed(self, event):
         if self.call is None:
@@ -453,6 +479,8 @@ class Binding:
 
     def close(self):
         self.unsubscribe_player()
+        if self.unsubscribe_logs is not None:
+            self.unsubscribe_logs()
         if self.call is not None:
             self.call.stopped.set()
         with suppress(APIConnectionError):

@@ -3,7 +3,9 @@
 import asyncio
 import json
 import logging
+import re
 from contextlib import suppress
+from dataclasses import dataclass
 from functools import partial
 from time import monotonic
 from uuid import uuid4
@@ -22,13 +24,59 @@ BUFFER_SECONDS = CONNECT_TIMEOUT + READY_TIMEOUT + 1
 # after playback (ThirdReality waits 0.5 s by default). If the device has not done so by then, a
 # silent announcement reopens it.
 NATIVE_FOLLOW_UP_SECONDS = 1.5
-# Playback that ends this much before the reply's length was stopped on the device.
+# Playback that ends this much before the reply's length was cut short on the device.
 EARLY_STOP_MS = 500
+# ESPHome's microWakeWord logs each detection at debug level, and each prediction that its voice
+# activity model vetoed, for as long as the prediction lasts.
+DETECTED = re.compile(r"Detected '(?P<word>.+)' with sliding average probability is "
+                      r"(?P<average>[0-9.]+) and max probability is (?P<peak>[0-9.]+)")
+VAD_BLOCKED = re.compile(r"Wake word model predicts '(?P<word>.+)', but VAD model doesn't")
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+VAD_BLOCKED_LOG_SECONDS = 1
+# A device logs its wake word this long or less before it starts the call.
+WAKE_DETECTION_SECONDS = 2
+
+
+@dataclass(frozen=True, slots=True)
+class Detection:
+    """A word that one of the device's wake word models heard, as the device logged it."""
+
+    word: str
+    average: str = ""
+    peak: str = ""
+    vad_blocked: bool = False
+
+    def fields(self):
+        fields = {"word": json.dumps(self.word, ensure_ascii=False)}
+        if not self.vad_blocked:
+            fields.update(average=self.average, max=self.peak)
+        return fields
+
+
+def device_detection(message):
+    """The detection a line of the device's log reports, if any."""
+    line = ANSI_ESCAPE.sub("", message.decode("utf-8", "replace"))
+    if match := DETECTED.search(line):
+        return Detection(match["word"], match["average"], match["peak"])
+    if match := VAD_BLOCKED.search(line):
+        return Detection(match["word"], vad_blocked=True)
+    return None
+
+
+def heard_wake_word(heard, phrase):
+    """The device's detection of the wake phrase it has just called with, if it logged one."""
+    if heard is None:
+        return None
+    logged, detection = heard
+    if (monotonic() - logged > WAKE_DETECTION_SECONDS
+            or detection.word.casefold() != phrase.strip().casefold()):
+        return None
+    return detection
 
 
 class BridgeCall:
     def __init__(self, client, url, token, tls, speaker, *, speaker_entity, wake_sound_ms=0,
-                 wake_audio=None):
+                 wake_audio=None, wake_detection=None):
         self.client = client
         self.url = url
         self.token = token
@@ -47,6 +95,10 @@ class BridgeCall:
         self.reply_bytes = 0
         self.reply_complete = False
         self.published = None
+        self.playing_at = None
+        # A word the device acted on while the reply played: it stopped the reply there.
+        self.reply_word = None
+        self.vad_blocked_logged = {}
         self.follow_up_timer = None
         self.meters = (LevelMeter(), LevelMeter())
         self.catching_up = True
@@ -54,6 +106,8 @@ class BridgeCall:
         # starts the stream with that audio on each channel: it is measured, not forwarded.
         self.wake_clip = None
         wake = {"speaker": speaker_entity}
+        if wake_detection is not None:
+            wake.update(wake_detection.fields())
         if wake_audio is not None:
             self.wake_clip = WakeClip(wake_audio.audio_bytes, wake_audio.audio_bytes2)
             wake.update(
@@ -139,12 +193,33 @@ class BridgeCall:
     def publish(self):
         self.phase = "playing"
         self.published = monotonic()
+        self.playing_at = None
+        self.reply_word = None
         self.speaker.publish(partial(self.mark, turn=self.turn))
 
     def player_state(self, state):
+        if self.phase == "playing" and state == "playing" and self.playing_at is None:
+            self.playing_at = monotonic()
         if self.phase in ("playing", "follow_up") and self.player_changes < 8:
             self.player_changes += 1
             self.mark("player_state", phase=self.phase, state=state)
+
+    def device_word(self, detection):
+        """Log a word that the device's wake word models heard during the call. Unless its voice
+        activity model vetoed it, the device stops its voice assistant, and with it the reply."""
+        now = monotonic()
+        if detection.vad_blocked:
+            logged = self.vad_blocked_logged.get(detection.word)
+            if logged is not None and now - logged < VAD_BLOCKED_LOG_SECONDS:
+                return
+            self.vad_blocked_logged[detection.word] = now
+        fields = detection.fields()
+        fields["phase"] = self.phase
+        if self.phase == "playing" and self.playing_at is not None:
+            fields["reply_ms"] = round((now - self.playing_at) * 1000)
+        self.mark("device_word_vad_blocked" if detection.vad_blocked else "device_word", **fields)
+        if self.phase == "playing" and not detection.vad_blocked:
+            self.reply_word = detection.word
 
     def playback_finished(self, success):
         self.mark("device_announcement_finished", phase=self.phase, success=success)
@@ -158,14 +233,27 @@ class BridgeCall:
         played_ms = round((monotonic() - self.published) * 1000)
         if not success:
             self.request_follow_up("playback_failed")
-        elif not self.reply_complete or played_ms < audio_ms - EARLY_STOP_MS:
-            # A local stop (stop word, button or wake word during the reply) ends the call.
-            self.mark("reply_stopped_on_device", played_ms=played_ms, audio_ms=audio_ms)
+        elif self.reply_word is not None:
+            # The stop word or the wake word stopped the reply and the conversation on the device.
+            self.mark("reply_stopped_on_device", played_ms=played_ms, audio_ms=audio_ms,
+                      word=json.dumps(self.reply_word, ensure_ascii=False))
             self.stopped.set()
+        elif not self.reply_complete or played_ms < audio_ms - EARLY_STOP_MS:
+            # Cut short without a word: by the button, or the player gave up. A device that was
+            # stopped does not continue the conversation; otherwise it reopens its microphone.
+            self.mark("reply_cut_short", played_ms=played_ms, audio_ms=audio_ms)
+            self.follow_up_timer = asyncio.get_running_loop().call_later(
+                NATIVE_FOLLOW_UP_SECONDS, self.end_unless_continued)
         else:
             self.mark("follow_up_native_wait", played_ms=played_ms, audio_ms=audio_ms)
             self.follow_up_timer = asyncio.get_running_loop().call_later(
                 NATIVE_FOLLOW_UP_SECONDS, self.request_follow_up)
+
+    def end_unless_continued(self):
+        self.follow_up_timer = None
+        if self.phase == "follow_up" and not self.stopped.is_set():
+            self.mark("reply_stopped_on_device", word="none")
+            self.stopped.set()
 
     async def capture(self, socket):
         sent = 0

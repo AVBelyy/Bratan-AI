@@ -110,9 +110,22 @@ Home Assistant records the submitted TTS event, the reply format chosen for the 
 transport stalls (`stream_stall`), the end of the stream, reported player state changes,
 announcement success and how the microphone reopened: `follow_up_native_wait` then
 `microphone_reopened` when the device continued itself, `follow_up_announcement
-reason=native_timeout|playback_failed`, or `reply_stopped_on_device` when a local stop ended the
-conversation. Each turn also logs `mic_levels ch0=… ch1=…`:
-the RMS of every half second of each microphone channel, without the audio.
+reason=native_timeout|playback_failed`, or `reply_stopped_on_device word=<word>` when a word the
+device heard stopped the reply and ended the conversation. A reply that ended over half a second
+early without a word logs `reply_cut_short played_ms=… audio_ms=…`; the conversation goes on if
+the device continues it, and otherwise ends with `reply_stopped_on_device word=none`. Each turn
+also logs `mic_levels ch0=… ch1=…`: the RMS of every half second of each microphone channel,
+without the audio.
+
+Home Assistant subscribes to each ESPHome speaker's debug log over its existing connection and
+keeps only what the device's wake word models heard. `device_word word="<wake word>" average=…
+max=… phase=<phase>` gives the sliding-window average and the peak probability the device logged
+for a detection. During a reply, `reply_ms` is the time since the player reported playing. A
+detection while the device's voice assistant runs stops it there, along with a reply that is
+playing. `device_word_vad_blocked`, at most once a second for each word, means a model predicted
+the word and the device's voice activity model vetoed it. A wake word that the device logged up
+to two seconds before it started a call adds `word=… average=… max=…` to that call's
+`wake_received`.
 
 A speaker call starts on the Home Assistant side with `wake_received speaker=<entity>`, then
 `nominated` once the wake request is sent to Bratan, then `app_ready queued_mic_ms=<n>` or `skipped`

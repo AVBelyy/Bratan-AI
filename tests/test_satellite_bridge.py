@@ -50,8 +50,19 @@ class Speaker:
         self.follow_ups += 1
 
 
-def played(bridge, monkeypatch, *, audio_ms, seconds, complete=True, success=True):
-    """A call whose reply of audio_ms finished on the device after `seconds`."""
+def logged(text):
+    """A line of an ESPHome device's log as the API delivers it, with its colour codes."""
+    return f"\x1b[0;36m[D][micro_wake_word:334]: {text}\x1b[0m".encode()
+
+
+STOP_HEARD = logged("Detected 'Stop' with sliding average probability is 0.62 and max "
+                    "probability is 0.75")
+STOP_VETOED = logged("Wake word model predicts 'Stop', but VAD model doesn't.")
+
+
+def played(bridge, monkeypatch, *, audio_ms, seconds, complete=True, success=True, heard=()):
+    """A call whose reply of audio_ms finished on the device `seconds` after it was handed over.
+    The player starts 0.3 s in. `heard` holds (seconds after the handover, device log line)."""
     clock = [100.0]
     monkeypatch.setattr(bridge, "monotonic", lambda: clock[0])
     monkeypatch.setattr(bridge, "NATIVE_FOLLOW_UP_SECONDS", 0.05)
@@ -62,7 +73,12 @@ def played(bridge, monkeypatch, *, audio_ms, seconds, complete=True, success=Tru
     call.reply_bytes = audio_ms * 48  # 24 kHz mono PCM16
     call.reply_complete = complete
     call.publish()
-    clock[0] += seconds
+    clock[0] += 0.3
+    call.player_state("playing")
+    for at, line in heard:
+        clock[0] = 100.0 + at
+        call.device_word(bridge.device_detection(line))
+    clock[0] = 100.0 + seconds
     call.playback_finished(success)
     return call, speaker
 
@@ -89,18 +105,109 @@ def test_a_device_that_does_not_continue_gets_the_follow_up_announcement(bridge,
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize(("seconds", "complete"), [
-    (1.0, True),  # a local stop a second into a three-second reply
-    (3.4, False),  # playback ended before the reply was fully received
+def test_the_device_log_says_which_word_its_models_heard(bridge):
+    heard = bridge.device_detection(STOP_HEARD)
+    assert (heard.word, heard.average, heard.peak, heard.vad_blocked) == (
+        "Stop", "0.62", "0.75", False)
+    assert heard.fields() == {"word": '"Stop"', "average": "0.62", "max": "0.75"}
+    wake = bridge.device_detection(logged(
+        "Detected 'Эй Братан' with sliding average probability is 0.32 and max probability "
+        "is 0.40"))
+    assert wake.fields() == {"word": '"Эй Братан"', "average": "0.32", "max": "0.40"}
+    vetoed = bridge.device_detection(STOP_VETOED)
+    assert vetoed.vad_blocked and vetoed.fields() == {"word": '"Stop"'}
+    assert bridge.device_detection(
+        b"[D][voice_assistant:607]: State changed from IDLE to START_MICROPHONE") is None
+    assert bridge.device_detection(b"\xff\xfe not text") is None
+
+
+@pytest.mark.parametrize(("seconds", "complete", "reply_ms"), [
+    (1.0, True, 500),  # a second into a three-second reply
+    (3.4, False, 2900),  # before the reply was fully received
+    (3.4, True, 2900),  # in its last half second, which counts as played in full
 ])
-def test_a_reply_stopped_on_the_device_ends_the_conversation(
-        bridge, monkeypatch, seconds, complete):
+def test_a_word_heard_during_the_reply_ends_the_conversation(
+        bridge, monkeypatch, caplog, seconds, complete, reply_ms):
+    async def scenario():
+        call, speaker = played(bridge, monkeypatch, audio_ms=3000, seconds=seconds,
+                               complete=complete, heard=[(seconds - 0.2, STOP_HEARD)])
+        await asyncio.sleep(0.1)
+        assert call.stopped.is_set() and speaker.follow_ups == 0
+
+    with caplog.at_level(logging.INFO, logger="bratan_voice_under_test.bridge"):
+        asyncio.run(scenario())
+    [word] = marked(caplog, "device_word")
+    assert word.endswith(
+        f' word="Stop" average=0.62 max=0.75 phase=playing reply_ms={reply_ms}')
+    [stopped] = marked(caplog, "reply_stopped_on_device")
+    assert stopped.endswith(' word="Stop"')
+
+
+@pytest.mark.parametrize(("seconds", "complete"), [(1.0, True), (3.4, False)])
+def test_a_reply_cut_short_without_a_word_ends_if_the_device_does_not_continue(
+        bridge, monkeypatch, caplog, seconds, complete):
     async def scenario():
         call, speaker = played(bridge, monkeypatch, audio_ms=3000, seconds=seconds,
                                complete=complete)
+        assert not call.stopped.is_set()
+        await asyncio.sleep(0.1)
+        # A button press, or a stop word the log did not deliver: no silent announcement.
         assert call.stopped.is_set() and speaker.follow_ups == 0
 
+    with caplog.at_level(logging.INFO, logger="bratan_voice_under_test.bridge"):
+        asyncio.run(scenario())
+    assert marked(caplog, "reply_cut_short")
+    [stopped] = marked(caplog, "reply_stopped_on_device")
+    assert stopped.endswith(" word=none")
+
+
+def test_a_reply_cut_short_without_a_word_continues_when_the_device_does(bridge, monkeypatch):
+    async def scenario():
+        call, speaker = played(bridge, monkeypatch, audio_ms=3000, seconds=1.0)
+        assert call.resume()  # the player gave up; the device continued the conversation
+        await asyncio.sleep(0.1)
+        assert call.phase == "listening" and not call.stopped.is_set()
+        assert speaker.follow_ups == 0
+
     asyncio.run(scenario())
+
+
+def test_vetoed_predictions_are_logged_once_a_second_and_stop_nothing(
+        bridge, monkeypatch, caplog):
+    async def scenario():
+        call, speaker = played(bridge, monkeypatch, audio_ms=3000, seconds=3.4,
+                               heard=[(0.8, STOP_VETOED), (1.3, STOP_VETOED),
+                                      (1.9, STOP_VETOED)])
+        await asyncio.sleep(0.1)
+        assert not call.stopped.is_set() and speaker.follow_ups == 1
+
+    with caplog.at_level(logging.INFO, logger="bratan_voice_under_test.bridge"):
+        asyncio.run(scenario())
+    vetoed = marked(caplog, "device_word_vad_blocked")
+    assert [line.rsplit(" reply_ms=", 1)[1] for line in vetoed] == ["500", "1600"]
+    assert ' word="Stop" phase=playing ' in vetoed[0]
+
+
+def test_the_wake_word_the_device_logged_joins_its_call(bridge, monkeypatch, caplog):
+    clock = [100.0]
+    monkeypatch.setattr(bridge, "monotonic", lambda: clock[0])
+    wake = bridge.device_detection(logged(
+        "Detected 'Эй Братан' with sliding average probability is 0.32 and max probability "
+        "is 0.40"))
+    heard = (clock[0], wake)
+    clock[0] += 0.35
+    assert bridge.heard_wake_word(heard, "эй братан") is wake
+    assert bridge.heard_wake_word(heard, "Okay Nabu") is None
+    assert bridge.heard_wake_word(None, "Эй Братан") is None
+    with caplog.at_level(logging.INFO, logger="bratan_voice_under_test.bridge"):
+        bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, Speaker(),
+                          speaker_entity="assist_satellite.example",
+                          wake_detection=bridge.heard_wake_word(heard, "Эй Братан"))
+    [received] = marked(caplog, "wake_received")
+    assert received.endswith(
+        ' speaker=assist_satellite.example word="Эй Братан" average=0.32 max=0.40')
+    clock[0] += 2
+    assert bridge.heard_wake_word(heard, "Эй Братан") is None
 
 
 def test_failed_playback_reopens_the_microphone_at_once(bridge, monkeypatch):

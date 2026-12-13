@@ -25,6 +25,11 @@ globals:
     type: bool
     restore_value: true
     initial_value: "false"
+  # Whether "stop" is on for listening and preparing the answer, as opposed to a reply or a
+  # ringing timer, which the stock firmware turns it on and off for itself.
+  - id: stop_on_while_listening
+    type: bool
+    initial_value: "false"
 
 api:
   on_client_connected:
@@ -42,8 +47,8 @@ api:
           - lambda: id(bratan_wake_word_selected) = true;
 
 # The stock firmware hears "stop" only while it speaks or a timer rings. As on ThirdReality,
-# "stop" also ends a conversation while the device listens, from a second after listening
-# starts, when the wake chime and the wake phrase are over.
+# "stop" also ends a conversation while the device listens and while it prepares the answer,
+# from a second after listening starts, when the wake chime and the wake phrase are over.
 script:
   - id: listen_for_stop
     mode: restart
@@ -53,21 +58,33 @@ script:
           condition:
             voice_assistant.is_running:
           then:
+            - lambda: id(stop_on_while_listening) = true;
             - micro_wake_word.enable_model: stop
   - id: stop_listening_for_stop
     then:
       - script.stop: listen_for_stop
       - if:
           condition:
-            lambda: return !id(timer_ringing).state;  # a ringing timer keeps its stop word
+            # A reply or a ringing timer that turned "stop" on keeps it.
+            lambda: return id(stop_on_while_listening) && !id(timer_ringing).state;
           then:
             - micro_wake_word.disable_model: stop
+      - lambda: id(stop_on_while_listening) = false;
 
 voice_assistant:
-  # Stays enabled while the answer is prepared; the stock reply script takes over during the
-  # reply and turns it off at the end, and the next listening turn enables it again.
   on_listening:
     - script.execute: listen_for_stop
+  # A reply hands "stop" to the stock reply script, which turns it on a second into the reply.
+  # A model that is turned on ignores its first second, so "stop" works from about two seconds
+  # into a reply. Left on from listening, it stopped replies within their first second.
+  on_intent_progress:
+    - if:
+        condition:
+          lambda: return !x.empty();  # a streamed Assist reply started playing
+        then:
+          - script.execute: stop_listening_for_stop
+  on_tts_start:
+    - script.execute: stop_listening_for_stop
   on_end:
     - script.execute: stop_listening_for_stop
 
