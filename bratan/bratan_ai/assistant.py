@@ -2,7 +2,6 @@ import asyncio
 import base64
 import copy
 import json
-import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
@@ -1185,26 +1184,21 @@ class DemoProvider:
             yield DebugFrame("Demo request", {"input": items})
         prompt = next(item["content"] for item in reversed(items) if item.get("role") == "user")
         prompt = prompt.casefold()
-        russian = bool(re.search("[а-яё]", prompt))
         last = items[-1]
         if last.get("type") != "function_call_output":
-            if any(word in prompt for word in ("temperature", "температур")):
+            if "temperature" in prompt:
                 yield self.call("find_entities", {"query": "Example temperature"})
                 return
-            if any(word in prompt for word in ("lamp", "ламп", "свет")):
+            if any(word in prompt for word in ("lamp", "light")):
                 yield self.call("find_entities", {"query": "Example lamp"})
                 return
-            text = (
-                "Демо: спроси про температуру или попроси включить лампу."
-                if russian
-                else "Demo mode. Ask for the temperature or ask to turn on the lamp."
-            )
+            text = "Demo mode. Ask for the temperature or ask to turn on the lamp."
         else:
             data = json.loads(last["output"])
             if matches := data.get("matches"):
                 handle = matches[0]["handle"]
-                if any(word in prompt for word in ("turn on", "turn off", "включ", "выключ")):
-                    state = "off" if "off" in prompt or "выключ" in prompt else "on"
+                if any(word in prompt for word in ("turn on", "turn off")):
+                    state = "off" if "off" in prompt else "on"
                     yield self.call(
                         "control_home",
                         {
@@ -1217,7 +1211,7 @@ class DemoProvider:
                     yield self.call("read_state", {"handle": handle})
                 return
             if data.get("status") == "waiting_for_user_confirmation":
-                text = "Подтверди действие в панели." if russian else "Confirm the change below."
+                text = "Confirm the change below."
             elif error := data.get("error"):
                 text = error
             elif data.get("state") is not None:

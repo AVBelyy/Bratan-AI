@@ -160,13 +160,17 @@ async def synthesize_part(store, key, script, limit, voice, *, model):
 
 
 TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions"
-TRANSCRIPTION_LANGUAGE_HINTS = ("ru", "en")
-TRANSCRIPTION_PROMPT = (
-    "A spoken request to a multilingual home assistant. Russian and English are common here. "
-    "Favor them only when the audio is ambiguous about the language. Transcribe what is audible "
-    "in its original language and script, whatever the speaker uses. Preserve language switches "
-    "and names as spoken. Do not translate."
+TRANSCRIPTION_RULES = (
+    "Transcribe what is audible in its original language and script, whatever the speaker uses. "
+    "Preserve language switches and names as spoken. Do not translate."
 )
+
+
+def transcription_prompt(languages=()) -> str:
+    """The transcription prompt. The household's languages, when set, are only a soft prior."""
+    prior = (f" Languages common here: {', '.join(languages)}. Favor them only when the audio "
+             "is ambiguous about the language." if languages else "")
+    return f"A spoken request to a multilingual home assistant.{prior} {TRANSCRIPTION_RULES}"
 
 
 async def transcribe(store, key: str, pcm: bytes, rate: int,
@@ -184,9 +188,10 @@ def _transcribe(store, key, pcm, rate, model):
     estimate = ceil(len(pcm) / (rate * 2)) * 75
     receipt = store.reserve(estimate, billing="transcription-reserved")
     charged = estimate
-    fields = {"model": model, "prompt": TRANSCRIPTION_PROMPT}
-    if model.startswith(DEFAULT_MODELS["upload_stt_model"]):
-        fields["languages[]"] = TRANSCRIPTION_LANGUAGE_HINTS
+    languages = store.settings()["languages"]
+    fields = {"model": model, "prompt": transcription_prompt(languages)}
+    if languages and model.startswith(DEFAULT_MODELS["upload_stt_model"]):
+        fields["languages[]"] = list(languages)
     try:
         with requests.Session() as client:
             client.trust_env = False

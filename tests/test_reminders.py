@@ -17,6 +17,7 @@ from bratan_ai.home import HomeAssistant
 from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.provider import ModelResult, tool_definitions
 from bratan_ai.reminders import (
+    DDL,
     REMINDER_TOOLS,
     Courier,
     Reminders,
@@ -144,7 +145,7 @@ async def created_id(reminders, **changes):
 
 def create_arguments(text="buy milk", **changes):
     return {"text": text, "when": after(30), "person": None, "delivery": "push",
-            "room": None, "urgency": "normal", "icon": None, **changes}
+            "room": None, "urgency": "normal", "icon": None, "spoken": None, **changes}
 
 
 def test_when_names_the_next_matching_local_moment():
@@ -398,21 +399,19 @@ def test_the_agent_sees_reminder_tools_and_upcoming_reminders_after_the_clock(tm
     asyncio.run(scenario())
 
 
-def test_phrases_and_pushes_follow_the_language_urgency_and_lateness():
+def test_a_speaker_says_the_agents_sentence_and_a_push_adds_no_words():
     zone = ZoneInfo(ZONE)
     now = datetime(2026, 12, 14, 18, 0, tzinfo=UTC)
     reminder = {"id": "r_abc234", "text": "вынуть пирог из духовки.", "person_name": "Alex Kim",
-                "urgency": "normal", "repeats": 0, "icon": None,
+                "urgency": "normal", "repeats": 0, "icon": None, "spoken": None,
                 "due": now.isoformat(timespec="seconds")}
-    assert spoken_phrase(reminder, zone, now) == "Alex, напоминаю: вынуть пирог из духовки."
-    late = now + timedelta(minutes=5)
-    assert spoken_phrase(reminder, zone, late) == (
-        "Alex, напоминание на 19:00: вынуть пирог из духовки.")
-    assert spoken_phrase({**reminder, "repeats": 1}, zone, late).startswith("Alex, ещё раз:")
-    assert spoken_phrase({**reminder, "urgency": "urgent"}, zone, now).startswith("Alex, срочно:")
-    english = {**reminder, "text": "take the pie out", "person_name": ""}
-    assert spoken_phrase(english, zone, now) == "A reminder: take the pie out."
-    assert spoken_phrase(english, zone, late) == "Reminder for 7:00 PM: take the pie out."
+    # The agent writes the sentence in the conversation's language; Bratan adds nothing to it.
+    for sentence in ("Алекс, пора вынуть пирог из духовки.", "Алексе, час вийняти пиріг.",
+                     "王伟，该把派从烤箱里拿出来了。", "Alex, time to take the pie out."):
+        assert spoken_phrase({**reminder, "spoken": sentence}) == sentence
+    # A reminder without one, such as one created before, says the first name and its text.
+    assert spoken_phrase(reminder) == "Alex, вынуть пирог из духовки."
+    assert spoken_phrase({**reminder, "person_name": ""}) == "вынуть пирог из духовки."
 
     content = push_content(reminder, zone, now)
     assert content["title"] == "Братан"
@@ -421,15 +420,66 @@ def test_phrases_and_pushes_follow_the_language_urgency_and_lateness():
     assert data["push"] == {"interruption-level": "active", "sound": "default"}
     assert (data["tag"], data["group"], data["notification_icon"]) == (
         "bratan-r_abc234", "bratan-reminders", "mdi:bell-ring-outline")
-    assert data["subtitle"] == "Напоминание"
+    assert "subtitle" not in data
+    # Only the time it was due and the room that said it: no words in any language.
+    late = now + timedelta(minutes=5)
     quiet = push_content(reminder, zone, late, quiet=True, spoken_in="Кухня")["data"]
     assert quiet["push"] == {"interruption-level": "passive"}
-    assert quiet["subtitle"] == "Напоминание на 19:00 · колонка: Кухня"
+    assert quiet["subtitle"] == "⏰ 19:00 · 🔊 Кухня"
     assert quiet["importance"] == "low"
-    urgent = push_content({**english, "urgency": "urgent"}, zone, now)["data"]
+    next_day = push_content(reminder, zone, now + timedelta(days=1))["data"]
+    assert next_day["subtitle"] == "⏰ 2026-12-14 19:00"
+    urgent = push_content({**reminder, "text": "take the pie out", "urgency": "urgent"},
+                          zone, now)["data"]
     assert urgent["push"] == {"interruption-level": "time-sensitive", "sound": "default"}
-    assert (urgent["priority"], urgent["ttl"], urgent["subtitle"]) == ("high", 0, "Reminder")
+    assert (urgent["priority"], urgent["ttl"]) == ("high", 0) and "subtitle" not in urgent
     assert len(chime()) % 2 == 0 and max(chime()) > 0
+
+
+def test_the_agents_sentence_stays_until_the_text_changes(tmp_path):
+    async def scenario():
+        reminders, store, _ = book(tmp_path)
+        sentence = "Alex, time to take the pie out."
+        created = await reminders.create(create_arguments(
+            "take the pie out", room="Kitchen", spoken=f"  {sentence} "), user="user-alex")
+        identifier = created["reminder"]["id"]
+        assert row(store, identifier)["spoken"] == sentence
+        assert row(store, await created_id(reminders, spoken="   "))["spoken"] is None
+        with pytest.raises(AppError, match="spoken sentence"):
+            await reminders.create(create_arguments(spoken="x" * 301), user="user-alex")
+
+        changes = {"when": None, "text": None, "delivery": None, "room": None, "urgency": None,
+                   "spoken": None}
+        await reminders.update({"id": identifier, "operation": "change", **changes,
+                                "when": after(5)}, user="user-alex")
+        assert row(store, identifier)["spoken"] == sentence
+        # The old sentence said the old text.
+        await reminders.update({"id": identifier, "operation": "change", **changes,
+                                "text": "take the bread out"}, user="user-alex")
+        assert row(store, identifier)["spoken"] is None
+        await reminders.update({"id": identifier, "operation": "change", **changes,
+                                "text": "take the cake out", "spoken": "Alex, the cake is ready."},
+                               user="user-alex")
+        stored = row(store, identifier)
+        assert (stored["text"], stored["spoken"]) == (
+            "take the cake out", "Alex, the cake is ready.")
+        # The Reminders page shows what the speaker will say.
+        [item] = [item for item in reminders.view()["upcoming"] if item["id"] == identifier]
+        assert item["spoken"] == "Alex, the cake is ready."
+
+    asyncio.run(scenario())
+
+
+def test_reminders_stored_before_spoken_sentences_still_play(tmp_path):
+    store = Store(tmp_path)
+    with store.connect() as db:
+        db.executescript(DDL.replace(", spoken TEXT", ""))
+        db.execute("INSERT INTO reminder (id, text, due, person, person_name, urgency, status, "
+                   "origin, owner, created, updated) VALUES ('r_old234', 'buy milk', "
+                   "'2030-01-01T00:00:00+00:00', 'person.alex', 'Alex', 'normal', 'scheduled', "
+                   "'chat', 'user-alex', 'x', 'x')")
+    stored = Reminders(store, FakeHome(), Speakers()).get("r_old234")
+    assert stored["spoken"] is None and spoken_phrase(stored) == "Alex, buy milk"
 
 
 def test_due_reminders_reach_the_phone_at_their_urgency(tmp_path, caplog):
@@ -627,6 +677,9 @@ def voice_fixtures(transcript, spoken):
     return Transcriber, Speech
 
 
+SENTENCE = "Алекс, пора вынуть пирог из духовки."
+
+
 def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplog):
     class Model:
         def __init__(self):
@@ -658,8 +711,8 @@ def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplo
             runtime.reminders = Reminders(runtime.store, home, runtime.satellites)
             runtime.provider = model = Model()
             courier = Courier(runtime)
-            created = await runtime.reminders.create(
-                create_arguments("вынуть пирог из духовки", room="Kitchen"), user=HOUSEHOLD)
+            created = await runtime.reminders.create(create_arguments(
+                "вынуть пирог из духовки", room="Kitchen", spoken=SENTENCE), user=HOUSEHOLD)
             identifier = created["reminder"]["id"]
             make_due(runtime.store, identifier)
             [claimed] = runtime.reminders.claim_due(datetime.now(UTC))
@@ -688,7 +741,7 @@ def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplo
             ):
                 delivery = asyncio.create_task(courier.deliver(claimed))
                 await socket.event("ready")
-                assert await socket.event("reply") == "Alex, напоминаю: вынуть пирог из духовки."
+                assert await socket.event("reply") == SENTENCE
                 await socket.event("audio_end")
                 assert bytes(socket.audio) == chime() + b"\1\0" * 200
                 assert runtime.voice_slot.locked()
@@ -704,13 +757,13 @@ def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplo
                 async with asyncio.timeout(3):
                     await calls[0]
 
-            assert phrases == ["Alex, напоминаю: вынуть пирог из духовки."]
+            assert phrases == [SENTENCE]
             assert spoken == ["Хорошо, напомню через десять минут."]
             assert identifier in model.note
             [push] = [data for _, service, data, _ in home.calls
                       if service == "mobile_app_alex_phone"]
             assert push["data"]["push"] == {"interruption-level": "passive"}
-            assert push["data"]["subtitle"] == "Напоминание · колонка: Kitchen"
+            assert push["data"]["subtitle"] == "🔊 Kitchen"
             stored = runtime.reminders.get(identifier)
             assert (stored["status"], stored["repeats"]) == ("scheduled", 1)
             assert timedelta(minutes=9) < due_in(stored) <= timedelta(minutes=10)

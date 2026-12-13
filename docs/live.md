@@ -31,7 +31,8 @@ closed while a reply plays.
 4. Bratan saves the canonical answer, actions and debug trace in the selected thread. The
    microphone reopens after playback finishes. **Stop reply** in the dashboard ends the reply and
    keeps the conversation open for a follow-up. A speaker's local stop word, during a reply or
-   while it listens, ends the conversation, and so does a turn that only says «стоп» or "stop";
+   while it listens, ends the conversation, and so does a turn that only says one of the stop
+   words from **Settings → Voice**;
    an answer that is still running completes and is saved. A paired speaker reopens its
    microphone itself once the reply has played; if playback failed or it has not reopened within
    1.5 seconds, Home Assistant reopens it with a silent announcement.

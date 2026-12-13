@@ -18,10 +18,9 @@ from .speech import (
     SPEECH_PART_LIMIT,
     SPEECH_RATE,
     SPEECH_VOICE,
-    TRANSCRIPTION_LANGUAGE_HINTS,
-    TRANSCRIPTION_PROMPT,
     reported_cost,
     speech_socket,
+    transcription_prompt,
 )
 from .store import DEFAULT_MODELS
 
@@ -35,6 +34,38 @@ LIVE_TRANSCRIPTION_MICRO_USD_PER_SECOND = 17_000 / 60
 LIVE_RESERVATION_SECONDS = 40
 COMMIT_TIMEOUT = 4
 SEGMENT_TIMEOUT = 30
+
+
+async def check_languages(key: str, languages, *,
+                          model: str = DEFAULT_MODELS["live_stt_model"]) -> str | None:
+    """OpenAI's reason transcription cannot favor these languages, or None when it can.
+
+    An unsupported code would make every transcription fail. Configuring a transcription
+    session sends no audio and costs nothing."""
+    try:
+        async with asyncio.timeout(10), connect(
+            LIVE_TRANSCRIPTION_SOCKET, additional_headers={"Authorization": f"Bearer {key}"},
+            proxy=None, open_timeout=5, close_timeout=0.15,
+        ) as socket:
+            await socket.recv()  # session.created
+            await socket.send(json.dumps({"type": "session.update", "session": {
+                "type": "transcription",
+                "audio": {"input": {
+                    "format": {"type": "audio/pcm", "rate": LIVE_TRANSCRIPTION_RATE},
+                    "transcription": {"model": model, "languages": list(languages)},
+                    "turn_detection": None,
+                }},
+            }}))
+            async for raw in socket:
+                event = json.loads(raw)
+                if event.get("type") == "session.updated":
+                    return None
+                if event.get("type") == "error":
+                    error = event.get("error") or {}
+                    return str(error.get("message") or error.get("code") or "Unknown language.")
+    except (OSError, TimeoutError, ValueError, WebSocketException) as error:
+        raise AppError("OpenAI could not be reached to check the languages.", 502) from error
+    raise AppError("OpenAI closed the connection while checking the languages.", 502)
 
 
 class Resampler:
@@ -98,9 +129,12 @@ class LiveTranscriber:
                 additional_headers={"Authorization": f"Bearer {self.key}"},
                 proxy=None, open_timeout=5, close_timeout=0.2, max_size=1024 * 1024,
             )
-            transcription = {"model": self.model, "prompt": TRANSCRIPTION_PROMPT}
+            languages = self.store.settings()["languages"]
+            transcription = {"model": self.model, "prompt": transcription_prompt(languages)}
             if self.model.startswith(DEFAULT_MODELS["live_stt_model"]):
-                transcription.update(delay=LIVE_TRANSCRIPTION_DELAY, languages=list(TRANSCRIPTION_LANGUAGE_HINTS))
+                transcription["delay"] = LIVE_TRANSCRIPTION_DELAY
+                if languages:
+                    transcription["languages"] = list(languages)
             await self.socket.send(json.dumps({"type": "session.update", "session": {
                 "type": "transcription",
                 "audio": {"input": {

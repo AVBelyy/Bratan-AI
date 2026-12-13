@@ -258,6 +258,68 @@ def test_live_transcriber_pairs_commits_with_their_transcripts_and_bills_streame
     asyncio.run(scenario())
 
 
+def test_live_transcription_favors_the_homes_languages_only_once_listed(tmp_path):
+    async def opened_with(store, model="gpt-live-transcribe"):
+        socket = Socket()
+        with patch("bratan_ai.streaming.connect", connected(socket)):
+            transcriber = LiveTranscriber(store, "fixture", lambda *a, **f: None, model=model)
+            await transcriber.open()
+            await transcriber.close()
+        return socket.sent[0]["session"]["audio"]["input"]["transcription"]
+
+    async def scenario():
+        store = Store(tmp_path)
+        neutral = await opened_with(store)
+        assert "languages" not in neutral and "common here" not in neutral["prompt"]
+        assert neutral["delay"] == "medium"
+        store.save_settings(languages="es,zh")
+        favored = await opened_with(store)
+        assert favored["languages"] == ["es", "zh"]
+        assert "Languages common here: es, zh." in favored["prompt"]
+        # Another model may not take the parameter; its prompt still names the languages.
+        other = await opened_with(store, "alternate-stt")
+        assert "languages" not in other and "es, zh" in other["prompt"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("reply", "reason"), [
+    ({"type": "session.updated"}, None),
+    ({"type": "error", "error": {"code": "invalid_value",
+                                 "message": "Invalid value: 'xx'. Supported values are: 'en'."}},
+     "Invalid value: 'xx'. Supported values are: 'en'."),
+])
+def test_check_languages_asks_openai_without_sending_audio(reply, reason):
+    from bratan_ai.streaming import check_languages
+
+    class Session:
+        def __init__(self):
+            self.sent = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def recv(self):
+            return json.dumps({"type": "session.created"})
+
+        async def send(self, raw):
+            self.sent.append(json.loads(raw))
+
+        async def __aiter__(self):
+            yield json.dumps(reply)
+
+    session = Session()
+    with patch("bratan_ai.streaming.connect", lambda *args, **kwargs: session):
+        assert asyncio.run(check_languages("fixture", ["uk", "xx"])) == reason
+    [update] = session.sent
+    assert update["type"] == "session.update"
+    assert update["session"]["audio"]["input"]["transcription"] == {
+        "model": "gpt-live-transcribe", "languages": ["uk", "xx"]}
+
+
 def test_cancelled_commit_keeps_later_commits_aligned(tmp_path):
     async def scenario():
         store = Store(tmp_path)

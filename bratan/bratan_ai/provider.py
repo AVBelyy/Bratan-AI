@@ -46,17 +46,18 @@ REMINDER_WHEN = {
     "description": "HA local time. Fill the fields the user gave and set the rest to null.",
     "properties": {
         "date": {"type": ["string", "null"],
-                 "description": "YYYY-MM-DD of the day the user names (завтра, послезавтра, в "
-                 "пятницу, 18-го), counted from the HA clock and weekday; null only when no day "
-                 "is named, for the next occurrence of the time."},
+                 "description": "YYYY-MM-DD of the day the user names (tomorrow, the day after "
+                 "tomorrow, on Friday, on the 18th), counted from the HA clock and weekday; null "
+                 "only when no day is named, for the next occurrence of the time."},
         "time": {"type": ["string", "null"], "description": "HH:MM, 24-hour, when stated."},
         "part_of_day": {"type": ["string", "null"],
                         "enum": ["morning", "afternoon", "evening", "night", None],
-                        "description": "For a vague time such as 'вечером'; time stays null."},
+                        "description": "For a vague time such as 'in the evening'; time stays "
+                        "null."},
         "delay": {"type": ["number", "null"],
-                  "description": "For a delay such as 'через 30 секунд', 'через 2 часа' or "
-                  "'через 3 дня': the amount as said, in delay_unit; date, time and part_of_day "
-                  "stay null."},
+                  "description": "For a delay such as 'in 30 seconds', 'in 2 hours' or 'in 3 "
+                  "days': the amount as said, in delay_unit; date, time and part_of_day stay "
+                  "null."},
         "delay_unit": {"type": ["string", "null"],
                        "enum": ["seconds", "minutes", "hours", "days", "weeks", None],
                        "description": "The unit the user said the delay in; do not convert."},
@@ -229,18 +230,21 @@ TOOLS = [
     function(
         "create_reminder",
         "Schedule a reminder when the user asks to be reminded. A reminder fires once: there "
-        "are no repeating reminders, so for 'каждый день' or 'по будням' create only the next "
+        "are no repeating reminders, so for 'every day' or 'on weekdays' create only the next "
         "one and say plainly that it will not repeat. It arrives as a push on the "
         "recipient's phone. It is said on a home speaker instead only when the user names the "
-        "room to say it in (room) or asks for the speaker, e.g. 'на колонке' (delivery speaker; "
-        "from a speaker that means this speaker). A room where the task happens, as in 'полить "
-        "цветы в зале', is not a delivery room. text: what to remind about, short, in the "
-        "user's language, without the time ('сходить в магазин'). person: null for the "
-        "requester, else the household member's name. urgency: normal unless the user calls it "
-        "urgent or important, or asks for a silent one (quiet). icon: an MDI icon for the task, "
-        "such as mdi:cart, or null. A status other than scheduled created nothing: ask one "
-        "short question. On success confirm when it is due as returned (local time, or "
-        "from_now for a delay) and where it will sound.",
+        "room to say it in (room) or asks for the speaker, e.g. 'on the speaker' (delivery "
+        "speaker; from a speaker that means this speaker). A room where the task happens, as in "
+        "'water the plants in the living room', is not a delivery room. text: what to remind "
+        "about, short, in the user's language, without the time ('go to the store'). person: "
+        "null for the requester, else the household member's name. urgency: normal unless the "
+        "user calls it urgent or important, or asks for a silent one (quiet). icon: an MDI icon "
+        "for the task, such as mdi:cart, or null. spoken: for a speaker, the sentence it will "
+        "say when the reminder is due, in the language that fits this conversation; address "
+        "the recipient by name if you know it, say what to do, and leave out the time; null for "
+        "a push. A status other than scheduled created nothing: ask one short question. On "
+        "success confirm when it is due as returned (local time, or from_now for a delay) and "
+        "where it will sound.",
         {
             "text": {"type": "string"},
             "when": REMINDER_WHEN,
@@ -249,13 +253,15 @@ TOOLS = [
             "room": NULL_STRING,
             "urgency": {"type": "string", "enum": ["quiet", "normal", "urgent"]},
             "icon": NULL_STRING,
+            "spoken": NULL_STRING,
         },
     ),
     function(
         "update_reminder",
         "Change, finish or cancel a reminder by its id from the upcoming reminders or "
         "list_reminders. change: give only what changes and null for the rest; a new when "
-        "also reschedules a delivered reminder (snooze). done marks it completed; cancel "
+        "also reschedules a delivered reminder (snooze). With a new text, or when it moves to "
+        "a speaker, give spoken as in create_reminder. done marks it completed; cancel "
         "removes it.",
         {
             "id": {"type": "string"},
@@ -265,6 +271,7 @@ TOOLS = [
             "delivery": {"type": ["string", "null"], "enum": ["push", "speaker", None]},
             "room": NULL_STRING,
             "urgency": {"type": ["string", "null"], "enum": ["quiet", "normal", "urgent", None]},
+            "spoken": NULL_STRING,
         },
     ),
     function(

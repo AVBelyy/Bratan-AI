@@ -147,15 +147,21 @@ def test_transcription_preserves_languages_and_pcm_with_a_soft_prior(tmp_path, d
     with patch("bratan_ai.speech.requests.Session") as session:
         client = session.return_value.__enter__.return_value
         client.post.return_value = response
+        # Until the home lists its languages, recognition favors none.
+        assert _transcribe(store, "fixture", pcm, 16000, "gpt-transcribe") == text
+        neutral = client.post.call_args.kwargs["data"]
+        assert "languages[]" not in neutral and "common here" not in neutral["prompt"]
+        assert "original language and script" in neutral["prompt"]
+        store.save_settings(languages="uk,zh")
         assert _transcribe(store, "fixture", pcm, 16000, "gpt-transcribe") == text
         assert _transcribe(store, "fixture", pcm, 16000, "different-transcriber") == text
         alternate = client.post.call_args.kwargs["data"]
         assert alternate["model"] == "different-transcriber"
         assert "languages[]" not in alternate
-    request = client.post.call_args_list[0].kwargs
-    assert request["data"]["languages[]"] == ("ru", "en")
+    request = client.post.call_args_list[1].kwargs
+    assert request["data"]["languages[]"] == ["uk", "zh"]
     assert "language" not in request["data"]
-    assert "Russian and English are common" in request["data"]["prompt"]
+    assert "Languages common here: uk, zh." in request["data"]["prompt"]
     assert "only when the audio is ambiguous" in request["data"]["prompt"]
     with wave.open(io.BytesIO(request["files"]["file"][1])) as recording:
         assert recording.getframerate() == 16000
@@ -273,6 +279,48 @@ def test_reply_voice_is_checked_with_openai_when_it_changes(tmp_path):
                 ("marin", "other-realtime"),
             ]
         assert Store(tmp_path).settings()["reply_voice"] == "marin"
+
+    asyncio.run(scenario())
+
+
+def test_languages_are_checked_with_openai_and_stop_words_are_kept_as_written(tmp_path):
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            app.state.runtime.demo = False  # the demo skips the OpenAI check
+            http = HTTP(app)
+            checks = []
+
+            async def check_languages(key, languages):
+                checks.append(languages)
+                unknown = [code for code in languages if code not in ("en", "es", "uk", "zh")]
+                return f"Invalid value: '{unknown[0]}'." if unknown else None
+
+            with (
+                patch("bratan_ai.web.check_languages", check_languages),
+                patch("bratan_ai.web.os.getenv", return_value="fixture"),
+            ):
+                _, content = await http.request("/api/status")
+                saved = json.loads(content)["settings"]
+                # Nothing is assumed about a new home's languages or words.
+                assert (saved["languages"], saved["stop_words"]) == ([], [])
+                status, content = await http.post("/api/settings", {"languages": "uk, xx"})
+                assert status == 400 and "Invalid value: 'xx'." in json.loads(content)["error"]
+                assert (await http.post("/api/settings", {"languages": " UK; zh  uk"}))[0] == 200
+                # Unchanged languages are not checked again.
+                assert (await http.post("/api/settings", {"languages": "uk,zh",
+                                                          "live_pause_ms": 2000}))[0] == 200
+                assert (await http.post("/api/settings", {"languages": "Ukrainian"}))[0] == 400
+                assert (await http.post("/api/settings",
+                                        {"stop_words": " Стоп, stop ,стоп, 停 "}))[0] == 200
+                for words in ("!!!", "w" * 41, ",".join(f"w{n}" for n in range(11)), 7):
+                    assert (await http.post("/api/settings", {"stop_words": words}))[0] == 400
+            assert checks == [["uk", "xx"], ["uk", "zh"]]
+            settings = Store(tmp_path).settings()
+            assert settings["languages"] == ["uk", "zh"]
+            assert settings["stop_words"] == ["Стоп", "stop", "停"]
+            assert (await http.post("/api/settings", {"languages": "", "stop_words": ""}))[0] == 200
+            assert Store(tmp_path).settings()["languages"] == []
 
     asyncio.run(scenario())
 

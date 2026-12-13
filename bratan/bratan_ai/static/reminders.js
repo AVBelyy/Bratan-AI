@@ -66,7 +66,9 @@ async function loadReminders() {
   el("reminder-list").replaceChildren(...data.upcoming.map((item) => {
     const where = item.room ? "Speaker · " + item.room : "Phone";
     const urgency = item.urgency === "normal" ? "" : item.urgency === "urgent" ? "Urgent" : "Quiet";
-    const details = [reminderTime(item.due, zone), item.person_name, where, urgency]
+    // What the speaker will say, as the agent wrote it in the conversation's language.
+    const says = item.room && item.spoken ? "“" + item.spoken + "”" : "";
+    const details = [reminderTime(item.due, zone), item.person_name, where, urgency, says]
       .filter(Boolean).join(" · ");
     const entry = makeEntry(item.text, details);
     const cancel = makeButton("Cancel", () => changeReminder(item, "cancel", cancel));

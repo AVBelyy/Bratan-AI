@@ -268,6 +268,15 @@
             <label for="live-max">Maximum call length</label>
             <div class="number-field"><input id="live-max" type="number" min="1" max="30" required aria-label="Maximum call length in minutes"> min</div>
           </div>
+          <h3>Languages</h3>
+          <div class="setting-row">
+            <label for="languages">Languages spoken at home <small>Codes such as en, es or zh, separated by commas. Speech recognition favors them when the audio is unclear. Leave empty to treat every language alike.</small></label>
+            <input id="languages" type="text" maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
+          </div>
+          <div class="setting-row">
+            <label for="stop-words">Stop words <small>Saying only one of these ends a conversation. Separate them with commas. A speaker’s own stop word works without them.</small></label>
+            <input id="stop-words" type="text" maxlength="500" spellcheck="false" autocomplete="off" autocapitalize="off">
+          </div>
           <h3>Speaker history</h3>
           <label class="setting-row"><span>Save conversations from home speakers <small>Saved conversations appear in Chat. Each new wake after a call ends starts a new chat.</small></span><input id="save-household" type="checkbox"></label>
           <div class="button-row"><button type="submit" class="primary" disabled>Save voice settings</button><p id="voice-status" class="status" role="status"></p></div>

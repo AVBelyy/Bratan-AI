@@ -106,6 +106,8 @@ async function loadSettings() {
   el("live-pause").value = settings.live_pause_ms / 1000;
   el("reply-voice").value = settings.reply_voice;
   el("live-max").value = settings.live_max_seconds / 60;
+  el("languages").value = settings.languages.join(", ");
+  el("stop-words").value = settings.stop_words.join(", ");
   el("text-prompt").value = settings.text_prompt;
   el("parallel-tools").checked = settings.parallel_tools;
   for (const button of document.querySelectorAll("#voice-form [type=submit], #model-form [type=submit], #advanced-form [type=submit]")) {
@@ -670,6 +672,8 @@ saveSettingsForm("voice", () => ({
   live_idle_seconds: Number(el("live-idle").value),
   live_pause_ms: Math.round(Number(el("live-pause").value) * 1000),
   live_max_seconds: Number(el("live-max").value) * 60,
+  languages: el("languages").value,
+  stop_words: el("stop-words").value,
   save_household_voice: el("save-household").checked,
 }));
 saveSettingsForm("model", () => ({

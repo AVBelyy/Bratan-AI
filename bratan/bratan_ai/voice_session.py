@@ -57,8 +57,18 @@ SYNTHESIS_TIMEOUT = 45
 PLAYBACK_TIMEOUT = SYNTHESIS_TIMEOUT + MAX_SPEECH_BYTES // (SPEECH_RATE * 2) + 10
 FOLLOW_UP_TIMEOUT = 7
 SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
-# A turn that only says "stop" ends the conversation, like a speaker's local stop word.
-STOP_COMMAND = re.compile(r"^\W*(?:стоп|stop)(?:\W+(?:стоп|stop))*\W*$", re.I)
+
+
+def stop_command(words):
+    """The pattern of a turn that only says stop words, or None when the home set none.
+
+    Such a turn ends the conversation, like a speaker's local stop word. The words may repeat,
+    with or without punctuation or spaces between them."""
+    if not words:
+        return None
+    choices = "|".join(r"\W+".join(map(re.escape, word.split()))
+                       for word in sorted(words, key=len, reverse=True))
+    return re.compile(rf"^\W*(?:{choices})(?:\W*(?:{choices}))*\W*$", re.IGNORECASE)
 
 
 class TurnDetector:
@@ -380,6 +390,7 @@ class VoiceSession(VoiceConversation):
         self.wake_sound_ms = wake_sound_ms  # Applies to the first turn of the call only.
         self.idle_seconds = settings["live_idle_seconds"]
         self.max_seconds = settings["live_max_seconds"]
+        self.stop_command = stop_command(settings["stop_words"])
         self.call_id = call_id or uuid4().hex[:16]
         self.started = monotonic()
         self.turn_number = 0
@@ -658,7 +669,7 @@ class VoiceSession(VoiceConversation):
                 self.phase = "listening"
                 self.mark("listening")
                 speculation = await self.capture_turn(key)
-                if STOP_COMMAND.match(speculation.transcript):
+                if self.stop_command and self.stop_command.match(speculation.transcript):
                     await speculation.cancel("stop_command")  # Nothing was saved or changed.
                     self.end_turn("stop_command")
                     raise EndCall("stopped")

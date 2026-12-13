@@ -33,16 +33,18 @@ bratan_voice:
     - satellite: assist_satellite.example_living_room_voice
       player: media_player.example_living_room_voice
       token: !secret bratan_living_room_token
-      wake_words: ["Эй Братан"]
+      wake_words: ["Братан"]
       prime_ms: 400
       wake_sound_ms: 700
     - satellite: assist_satellite.example_office_voice
       player: media_player.example_office_voice
       token: !secret bratan_office_token
-      wake_words: ["Эй Братан"]
+      wake_words: ["Братан"]
       prime_ms: 400
       wake_sound_ms: 700
 ```
+
+`wake_words` lists the wake phrases that go to Bratan, as the `wake_word` in each model's manifest names them.
 
 4. Restart Core. Say «Братан», ask a question, and ask a follow-up after the listening indicator returns. Say `stop` to end the conversation. With a publicly trusted certificate, omit `ca_file` and use the certificate's hostname in `url`. The speaker must be able to reach the internal Home Assistant URL for the audio announcement.
 

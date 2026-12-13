@@ -35,6 +35,7 @@ from .reminders import AFTER_SPEAKER, PARTS_OF_DAY, URGENCIES, Courier, Reminder
 from .satellite import Satellites, satellite_listener
 from .speech import check_voice
 from .store import Store
+from .streaming import check_languages
 from .vault import Vault
 from .voice_session import VoiceSession
 
@@ -44,6 +45,7 @@ LOGGER = logging.getLogger(__name__)
 MAX_AUDIO = 2 * 1024 * 1024
 MAX_MESSAGES = 9
 VOICE_PROTOCOL = "bratan-voice"
+LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*")
 
 
 @dataclass(frozen=True)
@@ -287,6 +289,33 @@ async def spending_history(request: Request) -> Response:
     return JSONResponse(runtime(request).store.spending_history())
 
 
+def language_codes(value) -> list[str]:
+    """The household's languages from the Voice settings: lowercase codes, in the given order."""
+    message = "List languages as codes such as en, es or zh, separated by commas."
+    if not isinstance(value, str) or len(value) > 200:
+        raise AppError(message)
+    codes = list(dict.fromkeys(code.lower() for code in re.split(r"[\s,;]+", value) if code))
+    if len(codes) > 10 or not all(LANGUAGE_CODE.fullmatch(code) for code in codes):
+        raise AppError(message)
+    return codes
+
+
+def stop_word_list(value) -> list[str]:
+    """Stop words from the Voice settings, without repeats; each may have several words."""
+    message = "List up to 10 stop words of at most 40 characters, separated by commas."
+    if not isinstance(value, str) or len(value) > 500:
+        raise AppError(message)
+    words = {}
+    for item in value.split(","):
+        word = " ".join(item.split())
+        if word:
+            words.setdefault(word.casefold(), word)
+    if len(words) > 10 or any(len(word) > 40 or not re.search(r"\w", word)
+                              for word in words.values()):
+        raise AppError(message)
+    return list(words.values())
+
+
 async def settings(request: Request) -> Response:
     app = runtime(request)
     body = await json_body(request, maximum=64_000)
@@ -355,6 +384,20 @@ async def settings(request: Request) -> Response:
             if body[name] not in choices:
                 raise AppError(message)
             changed[name] = body[name]
+
+    if "languages" in body:
+        languages = language_codes(body["languages"])
+        if languages and languages != prior["languages"] and not app.demo:
+            # An unsupported code would make every transcription fail, so OpenAI checks them.
+            key = app.store.read_key() or os.getenv("OPENAI_API_KEY")
+            if not key:
+                raise AppError(
+                    "Add an OpenAI API key in Settings → OpenAI before choosing languages.")
+            if reason := await check_languages(key, languages):
+                raise AppError(f"OpenAI speech recognition cannot use these languages: {reason}")
+        changed["languages"] = ",".join(languages)
+    if "stop_words" in body:
+        changed["stop_words"] = ",".join(stop_word_list(body["stop_words"]))
 
     if "text_prompt" in body:
         prompt = body["text_prompt"]

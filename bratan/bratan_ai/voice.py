@@ -21,13 +21,6 @@ from .journal import HOUSEHOLD, utcnow
 from .provider import DebugFrame
 
 VOICE_REQUEST_SECONDS = 25
-SOCIAL_REPLIES = {
-    "привет": "Привет, братан. Я на связи.",
-    "как дела": "Всё ровно, братан. Я на связи.",
-    "как у тебя дела": "Всё ровно, братан. Я на связи.",
-    "hello": "Hey, I'm here.",
-    "how are you": "Doing well. I'm here.",
-}
 SPOKEN_REPLY = {"role": "developer",
                 "content": "Delivery channel: voice. The reply will be spoken aloud."}
 NOT_HEARD = "I didn't catch which home device you meant. Please ask again."
@@ -48,7 +41,6 @@ class SpokenTurn:
     def __init__(self, work: VoiceTurn):
         self.work = work
         self.text = work.text
-        self.short_phrase = " ".join(work.text.casefold().strip(" .,!?:…").split())
         self.gate = asyncio.Event()
         self.frames = []
         self.thread_id = None
@@ -166,31 +158,22 @@ class VoiceConversation:
             turn.result, turn.complete = NOT_HEARD, True
             return
         try:
-            local = SOCIAL_REPLIES.get(turn.short_phrase, "")
-            if local:
-                # Exact standalone greetings need neither the catalog nor a text API call.
-                frame = DebugFrame("Local social reply", {"type": "social_reply"})
-                await self.capture(turn, frame.view())
-                turn.result = local
-                if on_delta:
-                    await on_delta(local)
-            else:
-                async with asyncio.timeout(VOICE_REQUEST_SECONDS), self.app.text_slots:
-                    turn.work.answer_source = "model"
-                    async for kind, value in reply(
-                        self.app.provider,
-                        turn.tools,
-                        [SPOKEN_REPLY, *self.notes, *turn.messages],
-                        debug=self.debug or turn.saved,
-                    ):
-                        if kind == "delta":
-                            turn.result += value
-                            if on_delta:
-                                await on_delta(value)
-                        else:
-                            await self.capture(turn, value)
-                if turn.tools.clarification:
-                    turn.clarification = (self.user, turn.tools.clarification)
+            async with asyncio.timeout(VOICE_REQUEST_SECONDS), self.app.text_slots:
+                turn.work.answer_source = "model"
+                async for kind, value in reply(
+                    self.app.provider,
+                    turn.tools,
+                    [SPOKEN_REPLY, *self.notes, *turn.messages],
+                    debug=self.debug or turn.saved,
+                ):
+                    if kind == "delta":
+                        turn.result += value
+                        if on_delta:
+                            await on_delta(value)
+                    else:
+                        await self.capture(turn, value)
+            if turn.tools.clarification:
+                turn.clarification = (self.user, turn.tools.clarification)
             turn.complete = True
             turn.result = turn.result or "No answer was returned. Please try again."
         except (AppError, TimeoutError) as error:
@@ -244,7 +227,7 @@ class VoiceConversation:
                     self.pending_review_id = review["id"]
                     self.pending_review_text = turn.text
                 await self.send("review", review)
-        if tools and tools.proposal is None and turn.short_phrase not in SOCIAL_REPLIES:
+        if tools and tools.proposal is None:
             self.pending_review_id = None
             self.pending_review_text = ""
         if tools and not turn.saved:

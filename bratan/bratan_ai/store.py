@@ -25,6 +25,11 @@ def voice_cost(seconds: int) -> int:
     return (LIVE_MICRO_USD_PER_MINUTE * seconds + 59) // 60
 
 
+def listed(value: str) -> list[str]:
+    """A comma-separated setting as a list, without blanks."""
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
 class Store:
     def __init__(self, directory: Path):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -84,6 +89,9 @@ class Store:
             "live_max_seconds": int(values.get("live_max_seconds", "600")),
             "live_pause_ms": int(values.get("live_pause_ms", "3000")),
             "reply_voice": values.get("reply_voice", "cedar"),
+            # The household's languages (codes) and stop words. Nothing is assumed by default.
+            "languages": listed(values.get("languages", "")),
+            "stop_words": listed(values.get("stop_words", "")),
             "reminder_morning": values.get("reminder_morning", "09:00"),
             "reminder_afternoon": values.get("reminder_afternoon", "13:00"),
             "reminder_evening": values.get("reminder_evening", "19:00"),

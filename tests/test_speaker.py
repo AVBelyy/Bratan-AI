@@ -150,6 +150,10 @@ async def wait_for(predicate, timeout=2):
             await asyncio.sleep(0.005)
 
 
+# What the demo model says to anything that asks for neither a lamp nor the temperature.
+DEMO_REPLY = "Demo mode. Ask for the temperature or ask to turn on the lamp."
+
+
 def session_app(tmp_path):
     return create_app(tmp_path, demo=True)
 
@@ -240,7 +244,7 @@ def test_two_household_turns_stream_replies_and_ignore_echo(tmp_path, caplog):
                 await call
 
             assert transcribers[0].commits == 2
-            assert spoken == ["Всё ровно, братан. Я на связи.", "Привет, братан. Я на связи."]
+            assert spoken == [DEMO_REPLY, DEMO_REPLY]
             assert socket.audio == [b"ab" * len(text) for text in spoken]
             threads = runtime.journal.list("dashboard-admin")
             assert len(threads) == 1
@@ -491,7 +495,7 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
                 await socket.event("audio_end")
                 socket.put(command="stop")
                 await call
-            text = "Привет, братан. Я на связи."
+            text = DEMO_REPLY
             assert socket.audio == ([b"partial!"] if midstream else [b"cd" * len(text)])
             [thread] = runtime.journal.list("dashboard-admin")
             [turn] = runtime.journal.page(thread["id"], "dashboard-admin")["turns"]
@@ -557,7 +561,7 @@ def test_sound_without_words_keeps_the_microphone_open(tmp_path, caplog):
                 await call
             # "processing" closes a speaker's microphone; only the real request sent it.
             assert socket.kinds().count("processing") == 1 and "no_speech" not in socket.kinds()
-            assert spoken == ["Привет, братан. Я на связи."]
+            assert spoken == [DEMO_REPLY]
             [thread] = runtime.journal.list("dashboard-admin")
             page = runtime.journal.page(thread["id"], "dashboard-admin")
             assert [turn["user_text"] for turn in page["turns"]] == ["Привет"]
@@ -839,13 +843,16 @@ def test_brief_noise_does_not_hold_a_pause_open():
     assert detector.feed(background(90, 20)) == ["confirmed"]
 
 
-def test_stop_command_matches_only_a_turn_that_says_stop():
-    from bratan_ai.voice_session import STOP_COMMAND
+def test_stop_command_matches_only_a_turn_that_says_a_stop_word():
+    from bratan_ai.voice_session import stop_command
 
-    for text in ("Стоп.", "stop", "Stop, stop!", " стоп стоп "):
-        assert STOP_COMMAND.match(text), text
-    for text in ("стопка", "Стоп, сколько градусов?", "не стоп", ""):
-        assert not STOP_COMMAND.match(text), text
+    assert stop_command([]) is None  # A home that set no stop words has none.
+    command = stop_command(["стоп", "stop", "停", "hold on"])
+    for text in ("Стоп.", "stop", "Stop, stop!", " стоп стоп ", "停。", "停停", "Hold on!",
+                 "hold, on"):
+        assert command.match(text), text
+    for text in ("стопка", "Стоп, сколько градусов?", "не стоп", "", "停车", "hold"):
+        assert not command.match(text), text
 
 
 def test_saying_stop_ends_the_conversation_without_a_turn(tmp_path):
@@ -853,7 +860,7 @@ def test_saying_stop_ends_the_conversation_without_a_turn(tmp_path):
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
-            configure(runtime, save_household_voice=1)
+            configure(runtime, save_household_voice=1, stop_words="stop,стоп")
             socket = SpeakerSocket()
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, spoken = services(["Стоп."])
@@ -918,6 +925,6 @@ def test_only_the_first_turn_waits_out_the_wake_sound(tmp_path):
                 assert speaker.wake_sound_ms == 0  # later turns listen from the first block
                 socket.put(command="stop")
                 await call
-            assert spoken == ["Привет, братан. Я на связи."]
+            assert spoken == [DEMO_REPLY]
 
     asyncio.run(scenario())
