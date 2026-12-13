@@ -148,8 +148,7 @@ Discovery is cached and failures have a cooldown and bounded network deadlines.
 Control execution stays on exact entity IDs because native MCP intents choose
 targets by names/areas and do not offer the required exact-target preflight.
 `analyze_history`, stable result references and confirmed camera capture remain
-separate responsibilities. The isolated [MCP probe](mcp-prototype.md) can still be
-used for diagnostics.
+separate responsibilities.
 
 ## Upgrade and debugging
 

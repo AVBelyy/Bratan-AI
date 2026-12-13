@@ -4,7 +4,7 @@ import json
 
 import pytest
 from bratan_ai.errors import AppError
-from bratan_ai.mcp_probe import MAX_BYTES, MCPProbe
+from bratan_ai.mcp import MAX_BYTES, ReadOnlyMCPClient
 from bratan_ai.provider import OpenAIProvider
 from bratan_ai.store import Store
 
@@ -53,7 +53,7 @@ class Session:
         self.closed = True
 
 
-def test_handshake_and_readonly_round_trip_preserve_optional_native_schema():
+def test_handshake_and_readonly_round_trip():
     def handler(body):
         if body["method"] == "initialize":
             return {"protocolVersion": "2025-03-26", "serverInfo": {"name": "fixture"}}
@@ -64,14 +64,9 @@ def test_handshake_and_readonly_round_trip_preserve_optional_native_schema():
         return {"content": [{"type": "text", "text": "12:00"}], "isError": False}
 
     session = Session(handler)
-    client = MCPProbe("fixture", session=session)
+    client = ReadOnlyMCPClient("fixture", session=session)
     client.initialize()
     assert len(client.discover()) == 2
-    definitions = client.function_definitions()
-    assert definitions[0]["strict"] is False
-    assert "required" not in definitions[0]["parameters"]
-    definitions[0]["parameters"]["properties"].clear()
-    assert READ["inputSchema"]["properties"]
     assert client.call_readonly(READ["name"])["isError"] is False
     assert session.trust_env is False
     assert all(not call[1]["allow_redirects"] for call in session.calls)
@@ -85,7 +80,7 @@ def test_handshake_and_readonly_round_trip_preserve_optional_native_schema():
 )
 def test_even_direct_rpc_cannot_bypass_readonly_gate(annotation):
     session = Session(lambda _: {})
-    client = MCPProbe("fixture", session=session)
+    client = ReadOnlyMCPClient("fixture", session=session)
     client.tools[WRITE["name"]] = {**WRITE, "annotations": annotation}
     with pytest.raises(AppError, match="blocks"):
         client.rpc("tools/call", {"name": WRITE["name"], "arguments": {}})
@@ -100,7 +95,7 @@ def test_catalog_pagination_and_loop_detection():
             else {"tools": [WRITE], "nextCursor": "same"}
         )
     )
-    client = MCPProbe("fixture", session=session)
+    client = ReadOnlyMCPClient("fixture", session=session)
     with pytest.raises(AppError, match="pagination"):
         client.discover()
     assert len(session.calls) == 2
@@ -118,7 +113,7 @@ def test_catalog_pagination_and_loop_detection():
     ],
 )
 def test_transport_rejects_bad_or_oversized_responses(response):
-    client = MCPProbe("fixture", session=Session(lambda _: response))
+    client = ReadOnlyMCPClient("fixture", session=Session(lambda _: response))
     with pytest.raises(AppError):
         client.rpc("tools/list")
 
@@ -129,7 +124,7 @@ def test_protocol_errors_do_not_echo_server_secrets():
             {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "private-secret"}}
         ).encode()
     )
-    client = MCPProbe("fixture", session=Session(lambda _: response))
+    client = ReadOnlyMCPClient("fixture", session=Session(lambda _: response))
     with pytest.raises(AppError) as failure:
         client.rpc("tools/list")
     assert "private-secret" not in str(failure.value)

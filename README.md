@@ -13,7 +13,7 @@ uv pip install -r requirements-dev.in
 PYTHONPATH=bratan .venv/bin/python -m bratan_ai --demo
 ```
 
-Open [the local demo](http://127.0.0.1:8080). Ask “What is the temperature?” or “Turn on the lamp.” The demo uses synthetic devices, replies, and speech. It needs no OpenAI key and makes no paid calls.
+Open [the local demo](http://127.0.0.1:8080). Ask “What is the temperature?” or “Turn on the lamp.” The demo uses synthetic devices, replies, and speech. It needs no OpenAI key and makes no paid calls. `tests/test_live_model.py` checks the agent and the consent reviewer on the real model; it is skipped unless `BRATAN_LIVE_KEY_FILE` names a file that holds an OpenAI API key, and a run costs a few cents.
 
 ## Install on Home Assistant OS
 
@@ -42,7 +42,7 @@ Assistant replies support Markdown in streaming chat, saved threads, voice capti
 
 A speaker keeps its context while the call stays open. Once the call ends, the next wake starts a new conversation. **Settings → Voice** controls the listening timeout and whether to save speaker conversations in Chat. It also lists the languages spoken at home, as codes such as `en`, `es` or `zh`, which speech recognition favors when the audio is unclear, and the stop words: a turn that says only one of them ends the conversation. Both lists start empty; OpenAI checks the language codes when you save them. [Satellite setup and protocol](satellite/README.md)
 
-Optional HA MCP supplies exposed-entity summaries through `read_home`; exact readings and device execution retain their registry-backed paths. Enable HA's MCP integration with Device control and Read-only. Bratan uses its existing app access and falls back to registry reads if MCP is unavailable. An isolated [MCP probe](docs/mcp-prototype.md) remains available for diagnostics.
+Optional HA MCP supplies exposed-entity summaries through `read_home`; exact readings and device execution retain their registry-backed paths. Enable HA's MCP integration with Device control and Read-only. Bratan uses its existing app access and falls back to registry reads if MCP is unavailable.
 
 With the native MCP integration on Home Assistant 2026.12 or newer, administrators in Chat and dashboard voice can move or rename devices, add existing labels, and create, rename or add aliases to rooms. Setup changes require an explicit request and update the shared catalog. Automation diagnostics read configuration and retained traces. These operations use a limited selection of tools from HA's administrative MCP endpoint. Home-speaker sessions have their existing household tools.
 

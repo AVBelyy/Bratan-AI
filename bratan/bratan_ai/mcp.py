@@ -152,13 +152,13 @@ class _MCPTransport:
 class ReadOnlyMCPClient(_MCPTransport):
     def check_call(self, params):
         if not self.readonly(self.tools.get(params.get("name"))):
-            raise AppError("The prototype blocks device-changing and unannotated tools.", 403)
+            raise AppError("Bratan blocks device-changing and unannotated tools.", 403)
 
     def call_readonly(self, name, arguments=None):
         tool = self.tools.get(name)
         if not self.readonly(tool):
             raise AppError(
-                "The prototype blocks all tools without an explicit read-only annotation.", 403
+                "Bratan blocks all tools without an explicit read-only annotation.", 403
             )
         return self.rpc("tools/call", {"name": name, "arguments": arguments or {}})
 
@@ -170,19 +170,6 @@ class ReadOnlyMCPClient(_MCPTransport):
             and tool["annotations"].get("readOnlyHint") is True
         )
 
-    def function_definitions(self):
-        # Preserve optional fields and omission semantics. Do not force HA schemas
-        # into strict mode by inserting required/null fields that HA never defined.
-        return [
-            {
-                "type": "function",
-                "name": row["name"],
-                "description": row.get("description", ""),
-                "parameters": copy.deepcopy(row["inputSchema"]),
-                "strict": False,
-            }
-            for row in self.tools.values()
-        ]
 
 
 # HA 2026.12 Home Assistant tool set. Keep the permitted fields narrower than HA's schemas.

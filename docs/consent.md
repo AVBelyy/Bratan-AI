@@ -39,6 +39,7 @@ Execution still requires a registered, enabled individual switch with a supporte
 Unavailable or changed bindings fail closed. Without a binding, only a switch on the same HA
 device is accepted. A device relationship alone never supplies user permission.
 
-The diagnostic `/mcp-prototype` page has an optional consent check with synthetic plans only.
-It exercises Russian/English commands, partial permission, pending replies, negation, quotations
-and reviewer-injection attempts using the configured model, with zero physical device calls.
+`tests/test_live_model.py` checks the reviewer on the real model with synthetic plans only:
+Russian and English grants, partial permission, pending replies, negation, quotations and
+reviewer-injection attempts, with zero physical device calls. It runs only when
+`BRATAN_LIVE_KEY_FILE` names a file that holds an OpenAI API key.

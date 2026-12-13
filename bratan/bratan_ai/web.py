@@ -254,25 +254,6 @@ async def index(_: Request) -> Response:
     return FileResponse(STATIC / "index.html")
 
 
-async def mcp_prototype(request: Request) -> Response:
-    if request.method == "GET":
-        return FileResponse(STATIC / "mcp-prototype.html")
-    from .mcp_probe import run_probe
-
-    body = await json_body(request)
-    if body.get("consent_only") is True:
-        from .consent_checks import run_consent_checks
-
-        app = runtime(request)
-        if app.text_slots.locked():
-            raise AppError("The assistant is busy. Try again later.", 429)
-        async with app.text_slots, asyncio.timeout(180):
-            return JSONResponse(await run_consent_checks(app.provider))
-    if type(body.get("models", False)) is not bool:
-        raise AppError("Choose whether to run model experiments.")
-    return JSONResponse(await run_probe(runtime(request), models=body.get("models", False)))
-
-
 async def overview(request: Request) -> Response:
     app = runtime(request)
     current = app.store.settings()
@@ -986,8 +967,6 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/tools", tool_permission, methods=["POST"]),
         Route("/api/inventory", inventory_view, methods=["GET", "POST"]),
         Route("/api/chat", chat, methods=["POST"]),
-        Route("/mcp-prototype", mcp_prototype),
-        Route("/api/mcp-prototype", mcp_prototype, methods=["POST"]),
         Route("/api/transcribe", transcribe, methods=["POST"]),
         Route("/api/speak", speak, methods=["POST"]),
         Route("/api/voice-ticket", voice_ticket, methods=["POST"]),

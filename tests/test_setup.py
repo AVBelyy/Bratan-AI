@@ -16,7 +16,7 @@ from bratan_ai.store import Store
 from bratan_ai.web import create_app
 from test_app import HTTP
 from test_voice import browser
-from test_mcp_probe import Response, Session
+from test_mcp import Response, Session
 
 CAMERA, LAMP, AUTOMATION = "camera.example", "light.example", "automation.example_shades"
 CAMERA_SENSOR = "binary_sensor.example_camera_motion"
