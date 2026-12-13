@@ -1,10 +1,11 @@
+import hashlib
 import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .errors import AppError
-from .prompts import PREVIOUS_AGENT_PROMPT, PREVIOUS_TEXT_PROMPT, TEXT_PROMPT
+from .prompts import TEXT_PROMPT
 from .vault import Vault
 
 # Reserve one cent per bounded provider call, including failed or interrupted calls.
@@ -12,6 +13,13 @@ RESERVATION = 10_000
 DEFAULT_DAILY = 1_000_000
 DEFAULT_MONTHLY = 10_000_000
 LIVE_MICRO_USD_PER_MINUTE = 50_000
+# SHA-256 of the system prompts that earlier versions stored as their default. A stored prompt
+# with one of these was never edited, so it is dropped and the default in prompts.py applies.
+FORMER_DEFAULT_PROMPTS = {
+    "d90145037b1551c839b11900f110752de28e5c6356c8020427bced9ef8c261c3",
+    "fed37eef81119cb220af811f521c00a28a318236600de2bc1a797d12c4902949",
+    "33dc291e0f04f60a8bbca7e92991a152ccc658debcc0929638cf659e08edf944",
+}
 DEFAULT_MODELS = {
     "model": "gpt-6-luna",
     "live_stt_model": "gpt-live-transcribe",
@@ -28,6 +36,12 @@ def voice_cost(seconds: int) -> int:
 def listed(value: str) -> list[str]:
     """A comma-separated setting as a list, without blanks."""
     return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def default_prompt(text: str) -> bool:
+    """Whether a prompt is the current default or one an earlier version stored, unedited."""
+    return (text.strip() == TEXT_PROMPT.strip()
+            or hashlib.sha256(text.encode()).hexdigest() in FORMER_DEFAULT_PROMPTS)
 
 
 class Store:
@@ -59,11 +73,10 @@ class Store:
             for name in ("cache_read_tokens", "cache_write_tokens"):
                 if name not in columns:
                     db.execute(f"ALTER TABLE usage ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
-            db.executemany("INSERT OR IGNORE INTO setting VALUES (?,?)",
-                           (("text_prompt", TEXT_PROMPT),
-                            ("parallel_tools", "1")))
-            db.execute("UPDATE setting SET value=? WHERE name='text_prompt' AND value IN (?,?)",
-                       (TEXT_PROMPT, PREVIOUS_TEXT_PROMPT, PREVIOUS_AGENT_PROMPT))
+            db.execute("INSERT OR IGNORE INTO setting VALUES ('parallel_tools', '1')")
+            stored = db.execute("SELECT value FROM setting WHERE name='text_prompt'").fetchone()
+            if stored and default_prompt(stored[0]):
+                db.execute("DELETE FROM setting WHERE name='text_prompt'")
         self.path.chmod(0o600)
 
     @contextmanager
@@ -98,7 +111,7 @@ class Store:
             "reminder_night": values.get("reminder_night", "22:00"),
             "reminder_urgency_limit": values.get("reminder_urgency_limit", "urgent"),
             "reminder_after_speaker": values.get("reminder_after_speaker", "quiet"),
-            "text_prompt": values["text_prompt"],
+            "text_prompt": values.get("text_prompt", TEXT_PROMPT),
             "parallel_tools": values["parallel_tools"] == "1",
             "daily": int(values.get("daily", DEFAULT_DAILY)),
             "monthly": int(values.get("monthly", DEFAULT_MONTHLY)),
@@ -107,7 +120,12 @@ class Store:
     def save_settings(self, pipeline: str | None = None, daily: int | None = None,
                       monthly: int | None = None, **extra) -> None:
         changes = {"pipeline": pipeline, "daily": daily, "monthly": monthly, **extra}
+        prompt = changes.pop("text_prompt", None)
         with self.connect() as db:
+            if prompt is not None and default_prompt(prompt):
+                db.execute("DELETE FROM setting WHERE name='text_prompt'")
+            elif prompt is not None:
+                changes["text_prompt"] = prompt
             db.executemany(
                 "INSERT OR REPLACE INTO setting VALUES (?, ?)",
                 ((name, str(value)) for name, value in changes.items() if value is not None),

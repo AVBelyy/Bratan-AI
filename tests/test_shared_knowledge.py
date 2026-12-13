@@ -9,7 +9,6 @@ from bratan_ai.context import entity_handle
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.knowledge import Knowledge
-from bratan_ai.prompts import PREVIOUS_AGENT_PROMPT, TEXT_PROMPT
 from bratan_ai.provider import ModelResult, tool_definitions
 from bratan_ai.store import Store
 from test_agent_context import Home
@@ -95,10 +94,6 @@ def test_every_agent_receives_legacy_and_new_memories_without_private_threads(tm
     asyncio.run(scenario())
 
 
-def test_default_prompt_upgrades_and_memory_tool_has_no_skill_selector(tmp_path):
-    store = Store(tmp_path)
-    with store.connect() as db:
-        db.execute("UPDATE setting SET value=? WHERE name='text_prompt'", (PREVIOUS_AGENT_PROMPT,))
-    assert Store(tmp_path).settings()["text_prompt"] == TEXT_PROMPT
+def test_memory_tool_has_no_skill_selector():
     read = next(tool for tool in tool_definitions() if tool["name"] == "read_knowledge")
     assert set(read["input"]["properties"]) == {"reference", "offset"}

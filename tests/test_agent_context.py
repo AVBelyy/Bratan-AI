@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from unittest.mock import AsyncMock
 
 import pytest
@@ -8,7 +9,7 @@ from bratan_ai.errors import AppError
 from bratan_ai.home import Entity, HomeAssistant
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.mcp import HomeContextMCP
-from bratan_ai.prompts import PREVIOUS_TEXT_PROMPT, TEXT_PROMPT
+from bratan_ai.prompts import TEXT_PROMPT
 from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
 
@@ -139,14 +140,27 @@ def test_large_shared_memory_is_paginated_and_unapproved_entries_are_excluded(tm
         knowledge.read("reader", pending)
 
 
-def test_upgrade_preserves_custom_prompts_and_existing_tool_optouts(tmp_path):
+def test_only_an_edited_prompt_is_stored_and_tool_optouts_survive_a_restart(tmp_path, monkeypatch):
+    def stored(store):
+        with store.connect() as db:
+            row = db.execute("SELECT value FROM setting WHERE name='text_prompt'").fetchone()
+        return row and row[0]
+
     store = Store(tmp_path)
+    assert stored(store) is None and store.settings()["text_prompt"] == TEXT_PROMPT
+    # An earlier version stored its default; it is recognized by hash and dropped on start.
+    old = "You are an older default.\n"
+    monkeypatch.setattr("bratan_ai.store.FORMER_DEFAULT_PROMPTS",
+                        {hashlib.sha256(old.encode()).hexdigest()})
     with store.connect() as db:
-        db.execute("UPDATE setting SET value=? WHERE name='text_prompt'", (PREVIOUS_TEXT_PROMPT,))
-    assert Store(tmp_path).settings()["text_prompt"] == TEXT_PROMPT
-    with store.connect() as db:
-        db.execute("UPDATE setting SET value='Custom instructions' WHERE name='text_prompt'")
+        db.execute("INSERT INTO setting VALUES ('text_prompt', ?)", (old,))
+    assert Store(tmp_path).settings()["text_prompt"] == TEXT_PROMPT and stored(store) is None
+    store.save_settings(text_prompt="Custom instructions")
     assert Store(tmp_path).settings()["text_prompt"] == "Custom instructions"
+    # Saving the default text again removes the override, so later defaults apply.
+    store.save_settings(text_prompt=TEXT_PROMPT.strip())
+    assert stored(store) is None and store.settings()["text_prompt"] == TEXT_PROMPT
+
     Knowledge(store).set_tool("home_request", False)
     knowledge = Knowledge(Store(tmp_path))
     assert not knowledge.enabled("control_home")
