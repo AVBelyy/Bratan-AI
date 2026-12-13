@@ -78,7 +78,8 @@ CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({
         vol.Required("satellite"): _entity("assist_satellite"),
         vol.Required("player"): _entity("media_player"),
         vol.Required("token"): vol.Match(r"^[A-Za-z0-9_-]{43}$"),
-        vol.Optional("wake_words", default=["Братан", "ru_bratan_mww"]): vol.All(
+        # The phrases each household's own wake word models report; there is no default.
+        vol.Required("wake_words"): vol.All(
             cv.ensure_list, vol.Length(min=1), [vol.All(cv.string, vol.Length(min=1))],
         ),
         # auto: FLAC streaming in the player's announcement format, or a finite WAV reply if the

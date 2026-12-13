@@ -44,7 +44,7 @@ bratan_voice:
       wake_sound_ms: 700
 ```
 
-`wake_words` lists the wake phrases that go to Bratan, as the `wake_word` in each model's manifest names them.
+`wake_words` is required. It lists the wake phrases that go to Bratan, as the `wake_word` in each model's manifest names them, or the model's id for a device that reports only that.
 
 4. Restart Core. Say «Братан», ask a question, and ask a follow-up after the listening indicator returns. Say `stop` to end the conversation. With a publicly trusted certificate, omit `ca_file` and use the certificate's hostname in `url`. The speaker must be able to reach the internal Home Assistant URL for the audio announcement.
 

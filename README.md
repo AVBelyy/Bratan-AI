@@ -1,6 +1,6 @@
 # Братан AI
 
-A Home Assistant OS app for Russian and English chat, turn-based voice in the dashboard and on home speakers. It discovers your home automatically and follows your control permissions.
+A Home Assistant OS app for chat and turn-based voice in the dashboard and on home speakers, in the languages your household speaks. It discovers your home automatically and follows your control permissions.
 
 ## Try it on your computer
 

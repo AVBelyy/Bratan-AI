@@ -6,8 +6,8 @@ Turns stay strictly in order: the assistant never talks over the user, and the m
 closed while a reply plays.
 
 1. While the user speaks, Bratan streams the 16 kHz microphone audio to the configured live transcription model (default `gpt-live-transcribe`),
-   with Russian and English as hints for ambiguous audio. It keeps up to half a second before
-   speech onset. The end-of-speech threshold is more sensitive than the onset threshold so quiet
+   with the languages from **Settings → Voice** as hints for ambiguous audio. It keeps up to
+   half a second before speech onset. The end-of-speech threshold is more sensitive than the onset threshold so quiet
    endings stay in the recording. Both follow the room's background level: the quietest tenth
    of the last three seconds, carried over between turns of a call. Gaps between words keep it
    at the room's level, so steady noise or a microphone's automatic gain does not hold a turn
