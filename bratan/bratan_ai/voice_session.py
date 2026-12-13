@@ -8,7 +8,8 @@ before confirmation cancels the speculative work; the next speculation transcrib
 utterance as one upload so the resumed sentence is not split.
 
 Every milestone is logged as `voice call=<id> turn=<n> ... event=<name>` without transcript or
-reply text, and each turn ends with one `event=turn_summary` line.
+reply text. Each turn ends with one `event=turn_summary` line, and the call with one `event=closed`
+line that lists the outcome of every turn, so wakes that led to no request can be counted.
 """
 
 import asyncio
@@ -386,6 +387,10 @@ class VoiceSession(VoiceConversation):
         self.levels = deque(maxlen=FLOOR_BLOCKS)
         self.timeline = {}
         self.counts = Counter()
+        # For the whole call: each turn's outcome in order, and when speech first began.
+        self.outcomes = []
+        self.ready_at = None
+        self.first_onset_ms = None
 
     def mark(self, event, **fields):
         elapsed = (monotonic() - self.started) * 1000
@@ -452,6 +457,8 @@ class VoiceSession(VoiceConversation):
                     self.turn_number += 1
                     self.timeline, self.counts = {}, Counter()
                     self.mark("speech_started")
+                    if self.first_onset_ms is None and self.ready_at is not None:
+                        self.first_onset_ms = round(self.timeline["speech_started"] - self.ready_at)
                     await self.send("speech_started")
                     if warm := getattr(self.app.provider, "warm", None):
                         warm()  # The agent's connection is ready when the request is.
@@ -492,7 +499,7 @@ class VoiceSession(VoiceConversation):
                         if not speculation.transcript:
                             heard, speculation = speculation, None
                             await heard.cancel("no_speech")
-                            self.mark("turn_summary", outcome="no_speech")
+                            self.end_turn("no_speech")
                             detector = TurnDetector(self.pause_ms, TENTATIVE_MS if SPECULATIVE
                                                     else self.pause_ms, self.levels)
                             generation, resumed, streamed, live_turn = 0, False, 0, False
@@ -619,13 +626,27 @@ class VoiceSession(VoiceConversation):
         summary = {"outcome": outcome, "ttfu_ms": timing.pop("first_audio_sent_ms", "none"),
                    "cancelled": self.counts["speculation_cancelled"],
                    "write_waits": self.counts["write_gate_wait"], **timing}
-        self.mark("turn_summary", **summary)
+        self.end_turn(**summary)
         return summary
+
+    def end_turn(self, outcome, **fields):
+        self.outcomes.append(outcome)
+        self.mark("turn_summary", outcome=outcome, **fields)
+
+    def mark_closed(self, reason):
+        """The call's last line: how it ended and what each of its turns came to."""
+        fields = {"phase": self.phase, "reason": reason,
+                  "outcomes": ",".join(self.outcomes) or "none",
+                  "first_onset_ms": "none" if self.first_onset_ms is None else self.first_onset_ms}
+        if self.speaker_entity:
+            fields["speaker"] = self.speaker_entity
+        self.mark("closed", **fields)
 
     async def conversation(self, key):
         await self.ensure_transcriber(key)
         await self.send("ready")
         self.mark("ready")
+        self.ready_at = self.timeline["ready"]
         try:
             while True:
                 self.phase = "listening"
@@ -633,7 +654,7 @@ class VoiceSession(VoiceConversation):
                 speculation = await self.capture_turn(key)
                 if STOP_COMMAND.match(speculation.transcript):
                     await speculation.cancel("stop_command")  # Nothing was saved or changed.
-                    self.mark("turn_summary", outcome="stop_command")
+                    self.end_turn("stop_command")
                     raise EndCall("stopped")
                 elif not await self.respond(speculation):
                     return
@@ -654,7 +675,7 @@ class VoiceSession(VoiceConversation):
     async def run(self):
         key = self.app.store.read_key() or os.getenv("OPENAI_API_KEY")
         if not key:
-            self.mark("closed", phase=self.phase, reason="no_api_key")
+            self.mark_closed("no_api_key")
             await self.send("error", "Add an OpenAI API key in Secrets first.")
             return
         deadline = asyncio.timeout(self.max_seconds)
@@ -681,7 +702,7 @@ class VoiceSession(VoiceConversation):
             reason = "cancelled"
             raise
         finally:
-            self.mark("closed", phase=self.phase, reason=reason)
+            self.mark_closed(reason)
             warning.cancel()
             await asyncio.gather(warning, return_exceptions=True)
 

@@ -1,10 +1,13 @@
-"""Follow-up after speaker playback: the device reopens its microphone, or an announcement does."""
+"""Home Assistant bridge: follow-up after playback, microphone levels and wake word measurements."""
 
 import asyncio
+import logging
 import sys
 import types
 from importlib import import_module
+from math import log10
 from pathlib import Path
+from struct import pack
 
 import pytest
 
@@ -118,6 +121,106 @@ def test_a_two_channel_satellite_is_heard_on_its_enhanced_channel(bridge):
         assert call.meters[0].report() == "16" and call.meters[1].report() == "2"
 
     asyncio.run(scenario())
+
+
+def frames(*levels):
+    """20 ms of a ±level square wave per level: its RMS is the level."""
+    return b"".join(pack("<hh", level, -level) * 160 for level in levels)
+
+
+def marked(caplog, event):
+    return [record.getMessage() for record in caplog.records
+            if f" event={event}" in record.getMessage()]
+
+
+def test_wake_levels_match_the_voice_support_arbitration_measure(bridge):
+    audio = sys.modules["bratan_voice_under_test.audio"]
+    wake, background = audio.wake_levels(frames(*[10] * 5, *[1000] * 25))
+    assert round(wake, 2) == round(20 * log10(1000 / 32768), 2) == -30.31
+    assert round(background, 2) == -70.31
+    assert audio.wake_levels(frames(*[1000] * 9)) is None  # under ten frames
+    # Between ranks the percentile interpolates linearly, as numpy does by default.
+    assert audio._percentile([0, 10], 90) == 9 and audio._percentile([0, 10, 20], 10) == 2
+
+
+class WakeAudio:
+    """aioesphomeapi's VoiceAssistantWakeWordAudio for a Voice PE detection."""
+
+    wake_word_id = "ey_bratan"
+    probability = 0.913
+    probability_cutoff = 0.32
+
+    def __init__(self, audio_bytes, audio_bytes2):
+        self.audio_bytes = audio_bytes
+        self.audio_bytes2 = audio_bytes2
+
+
+def test_the_buffered_wake_word_is_measured_per_channel_and_not_forwarded(bridge, caplog):
+    async def scenario():
+        clip = frames(*[10] * 10, *[2000] * 30, *[10] * 10)  # 1 s on the enhanced channel
+        quieter = frames(*[2] * 10, *[300] * 30, *[2] * 10)  # the same second before AGC
+        command = b"\x10\x00" * 800
+        call = bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, Speaker(),
+                                 speaker_entity="assist_satellite.example",
+                                 wake_audio=WakeAudio(len(clip), len(quieter)))
+        # The device sends both channels together, in chunks that need not line up.
+        call.feed(clip[:20_000], quieter[:12_000])
+        assert not marked(caplog, "wake_clip") and call.audio.packets.empty()
+        call.feed(clip[20_000:] + command[:600], quieter[12_000:] + command[:200])
+        call.feed(command[600:], command[200:])
+        forwarded = b"".join(call.audio.packets.get_nowait() for _ in range(2))
+        assert forwarded == command
+
+    with caplog.at_level(logging.INFO, logger="bratan_voice_under_test.bridge"):
+        asyncio.run(scenario())
+    [received] = marked(caplog, "wake_received")
+    assert ("speaker=assist_satellite.example wake_audio_ms=1000/1000 probability=0.91 "
+            "cutoff=0.32") in received
+    [measured] = marked(caplog, "wake_clip")
+    assert "clip_ms=1000/1000 " in measured and "incomplete" not in measured
+    assert "ch0_wake_db=-24.3 ch0_background_db=-70.3 ch0_clarity_db=46.0" in measured
+    assert "ch1_wake_db=-40.8 ch1_background_db=-84.3 ch1_clarity_db=43.5" in measured
+
+
+def test_a_call_that_ends_before_its_wake_word_arrived_logs_what_it_received(bridge, caplog):
+    with caplog.at_level(logging.INFO, logger="bratan_voice_under_test.bridge"):
+        call = bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, Speaker(),
+                                 speaker_entity="assist_satellite.example",
+                                 wake_audio=WakeAudio(32_000, 32_000))
+        call.feed(frames(*[500] * 12), frames(*[50] * 12))
+        call.report_wake_clip()
+    [measured] = marked(caplog, "wake_clip")
+    assert "clip_ms=240/240 incomplete=True ch0_wake_db=" in measured
+
+
+def test_the_microphone_backlog_drain_is_logged_once(bridge, caplog):
+    class Socket:
+        def __init__(self):
+            self.sent = []
+
+        async def send_bytes(self, data):
+            self.sent.append(data)
+
+        async def send_str(self, data):
+            self.sent.append(data)
+
+    async def scenario():
+        call = bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, Speaker(),
+                                 speaker_entity="assist_satellite.example")
+        for _ in range(3):  # 300 ms queued while Bratan chose a speaker
+            call.feed(b"\x01\x00" * 1600)
+        socket = Socket()
+        capture = asyncio.create_task(call.capture(socket))
+        await asyncio.sleep(0.01)
+        call.feed(b"\x01\x00" * 1600)  # live audio after the backlog
+        await asyncio.sleep(0.01)
+        capture.cancel()
+        assert len(socket.sent) == 4
+
+    with caplog.at_level(logging.INFO, logger="bratan_voice_under_test.bridge"):
+        asyncio.run(scenario())
+    [drained] = marked(caplog, "mic_backlog_drained")
+    assert drained.endswith("sent_ms=300")
 
 
 def test_level_meter_reports_half_second_rms_without_audio(bridge):

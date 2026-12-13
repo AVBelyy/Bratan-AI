@@ -349,7 +349,6 @@ class Binding:
         self.view = view
         self.wake_words = {value.strip().casefold() for value in options["wake_words"]}
         self.call = None
-        self.preroll = 0
         self.stale_follow_up_until = 0.0
         self.stock = (
             native.handle_pipeline_start, native.handle_pipeline_stop, native.handle_audio,
@@ -403,10 +402,9 @@ class Binding:
             _LOGGER.warning("Bratan Live requires an internal Home Assistant URL for playback")
             return None
         client, url, tls = self.endpoint
-        self.preroll = wake_audio.audio_bytes if wake_audio is not None else 0
         self.call = BridgeCall(client, url, self.options["token"], tls, speaker,
                                speaker_entity=self.options["satellite"],
-                               wake_sound_ms=self.options["wake_sound_ms"])
+                               wake_sound_ms=self.options["wake_sound_ms"], wake_audio=wake_audio)
         speaker.start(buffered_wake=wake_audio is not None)
         self.task = self.hass.async_create_task(self.run(self.call), "Bratan Live satellite")
         return 0
@@ -449,9 +447,7 @@ class Binding:
 
     async def capture(self, pcm, other=None):
         if self.call is not None:
-            skip = min(self.preroll, len(pcm))
-            self.preroll -= skip
-            self.call.feed(pcm[skip:], None if other is None else other[skip:])
+            self.call.feed(pcm, other)
         else:
             await self.stock[2](pcm, other)
 

@@ -11,7 +11,7 @@ from uuid import uuid4
 import aiohttp
 from aioesphomeapi import APIConnectionError
 
-from .audio import CaptureBuffer, LevelMeter
+from .audio import CAPTURE_BYTES_PER_MS, CaptureBuffer, LevelMeter, WakeClip, wake_levels
 
 _LOGGER = logging.getLogger(__name__)
 PROTOCOL = "bratan-satellite.v2"
@@ -27,7 +27,8 @@ EARLY_STOP_MS = 500
 
 
 class BridgeCall:
-    def __init__(self, client, url, token, tls, speaker, *, speaker_entity, wake_sound_ms=0):
+    def __init__(self, client, url, token, tls, speaker, *, speaker_entity, wake_sound_ms=0,
+                 wake_audio=None):
         self.client = client
         self.url = url
         self.token = token
@@ -48,7 +49,20 @@ class BridgeCall:
         self.published = None
         self.follow_up_timer = None
         self.meters = (LevelMeter(), LevelMeter())
-        self.mark("wake_received")
+        self.catching_up = True
+        # A device that buffers its wake word (Voice PE 26.11+, when Home Assistant asks for it)
+        # starts the stream with that audio on each channel: it is measured, not forwarded.
+        self.wake_clip = None
+        wake = {"speaker": speaker_entity}
+        if wake_audio is not None:
+            self.wake_clip = WakeClip(wake_audio.audio_bytes, wake_audio.audio_bytes2)
+            wake.update(
+                wake_audio_ms=f"{wake_audio.audio_bytes // CAPTURE_BYTES_PER_MS}/"
+                              f"{wake_audio.audio_bytes2 // CAPTURE_BYTES_PER_MS}",
+                probability=f"{wake_audio.probability:.2f}",
+                cutoff=f"{wake_audio.probability_cutoff:.2f}",
+            )
+        self.mark("wake_received", **wake)
 
     def mark(self, event, *, turn=None, **fields):
         details = "".join(f" {key}={value}" for key, value in fields.items())
@@ -61,6 +75,12 @@ class BridgeCall:
     def feed(self, pcm, other=None):
         """Forward the enhanced microphone channel; also meter the second one if present.
         Voice PE's second channel carries speech at only ~10 RMS, too quiet to transcribe."""
+        if self.wake_clip is not None:
+            pcm = self.wake_clip.take(0, pcm)
+            if other is not None:
+                other = self.wake_clip.take(1, other)
+            if self.wake_clip.complete:
+                self.report_wake_clip()
         if self.phase != "listening" or self.stopped.is_set() or not pcm:
             return
         if not self.first_packet:
@@ -77,6 +97,22 @@ class BridgeCall:
     def report_levels(self):
         """Half-second RMS of both microphone channels for the turn, without the audio."""
         self.mark("mic_levels", ch0=self.meters[0].report(), ch1=self.meters[1].report())
+
+    def report_wake_clip(self):
+        """How loud the wake word was over the background on each channel, without the audio.
+        Voice PE's first channel has passed automatic gain control; the second has not."""
+        clip, self.wake_clip = self.wake_clip, None
+        fields = {"clip_ms": "/".join(str(len(audio) // CAPTURE_BYTES_PER_MS)
+                                      for audio in clip.audio)}
+        if not clip.complete:
+            fields["incomplete"] = True
+        for channel, audio in enumerate(clip.audio):
+            if (levels := wake_levels(audio)) is not None:
+                wake, background = levels
+                fields[f"ch{channel}_wake_db"] = f"{wake:.1f}"
+                fields[f"ch{channel}_background_db"] = f"{background:.1f}"
+                fields[f"ch{channel}_clarity_db"] = f"{wake - background:.1f}"
+        self.mark("wake_clip", **fields)
 
     def resume(self):
         if self.phase != "follow_up" or self.stopped.is_set():
@@ -132,6 +168,7 @@ class BridgeCall:
                 NATIVE_FOLLOW_UP_SECONDS, self.request_follow_up)
 
     async def capture(self, socket):
+        sent = 0
         while True:
             packet = await self.audio.read()
             if isinstance(packet, str):
@@ -141,6 +178,12 @@ class BridgeCall:
                     if self.phase != "listening":
                         break
                     await socket.send_bytes(packet[start:start + 7680])
+                sent += len(packet)
+                if self.catching_up and not self.audio.queued_bytes:
+                    # Audio queued while Bratan connected and chose a speaker has been sent: from
+                    # here on the microphone reaches Bratan as it is captured.
+                    self.catching_up = False
+                    self.mark("mic_backlog_drained", sent_ms=sent // CAPTURE_BYTES_PER_MS)
 
     async def receive(self, socket):
         async for message in socket:
@@ -208,6 +251,7 @@ class BridgeCall:
                 "speaker_entity": self.speaker_entity,
                 "wake_sound_ms": self.wake_sound_ms,
             })
+            self.mark("nominated")
             event = await socket.receive_json(timeout=READY_TIMEOUT)
             if event.get("type") == "skip":
                 self.mark("skipped")
@@ -254,5 +298,7 @@ class BridgeCall:
             await asyncio.gather(exchange, stop, return_exceptions=True)
             if self.phase == "listening":
                 self.report_levels()
+            if self.wake_clip is not None:
+                self.report_wake_clip()
             self.mark("bridge_closed", phase=self.phase)
             self.speaker.finish()

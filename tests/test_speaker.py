@@ -270,6 +270,10 @@ def test_two_household_turns_stream_replies_and_ignore_echo(tmp_path, caplog):
         summary = next(
             line for line in events if f"turn={number} " in line and "turn_summary" in line)
         assert "outcome=answered" in summary and "ttfu_ms=" in summary
+    [closed] = [line for line in events if "event=closed" in line]
+    assert " turn=2 " in closed
+    assert "reason=idle outcomes=answered,answered first_onset_ms=" in closed
+    assert int(closed.split("first_onset_ms=")[1].split()[0]) >= 0
     assert all("Как у тебя дела?" not in line and "Привет" not in line for line in events)
 
 
@@ -499,7 +503,36 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
     assert any(f"event={expected}" in r.getMessage() for r in caplog.records)
 
 
-def test_sound_without_words_keeps_the_microphone_open(tmp_path):
+def test_a_wake_without_a_request_closes_with_no_outcome(tmp_path, caplog):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True,
+                                   speaker_entity="assist_satellite.study")
+            speaker.idle_seconds = 0.2
+            Transcriber, Speech, transcribers, _ = services([])
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                socket.speak(voice_blocks=0, quiet_blocks=5)  # the room, nobody speaking
+                assert (await socket.event("closed"))["reason"] == "idle"
+                await call
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    [closed] = [r.getMessage() for r in caplog.records if "event=closed" in r.getMessage()]
+    assert closed.endswith("phase=listening reason=idle outcomes=none first_onset_ms=none "
+                           "speaker=assist_satellite.study")
+
+
+def test_sound_without_words_keeps_the_microphone_open(tmp_path, caplog):
     async def scenario():
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
@@ -529,7 +562,10 @@ def test_sound_without_words_keeps_the_microphone_open(tmp_path):
             page = runtime.journal.page(thread["id"], "dashboard-admin")
             assert [turn["user_text"] for turn in page["turns"]] == ["Привет"]
 
-    asyncio.run(scenario())
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    [closed] = [r.getMessage() for r in caplog.records if "event=closed" in r.getMessage()]
+    assert "reason=stopped outcomes=no_speech,answered " in closed
 
 
 def test_local_stop_during_a_reply_keeps_the_answer_and_resumes_listening(tmp_path):

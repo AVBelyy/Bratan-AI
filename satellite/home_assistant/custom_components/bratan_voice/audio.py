@@ -4,10 +4,13 @@ import asyncio
 import struct
 import sys
 from array import array
+from math import log10, sqrt, sumprod
 
 CAPTURE_RATE = 16_000
 LIVE_RATE = 24_000
 SAMPLE_BYTES = 2
+CAPTURE_BYTES_PER_MS = CAPTURE_RATE * SAMPLE_BYTES // 1000
+WAKE_FRAME = CAPTURE_RATE // 50  # 20 ms
 FRAME = LIVE_RATE * SAMPLE_BYTES // 25  # 40 ms
 MAX_OUTPUT = LIVE_RATE * SAMPLE_BYTES * 100
 FLAC_BLOCK = 4096
@@ -70,6 +73,52 @@ class LevelMeter:
     def report(self) -> str:
         values, self.values, self.squares, self.samples = self.values, [], 0, 0
         return "/".join(map(str, values)) or "-"
+
+
+def _percentile(ordered, percent):
+    """Linear interpolation between the closest ranks, as numpy computes it by default."""
+    position = (len(ordered) - 1) * percent / 100
+    low = int(position)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
+
+
+def wake_levels(pcm: bytes) -> tuple[float, float] | None:
+    """The wake word and the background in a clip, in dB of full scale: the 90th and the 10th
+    percentile of its 20 ms frames' levels, the measure Home Assistant's Voice Support app uses to
+    pick the satellite that heard a wake word best. None for less than ten frames."""
+    samples = array("h")
+    samples.frombytes(pcm[:len(pcm) // 2 * 2])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    frames = len(samples) // WAKE_FRAME
+    if frames < 10:
+        return None
+    levels = []
+    for start in range(0, frames * WAKE_FRAME, WAKE_FRAME):
+        frame = samples[start:start + WAKE_FRAME]
+        levels.append(20 * log10(sqrt(sumprod(frame, frame) / WAKE_FRAME) / 32768 + 1e-9))
+    levels.sort()
+    return _percentile(levels, 90), _percentile(levels, 10)
+
+
+class WakeClip:
+    """The wake word audio a device sends ahead of the live audio, a prefix on each channel."""
+
+    def __init__(self, *sizes: int):
+        self.missing = list(sizes)
+        self.audio = tuple(bytearray() for _ in sizes)
+
+    @property
+    def complete(self) -> bool:
+        return not any(self.missing)
+
+    def take(self, channel: int, pcm: bytes) -> bytes:
+        """Keep the clip's part of pcm and return the audio after it."""
+        count = min(self.missing[channel], len(pcm))
+        self.audio[channel].extend(pcm[:count])
+        self.missing[channel] -= count
+        return pcm[count:]
 
 
 class CaptureBuffer:

@@ -180,7 +180,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await satellites.handle(mismatch, app)
         self.assertEqual(mismatch.close.await_args.kwargs["code"], 1008)
         first_socket, second_socket = sock(first, first_entity), sock(second, second_entity)
-        with patch("bratan_ai.satellite.VoiceSession") as voice:
+        with (
+            patch("bratan_ai.satellite.VoiceSession") as voice,
+            self.assertLogs("uvicorn.error.voice", "INFO") as logs,
+        ):
             voice.return_value.run = AsyncMock()
             winner = asyncio.create_task(satellites.handle(first_socket, app))
             await asyncio.sleep(0)
@@ -190,6 +193,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(voice.call_args.kwargs["speaker_entity"], first_entity)
             self.assertEqual(voice.call_args.args[2], HOUSEHOLD)
         self.assertEqual(json.loads(second_socket.send.await_args.args[0])["type"], "skip")
+        [election] = [line for line in logs.output if "speaker election" in line]
+        self.assertIn("reason=first_arrival", election)
+        self.assertGreaterEqual(int(election.split("decided_ms=")[1].split()[0]), 220)
 
     async def test_dashboard_pairs_only_a_discovered_ha_speaker(self):
         app = create_app(self.path, demo=True)

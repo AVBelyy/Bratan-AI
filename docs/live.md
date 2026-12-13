@@ -87,6 +87,16 @@ connection; `tts_preopen_failed` and `tts_preopened_stale` mean it connected whe
 started instead. The same timing summary is saved as the **Voice turn timing** frame in the
 turn's debug trace.
 
+Each call ends with one `event=closed` line. It gives the `reason` (`ended`, `stopped`, `idle`,
+`session_limit` or an error name) and `outcomes`, each turn's outcome in order, or `none` when
+speech never began. `first_onset_ms` is the time from `ready` to the first speech, and a speaker
+call adds `speaker=<assist_satellite entity>`. A call without an `answered` or `stopped` turn led
+to no request; counted per speaker, these are the candidates for false wakes.
+
+Each speaker election is one line: `speaker election winner=<call> reason=<reason>
+decided_ms=<since the first nomination> candidates=[...]`, with every candidate's speaker, score
+and arrival offset. A wake during a call logs `speaker skipped ... reason=voice_active`.
+
 Enable the speaker milestones in Home Assistant's `configuration.yaml` by setting
 `custom_components.bratan_voice: info` under `logger.logs`.
 
@@ -102,7 +112,19 @@ announcement success and how the microphone reopened: `follow_up_native_wait` th
 `microphone_reopened` when the device continued itself, `follow_up_announcement
 reason=native_timeout|playback_failed`, or `reply_stopped_on_device` when a local stop ended the
 conversation. Each turn also logs `mic_levels ch0=… ch1=…`:
-the RMS of every half second of each microphone channel, without the audio. The announcement
+the RMS of every half second of each microphone channel, without the audio.
+
+A speaker call starts on the Home Assistant side with `wake_received speaker=<entity>`, then
+`nominated` once the wake request is sent to Bratan, then `app_ready queued_mic_ms=<n>` or `skipped`
+with the election's result. `mic_backlog_drained sent_ms=<n>` marks when the audio queued
+meanwhile has been sent. Until then Bratan receives the microphone late, so `ttfu_ms` of a turn
+confirmed earlier understates the wait by the audio still queued. A device that sends the audio
+of its wake word adds `wake_audio_ms=<ch0>/<ch1> probability=… cutoff=…` to `wake_received` and
+logs `wake_clip` once that audio has arrived. For each channel it gives the wake word's level
+(`chN_wake_db`, the 90th percentile of its 20 ms frames in dB of full scale), the background
+(`chN_background_db`, the 10th percentile) and their difference (`chN_clarity_db`), the measure
+Home Assistant's Voice Support app uses to pick the satellite that heard a wake word best. On Voice
+PE, channel 0 has passed automatic gain control and channel 1 has not. The announcement
 success flag comes from the device. The HTTP write and the player state alone do not confirm audible playback.
 
 These entries use the host journal's existing rotation and retention. The instrumentation logs

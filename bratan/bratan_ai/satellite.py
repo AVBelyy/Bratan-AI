@@ -131,6 +131,7 @@ class Satellites:
             tied = sum(candidates[key].confidence == leader.confidence for key in eligible) > 1
             reason = "first_arrival" if tied else "highest_confidence"
         first = next(iter(candidates.values())).received_at
+        decided_ms = round((asyncio.get_running_loop().time() - first) * 1000)
         summary = [
             {
                 "call": entry.call_id, "speaker": entry.speaker_entity or key[:8],
@@ -140,8 +141,8 @@ class Satellites:
             }
             for key, entry in candidates.items()
         ]
-        LOGGER.info("speaker election winner=%s reason=%s candidates=%s",
-                    leader.call_id if leader else None, reason, json.dumps(summary))
+        LOGGER.info("speaker election winner=%s reason=%s decided_ms=%d candidates=%s",
+                    leader.call_id if leader else None, reason, decided_ms, json.dumps(summary))
         self.active_id = winner
         for identifier, entry in candidates.items():
             if not entry.result.done():
