@@ -46,7 +46,9 @@ REMINDER_WHEN = {
     "description": "HA local time. Fill the fields the user gave and set the rest to null.",
     "properties": {
         "date": {"type": ["string", "null"],
-                 "description": "YYYY-MM-DD for any day but today; null for the next occurrence."},
+                 "description": "YYYY-MM-DD of the day the user names (завтра, послезавтра, в "
+                 "пятницу, 18-го), counted from the HA clock and weekday; null only when no day "
+                 "is named, for the next occurrence of the time."},
         "time": {"type": ["string", "null"], "description": "HH:MM, 24-hour, when stated."},
         "part_of_day": {"type": ["string", "null"],
                         "enum": ["morning", "afternoon", "evening", "night", None],
