@@ -76,6 +76,12 @@ Use the exact ESPHome node name of the Voice PE, with its device-specific suffix
 
 `VOICE_PE_TAG` selects the release (default `26.9.0`), and the release's build workflow names the ESPHome version. The script pins the release's `dev` references to that tag. The firmware keeps the device name, Wi-Fi and the encryption key that Home Assistant set, so the device stays paired. On the first connection after flashing it makes the Bratan model the active wake word. The stock firmware hears `stop` only while it speaks; this build also hears it while listening, from a second after listening starts. After that, changes made in Home Assistant persist. The model keeps its manifest cutoff, and **Wake word sensitivity** applies to the stock models only. The build removes the stock firmware update entity, because installing Nabu Casa's build would remove the Bratan wake word. Rebuild with a newer `VOICE_PE_TAG` instead. To return to stock firmware, flash the release's `home-assistant-voice-esp32s3.ota.bin` with ESPHome OTA.
 
+`ESPHOME_VERSION` builds the release with another ESPHome version than its workflow names. A Voice PE prerelease can be built on an ESPHome beta and take some components from an ESPHome commit until a release includes them: 26.11.0 takes `api`, `micro_wake_word` and `voice_assistant` from the commit of the wake word audio change. With `ESPHOME_VERSION` the script drops such sources, so those components come from the chosen release. If that release lacks a feature the configuration uses, the build fails validation.
+
+```sh
+ESPHOME_VERSION=2026.12.0 VOICE_PE_TAG=26.11.0 satellite/voice_pe/build.sh path/to/model.json
+```
+
 ## Satellite audio protocol
 
 | Step | Wire format |
