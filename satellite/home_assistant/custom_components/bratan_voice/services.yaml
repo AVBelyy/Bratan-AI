@@ -1,0 +1,19 @@
+announce:
+  name: Say a Bratan reminder
+  description: >-
+    Used by the Bratan app. The speaker calls Bratan back to fetch a due reminder, plays it and
+    then listens for an answer.
+  fields:
+    satellite:
+      name: Speaker
+      description: An Assist satellite that Bratan Live is attached to.
+      required: true
+      selector:
+        entity:
+          domain: assist_satellite
+    announcement:
+      name: Announcement
+      description: The one-time id of the reminder announcement that Bratan is waiting to send.
+      required: true
+      selector:
+        text:

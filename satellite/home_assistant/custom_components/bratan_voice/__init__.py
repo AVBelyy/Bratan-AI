@@ -27,6 +27,7 @@ from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.media_player.const import DATA_COMPONENT as PLAYERS
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.network import NoURLAvailableError, get_url
@@ -53,6 +54,8 @@ PLAYBACK_PATH = "/api/bratan_voice/playback"
 PRIME_MS = 1600
 STALL_LOG_MS = 500
 STALL_ABANDON_SECONDS = 30
+# A reminder announcement reports its end once it has played; reminders are short.
+ANNOUNCE_TIMEOUT = 60
 
 
 def _url(value):
@@ -212,6 +215,7 @@ class Speaker:
         self.errored = False
         self.replaced = False
         self.follow_up = None
+        self.announcing = None
 
     def event(self, event, data=None):
         try:
@@ -290,8 +294,8 @@ class Speaker:
 
         self.follow_up = self.hass.async_create_task(announce(), "Bratan speaker follow-up")
 
-    def publish(self, mark):
-        """Hand the reply URL to the player: streamed FLAC early, or a complete WAV."""
+    def handover(self, mark):
+        """Serve the reply at a capability URL: streamed FLAC early, or a complete WAV."""
         if self.playback is None or self.key is not None:
             raise ValueError("Bratan published a reply without audio")
         playback = self.playback
@@ -309,16 +313,38 @@ class Speaker:
         mark("clip_published", format=extension, rate=clip.rate, channels=clip.channels,
              buffered_ms=pcm_bytes * 1000 // (LIVE_RATE * SAMPLE_BYTES),
              complete=not playback.streaming or playback.finished)
+        return self.url(self.key, extension)
+
+    def publish(self, mark):
+        """Hand the reply to the device's voice assistant run."""
+        url = self.handover(mark)
         # The device reopens its microphone itself once the reply has played.
         self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "1"})
         # ESPHome ignores TTS_START without text, and with it the reply's stop word and LEDs.
         # A custom voice can start before the reply text reached the bridge.
         self.event(EVENT.VOICE_ASSISTANT_TTS_START, {"text": self.text or "…"})
-        sent = self.event(EVENT.VOICE_ASSISTANT_TTS_END, {
-            "url": self.url(self.key, extension),
-        })
+        sent = self.event(EVENT.VOICE_ASSISTANT_TTS_END, {"url": url})
         mark("tts_event_sent", queued=sent)
         self.event(EVENT.VOICE_ASSISTANT_RUN_END)
+
+    def announce(self, mark, failed):
+        """Play a reminder on the idle device, which then opens its microphone for an answer.
+
+        The end of playback arrives as for a reply, through announcement_finished."""
+        url = self.handover(mark)
+
+        async def send():
+            try:
+                response = await self.native.cli.send_voice_assistant_announcement_await_response(
+                    url, timeout=ANNOUNCE_TIMEOUT, text=self.text or "…",
+                    start_conversation=True,
+                )
+                mark("announcement_ack", success=response.success)
+            except (APIConnectionError, TimeoutError) as error:
+                mark("announcement_not_sent", error=type(error).__name__)
+                failed(type(error).__name__)
+
+        self.announcing = self.hass.async_create_task(send(), "Bratan reminder announcement")
 
     def error(self):
         self.errored = True
@@ -326,8 +352,9 @@ class Speaker:
     def finish(self):
         playing = self.key is not None
         self.release()
-        if self.follow_up is not None:
-            self.follow_up.cancel()
+        for task in (self.follow_up, self.announcing):
+            if task is not None:
+                task.cancel()
         if self.replaced:
             return
         # Withdraw the native continuation so a reply still playing does not reopen the mic.
@@ -426,6 +453,24 @@ class Binding:
         self.task = self.hass.async_create_task(self.run(self.call), "Bratan Live satellite")
         return 0
 
+    def announce(self, announcement):
+        """Open a call that says a due reminder Bratan asked for; False if the speaker is busy."""
+        if self.call is not None or (
+                self.native._pipeline_task and not self.native._pipeline_task.done()):
+            return False
+        try:
+            speaker = Speaker(self.hass, self.native, self.player, self.view,
+                              self.options["stream"], self.options["prime_ms"])
+        except NoURLAvailableError:
+            _LOGGER.warning("Bratan Live requires an internal Home Assistant URL for playback")
+            return False
+        client, url, tls = self.endpoint
+        self.call = BridgeCall(client, url, self.options["token"], tls, speaker,
+                               speaker_entity=self.options["satellite"],
+                               announcement=announcement)
+        self.task = self.hass.async_create_task(self.run(self.call), "Bratan Live reminder")
+        return True
+
     async def run(self, call):
         try:
             await call.run()
@@ -503,6 +548,19 @@ async def async_setup(hass, config):
     view = AudioView()
     hass.http.register_view(view)
     bindings = {}
+
+    async def announce(call):
+        binding = bindings.get(call.data["satellite"])
+        if binding is None:
+            raise HomeAssistantError("Bratan Live is not attached to this speaker")
+        if not binding.announce(call.data["announcement"]):
+            raise HomeAssistantError("The speaker is busy")
+
+    # Bratan calls this to say a due reminder; the speaker then calls Bratan to fetch it.
+    hass.services.async_register(DOMAIN, "announce", announce, schema=vol.Schema({
+        vol.Required("satellite"): _entity("assist_satellite"),
+        vol.Required("announcement"): vol.Match(r"^[a-f0-9]{16}$"),
+    }))
 
     async def reconcile(_):
         satellites, players = hass.data.get(SATELLITES), hass.data.get(PLAYERS)

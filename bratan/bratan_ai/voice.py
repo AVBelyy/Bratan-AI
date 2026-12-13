@@ -84,6 +84,8 @@ class VoiceConversation:
         self.history = deque(maxlen=100)
         self.history_results = {}
         self.history_evidence = deque(maxlen=2)
+        # Developer notes for every turn of this call, such as the reminder it opened with.
+        self.notes = []
 
     async def send(self, kind: str, value=None) -> None:
         if self.browser is not None and self.browser.client_state == WebSocketState.CONNECTED:
@@ -115,6 +117,7 @@ class VoiceConversation:
             history_memory=self.history_results,
             admin_setup=not self.household,
             speaker_entity=self.speaker_entity,
+            reminders=getattr(self.app, "reminders", None),
         )
         tools.write_gate = turn.gate
         if not turn.saved and self.pending_review_id:
@@ -177,7 +180,7 @@ class VoiceConversation:
                     async for kind, value in reply(
                         self.app.provider,
                         turn.tools,
-                        [SPOKEN_REPLY, *turn.messages],
+                        [SPOKEN_REPLY, *self.notes, *turn.messages],
                         debug=self.debug or turn.saved,
                     ):
                         if kind == "delta":

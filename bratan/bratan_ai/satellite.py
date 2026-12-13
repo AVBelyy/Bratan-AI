@@ -52,6 +52,8 @@ class Satellites:
         self.election_task = None
         self.active_id = None
         self.active_socket = None
+        # Due reminders by speaker entity, each waiting for its speaker to call back.
+        self.announcements = {}
         with store.connect() as db:
             db.executescript(SATELLITE_DDL)
             columns = {row[1] for row in db.execute("PRAGMA table_info(satellite)")}
@@ -180,6 +182,9 @@ class Satellites:
         try:
             async with asyncio.timeout(3):
                 payload = json.loads(await socket.recv())
+            if isinstance(payload, dict) and payload.get("type") == "announce":
+                await self.announce(socket, app, pairing, payload)
+                return
             if not isinstance(payload, dict) or payload.get("type") != "wake":
                 await socket.close(code=1003)
                 return
@@ -225,6 +230,38 @@ class Satellites:
                 self.active_id = self.active_socket = None
         except (ConnectionClosed, ValueError, TimeoutError):
             return
+
+    async def announce(self, socket, app, pairing, payload):
+        """A speaker calls back to say a due reminder that Bratan asked it to play.
+
+        The reminder's delivery holds the voice slot and hands it to this call."""
+        call_id = payload.get("call_id")
+        if not isinstance(call_id, str) or not re.fullmatch("[a-f0-9]{16}", call_id):
+            call_id = uuid4().hex[:16]
+        speaker_entity = payload.get("speaker_entity")
+        if speaker_entity is None or speaker_entity != pairing["speaker_entity"]:
+            LOGGER.warning("speaker rejected call=%s pairing=%s reason=wrong_speaker",
+                           call_id, pairing["id"][:8])
+            await socket.close(code=1008, reason="Use a token paired to this HA speaker")
+            return
+        announcement = self.announcements.get(speaker_entity)
+        if (announcement is None or announcement.claimed.is_set()
+                or announcement.id != payload.get("announcement")):
+            LOGGER.info("speaker skipped call=%s speaker=%s reason=unknown_announcement",
+                        call_id, speaker_entity)
+            await socket.send('{"type":"skip","value":null}')
+            return
+        announcement.claimed.set()
+        self.active_id, self.active_socket = pairing["id"], socket
+        try:
+            await VoiceSession(
+                AudioSocket(socket), app, HOUSEHOLD, household=True, call_id=call_id,
+                speaker_entity=speaker_entity, announcement=announcement,
+            ).run()
+        finally:
+            self.active_id = self.active_socket = None
+            announcement.resolve("call_ended")
+            announcement.release()
 
 
 class AudioSocket:

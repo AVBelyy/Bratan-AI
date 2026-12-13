@@ -75,8 +75,11 @@ def heard_wake_word(heard, phrase):
 
 
 class BridgeCall:
+    """One call between a speaker and Bratan: opened by the wake word, or by Bratan to say a due
+    reminder (announcement), which the device plays unprompted and then continues as a call."""
+
     def __init__(self, client, url, token, tls, speaker, *, speaker_entity, wake_sound_ms=0,
-                 wake_audio=None, wake_detection=None):
+                 wake_audio=None, wake_detection=None, announcement=None):
         self.client = client
         self.url = url
         self.token = token
@@ -89,7 +92,10 @@ class BridgeCall:
         self.turn = 0
         self.stopped = asyncio.Event()
         self.audio = CaptureBuffer(BUFFER_SECONDS)
-        self.phase = "listening"
+        self.announcement = announcement
+        # Until the reminder has played, its reply is handed over as a device announcement.
+        self.announcing = announcement is not None
+        self.phase = "announcing" if self.announcing else "listening"
         self.first_packet = False
         self.player_changes = 0
         self.reply_bytes = 0
@@ -105,6 +111,9 @@ class BridgeCall:
         # A device that buffers its wake word (Voice PE 26.11+, when Home Assistant asks for it)
         # starts the stream with that audio on each channel: it is measured, not forwarded.
         self.wake_clip = None
+        if announcement is not None:
+            self.mark("announcement_received", speaker=speaker_entity)
+            return
         wake = {"speaker": speaker_entity}
         if wake_detection is not None:
             wake.update(wake_detection.fields())
@@ -195,11 +204,28 @@ class BridgeCall:
         self.published = monotonic()
         self.playing_at = None
         self.reply_word = None
-        self.speaker.publish(partial(self.mark, turn=self.turn))
+        if self.announcing:
+            # The device is idle: it plays the reminder unprompted, then opens its microphone.
+            self.speaker.announce(partial(self.mark, turn=self.turn), self.announcement_failed)
+        else:
+            self.speaker.publish(partial(self.mark, turn=self.turn))
+
+    def announcement_failed(self, reason):
+        """The device did not play the reminder: Bratan delivers it another way."""
+        if not self.announcing or self.phase not in ("buffering", "playing"):
+            return
+        self.announcing = False
+        self.mark("announcement_failed", reason=reason)
+        self.speaker.release()
+        self.phase = "announcement_failed"
+        self.audio.control("playback_failed")
 
     def player_state(self, state):
         if self.phase == "playing" and state == "playing" and self.playing_at is None:
             self.playing_at = monotonic()
+            if self.announcing:
+                # Heard at least in part, even if a stop word ends the call before it finishes.
+                self.audio.control("playback_started")
         if self.phase in ("playing", "follow_up") and self.player_changes < 8:
             self.player_changes += 1
             self.mark("player_state", phase=self.phase, state=state)
@@ -225,6 +251,11 @@ class BridgeCall:
         self.mark("device_announcement_finished", phase=self.phase, success=success)
         if self.phase != "playing":
             return
+        if self.announcing:
+            if not success:
+                self.announcement_failed("device_failed")
+                return
+            self.announcing = False
         self.speaker.release()
         self.phase = "follow_up"
         self.audio.control("playback_finished")
@@ -334,11 +365,17 @@ class BridgeCall:
                 timeout=aiohttp.ClientWSTimeout(ws_close=1),
             )
         try:
-            await socket.send_json({
-                "type": "wake", "confidence": 500, "call_id": self.call_id,
-                "speaker_entity": self.speaker_entity,
-                "wake_sound_ms": self.wake_sound_ms,
-            })
+            if self.announcement is not None:
+                await socket.send_json({
+                    "type": "announce", "announcement": self.announcement,
+                    "call_id": self.call_id, "speaker_entity": self.speaker_entity,
+                })
+            else:
+                await socket.send_json({
+                    "type": "wake", "confidence": 500, "call_id": self.call_id,
+                    "speaker_entity": self.speaker_entity,
+                    "wake_sound_ms": self.wake_sound_ms,
+                })
             self.mark("nominated")
             event = await socket.receive_json(timeout=READY_TIMEOUT)
             if event.get("type") == "skip":

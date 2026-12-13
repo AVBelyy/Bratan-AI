@@ -16,10 +16,12 @@ from .history import HistoryAnalysis
 from .home import Entity
 from .journal import utcnow
 from .provider import TOOLS, DebugFrame, ModelResult
+from .reminders import REMINDER_TOOLS
 from .setup import SETUP_TOOLS, SETUP_WRITES, HomeSetup
 from .store import Store
 
-WRITE_TOOLS = {"control_home", "request_camera", "propose_memory", *SETUP_WRITES}
+WRITE_TOOLS = {"control_home", "request_camera", "propose_memory", "create_reminder",
+               "update_reminder", *SETUP_WRITES}
 
 
 @dataclass(frozen=True)
@@ -233,12 +235,14 @@ class HomeTools:
         history_memory=None,
         admin_setup=False,
         speaker_entity=None,
+        reminders=None,
     ):
         self.home, self.store, self.user = home, store, user
         self.knowledge = knowledge
         self.request_text, self.allow_memory = request_text, allow_memory
         self.journal, self.thread_id = journal, thread_id
         self.speaker_entity = speaker_entity
+        self.reminders = reminders
         self.observations, self.attachments = [], []
         self.entities = None
         self.setup = HomeSetup(home) if admin_setup and hasattr(home, "setup_mcp") else None
@@ -278,6 +282,8 @@ class HomeTools:
             names.difference_update({"analyze_history", "read_history_result"})
         if self.proposal is not None or self.action_issued:
             names.difference_update({"control_home", "request_camera"} | SETUP_WRITES)
+        if self.reminders is None:
+            names.difference_update(REMINDER_TOOLS)
         if self.setup is None:
             names.difference_update(SETUP_TOOLS)
         elif self.setup_write_uncertain:
@@ -696,6 +702,17 @@ class HomeTools:
             return {"error": "This tool is disabled for the current turn."}
         if name in SETUP_WRITES:
             return await self.change_setup(name, arguments)
+        if name == "list_reminders":
+            return self.reminders.list(arguments)
+        if name == "create_reminder":
+            return await self.reminders.create(
+                arguments, user=self.user, speaker_entity=self.speaker_entity,
+                thread_id=self.thread_id,
+            )
+        if name == "update_reminder":
+            return await self.reminders.update(
+                arguments, user=self.user, speaker_entity=self.speaker_entity,
+            )
         if name == "find_home_setup":
             return await self.setup.find(arguments, await self.catalog())
         if name == "inspect_automation":
@@ -951,6 +968,10 @@ async def reply(
                 "content": "Home Assistant time: " + json.dumps(tools.home.clock_context()),
             }
         )
+    if (tools.reminders is not None
+            and (not tools.knowledge or tools.knowledge.enabled("list_reminders"))
+            and (upcoming := tools.reminders.context())):
+        context.append({"role": "developer", "content": upcoming})
     if tools.speaker_entity:
         context.append({
             "role": "developer",
@@ -1081,6 +1102,7 @@ async def reply(
                 "recall_context",
                 "analyze_history",
                 "read_history_result",
+                "list_reminders",
             }:
                 reads.append(call)
             else:

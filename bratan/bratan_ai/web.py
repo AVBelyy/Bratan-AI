@@ -31,6 +31,7 @@ from .inventory import Inventory
 from .journal import HOUSEHOLD, Journal, utcnow
 from .knowledge import Knowledge
 from .provider import EFFORTS, OpenAIProvider, tool_definitions
+from .reminders import AFTER_SPEAKER, PARTS_OF_DAY, URGENCIES, Courier, Reminders
 from .satellite import Satellites, satellite_listener
 from .speech import check_voice
 from .store import Store
@@ -91,6 +92,7 @@ class Runtime:
     reply_voice_id: str = ""
     reply_voice_prompt: str = ""
     reply_voice_key: str = ""
+    reminders: Reminders | None = None
 
 
 class DemoHome:
@@ -337,6 +339,22 @@ async def settings(request: Request) -> Response:
             if type(value) is not int or not minimum <= value <= maximum or value % step:
                 raise AppError(message)
             changed[name] = value
+
+    for part in PARTS_OF_DAY:
+        name = f"reminder_{part}"
+        if name in body:
+            value = body[name]
+            if not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+                raise AppError("Choose reminder times as HH:MM.")
+            changed[name] = value
+    for name, choices, message in (
+        ("reminder_urgency_limit", URGENCIES, "Choose quiet, normal or urgent."),
+        ("reminder_after_speaker", AFTER_SPEAKER, "Choose quiet, normal or no push."),
+    ):
+        if name in body:
+            if body[name] not in choices:
+                raise AppError(message)
+            changed[name] = body[name]
 
     if "text_prompt" in body:
         prompt = body["text_prompt"]
@@ -603,7 +621,8 @@ async def chat(request: Request) -> Response:
     text = messages[-1]["content"]
     tools = HomeTools(app.home, app.store, actor,
                       knowledge=app.knowledge, request_text=text, allow_memory=thread_id is not None,
-                      journal=app.journal, thread_id=thread_id, admin_setup=True)
+                      journal=app.journal, thread_id=thread_id, admin_setup=True,
+                      reminders=app.reminders)
     if app.text_slots.locked():
         raise AppError("The assistant is busy. Try again once a reply finishes.", 429)
 
@@ -817,6 +836,22 @@ async def satellites_view(request: Request) -> Response:
                          "speakers": speakers})
 
 
+async def reminders_view(request: Request) -> Response:
+    app = runtime(request)
+    if app.reminders is None:
+        if request.method == "POST":
+            raise AppError("Reminders need Home Assistant; the demo has none.")
+        return JSONResponse({"available": False, "upcoming": [], "recent": []})
+    if request.method == "POST":
+        body = await json_body(request)
+        if body.get("operation") not in ("cancel", "done"):
+            raise AppError("Choose cancel or done.")
+        await app.reminders.update({"id": body.get("id"), "operation": body["operation"]},
+                                   user=request.state.user)
+        return Response(status_code=204)
+    return JSONResponse({"available": True, **app.reminders.view()})
+
+
 async def public_error(_: Request, error: AppError) -> Response:
     return JSONResponse({"error": str(error)}, error.status)
 
@@ -867,10 +902,22 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             reply_voice_key=reply_voice_key,
         )
         watcher = None if demo else asyncio.create_task(home.watch())
+        courier = courier_task = None
+        if not demo:
+            runtime_state = app.state.runtime
+            runtime_state.reminders = Reminders(store, home, runtime_state.satellites)
+            courier = Courier(runtime_state)
+            runtime_state.reminders.on_change = courier.poke
+            courier_task = asyncio.create_task(courier.run())
         try:
             async with satellite_listener(app.state.runtime, *(satellite_tls or (None, None))):
                 yield
         finally:
+            if courier_task:
+                courier_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await courier_task
+                await courier.close()
             if watcher:
                 home.stop()
                 watcher.cancel()
@@ -903,6 +950,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/voice-ticket", voice_ticket, methods=["POST"]),
         WebSocketRoute("/api/voice-audio", voice_audio),
         Route("/api/satellites", satellites_view, methods=["GET", "POST"]),
+        Route("/api/reminders", reminders_view, methods=["GET", "POST"]),
         Mount("/static", StaticFiles(directory=STATIC), name="static"),
     ]
     app = Starlette(

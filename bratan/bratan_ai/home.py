@@ -28,6 +28,11 @@ READ_ATTRIBUTES = ("brightness", "current_position", "percentage", "current_temp
 LOGGER = logging.getLogger(__name__)
 
 
+def slug(text: str) -> str:
+    """A device name as Home Assistant spells it in a service name, for ASCII names."""
+    return re.sub(r"[^a-z0-9]+", "_", re.sub(r"['’]", "", text.casefold())).strip("_")
+
+
 def reading_attributes(attributes):
     values = {key: value for key in READ_ATTRIBUTES if (value := attributes.get(key)) is not None
               and (type(value) in {int, bool} or type(value) is float and math.isfinite(value)
@@ -374,6 +379,67 @@ class HomeAssistant:
             (item["room"] or "").casefold(), item["name"].casefold(), item["entity_id"],
         ))
 
+    def room_names(self, entity_id: str) -> list[str]:
+        """The name of the entity's room, then that room's aliases."""
+        entity = self._registry.get(entity_id, {})
+        device = self._devices.get(entity.get("device_id"), {})
+        area = self._areas.get(entity.get("area_id") or device.get("area_id"), {})
+        names = [area.get("name"), *(area.get("aliases") or ())]
+        return [name for name in names if isinstance(name, str) and name.strip()]
+
+    def entity_state(self, entity_id: str) -> str | None:
+        return (self._states.get(entity_id) or {}).get("state")
+
+    def service_available(self, domain: str, service: str) -> bool:
+        return service in (self._services.get(domain) or {})
+
+    async def people(self) -> list[dict]:
+        """Household members, each with the Companion app devices that can receive a push.
+
+        A person's device trackers lead to their devices. The legacy notify.mobile_app_<device>
+        service accepts push options; a notify entity on the device takes a title and message."""
+        await self.refresh()
+        notify = self._services.get("notify") or {}
+        people = []
+        for entity_id, state in self._states.items():
+            if not entity_id.startswith("person."):
+                continue
+            attributes = state.get("attributes") or {}
+            phones, seen = [], set()
+            for tracker in attributes.get("device_trackers") or ():
+                entry = self._registry.get(tracker) or {}
+                device_id = entry.get("device_id")
+                if entry.get("platform") != "mobile_app" or not device_id or device_id in seen:
+                    continue
+                seen.add(device_id)
+                device = self._devices.get(device_id, {})
+                notifiers = sorted(
+                    key for key, row in self._registry.items()
+                    if key.startswith("notify.") and row.get("device_id") == device_id
+                    and not row.get("disabled_by")
+                )
+                names = [key.split(".", 1)[1] for key in notifiers]
+                names += [tracker.split(".", 1)[1], slug(device.get("name") or "")]
+                service = next((f"mobile_app_{name}" for name in names
+                                if name and f"mobile_app_{name}" in notify), None)
+                if service or notifiers:
+                    phones.append({
+                        "name": device.get("name_by_user") or device.get("name") or tracker,
+                        "service": service, "entity": notifiers[0] if notifiers else None,
+                    })
+            people.append({
+                "entity_id": entity_id, "name": attributes.get("friendly_name") or entity_id,
+                "user_id": attributes.get("user_id"), "state": state.get("state"),
+                "phones": phones,
+            })
+        return sorted(people, key=lambda person: (person["name"].casefold(), person["entity_id"]))
+
+    async def call_service(self, domain: str, service: str, data: dict | None = None, *,
+                           target: dict | None = None) -> None:
+        async with self.socket() as ws:
+            await self.call(ws, 1, "call_service", domain=domain, service=service,
+                            service_data=data or {}, **({"target": target} if target else {}))
+
     async def discovery_profile(self):
         await self.refresh()
         await self.refresh_dashboards()
@@ -406,7 +472,7 @@ class HomeAssistant:
             now = datetime.now(ZoneInfo(timezone))
         except (ZoneInfoNotFoundError, ValueError):
             timezone, now = "UTC", datetime.now(UTC)
-        return {"now": now.isoformat(), "timezone": timezone}
+        return {"now": now.isoformat(), "weekday": f"{now:%A}", "timezone": timezone}
 
     def catalog_snapshot(self) -> list[Entity]:
         overrides = self.inventory.overrides() if self.inventory else {}

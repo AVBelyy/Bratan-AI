@@ -36,12 +36,17 @@ class Speaker:
 
     def __init__(self):
         self.follow_ups = 0
+        self.handovers = []
 
     def start(self, buffered_wake):
         pass
 
     def publish(self, mark):
-        pass
+        self.handovers.append("reply")
+
+    def announce(self, mark, failed):
+        self.handovers.append("announcement")
+        self.failed = failed
 
     def release(self):
         pass
@@ -337,3 +342,103 @@ def test_level_meter_reports_half_second_rms_without_audio(bridge):
     meter.add(bytes(16_000))
     assert meter.report() == "1000/0"
     assert meter.report() == "-"
+
+
+def controls(call):
+    """The control messages queued for Bratan, in order."""
+    queued = []
+    while not call.audio.packets.empty():
+        packet = call.audio.packets.get_nowait()
+        if isinstance(packet, str):
+            queued.append(packet)
+    return queued
+
+
+def announced(bridge, monkeypatch):
+    """A call that Bratan opened to say a reminder, with the reminder handed to the device."""
+    monkeypatch.setattr(bridge, "NATIVE_FOLLOW_UP_SECONDS", 0.05)
+    speaker = Speaker()
+    call = bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, speaker,
+                             speaker_entity="assist_satellite.example",
+                             announcement="0123456789abcdef")
+    assert call.phase == "announcing"
+    call.feed(b"\0\0" * 160)  # The device is not listening yet: nothing is forwarded.
+    assert call.audio.queued_bytes == 0
+    call.phase = "buffering"
+    call.reply_bytes = 3000 * 48
+    call.reply_complete = True
+    call.publish()
+    return call, speaker
+
+
+def test_a_reminder_plays_as_an_announcement_and_continues_as_a_call(bridge, monkeypatch):
+    async def scenario():
+        call, speaker = announced(bridge, monkeypatch)
+        assert speaker.handovers == ["announcement"]
+        call.player_state("playing")
+        call.playback_finished(True)
+        assert call.phase == "follow_up"
+        assert call.resume()  # start_conversation: the device opens its microphone itself
+        assert controls(call) == ["playback_started", "playback_finished", "listen"]
+        await asyncio.sleep(0.1)
+        assert speaker.follow_ups == 0
+        # Later replies in the same call go to the voice assistant run as usual.
+        call.phase = "buffering"
+        call.publish()
+        assert speaker.handovers == ["announcement", "reply"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["device", "api"])
+def test_a_reminder_the_device_cannot_play_is_handed_back(bridge, monkeypatch, failure):
+    async def scenario():
+        call, speaker = announced(bridge, monkeypatch)
+        if failure == "device":
+            call.playback_finished(False)
+        else:
+            speaker.failed("TimeoutError")
+            call.playback_finished(True)  # A late report changes nothing.
+        assert call.phase == "announcement_failed"
+        assert controls(call) == ["playback_failed"]
+        assert not call.resume()
+        await asyncio.sleep(0.1)
+        assert speaker.follow_ups == 0
+
+    asyncio.run(scenario())
+
+
+def test_the_announcement_call_asks_bratan_for_its_reminder(bridge, monkeypatch):
+    class Socket:
+        protocol = bridge.PROTOCOL
+
+        def __init__(self):
+            self.sent = []
+
+        async def send_json(self, payload):
+            self.sent.append(payload)
+
+        async def receive_json(self, timeout):
+            return {"type": "skip"}
+
+        async def close(self):
+            pass
+
+    class Client:
+        async def ws_connect(self, url, **options):
+            self.options = options
+            return socket
+
+    async def scenario():
+        await call.exchange()
+
+    monkeypatch.setattr(bridge.aiohttp, "ClientWSTimeout", lambda **_: None, raising=False)
+    monkeypatch.setattr(bridge.aiohttp, "ClientError", OSError, raising=False)
+    socket, client = Socket(), Client()
+    call = bridge.BridgeCall(client, "wss://example/audio", "t" * 43, None, Speaker(),
+                             speaker_entity="assist_satellite.example",
+                             announcement="0123456789abcdef")
+    asyncio.run(scenario())
+    assert socket.sent == [{"type": "announce", "announcement": "0123456789abcdef",
+                            "call_id": call.call_id, "speaker_entity": "assist_satellite.example"}]
+    assert client.options["headers"] == {"Authorization": "Bearer " + "t" * 43}

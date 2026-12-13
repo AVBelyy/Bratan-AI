@@ -359,10 +359,14 @@ class Speculation:
 class VoiceSession(VoiceConversation):
     def __init__(
         self, socket, app, user, *, thread_id=None, household=False, debug=False,
-        call_id=None, speaker_entity=None, wake_sound_ms=0,
+        call_id=None, speaker_entity=None, wake_sound_ms=0, announcement=None,
     ):
         super().__init__(socket, app, user, thread_id=thread_id, household=household, debug=debug,
                          speaker_entity=speaker_entity)
+        # A due reminder that Bratan opened this call to say, or None for a call the user began.
+        self.announcement = announcement
+        if announcement is not None:
+            self.notes.append({"role": "developer", "content": announcement.note})
         settings = app.store.settings()
         self.reply_voice_id = getattr(app, "reply_voice_id", None) or ""
         self.reply_voice_prompt = getattr(app, "reply_voice_prompt", None) or ""
@@ -648,6 +652,8 @@ class VoiceSession(VoiceConversation):
         self.mark("ready")
         self.ready_at = self.timeline["ready"]
         try:
+            if self.announcement is not None and not await self.announce():
+                return
             while True:
                 self.phase = "listening"
                 self.mark("listening")
@@ -666,6 +672,39 @@ class VoiceSession(VoiceConversation):
                 await asyncio.gather(self.stt_opening, return_exceptions=True)
             if self.stt is not None:
                 await self.stt.close()
+
+    async def announce(self):
+        """Play the reminder this call was opened for; True once the microphone reopens."""
+        announcement = self.announcement
+        audio = announcement.audio
+        self.phase = "announcing"
+        self.mark("announcement_sent", reminder=announcement.reminder_id,
+                  audio_ms=len(audio) * 500 // SPEECH_RATE)
+        await self.send("reply", announcement.text[:500])
+        for offset in range(0, len(audio), REPLY_CHUNK):
+            await self.browser.send_bytes(audio[offset:offset + REPLY_CHUNK])
+        await self.send("audio_end")
+        self.phase = "waiting_for_player"
+        try:
+            async with asyncio.timeout(len(audio) / (SPEECH_RATE * 2) + 30):
+                event = await self.expect("playback_finished", "playback_failed", "listen")
+        except (EndCall, TimeoutError):
+            # A stop word after playback began ends the call, but the reminder was heard.
+            started = "client_playback_started" in self.timeline
+            announcement.resolve(None if started else "playback_unconfirmed")
+            self.end_turn("announced" if started else "announcement_unconfirmed")
+            raise
+        if event == "playback_failed":
+            announcement.resolve("playback_failed")
+            self.end_turn("announcement_failed")
+            return False
+        announcement.resolve(None)
+        self.end_turn("announced")
+        if event == "playback_finished":
+            self.phase = "reopening_microphone"
+            async with asyncio.timeout(FOLLOW_UP_TIMEOUT):
+                await self.expect("listen")
+        return True
 
     async def warn_at_limit(self):
         warning_seconds = min(30, self.max_seconds / 2)

@@ -56,6 +56,10 @@ Speech is transcribed live while the user talks, and the shared text agent start
 
 [ThirdReality firmware](https://github.com/thirdreality/voice-music-assistant) · [Voice PE firmware](https://github.com/esphome/home-assistant-voice-pe) · [ESPHome voice assistant](https://esphome.io/components/voice_assistant/)
 
+### Reminders on a speaker
+
+To say a due reminder, Bratan calls the integration's `bratan_voice.announce` action with the speaker's `assist_satellite` entity and a one-time announcement id. The integration opens a call to Bratan with that speaker's token and asks for the announcement. The idle device plays it as a native voice announcement that starts a conversation, so the device reopens its microphone afterwards and the reminder can be postponed, marked done or cancelled. A failed announcement hands the reminder back to Bratan, which sends a push instead. Nothing else needs to be configured: update the integration and restart Core. Until then, Bratan sends speaker reminders to the phone.
+
 ### Audio at wake-up
 
 Home Assistant starts queuing microphone packets as soon as it receives them after the wake request. It holds up to 24 seconds in memory while the local connection starts, then forwards the oldest queued audio first without imposing a playback-speed delay. On ESPHome devices that supply buffered wake audio, the bridge accepts the trigger immediately and strips the tagged wake-word prefix of each channel while keeping subsequent audio. It logs how far the wake word stood above the background on each channel instead of forwarding it (`wake_clip`, see [Diagnostics](../docs/live.md#diagnostics)). Home Assistant asks a device for that audio only when every active wake word can be verified on the server, which does not apply to Bratan's. Enable info logging for `custom_components.bratan_voice` to see connection time, queued audio duration and when the queue was sent.
@@ -88,6 +92,7 @@ ESPHOME_VERSION=2026.12.0 VOICE_PE_TAG=26.11.0 satellite/voice_pe/build.sh path/
 | --- | --- |
 | Connect | `wss://<host>:8102/audio`, subprotocol `bratan-satellite.v2`, header `Authorization: Bearer <pairing token>` |
 | Nominate | One JSON text frame `{"type":"wake","confidence":720}`. Confidence is an integer 0–1000. For a Home Assistant speaker, include `speaker_entity` set to the `assist_satellite` entity tied to its token. |
+| Announce | Instead of nominating, a Home Assistant speaker that Bratan asked to say a reminder sends `{"type":"announce","announcement":"<id>","speaker_entity":"<entity>"}`. After `ready`, a `reply` with its audio follows at once. Send `playback_started` when the device starts playing it and `playback_failed` if it cannot; then the call continues as after any reply. |
 | Wait | `skip` means close silently. `ready` means begin sending audio. Keep a short post-wake buffer on device and flush it only after `ready`. |
 | Listen | Send mono 16 kHz signed PCM16 little-endian. Prefer 20–40 ms per frame. On `processing`, stop sending microphone audio. |
 | Reply | After `reply`, mono 24 kHz signed PCM16 little-endian frames arrive while the reply is synthesized. Playback may start before `audio_end`, which marks the end of the reply. |

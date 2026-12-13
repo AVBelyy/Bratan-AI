@@ -1,0 +1,91 @@
+"use strict";
+
+const reminderStatuses = {
+  delivered: "Delivered", done: "Done", cancelled: "Cancelled", failed: "Not delivered",
+};
+const speakerOutcomes = {
+  too_late: "too late to say aloud",
+  not_paired: "speaker not paired",
+  integration_missing: "update the bratan_voice integration",
+  speaker_offline: "speaker offline",
+  person_away: "recipient away",
+  speech_failed: "speech failed",
+  speaker_busy: "speaker busy",
+  speaker_unavailable: "speaker unavailable",
+  no_callback: "speaker did not answer",
+  not_played: "not played",
+  playback_failed: "playback failed",
+  playback_unconfirmed: "playback not confirmed",
+  call_ended: "call ended",
+};
+const reminderSettings = {
+  reminder_morning: "reminder-morning",
+  reminder_afternoon: "reminder-afternoon",
+  reminder_evening: "reminder-evening",
+  reminder_night: "reminder-night",
+  reminder_urgency_limit: "reminder-urgency-limit",
+  reminder_after_speaker: "reminder-after-speaker",
+};
+
+function reminderTime(value, timeZone) {
+  const options = { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" };
+  try {
+    return new Date(value).toLocaleString(undefined, { ...options, timeZone });
+  } catch {
+    return new Date(value).toLocaleString(undefined, options);
+  }
+}
+
+function reminderOutcome(outcome) {
+  if (!outcome) return "";
+  const parts = [];
+  if (outcome.speaker === "played") parts.push("Said on the speaker");
+  else if (outcome.speaker) parts.push("Speaker skipped: " + (speakerOutcomes[outcome.speaker] ?? outcome.speaker));
+  if (outcome.push?.length) parts.push("Push to " + outcome.push.join(", "));
+  else if (outcome.push_failure) parts.push("Push failed: " + outcome.push_failure.replaceAll("_", " "));
+  return parts.join(" · ");
+}
+
+async function changeReminder(item, operation, button) {
+  button.disabled = true;
+  try {
+    await post("reminders", { id: item.id, operation });
+    await loadReminders();
+    showStatus("reminders", operation === "cancel" ? "Reminder cancelled." : "Reminder marked done.");
+  } catch (error) {
+    showStatus("reminders", error.message);
+    button.disabled = false;
+  }
+}
+
+async function loadReminders() {
+  const data = await (await api("reminders")).json();
+  const zone = data.timezone;
+  el("reminders-unavailable").hidden = data.available;
+  el("reminders-empty").hidden = !data.available || data.upcoming.length > 0;
+  el("reminder-list").replaceChildren(...data.upcoming.map((item) => {
+    const where = item.room ? "Speaker · " + item.room : "Phone";
+    const urgency = item.urgency === "normal" ? "" : item.urgency === "urgent" ? "Urgent" : "Quiet";
+    const details = [reminderTime(item.due, zone), item.person_name, where, urgency]
+      .filter(Boolean).join(" · ");
+    const entry = makeEntry(item.text, details);
+    const cancel = makeButton("Cancel", () => changeReminder(item, "cancel", cancel));
+    cancel.setAttribute("aria-label", "Cancel reminder: " + item.text);
+    entry.actions.append(cancel);
+    return entry.row;
+  }));
+  el("reminder-history-panel").hidden = !data.recent.length;
+  el("reminder-history").replaceChildren(...data.recent.map((item) => {
+    const details = [reminderStatuses[item.status] ?? item.status, reminderTime(item.due, zone),
+      item.person_name, reminderOutcome(item.outcome)].filter(Boolean).join(" · ");
+    return makeEntry(item.text, details).row;
+  }));
+  await refreshStatus();
+  for (const [name, id] of Object.entries(reminderSettings)) el(id).value = configuration.settings[name];
+  el("reminder-settings-form").querySelector("[type=submit]").disabled = !data.available;
+  showStatus("reminders");
+}
+
+saveSettingsForm("reminder-settings", () => Object.fromEntries(
+  Object.entries(reminderSettings).map(([name, id]) => [name, el(id).value]),
+));

@@ -1,0 +1,769 @@
+"""Reminders: when they are due, whom and where they reach, and how each channel delivers them."""
+
+import asyncio
+import json
+import logging
+import re
+from datetime import UTC, datetime, timedelta
+from struct import pack
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from zoneinfo import ZoneInfo
+
+import pytest
+from bratan_ai.assistant import HomeTools, reply
+from bratan_ai.errors import AppError
+from bratan_ai.home import HomeAssistant
+from bratan_ai.journal import HOUSEHOLD
+from bratan_ai.provider import ModelResult, tool_definitions
+from bratan_ai.reminders import (
+    REMINDER_TOOLS,
+    Courier,
+    Reminders,
+    chime,
+    push_content,
+    resolve_due,
+    spoken_phrase,
+)
+from bratan_ai.store import Store
+from bratan_ai.voice_session import MIC_BLOCK
+from bratan_ai.web import create_app
+from websockets.exceptions import ConnectionClosed
+
+ZONE = "Europe/Berlin"
+KITCHEN = {"entity_id": "assist_satellite.kitchen_speaker", "name": "Kitchen speaker",
+           "room": "Kitchen"}
+STUDY = {"entity_id": "assist_satellite.study_speaker", "name": "Study speaker", "room": "Study"}
+ALIASES = {KITCHEN["entity_id"]: ["Kitchen"], STUDY["entity_id"]: ["Study", "Кабинет"]}
+PHONE = {"name": "Alex phone", "service": "mobile_app_alex_phone", "entity": "notify.alex_phone"}
+SETTINGS = {"reminder_morning": "09:00", "reminder_afternoon": "13:00",
+            "reminder_evening": "19:00", "reminder_night": "22:00"}
+VOICE = pack("<h", 1000) * (MIC_BLOCK // 2)
+QUIET = bytes(MIC_BLOCK)
+
+
+def when(date=None, time=None, part_of_day=None, in_minutes=None):
+    return {"date": date, "time": time, "part_of_day": part_of_day, "in_minutes": in_minutes}
+
+
+def person(entity_id, name, user_id=None, phones=(PHONE,)):
+    return {"entity_id": entity_id, "name": name, "user_id": user_id, "state": "home",
+            "phones": list(phones)}
+
+
+ALEX = person("person.alex", "Alex", "user-alex")
+
+
+class FakeHome:
+    """The parts of Home Assistant that reminders use."""
+
+    def __init__(self, people=(ALEX,), speakers=(KITCHEN, STUDY)):
+        self.people_list = list(people)
+        self.speakers = list(speakers)
+        self.states = {KITCHEN["entity_id"]: "idle", STUDY["entity_id"]: "idle",
+                       "person.alex": "home"}
+        self.services = {("bratan_voice", "announce")}
+        self.calls = []
+        self.failing = set()
+        self.on_announce = None
+
+    def clock_context(self):
+        return {"now": datetime.now(ZoneInfo(ZONE)).isoformat(), "timezone": ZONE}
+
+    async def catalog(self):
+        return []
+
+    async def people(self):
+        return [dict(item) for item in self.people_list]
+
+    async def voice_speakers(self):
+        return [dict(item) for item in self.speakers]
+
+    def room_names(self, entity_id):
+        return ALIASES.get(entity_id, [])
+
+    def speaker_room(self, entity_id):
+        return (ALIASES.get(entity_id) or [None])[0]
+
+    def entity_state(self, entity_id):
+        return self.states.get(entity_id)
+
+    def service_available(self, domain, service):
+        return (domain, service) in self.services
+
+    async def call_service(self, domain, service, data=None, *, target=None):
+        self.calls.append((domain, service, data, target))
+        if (domain, service) in self.failing:
+            raise AppError("Home Assistant declined a request.", 503)
+        if (domain, service) == ("bratan_voice", "announce") and self.on_announce:
+            self.on_announce(data)
+
+
+class Speakers:
+    """Paired speakers, as the satellite listener reports them."""
+
+    def __init__(self, *entities, enabled=True):
+        self.enabled = enabled
+        self.rows = [{"id": f"pairing-{index}", "label": entity, "speaker_entity": entity}
+                     for index, entity in enumerate(entities)]
+        self.announcements = {}
+
+    def paired(self):
+        return self.rows
+
+
+def book(tmp_path, home=None, speakers=None):
+    store = Store(tmp_path)
+    home = home or FakeHome()
+    speakers = speakers or Speakers(KITCHEN["entity_id"], STUDY["entity_id"])
+    return Reminders(store, home, speakers), store, home
+
+
+def make_due(store, identifier, minutes_ago=0):
+    due = datetime.now(UTC) - timedelta(minutes=minutes_ago)
+    with store.connect() as db:
+        db.execute("UPDATE reminder SET due=? WHERE id=?",
+                   (due.isoformat(timespec="seconds"), identifier))
+
+
+def row(store, identifier):
+    with store.connect() as db:
+        return dict(db.execute("SELECT * FROM reminder WHERE id=?", (identifier,)).fetchone())
+
+
+async def created_id(reminders, **changes):
+    result = await reminders.create(create_arguments(**changes), user="user-alex")
+    return result["reminder"]["id"]
+
+
+def create_arguments(text="buy milk", **changes):
+    return {"text": text, "when": when(in_minutes=30), "person": None, "delivery": "push",
+            "room": None, "urgency": "normal", "icon": None, **changes}
+
+
+def test_when_names_the_next_matching_local_moment():
+    zone = ZoneInfo(ZONE)
+    now = datetime(2026, 12, 13, 23, 30, tzinfo=zone)  # a Sunday night
+    assert resolve_due(when(part_of_day="evening"), now, SETTINGS) == datetime(
+        2026, 12, 14, 19, 0, tzinfo=zone)
+    assert resolve_due(when(date="2026-12-18"), now, SETTINGS) == datetime(
+        2026, 12, 18, 9, 0, tzinfo=zone)
+    assert resolve_due(when(time="07:15"), now, SETTINGS) == datetime(
+        2026, 12, 14, 7, 15, tzinfo=zone)
+    assert resolve_due(when(date="2026-12-14", time="18:30", part_of_day="evening"), now,
+                       SETTINGS) == datetime(2026, 12, 14, 18, 30, tzinfo=zone)
+    assert resolve_due(when(in_minutes=45), now, SETTINGS) == datetime(
+        2026, 12, 14, 0, 15, tzinfo=zone)
+    # A delay counts real minutes across the change to summer time.
+    spring = datetime(2026, 3, 29, 1, 30, tzinfo=zone)
+    assert resolve_due(when(in_minutes=60), spring, SETTINGS).isoformat() == (
+        "2026-03-29T03:30:00+02:00")
+    for invalid in (when(), when(date="2026-12-13", time="20:00"), when(time="7pm"),
+                    when(date="13.12.2026", time="20:00"), when(in_minutes=5, time="20:00"),
+                    when(date="2028-01-01"), when(in_minutes=0), when(part_of_day="dawn"), None):
+        with pytest.raises(AppError):
+            resolve_due(invalid, now, SETTINGS)
+
+
+def test_people_reach_companion_phones_through_their_device_trackers():
+    async def scenario():
+        home = HomeAssistant("fixture")
+        home.refresh = AsyncMock()
+        home._services = {"notify": {"mobile_app_alex_phone": {}, "mobile_app_kims_phone": {},
+                                     "send_message": {}}}
+        home._states = {
+            "person.alex": {"state": "home", "attributes": {
+                "friendly_name": "Alex", "user_id": "user-alex",
+                "device_trackers": ["device_tracker.alex_phone", "device_tracker.alex_gps"]}},
+            "person.sam": {"state": "not_home", "attributes": {
+                "friendly_name": "Sam", "device_trackers": ["device_tracker.sams_tablet"]}},
+            "person.kim": {"state": "home", "attributes": {
+                "friendly_name": "Kim", "device_trackers": ["device_tracker.kim_watch"]}},
+            "person.lee": {"state": "unknown", "attributes": {"friendly_name": "Lee"}},
+            "sensor.example": {"state": "1", "attributes": {}},
+        }
+        home._registry = {
+            "device_tracker.alex_phone": {"platform": "mobile_app", "device_id": "phone"},
+            "notify.alex_phone": {"platform": "mobile_app", "device_id": "phone"},
+            "device_tracker.alex_gps": {"platform": "gpslogger", "device_id": "gps"},
+            "device_tracker.sams_tablet": {"platform": "mobile_app", "device_id": "tablet"},
+            "notify.sams_tablet": {"platform": "mobile_app", "device_id": "tablet"},
+            "device_tracker.kim_watch": {"platform": "mobile_app", "device_id": "kim"},
+        }
+        home._devices = {"phone": {"name": "Alex phone"}, "gps": {"name": "GPS"},
+                         "tablet": {"name": "Sam’s Tablet", "name_by_user": "Tablet"},
+                         "kim": {"name": "Kim's Phone"}}
+        people = {item["name"]: item for item in await home.people()}
+        assert list(people) == ["Alex", "Kim", "Lee", "Sam"]
+        assert people["Alex"]["user_id"] == "user-alex"
+        assert people["Alex"]["phones"] == [{"name": "Alex phone",
+                                             "service": "mobile_app_alex_phone",
+                                             "entity": "notify.alex_phone"}]
+        # Without the Companion app service, the device's notify entity still takes a message.
+        assert people["Sam"]["phones"] == [{"name": "Tablet", "service": None,
+                                            "entity": "notify.sams_tablet"}]
+        # The service name can also come from the device's own name.
+        assert people["Kim"]["phones"] == [{"name": "Kim's Phone",
+                                            "service": "mobile_app_kims_phone", "entity": None}]
+        assert people["Lee"]["phones"] == []
+        home._config = {"time_zone": ZONE}
+        clock = home.clock_context()
+        assert clock["weekday"] == datetime.fromisoformat(clock["now"]).strftime("%A")
+
+    asyncio.run(scenario())
+
+
+def test_a_reminder_goes_to_the_requester_and_a_speaker_only_when_asked(tmp_path):
+    async def scenario():
+        reminders, store, home = book(tmp_path)
+        result = await reminders.create(create_arguments("  buy   milk "), user="user-alex")
+        assert result["status"] == "scheduled"
+        assert result["delivery"] == {"push_to": ["Alex phone"]}
+        stored = row(store, result["reminder"]["id"])
+        assert (stored["text"], stored["person"], stored["speaker"], stored["origin"]) == (
+            "buy milk", "person.alex", None, "chat")
+        assert re.fullmatch(r"r_[a-z0-9]{6}", stored["id"])
+
+        # "На колонке" from a speaker means that speaker.
+        spoken = await reminders.create(create_arguments(delivery="speaker"), user=HOUSEHOLD,
+                                        speaker_entity=KITCHEN["entity_id"])
+        assert spoken["delivery"] == {"speaker_room": "Kitchen", "then_push": "quiet",
+                                      "if_speaker_unavailable": "push"}
+        assert row(store, spoken["reminder"]["id"])["speaker"] == KITCHEN["entity_id"]
+        # A named room wins over the speaker the user talks to, and room aliases count.
+        for room in ("study", "Кабинет"):
+            moved = await reminders.create(create_arguments(room=room), user=HOUSEHOLD,
+                                           speaker_entity=KITCHEN["entity_id"])
+            assert row(store, moved["reminder"]["id"])["speaker"] == STUDY["entity_id"]
+
+        count = len(reminders.rows("upcoming", 50))
+        missing = await reminders.create(create_arguments(room="Bathroom"), user="user-alex")
+        assert missing["status"] == "no_speaker_in_room"
+        assert missing["rooms_with_speakers"] == ["Kitchen", "Study"]
+        ambiguous = await reminders.create(create_arguments(delivery="speaker"), user="user-alex")
+        assert ambiguous["status"] == "needs_room"
+        assert len(reminders.rows("upcoming", 50)) == count  # Questions create nothing.
+
+        capped = await reminders.create(create_arguments(urgency="urgent", icon="mdi:cart"),
+                                        user="user-alex")
+        assert capped["reminder"]["urgency"] == "urgent"
+        assert row(store, capped["reminder"]["id"])["icon"] == "mdi:cart"
+        store.save_settings(reminder_urgency_limit="normal")
+        capped = await reminders.create(create_arguments(urgency="urgent", icon="cart"),
+                                        user="user-alex")
+        assert capped["urgency_capped"] == "normal"
+        assert row(store, capped["reminder"]["id"])["icon"] is None
+
+    asyncio.run(scenario())
+
+
+def test_the_recipient_is_asked_for_when_a_speaker_cannot_tell(tmp_path):
+    async def scenario():
+        sam = person("person.sam", "Sam Taylor", "user-sam",
+                     phones=[{"name": "Sam phone", "service": "mobile_app_sam", "entity": None}])
+        lee = person("person.lee", "Lee", phones=())
+        reminders, store, _ = book(tmp_path, FakeHome(people=[ALEX, sam, lee]))
+        asked = await reminders.create(create_arguments(), user=HOUSEHOLD,
+                                       speaker_entity=KITCHEN["entity_id"])
+        assert asked["status"] == "needs_person"
+        assert asked["people"] == ["Alex", "Sam Taylor", "Lee"]
+        for name in ("sam", "Sam Taylor", "person.sam"):
+            named = await reminders.create(create_arguments(person=name), user=HOUSEHOLD)
+            assert row(store, named["reminder"]["id"])["person"] == "person.sam"
+        # The dashboard user is the person linked to their Home Assistant user.
+        mine = await reminders.create(create_arguments(), user="user-sam")
+        assert row(store, mine["reminder"]["id"])["person"] == "person.sam"
+        unknown = await reminders.create(create_arguments(person="Robin"), user=HOUSEHOLD)
+        assert unknown["status"] == "needs_person" and unknown["reason"] == "unknown_person"
+        # Without a phone only a speaker can say it.
+        phoneless = await reminders.create(create_arguments(person="Lee"), user=HOUSEHOLD)
+        assert phoneless["status"] == "no_phone"
+        spoken = await reminders.create(create_arguments(person="Lee", room="Kitchen"),
+                                        user=HOUSEHOLD)
+        assert spoken["delivery"]["if_speaker_unavailable"] == "none"
+
+    asyncio.run(scenario())
+
+
+def test_reminders_snooze_finish_and_cancel_without_losing_a_snooze(tmp_path):
+    async def scenario():
+        reminders, store, _ = book(tmp_path)
+        identifier = await created_id(reminders)
+        changes = {"when": None, "text": None, "delivery": None, "room": None, "urgency": None}
+
+        make_due(store, identifier)
+        [claimed] = reminders.claim_due(datetime.now(UTC))
+        assert claimed["id"] == identifier and row(store, identifier)["status"] == "delivering"
+        # The listener postpones the reminder while it is being said.
+        snoozed = await reminders.update(
+            {"id": identifier, "operation": "change", **changes, "when": when(in_minutes=10)},
+            user=HOUSEHOLD)
+        assert snoozed["status"] == "updated"
+        reminders.settle(identifier, "delivered", {"push": ["Alex phone"]})
+        stored = row(store, identifier)
+        assert (stored["status"], stored["repeats"]) == ("scheduled", 1)
+        delay = datetime.fromisoformat(stored["due"]) - datetime.now(UTC)
+        assert timedelta(minutes=9) < delay <= timedelta(minutes=10)
+
+        moved = await reminders.update(
+            {"id": identifier, "operation": "change", **changes, "text": "buy oat milk",
+             "room": "Study"}, user="user-alex")
+        assert moved["reminder"]["where"] == "speaker: Study"
+        assert row(store, identifier)["text"] == "buy oat milk"
+        back = await reminders.update(
+            {"id": identifier, "operation": "change", **changes, "delivery": "push"},
+            user="user-alex")
+        assert back["reminder"]["where"] == "push"
+
+        assert (await reminders.update({"id": identifier, "operation": "done", **changes},
+                                       user="user-alex"))["status"] == "done"
+        assert (await reminders.update({"id": identifier, "operation": "done", **changes},
+                                       user="user-alex"))["status"] == "already_done"
+        with pytest.raises(AppError, match="no longer upcoming"):
+            await reminders.update({"id": identifier, "operation": "change", **changes,
+                                    "text": "later"}, user="user-alex")
+        assert (await reminders.update({"id": identifier, "operation": "cancel", **changes},
+                                       user="user-alex"))["status"] == "cancelled"
+        assert reminders.list({"scope": "recent"})["reminders"][0]["status"] == "cancelled"
+        assert reminders.list({"scope": "upcoming"})["reminders"] == []
+        with pytest.raises(AppError, match="No reminder"):
+            await reminders.update({"id": "r_missing", "operation": "done", **changes},
+                                   user="user-alex")
+
+    asyncio.run(scenario())
+
+
+def test_the_agent_sees_reminder_tools_and_upcoming_reminders_after_the_clock(tmp_path):
+    class Provider:
+        async def stream(self, items, allowed, **kwargs):
+            self.items, self.allowed = items, allowed
+            yield ModelResult([])
+
+    async def scenario():
+        reminders, store, home = book(tmp_path)
+        assert {item["name"] for item in tool_definitions()} >= REMINDER_TOOLS
+        assert not HomeTools(home, store, "user-alex").allowed() & REMINDER_TOOLS
+        tools = HomeTools(home, store, "user-alex", reminders=reminders)
+        assert REMINDER_TOOLS <= tools.allowed()
+        provider = Provider()
+        assert [event async for event in reply(provider, tools, [])] == []
+        assert not any("Upcoming reminders" in str(item["content"]) for item in provider.items)
+
+        created = await tools.run("create_reminder", create_arguments(
+            "купить хлеб", when=when(part_of_day="evening")))
+        identifier = created["reminder"]["id"]
+        assert [event async for event in reply(provider, tools, [])] == []
+        contents = [str(item.get("content")) for item in provider.items]
+        clock = next(index for index, text in enumerate(contents) if "Home Assistant time" in text)
+        assert identifier in contents[clock + 1] and "купить хлеб" in contents[clock + 1]
+        listed = await tools.run("list_reminders", {"scope": "upcoming"})
+        assert listed["reminders"][0]["id"] == identifier
+        assert listed["reminders"][0]["due"].endswith("T19:00+01:00")
+
+    asyncio.run(scenario())
+
+
+def test_phrases_and_pushes_follow_the_language_urgency_and_lateness():
+    zone = ZoneInfo(ZONE)
+    now = datetime(2026, 12, 14, 18, 0, tzinfo=UTC)
+    reminder = {"id": "r_abc234", "text": "вынуть пирог из духовки.", "person_name": "Alex Kim",
+                "urgency": "normal", "repeats": 0, "icon": None,
+                "due": now.isoformat(timespec="seconds")}
+    assert spoken_phrase(reminder, zone, now) == "Alex, напоминаю: вынуть пирог из духовки."
+    late = now + timedelta(minutes=5)
+    assert spoken_phrase(reminder, zone, late) == (
+        "Alex, напоминание на 19:00: вынуть пирог из духовки.")
+    assert spoken_phrase({**reminder, "repeats": 1}, zone, late).startswith("Alex, ещё раз:")
+    assert spoken_phrase({**reminder, "urgency": "urgent"}, zone, now).startswith("Alex, срочно:")
+    english = {**reminder, "text": "take the pie out", "person_name": ""}
+    assert spoken_phrase(english, zone, now) == "A reminder: take the pie out."
+    assert spoken_phrase(english, zone, late) == "Reminder for 7:00 PM: take the pie out."
+
+    content = push_content(reminder, zone, now)
+    assert content["title"] == "Братан"
+    assert content["message"] == "Вынуть пирог из духовки."
+    data = content["data"]
+    assert data["push"] == {"interruption-level": "active", "sound": "default"}
+    assert (data["tag"], data["group"], data["notification_icon"]) == (
+        "bratan-r_abc234", "bratan-reminders", "mdi:bell-ring-outline")
+    assert data["subtitle"] == "Напоминание"
+    quiet = push_content(reminder, zone, late, quiet=True, spoken_in="Кухня")["data"]
+    assert quiet["push"] == {"interruption-level": "passive"}
+    assert quiet["subtitle"] == "Напоминание на 19:00 · колонка: Кухня"
+    assert quiet["importance"] == "low"
+    urgent = push_content({**english, "urgency": "urgent"}, zone, now)["data"]
+    assert urgent["push"] == {"interruption-level": "time-sensitive", "sound": "default"}
+    assert (urgent["priority"], urgent["ttl"], urgent["subtitle"]) == ("high", 0, "Reminder")
+    assert len(chime()) % 2 == 0 and max(chime()) > 0
+
+
+def test_due_reminders_reach_the_phone_at_their_urgency(tmp_path, caplog):
+    async def scenario():
+        reminders, store, home = book(tmp_path)
+        app = SimpleNamespace(store=store, home=home, reminders=reminders,
+                              satellites=reminders.satellites, voice_slot=asyncio.Lock())
+        courier = Courier(app)
+        reminders.on_change = courier.poke
+        ids = {}
+        for urgency in ("quiet", "normal", "urgent"):
+            created = await reminders.create(create_arguments(f"{urgency} task", urgency=urgency),
+                                             user="user-alex")
+            ids[urgency] = created["reminder"]["id"]
+        later = (await reminders.create(create_arguments("later task"), user="user-alex"))
+        runner = asyncio.create_task(courier.run())
+        try:
+            for identifier in ids.values():
+                make_due(store, identifier, minutes_ago=0)
+            courier.poke()
+            async with asyncio.timeout(2):
+                while any(row(store, identifier)["status"] != "delivered"
+                          for identifier in ids.values()):
+                    await asyncio.sleep(0.01)
+        finally:
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+            await courier.close()
+        levels = {data["message"]: data["data"]["push"]["interruption-level"]
+                  for _, service, data, _ in home.calls if service == "mobile_app_alex_phone"}
+        assert levels == {"Quiet task": "passive", "Normal task": "active",
+                          "Urgent task": "time-sensitive"}
+        assert row(store, later["reminder"]["id"])["status"] == "scheduled"
+        assert json.loads(row(store, ids["normal"])["outcome"]) == {"push": ["Alex phone"]}
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.reminders"):
+        asyncio.run(scenario())
+    lines = [record.getMessage() for record in caplog.records]
+    assert sum("status=delivered speaker=none pushes=1" in line for line in lines) == 3
+    assert not any("task" in line for line in lines)  # Reminder text stays out of the logs.
+
+
+def test_a_push_falls_back_to_the_plain_notify_entity_and_reports_failures(tmp_path, monkeypatch):
+    async def scenario():
+        monkeypatch.setattr("bratan_ai.reminders.PUSH_RETRY_SECONDS", 0)
+        reminders, store, home = book(tmp_path)
+        app = SimpleNamespace(store=store, home=home, reminders=reminders,
+                              satellites=reminders.satellites, voice_slot=asyncio.Lock())
+        courier = Courier(app)
+        identifier = await created_id(reminders)
+        home.failing = {("notify", "mobile_app_alex_phone")}
+        make_due(store, identifier)
+        [claimed] = reminders.claim_due(datetime.now(UTC))
+        await courier.deliver(claimed)
+        assert [call[:2] for call in home.calls] == [
+            ("notify", "mobile_app_alex_phone"), ("notify", "send_message")]
+        assert home.calls[1][2] == {"title": "Братан", "message": "Buy milk"}
+        assert home.calls[1][3] == {"entity_id": "notify.alex_phone"}
+        assert row(store, identifier)["status"] == "delivered"
+
+        home.calls.clear()
+        home.failing.add(("notify", "send_message"))
+        identifier = await created_id(reminders)
+        make_due(store, identifier)
+        [claimed] = reminders.claim_due(datetime.now(UTC))
+        await courier.deliver(claimed)
+        assert len(home.calls) == 12  # Six attempts, each trying both ways.
+        stored = row(store, identifier)
+        assert stored["status"] == "failed"
+        assert json.loads(stored["outcome"]) == {"push": [], "push_failure": "notify_failed"}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"late_minutes": 90}, "too_late"),
+    ({"service": False}, "integration_missing"),
+    ({"speaker_state": "unavailable"}, "speaker_offline"),
+    ({"person_state": "not_home"}, "person_away"),
+    ({"paired": False}, "not_paired"),
+    ({"busy": True}, "speaker_busy"),
+    ({"announce_fails": True}, "speaker_unavailable"),
+    ({"no_callback": True}, "no_callback"),
+])
+def test_a_speaker_that_cannot_say_a_reminder_hands_it_to_the_phone_with_sound(
+        tmp_path, monkeypatch, change, reason):
+    async def scenario():
+        monkeypatch.setattr("bratan_ai.reminders.SPEAKER_WAIT", 0.05)
+        monkeypatch.setattr("bratan_ai.reminders.CALLBACK_SECONDS", 0.05)
+        monkeypatch.setattr("bratan_ai.reminders.synthesize", AsyncMock(return_value=b"\0\0"))
+        reminders, store, home = book(tmp_path)
+        if change.get("service") is False:
+            home.services.clear()
+        home.states[KITCHEN["entity_id"]] = change.get("speaker_state", "idle")
+        home.states["person.alex"] = change.get("person_state", "home")
+        if change.get("announce_fails"):
+            home.failing = {("bratan_voice", "announce")}
+        app = SimpleNamespace(store=store, home=home, reminders=reminders,
+                              satellites=reminders.satellites, voice_slot=asyncio.Lock())
+        if change.get("busy"):
+            await app.voice_slot.acquire()
+        courier = Courier(app)
+        identifier = (await reminders.create(create_arguments(room="Kitchen"),
+                                             user="user-alex"))["reminder"]["id"]
+        if change.get("paired") is False:  # The speaker's pairing was revoked since.
+            reminders.satellites.rows = reminders.satellites.rows[1:]
+        make_due(store, identifier, minutes_ago=change.get("late_minutes", 0))
+        [claimed] = reminders.claim_due(datetime.now(UTC))
+        await courier.deliver(claimed)
+        stored = row(store, identifier)
+        assert stored["status"] == "delivered"
+        assert json.loads(stored["outcome"]) == {"push": ["Alex phone"], "speaker": reason}
+        [push] = [data for _, service, data, _ in home.calls if service == "mobile_app_alex_phone"]
+        assert push["data"]["push"] == {"interruption-level": "active", "sound": "default"}
+        assert app.voice_slot.locked() == bool(change.get("busy"))
+        assert reminders.satellites.announcements == {}
+
+    asyncio.run(scenario())
+
+
+class BridgeSocket:
+    """The Home Assistant bridge's end of a speaker call to Bratan."""
+
+    def __init__(self):
+        self.inbound = asyncio.Queue()
+        self.outbound = asyncio.Queue()
+        self.audio = bytearray()
+        self.closed = None
+
+    async def recv(self):
+        message = await self.inbound.get()
+        if message is None:
+            raise ConnectionClosed(None, None)
+        return message
+
+    async def send(self, message):
+        if isinstance(message, bytes):
+            self.audio.extend(message)
+        else:
+            self.outbound.put_nowait(json.loads(message))
+
+    async def close(self, code=1000, reason=""):
+        self.closed = code
+
+    async def event(self, kind):
+        async with asyncio.timeout(3):
+            while (event := await self.outbound.get())["type"] != kind:
+                pass
+        return event["value"]
+
+    def speak(self):
+        self.inbound.put_nowait(VOICE * 4)
+        for _ in range(10):
+            self.inbound.put_nowait(QUIET * 10)
+
+
+def voice_fixtures(transcript, spoken):
+    class Transcriber:
+        def __init__(self, store, key, mark, *, model):
+            self.available = False
+            self.failure = None
+
+        async def open(self):
+            self.available = True
+
+        async def begin(self):
+            pass
+
+        async def append(self, pcm):
+            pass
+
+        async def commit(self):
+            return transcript
+
+        def settle(self):
+            pass
+
+        async def close(self):
+            pass
+
+    class Speech:
+        def __init__(self, store, key, mark, voice="cedar", *, model):
+            pass
+
+        async def open(self):
+            pass
+
+        async def speak(self, script, emit):
+            spoken.append(script)
+            await emit(b"ab" * len(script))
+
+        async def close(self):
+            pass
+
+    return Transcriber, Speech
+
+
+def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplog):
+    class Model:
+        def __init__(self):
+            self.note = None
+
+        async def stream(self, items, allowed, **kwargs):
+            if any(item.get("type") == "function_call_output" for item in items):
+                yield "Хорошо, напомню через десять минут."
+                yield ModelResult([])
+                return
+            self.note = next(item["content"] for item in items if item.get("role") == "developer"
+                             and "announcing a due reminder" in str(item["content"]))
+            identifier = re.search(r'"id": "(r_[a-z0-9]+)"', self.note)[1]
+            yield ModelResult([{"type": "function_call", "name": "update_reminder",
+                                "call_id": "snooze", "arguments": json.dumps({
+                                    "id": identifier, "operation": "change",
+                                    "when": when(in_minutes=10), "text": None, "delivery": None,
+                                    "room": None, "urgency": None})}])
+
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            runtime.store.save_settings("", 1_000_000, 10_000_000, live_pause_ms=2000)
+            home = FakeHome(speakers=[KITCHEN])
+            runtime.home = home
+            runtime.satellites.enabled = True
+            pairing = runtime.satellites.pair("Kitchen", speaker_entity=KITCHEN["entity_id"])
+            runtime.reminders = Reminders(runtime.store, home, runtime.satellites)
+            runtime.provider = model = Model()
+            courier = Courier(runtime)
+            created = await runtime.reminders.create(
+                create_arguments("вынуть пирог из духовки", room="Kitchen"), user=HOUSEHOLD)
+            identifier = created["reminder"]["id"]
+            make_due(runtime.store, identifier)
+            [claimed] = runtime.reminders.claim_due(datetime.now(UTC))
+
+            socket, calls, phrases, spoken = BridgeSocket(), [], [], []
+
+            def call_back(data):
+                # The integration opens a call that asks for this announcement.
+                calls.append(asyncio.create_task(runtime.satellites.announce(
+                    socket, runtime, {"id": pairing["id"], "speaker_entity": data["satellite"]},
+                    {"type": "announce", "announcement": data["announcement"],
+                     "call_id": "0123456789abcdef", "speaker_entity": data["satellite"]})))
+
+            home.on_announce = call_back
+
+            async def synthesized(store, key, text, emit, voice, *, model):
+                phrases.append(text)
+                await emit(b"\1\0" * 200)
+
+            Transcriber, Speech = voice_fixtures("Отложи на десять минут", spoken)
+            with (
+                patch("bratan_ai.reminders.stream_reply", synthesized),
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                delivery = asyncio.create_task(courier.deliver(claimed))
+                await socket.event("ready")
+                assert await socket.event("reply") == "Alex, напоминаю: вынуть пирог из духовки."
+                await socket.event("audio_end")
+                assert bytes(socket.audio) == chime() + b"\1\0" * 200
+                assert runtime.voice_slot.locked()
+                for control in ("playback_started", "playback_finished", "listen"):
+                    socket.inbound.put_nowait(control)
+                async with asyncio.timeout(3):
+                    await delivery
+                # The listener answers the reminder within the same call.
+                socket.speak()
+                await socket.event("audio_end")
+                for control in ("playback_finished", "listen", "stop"):
+                    socket.inbound.put_nowait(control)
+                async with asyncio.timeout(3):
+                    await calls[0]
+
+            assert phrases == ["Alex, напоминаю: вынуть пирог из духовки."]
+            assert spoken == ["Хорошо, напомню через десять минут."]
+            assert identifier in model.note
+            [push] = [data for _, service, data, _ in home.calls
+                      if service == "mobile_app_alex_phone"]
+            assert push["data"]["push"] == {"interruption-level": "passive"}
+            assert push["data"]["subtitle"] == "Напоминание · колонка: Kitchen"
+            stored = runtime.reminders.get(identifier)
+            assert (stored["status"], stored["repeats"]) == ("scheduled", 1)
+            assert timedelta(minutes=9) < due_in(stored) <= timedelta(minutes=10)
+            assert not runtime.voice_slot.locked()
+            assert runtime.satellites.announcements == {}
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        asyncio.run(scenario())
+    lines = [record.getMessage() for record in caplog.records]
+    assert any("event=announcement_sent" in line for line in lines)
+    assert any("event=closed" in line and "outcomes=announced,answered" in line for line in lines)
+    assert any("status=delivered speaker=played pushes=1" in line for line in lines)
+    assert not any("пирог" in line for line in lines)
+
+
+def due_in(reminder):
+    return datetime.fromisoformat(reminder["due"]) - datetime.now(UTC)
+
+
+def test_a_speaker_call_for_an_unknown_reminder_is_turned_away(tmp_path):
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            satellites = app.state.runtime.satellites
+            pairing = {"id": "pairing", "speaker_entity": KITCHEN["entity_id"]}
+            socket = BridgeSocket()
+            await satellites.announce(socket, app.state.runtime, pairing, {
+                "type": "announce", "announcement": "0" * 16,
+                "speaker_entity": KITCHEN["entity_id"]})
+            assert (await socket.event("skip")) is None
+            other = BridgeSocket()
+            await satellites.announce(other, app.state.runtime, pairing, {
+                "type": "announce", "announcement": "0" * 16,
+                "speaker_entity": STUDY["entity_id"]})
+            assert other.closed == 1008
+
+    asyncio.run(scenario())
+
+
+def test_the_dashboard_lists_reminders_and_saves_delivery_settings(tmp_path):
+    async def request(app, path, payload=None):
+        body = json.dumps(payload).encode() if payload is not None else b""
+        headers = [(b"x-bratan-request", b"1"), (b"content-type", b"application/json")]
+        queue = asyncio.Queue()
+        queue.put_nowait({"type": "http.request", "body": body, "more_body": False})
+        events = []
+
+        async def send(event):
+            events.append(event)
+
+        await app({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+                   "http_version": "1.1", "method": "POST" if payload is not None else "GET",
+                   "scheme": "http", "path": path, "query_string": b"", "root_path": "",
+                   "headers": headers, "client": ("127.0.0.1", 12345),
+                   "server": ("testserver", 80)}, queue.get, send)
+        content = b"".join(event.get("body", b"") for event in events[1:])
+        return events[0]["status"], json.loads(content) if content else None
+
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            assert await request(app, "/api/reminders") == (
+                200, {"available": False, "upcoming": [], "recent": []})
+            status, _ = await request(app, "/api/reminders", {"id": "r_x", "operation": "done"})
+            assert status == 400
+            runtime = app.state.runtime
+            runtime.reminders = Reminders(runtime.store, FakeHome(), Speakers())
+            created = await runtime.reminders.create(create_arguments(), user="user-alex")
+            status, listed = await request(app, "/api/reminders")
+            assert status == 200 and listed["available"] and listed["timezone"] == ZONE
+            assert [item["id"] for item in listed["upcoming"]] == [created["reminder"]["id"]]
+            assert await request(app, "/api/reminders", {
+                "id": created["reminder"]["id"], "operation": "cancel"}) == (204, None)
+            status, listed = await request(app, "/api/reminders")
+            assert listed["upcoming"] == [] and listed["recent"][0]["status"] == "cancelled"
+
+            status, overview = await request(app, "/api/settings", {
+                "reminder_evening": "20:30", "reminder_urgency_limit": "normal",
+                "reminder_after_speaker": "none"})
+            assert status == 200
+            assert {key: overview["settings"][key] for key in (
+                "reminder_morning", "reminder_evening", "reminder_urgency_limit",
+                "reminder_after_speaker")} == {
+                "reminder_morning": "09:00", "reminder_evening": "20:30",
+                "reminder_urgency_limit": "normal", "reminder_after_speaker": "none"}
+            for invalid in ({"reminder_night": "24:00"}, {"reminder_morning": "9:00"},
+                            {"reminder_urgency_limit": "critical"},
+                            {"reminder_after_speaker": "loud"}):
+                assert (await request(app, "/api/settings", invalid))[0] == 400
+
+    asyncio.run(scenario())

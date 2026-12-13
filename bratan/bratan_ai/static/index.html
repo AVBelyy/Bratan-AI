@@ -14,6 +14,7 @@
   <script defer src="static/usage.js"></script>
   <script defer src="static/voice.js"></script>
   <script defer src="static/workspace.js"></script>
+  <script defer src="static/reminders.js"></script>
 </head>
 <body>
   <header class="shell header">
@@ -24,6 +25,7 @@
     <nav aria-label="Братан AI">
       <button type="button" data-view="chat" aria-current="page">Chat</button>
       <button type="button" data-view="home">Devices</button>
+      <button type="button" data-view="reminders">Reminders</button>
       <button type="button" data-view="spending">Usage</button>
       <button type="button" data-view="settings">Settings</button>
     </nav>
@@ -174,6 +176,48 @@
             </div>
           </form>
         </details>
+      </section>
+    </section>
+
+    <section id="reminders" aria-labelledby="reminders-title" hidden>
+      <h2 class="page-title" id="reminders-title">Reminders</h2>
+      <p id="reminders-status" class="status" role="status"></p>
+      <section class="panel" aria-labelledby="upcoming-title">
+        <h3 id="upcoming-title">Upcoming</h3>
+        <p id="reminders-unavailable" hidden>Reminders need Home Assistant. The demo has no phones or speakers.</p>
+        <p id="reminders-empty" hidden>No reminders yet. Ask Братан in chat or on a speaker, for example “remind me tomorrow evening to buy milk”. Reminders arrive as a push on your phone, or on a speaker when you name a room.</p>
+        <div id="reminder-list"></div>
+      </section>
+      <details class="panel" id="reminder-history-panel" hidden>
+        <summary>Last 7 days</summary>
+        <div id="reminder-history"></div>
+      </details>
+      <section class="panel settings-panel" aria-labelledby="reminder-settings-title">
+        <form id="reminder-settings-form">
+          <h3 id="reminder-settings-title">Delivery</h3>
+          <p class="muted">Times used when a reminder names only a part of the day.</p>
+          <div class="setting-row"><label for="reminder-morning">Morning <small>Also used for a date without a time.</small></label><input id="reminder-morning" type="time" required></div>
+          <div class="setting-row"><label for="reminder-afternoon">Afternoon</label><input id="reminder-afternoon" type="time" required></div>
+          <div class="setting-row"><label for="reminder-evening">Evening</label><input id="reminder-evening" type="time" required></div>
+          <div class="setting-row"><label for="reminder-night">Night</label><input id="reminder-night" type="time" required></div>
+          <div class="setting-row">
+            <label for="reminder-urgency-limit">Most urgent push <small>Urgent pushes break through Focus on iPhone. Братан marks a reminder urgent only when you say so.</small></label>
+            <select id="reminder-urgency-limit">
+              <option value="urgent">Urgent</option>
+              <option value="normal">Normal</option>
+              <option value="quiet">Quiet</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="reminder-after-speaker">Phone push after a speaker reminder <small>A speaker that cannot play a reminder always hands it to the phone with sound.</small></label>
+            <select id="reminder-after-speaker">
+              <option value="quiet">Quiet</option>
+              <option value="normal">With sound</option>
+              <option value="none">None</option>
+            </select>
+          </div>
+          <div class="button-row"><button type="submit" class="primary" disabled>Save reminder settings</button><p id="reminder-settings-status" class="status" role="status"></p></div>
+        </form>
       </section>
     </section>
 

@@ -449,6 +449,7 @@ let settingsView = "voice-settings";
 
 const dashboardRoutes = new Map([
   ["chat", ["chat"]],
+  ["reminders", ["reminders"]],
   ["usage", ["spending"]],
   ["devices/inventory", ["home", "inventory"]],
   ["devices/speakers", ["home", "speakers"]],
@@ -575,6 +576,7 @@ function showView(id, panel) {
   if (id === "home") return showDevices(panel);
   if (id === "settings") return showSettings(panel);
   if (id === "spending") return loadUsage().catch((error) => showStatus("spending", error.message));
+  if (id === "reminders") return loadReminders().catch((error) => showStatus("reminders", error.message));
   return openChatRoute(panel);
 }
 

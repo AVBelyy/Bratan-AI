@@ -41,6 +41,22 @@ def function(name, description, properties, *, required=None):
 
 
 NULL_STRING = {"type": ["string", "null"]}
+REMINDER_WHEN = {
+    "type": "object",
+    "description": "HA local time. Fill the fields the user gave and set the rest to null.",
+    "properties": {
+        "date": {"type": ["string", "null"],
+                 "description": "YYYY-MM-DD for any day but today; null for the next occurrence."},
+        "time": {"type": ["string", "null"], "description": "HH:MM, 24-hour, when stated."},
+        "part_of_day": {"type": ["string", "null"],
+                        "enum": ["morning", "afternoon", "evening", "night", None],
+                        "description": "For a vague time such as 'вечером'; time stays null."},
+        "in_minutes": {"type": ["integer", "null"], "minimum": 1,
+                       "description": "For a delay such as 'через 20 минут'; others null."},
+    },
+    "required": ["date", "time", "part_of_day", "in_minutes"],
+    "additionalProperties": False,
+}
 TOOLS = [
     function(
         "find_home_setup",
@@ -202,6 +218,50 @@ TOOLS = [
         {
             "text": {"type": "string"},
         },
+    ),
+    function(
+        "create_reminder",
+        "Schedule a reminder when the user asks to be reminded. It arrives as a push on the "
+        "recipient's phone. It is said on a home speaker instead only when the user names the "
+        "room to say it in (room) or asks for the speaker, e.g. 'на колонке' (delivery speaker; "
+        "from a speaker that means this speaker). A room where the task happens, as in 'полить "
+        "цветы в зале', is not a delivery room. text: what to remind about, short, in the "
+        "user's language, without the time ('сходить в магазин'). person: null for the "
+        "requester, else the household member's name. urgency: normal unless the user calls it "
+        "urgent or important, or asks for a silent one (quiet). icon: an MDI icon for the task, "
+        "such as mdi:cart, or null. A status other than scheduled created nothing: ask one "
+        "short question. On success confirm the returned local time and where it will sound.",
+        {
+            "text": {"type": "string"},
+            "when": REMINDER_WHEN,
+            "person": NULL_STRING,
+            "delivery": {"type": "string", "enum": ["push", "speaker"]},
+            "room": NULL_STRING,
+            "urgency": {"type": "string", "enum": ["quiet", "normal", "urgent"]},
+            "icon": NULL_STRING,
+        },
+    ),
+    function(
+        "update_reminder",
+        "Change, finish or cancel a reminder by its id from the upcoming reminders or "
+        "list_reminders. change: give only what changes and null for the rest; a new when "
+        "also reschedules a delivered reminder (snooze). done marks it completed; cancel "
+        "removes it.",
+        {
+            "id": {"type": "string"},
+            "operation": {"type": "string", "enum": ["change", "done", "cancel"]},
+            "when": {"anyOf": [{"type": "null"}, REMINDER_WHEN]},
+            "text": NULL_STRING,
+            "delivery": {"type": ["string", "null"], "enum": ["push", "speaker", None]},
+            "room": NULL_STRING,
+            "urgency": {"type": ["string", "null"], "enum": ["quiet", "normal", "urgent", None]},
+        },
+    ),
+    function(
+        "list_reminders",
+        "List reminders with ids, local times, recipients and where they sound: upcoming, or "
+        "recent ones (delivered, done, cancelled or failed in the last 7 days) with outcomes.",
+        {"scope": {"type": "string", "enum": ["upcoming", "recent"]}},
     ),
     *HISTORY_TOOLS,
 ]
@@ -492,6 +552,9 @@ DATA_SCHEMAS = {
     "read_history_result": {"type": "object"},
     "request_camera": {"type": "object"},
     "propose_memory": object_schema({"status": STRING, "memory_id": STRING}),
+    "create_reminder": {"type": "object"},
+    "update_reminder": {"type": "object"},
+    "list_reminders": {"type": "object"},
 }
 ERROR_SCHEMA = object_schema({"error": STRING})
 
