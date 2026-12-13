@@ -21,6 +21,7 @@ from bratan_ai.reminders import (
     Courier,
     Reminders,
     chime,
+    from_now,
     push_content,
     resolve_due,
     spoken_phrase,
@@ -42,8 +43,13 @@ VOICE = pack("<h", 1000) * (MIC_BLOCK // 2)
 QUIET = bytes(MIC_BLOCK)
 
 
-def when(date=None, time=None, part_of_day=None, in_minutes=None):
-    return {"date": date, "time": time, "part_of_day": part_of_day, "in_minutes": in_minutes}
+def when(date=None, time=None, part_of_day=None, delay=None, delay_unit=None):
+    return {"date": date, "time": time, "part_of_day": part_of_day, "delay": delay,
+            "delay_unit": delay_unit}
+
+
+def after(amount, unit="minutes"):
+    return when(delay=amount, delay_unit=unit)
 
 
 def person(entity_id, name, user_id=None, phones=(PHONE,)):
@@ -137,7 +143,7 @@ async def created_id(reminders, **changes):
 
 
 def create_arguments(text="buy milk", **changes):
-    return {"text": text, "when": when(in_minutes=30), "person": None, "delivery": "push",
+    return {"text": text, "when": after(30), "person": None, "delivery": "push",
             "room": None, "urgency": "normal", "icon": None, **changes}
 
 
@@ -152,17 +158,40 @@ def test_when_names_the_next_matching_local_moment():
         2026, 12, 14, 7, 15, tzinfo=zone)
     assert resolve_due(when(date="2026-12-14", time="18:30", part_of_day="evening"), now,
                        SETTINGS) == datetime(2026, 12, 14, 18, 30, tzinfo=zone)
-    assert resolve_due(when(in_minutes=45), now, SETTINGS) == datetime(
-        2026, 12, 14, 0, 15, tzinfo=zone)
-    # A delay counts real minutes across the change to summer time.
+    assert resolve_due(after(45), now, SETTINGS) == datetime(2026, 12, 14, 0, 15, tzinfo=zone)
+    # A delay keeps the unit it was said in: '30 секунд' is not 30 minutes.
+    assert resolve_due(after(30, "seconds"), now, SETTINGS) == now + timedelta(seconds=30)
+    assert resolve_due(after(0.5), now, SETTINGS) == now + timedelta(seconds=30)
+    assert resolve_due(after(1.5, "hours"), now, SETTINGS) == now + timedelta(minutes=90)
+    # Hours count real time across the change to summer time; days keep the clock time.
     spring = datetime(2026, 3, 29, 1, 30, tzinfo=zone)
-    assert resolve_due(when(in_minutes=60), spring, SETTINGS).isoformat() == (
+    assert resolve_due(after(1, "hours"), spring, SETTINGS).isoformat() == (
         "2026-03-29T03:30:00+02:00")
+    saturday = datetime(2026, 3, 28, 16, 45, tzinfo=zone)
+    assert resolve_due(after(1, "days"), saturday, SETTINGS).isoformat() == (
+        "2026-03-29T16:45:00+02:00")
+    assert resolve_due(after(2, "weeks"), now, SETTINGS) == datetime(
+        2026, 12, 27, 23, 30, tzinfo=zone)
     for invalid in (when(), when(date="2026-12-13", time="20:00"), when(time="7pm"),
-                    when(date="13.12.2026", time="20:00"), when(in_minutes=5, time="20:00"),
-                    when(date="2028-01-01"), when(in_minutes=0), when(part_of_day="dawn"), None):
+                    when(date="13.12.2026", time="20:00"),
+                    {**after(5), "time": "20:00"}, when(date="2028-01-01"),
+                    after(0), after(0.5, "seconds"), after(9000, "hours"), after(53, "weeks"),
+                    after(1e300, "hours"), after(2, "months"), after(True),
+                    after(float("nan")), after("30"), when(delay=30),
+                    when(delay_unit="minutes"), when(part_of_day="dawn"), None):
         with pytest.raises(AppError):
             resolve_due(invalid, now, SETTINGS)
+
+
+def test_a_confirmation_can_say_how_far_ahead_a_reminder_is():
+    now = datetime(2026, 12, 13, 16, 35, 48, tzinfo=ZoneInfo(ZONE))
+    expected = {timedelta(seconds=30): "30 s", timedelta(seconds=119): "119 s",
+                timedelta(minutes=30): "30 min", timedelta(minutes=90): "90 min",
+                timedelta(hours=2): "2 h", timedelta(hours=26, minutes=25): "26 h 25 min",
+                timedelta(days=3): "3 d", timedelta(days=3, hours=2): "3 d 2 h",
+                timedelta(seconds=-5): "0 s"}
+    for ahead, text in expected.items():
+        assert from_now(now + ahead, now) == text
 
 
 def test_people_reach_companion_phones_through_their_device_trackers():
@@ -219,6 +248,12 @@ def test_a_reminder_goes_to_the_requester_and_a_speaker_only_when_asked(tmp_path
         result = await reminders.create(create_arguments("  buy   milk "), user="user-alex")
         assert result["status"] == "scheduled"
         assert result["delivery"] == {"push_to": ["Alex phone"]}
+        assert result["from_now"] == "30 min"
+        soon = await reminders.create(create_arguments(when=after(30, "seconds")),
+                                      user="user-alex")
+        assert soon["from_now"] == "30 s"
+        due = datetime.fromisoformat(row(store, soon["reminder"]["id"])["due"])
+        assert timedelta(seconds=28) <= due - datetime.now(UTC) <= timedelta(seconds=30)
         stored = row(store, result["reminder"]["id"])
         assert (stored["text"], stored["person"], stored["speaker"], stored["origin"]) == (
             "buy milk", "person.alex", None, "chat")
@@ -296,9 +331,9 @@ def test_reminders_snooze_finish_and_cancel_without_losing_a_snooze(tmp_path):
         assert claimed["id"] == identifier and row(store, identifier)["status"] == "delivering"
         # The listener postpones the reminder while it is being said.
         snoozed = await reminders.update(
-            {"id": identifier, "operation": "change", **changes, "when": when(in_minutes=10)},
+            {"id": identifier, "operation": "change", **changes, "when": after(10)},
             user=HOUSEHOLD)
-        assert snoozed["status"] == "updated"
+        assert (snoozed["status"], snoozed["from_now"]) == ("updated", "10 min")
         reminders.settle(identifier, "delivered", {"push": ["Alex phone"]})
         stored = row(store, identifier)
         assert (stored["status"], stored["repeats"]) == ("scheduled", 1)
@@ -308,7 +343,7 @@ def test_reminders_snooze_finish_and_cancel_without_losing_a_snooze(tmp_path):
         moved = await reminders.update(
             {"id": identifier, "operation": "change", **changes, "text": "buy oat milk",
              "room": "Study"}, user="user-alex")
-        assert moved["reminder"]["where"] == "speaker: Study"
+        assert moved["reminder"]["where"] == "speaker: Study" and "from_now" not in moved
         assert row(store, identifier)["text"] == "buy oat milk"
         back = await reminders.update(
             {"id": identifier, "operation": "change", **changes, "delivery": "push"},
@@ -608,7 +643,7 @@ def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplo
             yield ModelResult([{"type": "function_call", "name": "update_reminder",
                                 "call_id": "snooze", "arguments": json.dumps({
                                     "id": identifier, "operation": "change",
-                                    "when": when(in_minutes=10), "text": None, "delivery": None,
+                                    "when": after(10), "text": None, "delivery": None,
                                     "room": None, "urgency": None})}])
 
     async def scenario():

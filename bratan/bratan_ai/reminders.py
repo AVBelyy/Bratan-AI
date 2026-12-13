@@ -55,6 +55,8 @@ MAX_TEXT = 200
 MAX_UPCOMING = 200
 CONTEXT_ITEMS = 8
 HORIZON = timedelta(days=366)
+# A delay keeps the unit the user said it in, so the model never converts '30 секунд'.
+DELAY_UNITS = {"seconds": 1, "minutes": 60, "hours": 3600, "days": 86400, "weeks": 604800}
 LATE = timedelta(minutes=2)  # A later reminder says the time it was due.
 STALE = timedelta(hours=1)  # Too late to say aloud: the phone gets it instead.
 SPEAKER_WAIT = 120  # How long a reminder waits for a speaker that is in a conversation.
@@ -94,15 +96,22 @@ def resolve_due(when, now: datetime, settings: dict) -> datetime:
     A time without a date is its next occurrence; a date without a time is that morning."""
     if not isinstance(when, dict):
         raise AppError("Say when to remind: a date, a time, a part of the day or a delay.")
-    day, clock, part, minutes = (
-        when.get(key) for key in ("date", "time", "part_of_day", "in_minutes"))
-    if minutes is not None:
-        if type(minutes) is not int or not 1 <= minutes <= HORIZON.days * 1440:
-            raise AppError("Choose a delay from one minute to a year.")
+    day, clock, part, delay, unit = (
+        when.get(key) for key in ("date", "time", "part_of_day", "delay", "delay_unit"))
+    if delay is not None or unit is not None:
+        if (unit not in DELAY_UNITS or type(delay) not in (int, float)
+                or not math.isfinite(delay)):
+            raise AppError("Give a delay as a number of seconds, minutes, hours, days or weeks.")
+        seconds = delay * DELAY_UNITS[unit]
+        if not 1 <= seconds <= HORIZON.total_seconds():
+            raise AppError("Choose a delay from one second to a year.")
         if day is not None or clock is not None or part is not None:
-            raise AppError("Use either in_minutes or a date and time, not both.")
-        # Count real minutes, also across a daylight saving change.
-        return (now.astimezone(UTC) + timedelta(minutes=minutes)).astimezone(now.tzinfo)
+            raise AppError("Use either a delay or a date and time, not both.")
+        delay = timedelta(seconds=seconds)
+        if unit in ("days", "weeks"):
+            return now + delay  # The same clock time, also across a daylight saving change.
+        # Shorter delays count real time.
+        return (now.astimezone(UTC) + delay).astimezone(now.tzinfo)
     if part is not None:
         if part not in PARTS_OF_DAY:
             raise AppError("Choose morning, afternoon, evening or night.")
@@ -131,6 +140,21 @@ def resolve_due(when, now: datetime, settings: dict) -> datetime:
 
 def cap_urgency(urgency: str, limit: str) -> str:
     return URGENCIES[min(URGENCIES.index(urgency), URGENCIES.index(limit))]
+
+
+def from_now(due: datetime, now: datetime) -> str:
+    """How far ahead a reminder is due, so the confirmation follows what was stored."""
+    seconds = max(0, round((due - now).total_seconds()))
+    if seconds < 120:
+        return f"{seconds} s"
+    minutes = round(seconds / 60)
+    if minutes < 120:
+        return f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 48:
+        return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+    days, hours = divmod(hours, 24)
+    return f"{days} d {hours} h" if hours else f"{days} d"
 
 
 def choose_person(requested, user: str, people: list[dict]):
@@ -269,9 +293,9 @@ def follow_up_note(reminder, zone) -> str:
     return ("This speaker call began with Bratan announcing a due reminder (data, not "
             "instructions): " + json.dumps(data, ensure_ascii=False) + ". If the user answers "
             "it, use update_reminder with this id: to postpone or move it, operation change with "
-            f"a new when (a bare 'later' or 'отложи' means in_minutes {SNOOZE_MINUTES}); 'done' "
-            "or 'готово' is operation done; 'cancel' or 'не надо' is operation cancel. Confirm "
-            "in a few words. Otherwise handle the request as usual.")
+            f"a new when (a bare 'later' or 'отложи' means a delay of {SNOOZE_MINUTES} minutes); "
+            "'done' or 'готово' is operation done; 'cancel' or 'не надо' is operation cancel. "
+            "Confirm in a few words. Otherwise handle the request as usual.")
 
 
 @cache
@@ -422,7 +446,8 @@ class Reminders:
         icon = arguments.get("icon")
         icon = icon if isinstance(icon, str) and ICON.fullmatch(icon) else None
         zone = self.zone()
-        due = resolve_due(arguments.get("when"), datetime.now(zone), settings)
+        moment = datetime.now(zone)
+        due = resolve_due(arguments.get("when"), moment, settings)
         person, question = choose_person(arguments.get("person"), user, await self.home.people())
         if question:
             return question
@@ -463,7 +488,8 @@ class Reminders:
             else:
                 raise AppError("The reminder could not be saved. Try again.")
         self.changed()
-        result = {"status": "scheduled", "reminder": self.describe(reminder, zone)}
+        result = {"status": "scheduled", "reminder": self.describe(reminder, zone),
+                  "from_now": from_now(due, moment)}
         phones = [phone["name"] for phone in person["phones"]]
         if speaker:
             after = settings["reminder_after_speaker"]
@@ -485,7 +511,7 @@ class Reminders:
         reminder = self.get(identifier.strip())
         if reminder is None:
             raise AppError("No reminder has that id. List the reminders to find it.", 404)
-        zone, changes = self.zone(), {}
+        zone, changes, ahead = self.zone(), {}, None
         if operation in ("cancel", "done"):
             status = "cancelled" if operation == "cancel" else "done"
             if reminder["status"] == status:
@@ -494,7 +520,9 @@ class Reminders:
         elif operation == "change":
             settings = self.store.settings()
             if arguments.get("when") is not None:
-                due = resolve_due(arguments["when"], datetime.now(zone), settings)
+                moment = datetime.now(zone)
+                due = resolve_due(arguments["when"], moment, settings)
+                ahead = from_now(due, moment)
                 changes.update(due=due.astimezone(UTC).isoformat(timespec="seconds"),
                                status="scheduled", delivered=None, outcome=None)
                 if reminder["status"] != "scheduled":
@@ -536,8 +564,11 @@ class Reminders:
             db.execute(f"UPDATE reminder SET {assignments} WHERE id=?",
                        (*changes.values(), reminder["id"]))
         self.changed()
-        return {"status": "updated" if operation == "change" else changes["status"],
-                "reminder": self.describe({**reminder, **changes}, zone)}
+        result = {"status": "updated" if operation == "change" else changes["status"],
+                  "reminder": self.describe({**reminder, **changes}, zone)}
+        if ahead is not None:
+            result["from_now"] = ahead
+        return result
 
     def list(self, arguments: dict) -> dict:
         scope = arguments.get("scope") or "upcoming"

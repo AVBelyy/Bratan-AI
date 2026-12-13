@@ -51,10 +51,15 @@ REMINDER_WHEN = {
         "part_of_day": {"type": ["string", "null"],
                         "enum": ["morning", "afternoon", "evening", "night", None],
                         "description": "For a vague time such as 'вечером'; time stays null."},
-        "in_minutes": {"type": ["integer", "null"], "minimum": 1,
-                       "description": "For a delay such as 'через 20 минут'; others null."},
+        "delay": {"type": ["number", "null"],
+                  "description": "For a delay such as 'через 30 секунд', 'через 2 часа' or "
+                  "'через 3 дня': the amount as said, in delay_unit; date, time and part_of_day "
+                  "stay null."},
+        "delay_unit": {"type": ["string", "null"],
+                       "enum": ["seconds", "minutes", "hours", "days", "weeks", None],
+                       "description": "The unit the user said the delay in; do not convert."},
     },
-    "required": ["date", "time", "part_of_day", "in_minutes"],
+    "required": ["date", "time", "part_of_day", "delay", "delay_unit"],
     "additionalProperties": False,
 }
 TOOLS = [
@@ -230,7 +235,8 @@ TOOLS = [
         "requester, else the household member's name. urgency: normal unless the user calls it "
         "urgent or important, or asks for a silent one (quiet). icon: an MDI icon for the task, "
         "such as mdi:cart, or null. A status other than scheduled created nothing: ask one "
-        "short question. On success confirm the returned local time and where it will sound.",
+        "short question. On success confirm when it is due as returned (local time, or "
+        "from_now for a delay) and where it will sound.",
         {
             "text": {"type": "string"},
             "when": REMINDER_WHEN,
