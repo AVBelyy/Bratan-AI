@@ -48,6 +48,10 @@ bratan_voice:
 
 4. Restart Core. Say «Братан», ask a question, and ask a follow-up after the listening indicator returns. Say `stop` to end the conversation. With a publicly trusted certificate, omit `ca_file` and use the certificate's hostname in `url`. The speaker must be able to reach the internal Home Assistant URL for the audio announcement.
 
+Later changes to the `bratan_voice` configuration, such as a new speaker, a new token or other wake words, take effect with the `bratan_voice.reload` action (Developer tools → Actions) instead of a Core restart. A speaker whose settings changed reconnects at once, which ends a call it has open; calls on the other speakers go on. Restart Core after updating the integration's files.
+
+The integration uses private parts of Home Assistant's ESPHome entities, all named in `internals.py`. If a Home Assistant update renames one, the integration logs which one and leaves the speaker with its stock Assist pipeline until the integration is updated.
+
 Assign the speaker's room in Home Assistant to use requests such as “what's the temperature in here?” Bratan uses the `assist_satellite` entity's assigned room, falling back to the device room. Household thread selection remains shared across speakers. Renaming the device or changing its room keeps its pairing. If you change the `assist_satellite` entity ID, issue a token for the new ID and update the bridge configuration.
 
 The integration uses the native ESPHome Assist subscription in Home Assistant Core 2026.12. Check it after a Core or device firmware update. Other ESPHome speakers can use the same path if they expose native TCP microphone audio and a separate announcement player, and report native voice announcement completion. Add each speaker as another entry under `speakers` with its own pairing token.

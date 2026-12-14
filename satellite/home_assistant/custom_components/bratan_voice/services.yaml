@@ -17,3 +17,8 @@ announce:
       required: true
       selector:
         text:
+reload:
+  name: Reload
+  description: >-
+    Applies the bratan_voice configuration from configuration.yaml without restarting Home
+    Assistant. Speakers whose settings changed reconnect; calls on the others go on.

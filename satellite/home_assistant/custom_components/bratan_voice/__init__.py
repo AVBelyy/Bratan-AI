@@ -1,4 +1,6 @@
-"""Keep ESPHome's native wake detection and route selected calls to Bratan."""
+"""Keep ESPHome's native wake detection and route selected calls to Bratan.
+
+`bratan_voice.reload` applies configuration.yaml changes without restarting Home Assistant."""
 
 import logging
 import ssl
@@ -25,14 +27,17 @@ from homeassistant.components.esphome.assist_satellite import EsphomeAssistSatel
 from homeassistant.components.esphome.media_player import EsphomeMediaPlayer
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.components.media_player.const import DATA_COMPONENT as PLAYERS
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, SERVICE_RELOAD
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 from homeassistant.helpers.network import NoURLAvailableError, get_url
+from homeassistant.helpers.reload import async_integration_yaml_config
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.start import async_at_started
 
+from . import internals
 from .audio import (
     LIVE_RATE,
     SAMPLE_BYTES,
@@ -209,7 +214,7 @@ class Speaker:
         self.prime_ms = prime_ms
         self.base_url = get_url(hass, allow_external=False).rstrip("/")
         self.format, self.rate, self.channels = announcement_format(
-            getattr(player._static_info, "supported_formats", None), stream)
+            internals.player_formats(player), stream)
         self.playback = None
         self.text = ""
         self.key = None
@@ -233,10 +238,7 @@ class Speaker:
         self.event(EVENT.VOICE_ASSISTANT_STT_START)
 
     def command(self, **kwargs):
-        self.native.cli.media_player_command(
-            self.player._key, device_id=self.player._static_info.device_id,
-            announcement=True, **kwargs,
-        )
+        internals.player_command(self.native, self.player, announcement=True, **kwargs)
 
     def url(self, key, extension="wav"):
         return f"{self.base_url}{PLAYBACK_PATH}/{key}.{extension}"
@@ -373,11 +375,11 @@ class Speaker:
 class Binding:
     """Wrap only the configured native entity and preserve its other Assist routes."""
 
-    def __init__(self, hass, native, player, endpoint, options, view):
+    def __init__(self, hass, native, player, speakers, options, view):
         self.hass = hass
         self.native = native
         self.player = player
-        self.endpoint = endpoint
+        self.speakers = speakers
         self.options = options
         self.view = view
         self.wake_words = {value.strip().casefold() for value in options["wake_words"]}
@@ -386,10 +388,7 @@ class Binding:
         # When the device last logged a word outside a call, and which: usually the wake word of
         # the call it is about to start.
         self.heard = None
-        self.stock = (
-            native.handle_pipeline_start, native.handle_pipeline_stop, native.handle_audio,
-            native.handle_announcement_finished,
-        )
+        self.stock = internals.voice_handlers(native)
         self.handlers = (self.start, self.stop, self.capture, self.announcement_finished)
         self.rewire(self.handlers)
         self.unsubscribe_player = async_track_state_change_event(
@@ -404,12 +403,7 @@ class Binding:
             self.unsubscribe_logs = None
 
     def rewire(self, handlers):
-        native = self.native
-        native._async_unsubscribe_voice_assistant()
-        (native.handle_pipeline_start, native.handle_pipeline_stop, native.handle_audio,
-         native.handle_announcement_finished) = handlers
-        if native.available:
-            native._async_subscribe_voice_assistant()
+        internals.route_voice(self.native, handlers)
 
     async def start(self, conversation, flags, audio_settings, wake_word, wake_audio=None):
         phrase = wake_word or (wake_audio.wake_word_id if wake_audio is not None else "")
@@ -437,7 +431,7 @@ class Binding:
                 conversation, flags, audio_settings, wake_word, wake_audio,
             )
         # An announcement or ordinary Assist run on the same device still owns the mic.
-        if self.native._pipeline_task and not self.native._pipeline_task.done():
+        if internals.pipeline_running(self.native):
             return 0
         try:
             speaker = Speaker(self.hass, self.native, self.player, self.view,
@@ -445,7 +439,7 @@ class Binding:
         except NoURLAvailableError:
             _LOGGER.warning("Bratan Live requires an internal Home Assistant URL for playback")
             return None
-        client, url, tls = self.endpoint
+        client, url, tls = self.speakers.endpoint
         self.call = BridgeCall(client, url, self.options["token"], tls, speaker,
                                speaker_entity=self.options["satellite"],
                                wake_sound_ms=self.options["wake_sound_ms"], wake_audio=wake_audio,
@@ -456,8 +450,7 @@ class Binding:
 
     def announce(self, announcement):
         """Open a call that says a due reminder Bratan asked for; False if the speaker is busy."""
-        if self.call is not None or (
-                self.native._pipeline_task and not self.native._pipeline_task.done()):
+        if self.call is not None or internals.pipeline_running(self.native):
             return False
         try:
             speaker = Speaker(self.hass, self.native, self.player, self.view,
@@ -465,7 +458,7 @@ class Binding:
         except NoURLAvailableError:
             _LOGGER.warning("Bratan Live requires an internal Home Assistant URL for playback")
             return False
-        client, url, tls = self.endpoint
+        client, url, tls = self.speakers.endpoint
         self.call = BridgeCall(client, url, self.options["token"], tls, speaker,
                                speaker_entity=self.options["satellite"],
                                announcement=announcement)
@@ -533,25 +526,98 @@ class Binding:
             self.rewire(self.stock)
 
 
+class Speakers:
+    """The configured speakers and the bindings attached to them.
+
+    A reload applies a new configuration. A speaker whose options changed, or that was removed,
+    is detached at once and attaches again with its new options; calls on the others go on.
+    New calls use the new address and CA file."""
+
+    def __init__(self, hass, view):
+        self.hass = hass
+        self.view = view
+        self.options = {}
+        self.endpoint = None
+        self.bindings = {}
+        self.unsupported = {}
+
+    async def configure(self, settings):
+        speakers = {item["satellite"]: item for item in settings["speakers"]}
+        if len(speakers) != len(settings["speakers"]):
+            raise HomeAssistantError("Configure each Bratan Live satellite once")
+        if len({item["token"] for item in speakers.values()}) != len(speakers):
+            raise HomeAssistantError(
+                "Pair each Bratan speaker with its own token in Secrets → Home speakers")
+        try:
+            tls = await self.hass.async_add_executor_job(
+                partial(ssl.create_default_context, cafile=settings.get("ca_file")))
+        except OSError as error:
+            raise HomeAssistantError(f"Bratan Live cannot load its CA file: {error}") from error
+        self.endpoint = async_get_clientsession(self.hass), settings["url"], tls
+        for name in [name for name, binding in self.bindings.items()
+                     if speakers.get(name) != binding.options]:
+            self.bindings.pop(name).close()
+        self.options = speakers
+        self.unsupported.clear()
+
+    async def reconcile(self, _=None):
+        satellites, players = self.hass.data.get(SATELLITES), self.hass.data.get(PLAYERS)
+        for name, options in self.options.items():
+            native = satellites and satellites.get_entity(name)
+            player = players and players.get_entity(options["player"])
+            binding = self.bindings.get(name)
+            if binding and (binding.native is not native or binding.player is not player
+                            or not native.available or not player.available):
+                binding.close()
+                del self.bindings[name]
+            if (name in self.bindings or not isinstance(native, EsphomeAssistSatellite)
+                    or not isinstance(player, EsphomeMediaPlayer)
+                    or not native.available or not player.available):
+                continue
+            if absent := internals.missing(native, player):
+                if self.unsupported.get(name) != absent:
+                    self.unsupported[name] = absent
+                    _LOGGER.error(
+                        "Bratan Live cannot attach to %s: this Home Assistant version changed "
+                        "the ESPHome internals it uses (%s). Update bratan_voice; the speaker "
+                        "keeps its stock Assist meanwhile", name, ", ".join(absent))
+                continue
+            if not internals.same_device(native, player) or not internals.subscribed(native):
+                continue
+            try:
+                self.bindings[name] = Binding(self.hass, native, player, self, options, self.view)
+            except APIConnectionError:
+                continue
+            formats = internals.player_formats(player)
+            kind, rate, channels = announcement_format(formats, options["stream"])
+            declared = [
+                f"{getattr(item, 'format', '?')}/{getattr(item, 'sample_rate', 0)}/"
+                f"{getattr(item, 'num_channels', 0)}/{getattr(item, 'purpose', '?')}"
+                for item in formats or []
+            ]
+            _LOGGER.info("Bratan Live attached to %s: replies as %s %d Hz %d ch%s "
+                         "(declared formats: %s)", name, kind, rate, channels,
+                         f", streamed after {options['prime_ms']} ms" if kind == "flac" else "",
+                         ", ".join(declared) or "none")
+
+    def close(self):
+        for binding in self.bindings.values():
+            binding.close()
+        self.bindings.clear()
+
+
 async def async_setup(hass, config):
-    settings = config[DOMAIN]
-    speakers = {item["satellite"]: item for item in settings["speakers"]}
-    if len(speakers) != len(settings["speakers"]):
-        _LOGGER.error("Configure each Bratan Live satellite once")
-        return False
-    if len({item["token"] for item in speakers.values()}) != len(speakers):
-        _LOGGER.error("Pair each Bratan speaker with its own token in Secrets → Home speakers")
-        return False
-    tls = await hass.async_add_executor_job(
-        lambda: ssl.create_default_context(cafile=settings.get("ca_file")),
-    )
-    endpoint = async_get_clientsession(hass), settings["url"], tls
     view = AudioView()
+    speakers = Speakers(hass, view)
+    try:
+        await speakers.configure(config[DOMAIN])
+    except HomeAssistantError as error:
+        _LOGGER.error("%s", error)
+        return False
     hass.http.register_view(view)
-    bindings = {}
 
     async def announce(call):
-        binding = bindings.get(call.data["satellite"])
+        binding = speakers.bindings.get(call.data["satellite"])
         if binding is None:
             raise HomeAssistantError("Bratan Live is not attached to this speaker")
         if not binding.announce(call.data["announcement"]):
@@ -563,44 +629,25 @@ async def async_setup(hass, config):
         vol.Required("announcement"): vol.Match(r"^[a-f0-9]{16}$"),
     }))
 
-    async def reconcile(_):
-        satellites, players = hass.data.get(SATELLITES), hass.data.get(PLAYERS)
-        for name, options in speakers.items():
-            native = satellites and satellites.get_entity(name)
-            player = players and players.get_entity(options["player"])
-            binding = bindings.get(name)
-            if binding and (binding.native is not native or binding.player is not player
-                            or not native.available or not player.available):
-                binding.close()
-                del bindings[name]
-            if (name not in bindings and isinstance(native, EsphomeAssistSatellite)
-                    and isinstance(player, EsphomeMediaPlayer) and native.available
-                    and player.available and native.cli is player._client
-                    and native._unsubscribe_voice_assistant is not None):
-                try:
-                    bindings[name] = Binding(hass, native, player, endpoint, options, view)
-                except APIConnectionError:
-                    continue
-                kind, rate, channels = announcement_format(
-                    getattr(player._static_info, "supported_formats", None), options["stream"])
-                declared = [
-                    f"{getattr(item, 'format', '?')}/{getattr(item, 'sample_rate', 0)}/"
-                    f"{getattr(item, 'num_channels', 0)}/{getattr(item, 'purpose', '?')}"
-                    for item in getattr(player._static_info, "supported_formats", None) or []
-                ]
-                _LOGGER.info("Bratan Live attached to %s: replies as %s %d Hz %d ch%s "
-                             "(declared formats: %s)", name, kind, rate, channels,
-                             f", streamed after {options['prime_ms']} ms" if kind == "flac" else "",
-                             ", ".join(declared) or "none")
+    async def reload(_call):
+        # Raises with the validation errors and keeps the running configuration.
+        latest = await async_integration_yaml_config(hass, DOMAIN, raise_on_failure=True)
+        if DOMAIN not in latest:
+            raise HomeAssistantError("bratan_voice is no longer configured; restart to remove it")
+        await speakers.configure(latest[DOMAIN])
+        await speakers.reconcile()
+        _LOGGER.info("Bratan Live reloaded: %d speakers configured, %d attached",
+                     len(speakers.options), len(speakers.bindings))
 
-    async def started(event):
-        await reconcile(event)
-        unsubscribe = async_track_time_interval(hass, reconcile, timedelta(seconds=5))
+    async_register_admin_service(hass, DOMAIN, SERVICE_RELOAD, reload)
+
+    async def started(_event):
+        await speakers.reconcile()
+        unsubscribe = async_track_time_interval(hass, speakers.reconcile, timedelta(seconds=5))
 
         async def shutdown(_):
             unsubscribe()
-            for binding in bindings.values():
-                binding.close()
+            speakers.close()
 
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, shutdown)
 
