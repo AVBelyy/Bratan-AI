@@ -3,7 +3,7 @@ import json
 import logging
 import math
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
@@ -159,7 +159,20 @@ def entity_from_state(state: dict, registry: dict | None, devices=None, areas=No
     )
 
 
+def change_outcome(row: dict, desired, service: str) -> str | None:
+    """verified, moving for a cover on its way, or None while the change is not visible."""
+    if state_matches(row, desired, service):
+        return "verified"
+    if ((desired in ("open", "closed") or isinstance(desired, dict) and desired["action"] == "position")
+            and row["state"] in {"opening", "closing"}):
+        return "moving"
+    return None
+
+
 class HomeAssistant:
+    SETTLE_SECONDS = 1
+    REPORT_SECONDS = 1.5
+
     def __init__(self, token: str, inventory=None):
         self.token = token
         self.mcp = HomeContextMCP(token)
@@ -173,7 +186,14 @@ class HomeAssistant:
         self._services: dict[str, dict] = {}
         self._config: dict = {}
         self._dashboard: dict[str, set[str]] = {}
-        self._dashboard_fresh = 0.0
+        self._dashboard_due = 0.0
+        self._dashboard_known = False
+        self._dashboard_lock = asyncio.Lock()
+        self._replay: list[dict] | None = None
+        self._dirty: set[str] = set()
+        self._settling: dict[str, asyncio.Task] = {}
+        self._tasks: set[asyncio.Task] = set()
+        self._waiters: dict[str, set[asyncio.Queue]] = {}
         self._profile = None
         self._catalog: list[Entity] = []
         self._fresh = 0.0
@@ -221,61 +241,111 @@ class HomeAssistant:
                 for row in users
             )
 
+    @property
+    def watching(self) -> bool:
+        """Whether state and registry events keep the snapshot current."""
+        return self._watching
+
     async def refresh(self, *, force=False) -> None:
         async with self._snapshot_lock:
             now = asyncio.get_running_loop().time()
             if not force and self._fresh and (self._watching or now - self._fresh < 15):
                 return
-            async with self.socket() as ws:
-                states = await self.call(ws, 1, "get_states")
-                registry = await self.call(ws, 2, "config/entity_registry/list")
-                devices = await self.call(ws, 3, "config/device_registry/list")
-                areas = await self.call(ws, 4, "config/area_registry/list")
-                try:
-                    services = await self.call(ws, 5, "get_services")
-                except AppError:
-                    services = self._services
-                try:
-                    self._config = await self.call(ws, 6, "get_config")
-                except AppError:
-                    pass
+            # The watcher keeps applying state events while the snapshot is read; they are
+            # applied again to the new snapshot, which skips the ones it already contains.
+            self._replay = []
+            try:
+                async with self.socket() as ws:
+                    states = await self.call(ws, 1, "get_states")
+                    registry = await self.call(ws, 2, "config/entity_registry/list")
+                    devices = await self.call(ws, 3, "config/device_registry/list")
+                    areas = await self.call(ws, 4, "config/area_registry/list")
+                    try:
+                        services = await self.call(ws, 5, "get_services")
+                    except AppError:
+                        services = self._services
+                    try:
+                        self._config = await self.call(ws, 6, "get_config")
+                    except AppError:
+                        pass
+            finally:
+                replay, self._replay = self._replay, None
             self._states = {row["entity_id"]: row for row in states}
             self._registry = {row["entity_id"]: row for row in registry}
             self._devices = {row["id"]: row for row in devices}
             self._areas = {row["area_id"]: row for row in areas}
             self._services = services if isinstance(services, dict) else {}
+            for data in replay:
+                self.apply_state_event(data)
             self._fresh = now
             if self._inventory_write:
                 self._inventory_write.cancel()
             self.publish_inventory()
 
-    async def refresh_dashboards(self):
+    async def refresh_dashboards(self, *, force=False):
         from .discovery import dashboard_entities
 
-        now = asyncio.get_running_loop().time()
-        if self._dashboard_fresh and now - self._dashboard_fresh < 180:
-            return
-        self._dashboard_fresh = now
-        try:
-            async with self.socket() as ws:
-                dashboards = await self.call(ws, 1, "lovelace/dashboards/list")
-                paths = [row["url_path"] for row in dashboards if row.get("url_path")][:12]
-                discovered = {}
-                for number, path in enumerate([*paths, None], 2):
-                    try:
-                        config = await self.call(ws, number, "lovelace/config",
-                                                 **({"url_path": path} if path else {}))
-                    except AppError:
-                        continue
-                    if isinstance(config, dict):
-                        for entity_id, views in dashboard_entities(config, path or "lovelace").items():
-                            discovered.setdefault(entity_id, set()).update(views)
-                if discovered != self._dashboard:
-                    self._dashboard = discovered
-                    self.schedule_inventory()
-                    self._profile = None
-        except AppError:
-            LOGGER.info("Lovelace discovery unavailable. Using entity registry metadata.")
+        # Callers that arrive during discovery wait for its result rather than starting another.
+        async with self._dashboard_lock:
+            now = asyncio.get_running_loop().time()
+            if not force and now < self._dashboard_due:
+                return
+            self._dashboard_due = now + 30  # Retried this soon if Home Assistant is starting.
+            try:
+                async with self.socket() as ws:
+                    dashboards = await self.call(ws, 1, "lovelace/dashboards/list")
+                    paths = [row["url_path"] for row in dashboards if row.get("url_path")][:12]
+                    discovered, complete = {}, True
+                    for number, path in enumerate([*paths, None], 2):
+                        try:
+                            config = await self.call(ws, number, "lovelace/config",
+                                                     **({"url_path": path} if path else {}))
+                        except AppError as error:
+                            # An auto-generated dashboard has no saved configuration.
+                            complete = complete and getattr(error, "code", None) == "config_not_found"
+                            continue
+                        if isinstance(config, dict):
+                            for entity_id, views in dashboard_entities(config, path or "lovelace").items():
+                                discovered.setdefault(entity_id, set()).update(views)
+            except AppError:
+                LOGGER.info("Lovelace discovery unavailable. Using entity registry metadata.")
+                return
+            if complete:
+                self._dashboard_due = now + 180
+            elif self._dashboard_known:
+                return  # Keep the known placement until every dashboard answers again.
+            self._dashboard_known = True
+            if discovered != self._dashboard:
+                self._dashboard = discovered
+                self.schedule_inventory()
+                self._profile = None
+
+    def background(self, coroutine) -> asyncio.Task:
+        task = asyncio.create_task(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    def after_events(self, name: str):
+        """Read registries or dashboards again once a burst of change events settles."""
+        self._dirty.add(name)
+        task = self._settling.get(name)
+        if task is None or task.done():
+            self._settling[name] = self.background(self._settle(name))
+
+    async def _settle(self, name: str):
+        while name in self._dirty:
+            await asyncio.sleep(self.SETTLE_SECONDS)
+            self._dirty.discard(name)
+            if name == "dashboards":
+                await self.refresh_dashboards(force=True)
+                continue
+            try:
+                await self.refresh(force=True)
+            except AppError:
+                # The next turn reads Home Assistant itself instead of trusting the snapshot.
+                self._fresh = 0.0
+                return
 
     def publish_inventory(self):
         from .discovery import DiscoveryProfile
@@ -298,6 +368,8 @@ class HomeAssistant:
         key = data.get("entity_id")
         if not key:
             return
+        if self._replay is not None:
+            self._replay.append(data)
         incoming = data.get("new_state")
         old = self._states.get(key)
         if not incoming:
@@ -308,6 +380,8 @@ class HomeAssistant:
         if old and incoming.get("last_updated", "") < old.get("last_updated", ""):
             return
         self._states[key] = incoming
+        for queue in self._waiters.get(key, ()):
+            queue.put_nowait(incoming)
         before = (old or {}).get("attributes", {})
         after = incoming.get("attributes", {})
         if old is None or any(before.get(field) != after.get(field)
@@ -318,6 +392,8 @@ class HomeAssistant:
         if self._inventory_write:
             self._inventory_write.cancel()
             self._inventory_write = None
+        for task in self._tasks:
+            task.cancel()
 
     def inventory_snapshot(self):
         rows = []
@@ -442,7 +518,11 @@ class HomeAssistant:
 
     async def discovery_profile(self):
         await self.refresh()
-        await self.refresh_dashboards()
+        if not self._dashboard_known:
+            await self.refresh_dashboards()
+        elif asyncio.get_running_loop().time() >= self._dashboard_due:
+            # Later turns use the known placement while dashboards are read again.
+            self.background(self.refresh_dashboards())
         if self._profile is None:
             if self._inventory_write:
                 self._inventory_write.cancel()
@@ -513,17 +593,25 @@ class HomeAssistant:
                     for number, event in enumerate(events, 1):
                         async with asyncio.timeout(5):
                             await self.call(ws, number, "subscribe_events", event_type=event)
+                    with suppress(AppError, TimeoutError):
+                        async with asyncio.timeout(5):
+                            await self.call(ws, len(events) + 1, "subscribe_events",
+                                            event_type="lovelace_updated")
                     await self.refresh(force=True)
-                    await self.refresh_dashboards()
+                    await self.refresh_dashboards(force=True)
                     self._watching = True
                     async for raw in ws:
                         event = json.loads(raw).get("event")
                         if not isinstance(event, dict):
                             continue
-                        if event.get("event_type") != "state_changed":
-                            await self.refresh(force=True)
-                            continue
-                        self.apply_state_event(event.get("data") or {})
+                        kind = event.get("event_type")
+                        if kind == "state_changed":
+                            self.apply_state_event(event.get("data") or {})
+                        else:
+                            # Registry and service events arrive in bursts, for example when
+                            # an integration reloads: read Home Assistant once they settle.
+                            self.after_events("dashboards" if kind == "lovelace_updated"
+                                              else "registries")
             except AppError:
                 pass
             finally:
@@ -767,51 +855,84 @@ class HomeAssistant:
             raise AppError("The device scope changed. Ask for the action again.", 409)
         entity = current
         service, data = service_plan(entity, desired)
-        async with self.socket() as ws:
-            entry = await self.call(ws, 1, "config/entity_registry/get", entity_id=entity.id)
-            if entry["id"] != entity.identity or entry.get("hidden_by") or entry.get("disabled_by"):
-                raise AppError("The device changed. Start a new request.", 409)
-            states = await self.call(ws, 2, "get_states")
-            existing = next((row for row in states if row["entity_id"] == entity.id), None)
-            if (not existing or existing["state"] in UNAVAILABLE or (service == "select_option"
-                    and desired not in existing.get("attributes", {}).get("options", []))):
-                raise AppError("The device is unavailable. No command was sent.", 409)
-            # Re-admit capabilities from the latest state, including numeric feature flags.
-            latest = entity_from_state(existing, entry, self._devices, self._areas, self._services)
-            if latest is None or service_plan(latest, desired) != (service, data):
-                raise AppError("The device capabilities changed. Ask again.", 409)
-            if not is_allowed():
-                raise AppError("Write access to this device was revoked.", 403)
-            if state_matches(existing, desired, service):
-                return {"outcome": "already_set", "state": existing["state"]}
-            try:
-                await asyncio.wait_for(
-                    self.call(ws, 3, "call_service", domain=entity.domain, service=service,
-                              target={"entity_id": entity.id},
-                              **({"service_data": data} if data else {})), timeout=4,
-                )
-            except (AppError, OSError, TimeoutError, WebSocketException, ValueError):
-                # A missing reply does not establish whether Core dispatched the command.
-                pass
+        # A live watcher already holds every state and reports the change as an event.
+        watched = self._watching
+        with self._updates(entity.id) if watched else nullcontext() as updates:
+            async with self.socket() as ws:
+                entry = await self.call(ws, 1, "config/entity_registry/get", entity_id=entity.id)
+                if entry["id"] != entity.identity or entry.get("hidden_by") or entry.get("disabled_by"):
+                    raise AppError("The device changed. Start a new request.", 409)
+                if watched:
+                    existing = self._states.get(entity.id)
+                else:
+                    states = await self.call(ws, 2, "get_states")
+                    existing = next((row for row in states if row["entity_id"] == entity.id), None)
+                if (not existing or existing["state"] in UNAVAILABLE or (service == "select_option"
+                        and desired not in existing.get("attributes", {}).get("options", []))):
+                    raise AppError("The device is unavailable. No command was sent.", 409)
+                # Re-admit capabilities from the latest state, including numeric feature flags.
+                latest = entity_from_state(existing, entry, self._devices, self._areas, self._services)
+                if latest is None or service_plan(latest, desired) != (service, data):
+                    raise AppError("The device capabilities changed. Ask again.", 409)
+                if not is_allowed():
+                    raise AppError("Write access to this device was revoked.", 403)
+                if state_matches(existing, desired, service):
+                    return {"outcome": "already_set", "state": existing["state"]}
+                try:
+                    await asyncio.wait_for(
+                        self.call(ws, 3, "call_service", domain=entity.domain, service=service,
+                                  target={"entity_id": entity.id},
+                                  **({"service_data": data} if data else {})), timeout=4,
+                    )
+                except (AppError, OSError, TimeoutError, WebSocketException, ValueError):
+                    # A missing reply does not establish whether Core dispatched the command.
+                    pass
+            if watched and (result := await self._reported(entity, desired, service, updates)):
+                return result
+        # Without a report, read the state from Home Assistant itself.
         try:
             async with self.socket() as ws:
-                for attempt in range(4):
+                for attempt in range(1 if watched else 4):
                     if attempt:
                         await asyncio.sleep(0.35)
                     rows = await self.call(ws, attempt + 1, "get_states")
                     row = next((row for row in rows if row["entity_id"] == entity.id), None)
-                    moving = bool(row and (desired in ("open", "closed")
-                                           or isinstance(desired, dict) and desired["action"] == "position")
-                                  and row["state"] in {"opening", "closing"})
-                    if row and (state_matches(row, desired, service) or moving):
+                    if row and (outcome := change_outcome(row, desired, service)):
                         entry = await self.call(ws, 5, "config/entity_registry/get", entity_id=entity.id)
                         if entry["id"] == entity.identity:
-                            return {"outcome": "verified" if state_matches(row, desired, service) else "moving",
-                                    "state": row["state"]}
+                            return {"outcome": outcome, "state": row["state"]}
                         break
         except AppError:
             pass
         return {"outcome": "unknown", "state": None}
+
+    @contextmanager
+    def _updates(self, entity_id: str):
+        """Collect the state events of one entity while a change is under way."""
+        queue = asyncio.Queue()
+        self._waiters.setdefault(entity_id, set()).add(queue)
+        try:
+            yield queue
+        finally:
+            waiters = self._waiters[entity_id]
+            waiters.discard(queue)
+            if not waiters:
+                del self._waiters[entity_id]
+
+    async def _reported(self, entity: Entity, desired, service: str, updates) -> dict | None:
+        """The outcome once a state event shows it, or None if none does in time."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.REPORT_SECONDS
+        row = self._states.get(entity.id)
+        while True:
+            if (row and self._registry.get(entity.id, {}).get("id") == entity.identity
+                    and (outcome := change_outcome(row, desired, service))):
+                return {"outcome": outcome, "state": row["state"]}
+            try:
+                async with asyncio.timeout(deadline - loop.time()):
+                    row = await updates.get()
+            except TimeoutError:
+                return None
 
     async def local_pipelines(self, ws=None) -> list[dict]:
         if ws is None:

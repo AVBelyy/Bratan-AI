@@ -86,7 +86,8 @@ def control_mode(store, batch, catalog=None):
 
 async def change_batch(home, store, batch, *, confirmed=False, message_approved=False):
     if hasattr(home, "refresh"):
-        await home.refresh(force=True)
+        # Without live events, read Home Assistant before checking the plan against it.
+        await home.refresh(force=not getattr(home, "watching", False))
     catalog = await home.catalog()
     current = {e.identity: e for e in catalog}
     fresh = []
@@ -108,21 +109,30 @@ async def change_batch(home, store, batch, *, confirmed=False, message_approved=
     )
     if control_mode(store, fresh, catalog)[0] not in allowed:
         raise AppError("Home control permissions changed. Ask for the action again.", 403)
-    changes = []
-    for entity, target in fresh:
-        try:
-            result = await home.change(
-                entity,
-                target,
-                lambda entity=entity, target=target: (
-                    control_mode(store, ((entity, target),), catalog)[0] in allowed
-                ),
-            )
-        except AppError as error:
-            result = {"outcome": "blocked", "reason": str(error)}
-        changes.append(
-            {"name": entity.name, "area": entity.area, "target": action_label(target), **result}
-        )
+    changes = [None] * len(fresh)
+
+    async def dispatch(indexes):
+        for index in indexes:
+            entity, target = fresh[index]
+            try:
+                result = await home.change(
+                    entity,
+                    target,
+                    lambda entity=entity, target=target: (
+                        control_mode(store, ((entity, target),), catalog)[0] in allowed
+                    ),
+                )
+            except AppError as error:
+                result = {"outcome": "blocked", "reason": str(error)}
+            changes[index] = {
+                "name": entity.name, "area": entity.area, "target": action_label(target), **result
+            }
+
+    # The whole plan is valid, so devices change at once; one device's changes keep their order.
+    devices = {}
+    for index, (entity, _) in enumerate(fresh):
+        devices.setdefault(entity.identity, []).append(index)
+    await asyncio.gather(*(dispatch(indexes) for indexes in devices.values()))
     return changes
 
 
