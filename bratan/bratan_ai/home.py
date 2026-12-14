@@ -172,10 +172,13 @@ def change_outcome(row: dict, desired, service: str) -> str | None:
 class HomeAssistant:
     SETTLE_SECONDS = 1
     REPORT_SECONDS = 1.5
+    ADMIN_SECONDS = 30
 
     def __init__(self, token: str, inventory=None):
         self.token = token
         self.mcp = HomeContextMCP(token)
+        self.http = requests.Session()  # Core's REST API, kept alive between reads.
+        self.http.trust_env = False
         self.setup_mcp = HomeSetupMCP(token)
         self.setup_lock = asyncio.Lock()
         self.inventory = inventory
@@ -194,6 +197,7 @@ class HomeAssistant:
         self._settling: dict[str, asyncio.Task] = {}
         self._tasks: set[asyncio.Task] = set()
         self._waiters: dict[str, set[asyncio.Queue]] = {}
+        self._admins: dict[str, float] = {}
         self._profile = None
         self._catalog: list[Entity] = []
         self._fresh = 0.0
@@ -233,13 +237,23 @@ class HomeAssistant:
                 return result.get("result")
 
     async def is_admin(self, user: str) -> bool:
+        # Each dashboard request checks its user: a confirmed administrator is trusted for
+        # ADMIN_SECONDS, while any other answer is checked again on the next request.
+        loop = asyncio.get_running_loop()
+        if self._admins.get(user, 0.0) > loop.time():
+            return True
         async with self.socket() as ws:
             users = await self.call(ws, 1, "config/auth/list")
-            return any(
-                row["id"] == user and row["is_active"] and not row.get("system_generated")
-                and (row["is_owner"] or "system-admin" in row["group_ids"])
-                for row in users
-            )
+        admin = any(
+            row["id"] == user and row["is_active"] and not row.get("system_generated")
+            and (row["is_owner"] or "system-admin" in row["group_ids"])
+            for row in users
+        )
+        if admin:
+            self._admins[user] = loop.time() + self.ADMIN_SECONDS
+        else:
+            self._admins.pop(user, None)
+        return admin
 
     @property
     def watching(self) -> bool:
@@ -621,20 +635,18 @@ class HomeAssistant:
 
     def fetch_core(self, path: str, *, maximum: int, params=None) -> tuple[bytes, str]:
         try:
-            with requests.Session() as client:
-                client.trust_env = False
-                with client.get(
-                    CORE + "/api/" + path, params=params, stream=True, timeout=(3, 4),
-                    headers={"Authorization": "Bearer " + self.token}, allow_redirects=False,
-                ) as response:
-                    if response.status_code != 200:
-                        raise AppError("Home Assistant could not provide this reading.", 503)
-                    data = bytearray()
-                    for part in response.iter_content(chunk_size=8192):
-                        data.extend(part)
-                        if len(data) > maximum:
-                            raise AppError("The Home Assistant response exceeded the size limit.", 413)
-                    return bytes(data), response.headers.get("Content-Type", "").partition(";")[0].lower()
+            with self.http.get(
+                CORE + "/api/" + path, params=params, stream=True, timeout=(3, 4),
+                headers={"Authorization": "Bearer " + self.token}, allow_redirects=False,
+            ) as response:
+                if response.status_code != 200:
+                    raise AppError("Home Assistant could not provide this reading.", 503)
+                data = bytearray()
+                for part in response.iter_content(chunk_size=8192):
+                    data.extend(part)
+                    if len(data) > maximum:
+                        raise AppError("The Home Assistant response exceeded the size limit.", 413)
+                return bytes(data), response.headers.get("Content-Type", "").partition(";")[0].lower()
         except requests.RequestException as error:
             raise AppError("Home Assistant could not provide this reading.", 503) from error
 

@@ -72,7 +72,11 @@ def test_handshake_and_readonly_round_trip():
     assert all(not call[1]["allow_redirects"] for call in session.calls)
     assert session.calls[-1][1]["headers"]["MCP-Protocol-Version"] == "2025-03-26"
     client.close()
-    assert session.closed
+    assert not session.closed  # The caller's session stays open for its next call.
+    own = ReadOnlyMCPClient("fixture")
+    own.session = Session(handler)
+    own.close()
+    assert own.session.closed  # A client closes only the session it opened.
 
 
 @pytest.mark.parametrize(

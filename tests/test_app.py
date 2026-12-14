@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,7 @@ class HTTP:
         self.app = app
         self.address = address
 
-    async def request(self, path, payload=None, headers=(), *, body=None):
+    async def request(self, path, payload=None, headers=(), *, body=None, query=b""):
         if payload is not None:
             body = json.dumps(payload).encode()
             headers = (*headers, (b"content-type", b"application/json"))
@@ -29,9 +30,10 @@ class HTTP:
         await self.app({
             "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
             "http_version": "1.1", "method": method, "scheme": "http", "path": path,
-            "query_string": b"", "root_path": "", "headers": list(headers),
+            "query_string": query, "root_path": "", "headers": list(headers),
             "client": (self.address, 12345), "server": ("testserver", 80),
         }, queue.get, send)
+        self.headers = dict(events[0]["headers"])
         return events[0]["status"], b"".join(event["body"] for event in events[1:])
 
     async def post(self, path, payload):
@@ -60,6 +62,25 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         events = await self.http.ask("What is the temperature?")
         self.assertEqual([event["type"] for event in events], ["delta", "delta", "done"])
         self.assertIn("22.5 °C", "".join(event["value"] for event in events[:-1]))
+
+    async def test_assets_carry_their_version_and_a_versioned_asset_is_kept(self):
+        _, html = await self.http.request("/")
+        self.assertEqual(self.http.headers[b"cache-control"], b"no-store")
+        version = re.search(rb'"static/app\.js\?v=([0-9a-f]{16})"', html)[1]
+        status, _ = await self.http.request("/static/app.js", query=b"v=" + version)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.http.headers[b"cache-control"], b"private, max-age=31536000, immutable")
+        # A stale or missing version is checked for changes on each use.
+        for query in (b"v=0123456789abcdef", b""):
+            await self.http.request("/static/app.js", query=query)
+            self.assertEqual(self.http.headers[b"cache-control"], b"no-cache")
+        etag = self.http.headers[b"etag"]
+        status, _ = await self.http.request("/static/app.js", headers=((b"if-none-match", etag),))
+        self.assertEqual((status, self.http.headers[b"cache-control"]), (304, b"no-cache"))
+        await self.http.request("/static/missing.js", query=b"v=" + version)
+        self.assertEqual(self.http.headers[b"cache-control"], b"no-store")
+        await self.http.request("/api/threads")
+        self.assertEqual(self.http.headers[b"cache-control"], b"no-store")
 
     async def test_control_requires_confirmation_and_cannot_replay(self):
         events = await self.http.ask("Turn on the lamp")

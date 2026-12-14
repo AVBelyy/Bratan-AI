@@ -6,7 +6,7 @@ import json
 import wave
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from bratan_ai.provider import ModelResult
@@ -142,11 +142,11 @@ def test_transcription_preserves_languages_and_pcm_with_a_soft_prior(tmp_path, d
 
     store = Store(tmp_path)
     pcm = b"\x13\x07" * 16000
-    response = Mock(status_code=200)
+    response = MagicMock(status_code=200)
+    response.__enter__.return_value = response
     response.json.return_value = {"text": text, "languages": detected}
-    with patch("bratan_ai.speech.requests.Session") as session:
-        client = session.return_value.__enter__.return_value
-        client.post.return_value = response
+    with patch("bratan_ai.speech.post_openai", return_value=response) as post:
+        client = Mock(post=post)
         # Until the home lists its languages, recognition favors none.
         assert _transcribe(store, "fixture", pcm, 16000, "gpt-transcribe") == text
         neutral = client.post.call_args.kwargs["data"]

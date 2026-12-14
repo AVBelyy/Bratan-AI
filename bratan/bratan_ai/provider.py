@@ -395,22 +395,22 @@ def refresh_pool():
     pool_used = monotonic()
 
 
-def post_responses(key: str, body: dict):
+def post_openai(url: str, key: str, *, headers=None, **options) -> requests.Response:
+    """POST to OpenAI on the shared keep-alive pool."""
     refresh_pool()
     for attempt in range(2):
         try:
-            return HTTP.post(
-                RESPONSES,
-                json=body,
-                headers={"Authorization": f"Bearer {key}", "Accept": "text/event-stream"},
-                timeout=(5, 18),
-                stream=True,
-                allow_redirects=False,
-            )
+            return HTTP.post(url, headers={"Authorization": f"Bearer {key}", **(headers or {})},
+                             allow_redirects=False, **options)
         except requests.ConnectionError as error:
             # A pooled connection closed by the server fails before the request reaches it.
             if attempt or not (error.args and isinstance(error.args[0], ProtocolError)):
                 raise
+
+
+def post_responses(key: str, body: dict):
+    return post_openai(RESPONSES, key, json=body, headers={"Accept": "text/event-stream"},
+                       timeout=(5, 18), stream=True)
 
 
 class CacheOptionsRejected(Exception):

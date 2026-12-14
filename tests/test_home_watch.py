@@ -227,3 +227,30 @@ def test_a_plan_changes_devices_at_once_and_each_device_in_order(tmp_path):
     ]
     assert log.index(("start", "ceiling", "on")) < log.index(("end", "desk", "on"))
     assert log.index(("end", "desk", "on")) < log.index(("start", "desk", str(dim)))
+
+
+def test_a_confirmed_administrator_is_trusted_for_a_while():
+    async def scenario():
+        home = HomeAssistant("fixture")
+        users = [
+            {"id": "admin", "is_active": True, "is_owner": False, "group_ids": ["system-admin"]},
+            {"id": "reader", "is_active": True, "is_owner": False, "group_ids": ["system-users"]},
+        ]
+        reads = []
+
+        async def call(_ws, _number, command, **_):
+            reads.append(command)
+            return users
+
+        home.socket, home.call = socket, call
+        assert await home.is_admin("admin") and await home.is_admin("admin")
+        assert len(reads) == 1
+        assert not await home.is_admin("reader") and not await home.is_admin("reader")
+        assert len(reads) == 3
+        # Once the trust expires, a demoted administrator is refused and checked every time.
+        home._admins["admin"] = 0.0
+        users[0]["group_ids"] = ["system-users"]
+        assert not await home.is_admin("admin") and not await home.is_admin("admin")
+        assert len(reads) == 5
+
+    asyncio.run(scenario())

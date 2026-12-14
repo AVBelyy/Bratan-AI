@@ -16,6 +16,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from .errors import AppError
+from .provider import post_openai
 from .store import DEFAULT_MODELS
 
 SPEECH_RATE = 24_000
@@ -193,23 +194,20 @@ def _transcribe(store, key, pcm, rate, model):
     if languages and model.startswith(DEFAULT_MODELS["upload_stt_model"]):
         fields["languages[]"] = list(languages)
     try:
-        with requests.Session() as client:
-            client.trust_env = False
-            response = client.post(
-                TRANSCRIPTION_URL,
-                headers={"Authorization": f"Bearer {key}"},
-                data=fields,
-                files={"file": ("utterance.wav", recording.getvalue(), "audio/wav")},
-                timeout=(4, 12),
-            )
+        # The agent's pooled connection is usually open by now: no new TLS handshake.
+        with post_openai(
+            TRANSCRIPTION_URL, key, data=fields,
+            files={"file": ("utterance.wav", recording.getvalue(), "audio/wav")},
+            timeout=(4, 12),
+        ) as response:
             if 400 <= response.status_code < 500:
                 charged = 0
             response.raise_for_status()
             body = response.json()
-            transcript = body.get("text") if isinstance(body, dict) else None
-            if not isinstance(transcript, str) or len(transcript) > 6000:
-                raise AppError("The transcription service returned an invalid result.", 502)
-            return transcript.strip()
+        transcript = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(transcript, str) or len(transcript) > 6000:
+            raise AppError("The transcription service returned an invalid result.", 502)
+        return transcript.strip()
     except (requests.RequestException, ValueError) as error:
         raise AppError("The voice service could not transcribe the request.", 502) from error
     finally:

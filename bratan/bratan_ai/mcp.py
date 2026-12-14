@@ -19,6 +19,7 @@ PROTOCOL = "2025-03-26"
 class _MCPTransport:
     def __init__(self, token, url=BASE, *, session=None, timeout=30):
         self.url = url
+        self.owns_session = session is None
         self.session = session or requests.Session()
         self.session.trust_env = False
         self.headers = {
@@ -32,7 +33,8 @@ class _MCPTransport:
         self.deadline = time.monotonic() + timeout
 
     def close(self):
-        self.session.close()
+        if self.owns_session:
+            self.session.close()
 
     def rpc(self, method, params=None, *, notification=False):
         if method not in {
@@ -216,6 +218,7 @@ class SetupMCPClient(_MCPTransport):
 class HomeSetupMCP:
     def __init__(self, token):
         self.token = token
+        self.http = requests.Session()  # Keeps the connection to Home Assistant between calls.
         self._catalog_lock = Lock()
         self._tools = {}
         self._expires = 0.0
@@ -224,7 +227,7 @@ class HomeSetupMCP:
         return await asyncio.to_thread(self._call, name, arguments)
 
     def _call(self, name, arguments):
-        client = SetupMCPClient(self.token)
+        client = SetupMCPClient(self.token, session=self.http)
         try:
             client.initialize()
             with self._catalog_lock:
@@ -259,6 +262,7 @@ class HomeContextMCP:
 
     def __init__(self, token):
         self.token = token
+        self.http = requests.Session()  # Keeps the connection to Home Assistant between reads.
         self._lock = Lock()
         self._tools = None
         self._expires = 0.0
@@ -272,7 +276,7 @@ class HomeContextMCP:
         with self._lock:
             if time.monotonic() < self._retry:
                 raise AppError("HA MCP is temporarily unavailable; using registry reads.", 503)
-            client = ReadOnlyMCPClient(self.token, timeout=8)
+            client = ReadOnlyMCPClient(self.token, session=self.http, timeout=8)
             try:
                 client.initialize()
                 if self._tools is None or time.monotonic() >= self._expires:

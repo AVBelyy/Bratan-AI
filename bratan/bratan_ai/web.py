@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -16,6 +17,7 @@ from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from time import monotonic
+from urllib.parse import parse_qs
 
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
@@ -138,9 +140,10 @@ def runtime(request: Request) -> Runtime:
 
 
 class IngressGuard:
-    def __init__(self, app, demo: bool):
+    def __init__(self, app, demo: bool, assets: dict[str, str] | None = None):
         self.app = app
         self.demo = demo
+        self.assets = assets or {}
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -177,10 +180,19 @@ class IngressGuard:
             else:
                 response = None
 
+        # An asset requested with its current version never changes; other assets are checked
+        # for changes on each use, and everything else is never stored.
+        cache = b"no-store"
+        if response is None and is_asset:
+            version = parse_qs(scope.get("query_string", b"").decode("latin-1")).get("v", [""])[0]
+            current = self.assets.get(scope["path"].removeprefix("/static/"))
+            cache = (b"private, max-age=31536000, immutable" if version and version == current
+                     else b"no-cache")
+
         async def send_headers(message):
             if message["type"] == "http.response.start":
                 message["headers"].extend([
-                    (b"cache-control", b"no-store"),
+                    (b"cache-control", cache if message["status"] in {200, 304} else b"no-store"),
                     (b"x-content-type-options", b"nosniff"),
                     (b"referrer-policy", b"no-referrer"),
                     (
@@ -252,8 +264,22 @@ def packet(kind: str, value, **metadata) -> bytes:
     return (json.dumps(event, ensure_ascii=False) + "\n").encode()
 
 
-async def index(_: Request) -> Response:
-    return FileResponse(STATIC / "index.html")
+def versioned_page(static: Path) -> tuple[bytes, dict[str, str]]:
+    """index.html with a content version on each asset it loads, and every asset's version."""
+    versions = {
+        path.relative_to(static).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        for path in sorted(static.rglob("*")) if path.is_file()
+    }
+    page = re.sub(
+        r'(?<=")static/([^"?#]+)(?=")',
+        lambda match: f"{match[0]}?v={versions[match[1]]}" if match[1] in versions else match[0],
+        (static / "index.html").read_text(),
+    )
+    return page.encode(), versions
+
+
+async def index(request: Request) -> Response:
+    return Response(request.app.state.page, media_type="text/html")
 
 
 async def overview(request: Request) -> Response:
@@ -1005,5 +1031,6 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         routes=routes, lifespan=lifespan,
         exception_handlers={AppError: public_error, Exception: unexpected_error},
     )
-    app.add_middleware(IngressGuard, demo=demo)
+    app.state.page, assets = versioned_page(STATIC)
+    app.add_middleware(IngressGuard, demo=demo, assets=assets)
     return app
