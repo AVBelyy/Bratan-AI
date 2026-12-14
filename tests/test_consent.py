@@ -12,7 +12,7 @@ from bratan_ai.consent import ConsentEvaluator, ConsentGrant, plan_hash
 from bratan_ai.context import entity_handle
 from bratan_ai.discovery import DiscoveryProfile
 from bratan_ai.errors import AppError
-from bratan_ai.home import Entity
+from bratan_ai.home import Entity, HomeBase
 from bratan_ai.inventory import Inventory
 from bratan_ai.journal import Journal
 from bratan_ai.provider import ModelResult
@@ -52,7 +52,7 @@ class Judge:
         )
 
 
-class Home:
+class Home(HomeBase):
     def __init__(self):
         self.camera = Entity(
             "camera.example", "camera", "Example camera", "idle", camera_power="power"

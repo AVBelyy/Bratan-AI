@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 from bratan_ai.assistant import change_batch
 from bratan_ai.errors import AppError
-from bratan_ai.home import HomeAssistant, entity_from_state
+from bratan_ai.home import HomeAssistant, HomeBase, entity_from_state
 from bratan_ai.store import Store
 
 SERVICES = {"light": {"turn_on": {}, "turn_off": {}}}
@@ -205,7 +205,7 @@ def test_a_plan_changes_devices_at_once_and_each_device_in_order(tmp_path):
     dim = {"action": "brightness", "value": 40}
     log = []
 
-    class Home:
+    class Home(HomeBase):
         watching = True
         refresh = AsyncMock()
 

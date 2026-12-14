@@ -16,11 +16,9 @@ let workspaceBusy = false;
 let chatNavigationPending = false;
 let homeData = { entities: [] };
 let requestController;
-let recording;
 let voiceBusy = false;
 let voiceActive = false;
 let voiceReplyPlaying = false;
-let playbackUrl;
 
 function showStatus(section, message = "") {
   el(section + "-status").textContent = message;
@@ -52,7 +50,7 @@ function post(path, body, signal) {
 }
 
 function composerBusy() {
-  return Boolean(requestController || voiceBusy || recording || voiceActive || workspaceBusy);
+  return Boolean(requestController || voiceBusy || voiceActive || workspaceBusy);
 }
 
 function syncComposer() {
@@ -64,9 +62,8 @@ function syncComposer() {
   el("thread-restore-bar").hidden = !threadArchived;
   el("send").disabled = busy || !activeThreadId;
   el("stop").hidden = !requestController && !voiceReplyPlaying;
-  el("mic").disabled = !(recording || voiceActive) && (busy || !activeThreadId);
-  const idleLabel = configuration?.demo ? "Record" : "Start voice";
-  el("mic").textContent = voiceActive ? "End voice" : recording ? "Stop recording" : idleLabel;
+  el("mic").disabled = !voiceActive && (busy || !activeThreadId);
+  el("mic").textContent = voiceActive ? "End voice" : "Start voice";
   if (!busy && chatNavigationPending) {
     chatNavigationPending = false;
     queueMicrotask(restoreDashboardRoute);
@@ -276,28 +273,7 @@ function addReview(review, target = el("messages")) {
   if (target === el("messages")) scrollConversation();
 }
 
-async function playSpeech(text) {
-  if (!configuration?.settings.pipeline) {
-    showStatus("chat", "Local reply playback is unavailable.");
-    return;
-  }
-  try {
-    showStatus("chat", "Preparing spoken reply…");
-    const response = await post("speak", { text });
-    const player = el("playback");
-    if (playbackUrl) URL.revokeObjectURL(playbackUrl);
-    playbackUrl = URL.createObjectURL(await response.blob());
-    player.src = playbackUrl;
-    player.hidden = false;
-    try { await player.play(); }
-    catch { showStatus("chat", "Press Play to hear the reply."); return; }
-    showStatus("chat");
-  } catch (error) {
-    showStatus("chat", error.message);
-  }
-}
-
-async function sendMessage(text, spoken = false) {
+async function sendMessage(text) {
   if (!text || !activeThreadId || requestController || workspaceBusy || threadArchived) return;
   const controller = new AbortController();
   requestController = controller;
@@ -335,7 +311,7 @@ async function sendMessage(text, spoken = false) {
       thread_id: activeThreadId, text,
       request_id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
         byte.toString(16).padStart(2, "0")).join(""),
-      channel: spoken ? "local_voice" : "text", debug: el("debug").checked,
+      channel: "text", debug: el("debug").checked,
     }, controller.signal);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
@@ -353,95 +329,15 @@ async function sendMessage(text, spoken = false) {
       await reader.cancel().catch(() => {});
     }
     if (!completed) throw new Error("The reply ended before it was complete.");
-    if (finalText.trim()) {
-      if (configuration?.settings.pipeline) {
-        output.container.append(makeButton("Play reply", () => playSpeech(finalText)));
-        if (spoken) await playSpeech(finalText);
-      }
-    } else {
-      showStatus("chat", "The assistant returned no text.");
-    }
+    if (!finalText.trim()) showStatus("chat", "The assistant returned no text.");
   } catch (error) {
-    if (!spoken && isSpendingCap(error.message) && !el("message").value) el("message").value = text;
+    if (isSpendingCap(error.message) && !el("message").value) el("message").value = text;
     showStatus("chat", error.name === "AbortError" ? "Reply stopped." : error.message);
   } finally {
     requestController = undefined;
     syncComposer();
     refreshStatus().catch(() => {});
     if (activeThreadId) refreshThreads().catch(() => {});
-  }
-}
-
-async function endRecording() {
-  if (!recording) return;
-  const session = recording;
-  recording = undefined;
-  voiceBusy = true;
-  clearTimeout(session.timer);
-  session.stream.getTracks().forEach((track) => track.stop());
-  session.node.disconnect();
-  el("mic").textContent = "Record";
-  syncComposer();
-  try {
-    await session.context.close();
-    showStatus("chat", "Transcribing locally…");
-    const response = await api("transcribe", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "X-Bratan-Sample-Rate": String(session.rate),
-      },
-      body: new Blob(session.chunks, { type: "application/octet-stream" }),
-    });
-    const result = await response.json();
-    await sendMessage(result.text, true);
-  } catch (error) {
-    showStatus("chat", error.message);
-  } finally {
-    voiceBusy = false;
-    syncComposer();
-  }
-}
-
-async function beginRecording() {
-  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-    showStatus("chat", "Open Home Assistant over HTTPS to use your microphone.");
-    return;
-  }
-  voiceBusy = true;
-  syncComposer();
-  let stream;
-  let context;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-    });
-    const Audio = window.AudioContext || window.webkitAudioContext;
-    try { context = new Audio({ sampleRate: 16000 }); }
-    catch { context = new Audio(); }
-    await context.resume();
-    await context.audioWorklet.addModule("static/recorder.js");
-    const node = new AudioWorkletNode(context, "bratan-recorder", {
-      channelCount: 1, channelCountMode: "explicit", numberOfOutputs: 0,
-    });
-    const session = { stream, context, node, rate: context.sampleRate, chunks: [] };
-    node.port.onmessage = (event) => {
-      if (recording === session) session.chunks.push(event.data);
-    };
-    context.createMediaStreamSource(stream).connect(node);
-    recording = session;
-    session.timer = setTimeout(endRecording, 12000);
-    el("mic").textContent = "Stop recording";
-    showStatus("chat", "Recording…");
-  } catch (error) {
-    stream?.getTracks().forEach((track) => track.stop());
-    await context?.close().catch(() => {});
-    showStatus("chat", error.name === "NotAllowedError"
-      ? "Microphone access was denied. Check this site's browser permissions."
-      : "The microphone could not start.");
-  } finally {
-    voiceBusy = false;
-    syncComposer();
   }
 }
 
@@ -635,8 +531,6 @@ el("debug").addEventListener("change", () => {
 });
 el("mic").addEventListener("click", () => {
   if (voiceActive) return endVoice();
-  if (recording) return endRecording();
-  if (configuration?.demo) return beginRecording();
   if (configuration?.has_key) return startVoice();
   showStatus("chat", "Add an OpenAI API key in Settings → OpenAI.");
 });
@@ -645,8 +539,6 @@ el("stop").addEventListener("click", () => {
   else requestController?.abort();
 });
 function clearConversation() {
-  el("playback").pause();
-  el("playback").hidden = true;
   el("messages").replaceChildren(el("thread-older"), el("empty"));
   el("empty").hidden = false;
   showStatus("chat");

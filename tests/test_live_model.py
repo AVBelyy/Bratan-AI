@@ -19,7 +19,7 @@ import pytest
 from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.consent import ConsentEvaluator
 from bratan_ai.discovery import DiscoveryProfile
-from bratan_ai.home import Entity
+from bratan_ai.home import Entity, HomeBase
 from bratan_ai.journal import Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import OpenAIProvider
@@ -34,7 +34,7 @@ class LiveStore(Store):
         return Path(KEY_FILE).expanduser().read_text().strip()
 
 
-class SyntheticHome:
+class SyntheticHome(HomeBase):
     """No HA token, network client or physical actuator exists in this fixture."""
 
     def __init__(self):

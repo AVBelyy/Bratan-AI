@@ -89,19 +89,25 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         body = {"id": proposal["id"], "confirm": True}
         status, result = await self.http.post("/api/review", body)
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(result), {"outcome": "verified", "state": "on"})
+        change = json.loads(result)["changes"][0]
+        self.assertEqual((change["outcome"], change["state"]), ("verified", "on"))
+        self.assertEqual(self.app.state.runtime.home.lamp.state, "on")
         status, _ = await self.http.post("/api/review", body)
         self.assertEqual(status, 404)
 
-    async def test_grant_is_rechecked_after_proposal(self):
+    async def test_permission_is_rechecked_after_proposal(self):
         events = await self.http.ask("Turn on the lamp")
         proposal = next(event["value"] for event in events if event["type"] == "review")
-        self.assertEqual((await self.http.post("/api/grant", {
-            "identity": "demo-2", "enabled": False,
+        self.assertEqual((await self.http.post("/api/control-permissions", {
+            "domain": "light", "area": "", "mode": "block",
         }))[0], 204)
         status, _ = await self.http.post("/api/review", {"id": proposal["id"], "confirm": True})
         self.assertEqual(status, 403)
         self.assertEqual(self.app.state.runtime.home.lamp.state, "off")
+
+    async def test_local_speech_endpoints_are_gone(self):
+        for path in ("/api/transcribe", "/api/speak", "/api/pipelines", "/api/grant"):
+            self.assertEqual((await self.http.post(path, {}))[0], 404, path)
 
     async def test_free_form_model_settings_are_saved_independently(self):
         _, body = await self.http.request("/api/status")
@@ -125,23 +131,6 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["effort"], "default")
         self.assertEqual(saved["live_idle_seconds"], 5)
         self.assertGreater(saved["daily"], 0)
-
-    async def test_local_voice_and_audio_validation(self):
-        headers = (
-            (b"x-bratan-request", b"1"),
-            (b"x-bratan-sample-rate", b"16000"),
-            (b"content-type", b"application/octet-stream"),
-        )
-        self.assertEqual((await self.http.request("/api/transcribe", headers=headers, body=b""))[0],
-                         400)
-        status, result = await self.http.request(
-            "/api/transcribe", headers=headers, body=b"\0" * 3200,
-        )
-        self.assertEqual(status, 200)
-        self.assertIn("temperature", json.loads(result)["text"])
-        status, audio = await self.http.post("/api/speak", {"text": "22.5 degrees"})
-        self.assertEqual(status, 200)
-        self.assertEqual(audio[:4], b"RIFF")
 
     async def test_memory_is_editable_and_persists_across_app_restart(self):
         self.assertEqual((await self.http.post("/api/memory", {"text": "Room reading"}))[0], 204)
@@ -168,7 +157,7 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         status, _ = await self.http.request("/api/settings", {"daily": "0", "monthly": "0"})
         self.assertEqual(status, 403)
         status, content = await self.http.post(
-            "/api/settings", {"daily": "0", "monthly": "10", "pipeline": "demo"},
+            "/api/settings", {"daily": "0", "monthly": "10"},
         )
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(content)["settings"]["daily"], 0)
@@ -177,9 +166,9 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_usage_endpoint_returns_spending_series_with_configured_caps(self):
         store = self.app.state.runtime.store
-        store.save_settings("demo", 10_000, 100_000)
+        store.save_settings(daily=10_000, monthly=100_000)
         store.reserve(3_000)
-        store.save_settings("demo", 0, 100_000)
+        store.save_settings(daily=0, monthly=100_000)
 
         status, data = await self.http.request("/api/usage")
         self.assertEqual(status, 200)

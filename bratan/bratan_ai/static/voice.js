@@ -208,8 +208,6 @@ async function startVoice() {
     showStatus("chat", "Open Home Assistant over HTTPS to use your microphone.");
     return;
   }
-  el("playback").pause();
-  el("playback").hidden = true;
   const call = { sources: new Set(), phase: "connecting" };
   voiceCall = call;
   voiceActive = true;

@@ -205,7 +205,7 @@ def choose_speaker(room, caller: str | None, speakers: list[dict]):
 
 
 def zone_of(home):
-    name = home.clock_context()["timezone"] if hasattr(home, "clock_context") else "UTC"
+    name = home.clock_context()["timezone"]
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError):

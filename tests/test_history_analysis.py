@@ -12,7 +12,7 @@ from bratan_ai.assistant import HomeTools, entity_handle, reply
 from bratan_ai.errors import AppError
 from bratan_ai.history import HISTORY_TOOLS, HistoryAnalysis, resolve_period
 from bratan_ai.history_compute import AnalysisError, compute
-from bratan_ai.home import Entity, HomeAssistant
+from bratan_ai.home import Entity, HomeAssistant, HomeBase
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.voice import VoiceConversation, VoiceTurn
@@ -63,7 +63,7 @@ def ranking(k):
     ]
 
 
-class Home:
+class Home(HomeBase):
     def __init__(self, days=12):
         self.entities = [
             Entity("sensor.example_temperature", "thermometer", "Room thermometer", "21", "°C"),

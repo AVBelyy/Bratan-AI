@@ -14,6 +14,8 @@ from . import traces
 BASELINE = (
     # Settings, permissions and spending.
     "CREATE TABLE IF NOT EXISTS setting (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    # Unused since control permissions replaced per-device grants; an earlier version of the
+    # app still reads it after a rollback.
     "CREATE TABLE IF NOT EXISTS write_grant (identity TEXT PRIMARY KEY)",
     """CREATE TABLE IF NOT EXISTS control_permission (
         domain TEXT NOT NULL, area TEXT NOT NULL, mode TEXT NOT NULL,

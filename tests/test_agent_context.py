@@ -7,7 +7,7 @@ import pytest
 from bratan_ai.assistant import HomeTools, entity_handle, reply
 from bratan_ai.controls import capabilities
 from bratan_ai.errors import AppError
-from bratan_ai.home import Entity, HomeAssistant
+from bratan_ai.home import Entity, HomeAssistant, HomeBase
 from bratan_ai.journal import Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.mcp import HomeContextMCP
@@ -16,7 +16,7 @@ from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
 
 
-class Home:
+class Home(HomeBase):
     def __init__(self):
         self.item = Entity(
             "sensor.example", "fixture", "Room sensor", "22", unit="°C", area="Study"

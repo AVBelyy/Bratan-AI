@@ -104,7 +104,6 @@ class Store:
     def settings(self) -> dict:
         values = self._values()
         return {
-            "pipeline": values.get("pipeline", ""),
             **{name: values.get(name, default) for name, default in DEFAULT_MODELS.items()},
             "effort": values.get("effort", "low"),
             "save_household_voice": values.get("save_household_voice", "0") == "1",
@@ -127,9 +126,7 @@ class Store:
             "monthly": int(values.get("monthly", DEFAULT_MONTHLY)),
         }
 
-    def save_settings(self, pipeline: str | None = None, daily: int | None = None,
-                      monthly: int | None = None, **extra) -> None:
-        changes = {"pipeline": pipeline, "daily": daily, "monthly": monthly, **extra}
+    def save_settings(self, **changes) -> None:
         prompt = changes.pop("text_prompt", None)
         with self.connect() as db:
             if prompt is not None and default_prompt(prompt):
@@ -141,21 +138,6 @@ class Store:
                 ((name, str(value)) for name, value in changes.items() if value is not None),
             )
         self._changed("setting")
-
-    def grants(self) -> set[str]:
-        def load():
-            with self.connect() as db:
-                return frozenset(row[0] for row in db.execute("SELECT identity FROM write_grant"))
-
-        return set(self._cached("write_grant", load))
-
-    def save_grant(self, identity: str, enabled: bool) -> None:
-        with self.connect() as db:
-            if enabled:
-                db.execute("INSERT OR IGNORE INTO write_grant VALUES (?)", (identity,))
-            else:
-                db.execute("DELETE FROM write_grant WHERE identity = ?", (identity,))
-        self._changed("write_grant")
 
     def control_permissions(self):
         def load():

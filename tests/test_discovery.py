@@ -9,7 +9,7 @@ from bratan_ai.context import catalog_context
 from bratan_ai.controls import capabilities
 from bratan_ai.discovery import DiscoveryProfile, dashboard_entities
 from bratan_ai.errors import AppError
-from bratan_ai.home import Entity, entity_from_state
+from bratan_ai.home import Entity, HomeBase, entity_from_state
 from bratan_ai.journal import Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import ModelResult
@@ -29,7 +29,7 @@ def lamp(suffix="desk", name="Desk lamp", **fields):
     )
 
 
-class Home:
+class Home(HomeBase):
     def __init__(self, *entities):
         self.entities = list(entities)
         self.change = AsyncMock(return_value={"outcome": "verified", "state": "on"})

@@ -85,9 +85,8 @@ def control_mode(store, batch, catalog=None):
 
 
 async def change_batch(home, store, batch, *, confirmed=False, message_approved=False):
-    if hasattr(home, "refresh"):
-        # Without live events, read Home Assistant before checking the plan against it.
-        await home.refresh(force=not getattr(home, "watching", False))
+    # Without live events, read Home Assistant before checking the plan against it.
+    await home.refresh(force=not home.watching)
     catalog = await home.catalog()
     current = {e.identity: e for e in catalog}
     fresh = []
@@ -165,8 +164,7 @@ def validate_camera_power(camera, power):
 
 
 async def capture_camera_frame(home, store, camera, power, *, message_approved=False):
-    if hasattr(home, "refresh"):
-        await home.refresh(force=True)
+    await home.refresh(force=not home.watching)
     current = {entity.identity: entity for entity in await home.catalog()}
     fresh = current.get(camera.identity)
     switch = current.get(power.identity) if power else None
@@ -251,7 +249,7 @@ class HomeTools:
         self.reminders = reminders
         self.observations, self.attachments = [], []
         self.entities = None
-        self.setup = HomeSetup(home) if admin_setup and hasattr(home, "setup_mcp") else None
+        self.setup = HomeSetup(home) if admin_setup and home.setup_mcp is not None else None
         self.setup_write_uncertain = False
         self._catalog_lock = asyncio.Lock()
         self.proposal = None
@@ -284,9 +282,7 @@ class HomeTools:
             names.discard("propose_memory")
         if not self.journal:
             names.discard("recall_context")
-        if not hasattr(self.home, "analysis_statistics") or not hasattr(
-            self.home, "analysis_segments"
-        ):
+        if self.home.analysis_statistics is None or self.home.analysis_segments is None:
             names.difference_update({"analyze_history", "read_history_result"})
         if self.reminders is None:
             names.difference_update(REMINDER_TOOLS)
@@ -397,19 +393,10 @@ class HomeTools:
         )
 
     async def read_state(self, entity):
-        current = (
-            await self.home.read(entity)
-            if hasattr(self.home, "read")
-            else next(
-                (item for item in await self.home.catalog() if item.identity == entity.identity),
-                None,
-            )
-        )
+        current = await self.home.read(entity)
         if not current or current.identity != entity.identity:
             raise AppError("This entity is unavailable.", 404)
-        timezone = (
-            self.home.clock_context()["timezone"] if hasattr(self.home, "clock_context") else "UTC"
-        )
+        timezone = self.home.clock_context()["timezone"]
         return local_reading(
             {**entity_summary(current), **current.reading(), "retrieved_at": utcnow()}, timezone
         )
@@ -454,7 +441,7 @@ class HomeTools:
         filters = {
             key: value for key, value in (("area", area), ("domain", kind)) if value is not None
         }
-        if hasattr(self.home, "mcp"):
+        if self.home.mcp is not None:
             try:
                 result = await self.home.mcp.read(filters)
                 if len(json.dumps(result).encode()) > 24_000:
@@ -462,12 +449,7 @@ class HomeTools:
                         "status": "needs_narrowing",
                         "reason": "Choose a room, type or exact entities.",
                     }
-                timezone = (
-                    self.home.clock_context()["timezone"]
-                    if hasattr(self.home, "clock_context")
-                    else "UTC"
-                )
-                return local_reading(result, timezone)
+                return local_reading(result, self.home.clock_context()["timezone"])
             except AppError:
                 pass
         selected = [
@@ -549,25 +531,16 @@ class HomeTools:
         batch = leaves
         if not batch or len(batch) > 32:
             raise AppError("Choose at most 32 resolved devices in one plan.")
-        if not hasattr(self.home, "discovery_profile"):
-            if any(e.identity not in self.store.grants() for e, _ in batch):
-                raise AppError("This device has no control grant.", 403)
-            mode = "confirm"
         if mode == "allow":
             self.action_issued = True
             return {"applied": await change_batch(self.home, self.store, batch)}
         first, desired = batch[0]
-        demo_single = (
-            not hasattr(self.home, "discovery_profile")
-            and len(batch) == 1
-            and isinstance(desired, str)
-        )
         self.proposal = Proposal(
             first,
             action_label(desired),
             self.user,
             time.monotonic() + 90,
-            batch=() if demo_single else tuple(batch),
+            batch=tuple(batch),
         )
         return {
             "status": "waiting_for_user_confirmation",
@@ -793,8 +766,6 @@ class HomeTools:
                 if any(not isinstance(value, str) or len(value) > 50 for value in period.values()):
                     return {"error": "Use timezone-aware ISO dates for start and end."}
                 if name == "read_statistics":
-                    if not hasattr(self.home, "statistics"):
-                        return {"error": "Home Assistant statistics are unavailable."}
                     return await self.home.statistics(entity, arguments.get("scope"), **period)
                 hours = arguments.get("hours")
                 if hours is None and "start" not in period:
@@ -810,8 +781,6 @@ class HomeTools:
                         "error": "Supply either start or 1–168 rolling hours. "
                         "For longer numeric periods, use read_statistics."
                     }
-                if not hasattr(self.home, "history"):
-                    return {"error": "Raw recorded history is unavailable."}
                 return await self.home.history(entity, hours, **period)
             except AppError as error:
                 return {"error": str(error)}
@@ -940,11 +909,7 @@ async def reply(
     )
     try:
         entities = await tools.catalog()
-        profile = (
-            await tools.home.discovery_profile()
-            if hasattr(tools.home, "discovery_profile")
-            else None
-        )
+        profile = await tools.home.discovery_profile()
         if tools.speaker_entity:
             speaker_room = tools.home.speaker_room(tools.speaker_entity)
         data = catalog_context(
@@ -990,13 +955,12 @@ async def reply(
                              ensure_ascii=False, separators=(",", ":")),
             }
         )
-    if hasattr(tools.home, "clock_context"):
-        context.append(
-            {
-                "role": "developer",
-                "content": "Home Assistant time: " + json.dumps(tools.home.clock_context()),
-            }
-        )
+    context.append(
+        {
+            "role": "developer",
+            "content": "Home Assistant time: " + json.dumps(tools.home.clock_context()),
+        }
+    )
     if (tools.reminders is not None
             and (not tools.knowledge or tools.knowledge.enabled("list_reminders"))
             and (upcoming := tools.reminders.context())):
@@ -1080,7 +1044,7 @@ async def reply(
                     "catalog_entities": len(tools.entities or []),
                     "context_bytes": len(json.dumps(context, ensure_ascii=False).encode()),
                     "tools": sorted(tools.allowed() & {tool["name"] for tool in TOOLS}),
-                    "mcp": getattr(getattr(tools.home, "mcp", None), "state", "not_configured"),
+                    "mcp": tools.home.mcp.state if tools.home.mcp else "not_configured",
                 },
             ).view(),
         )

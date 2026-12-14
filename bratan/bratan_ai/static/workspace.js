@@ -123,12 +123,8 @@ function renderThread() {
     addMessage("user", turn.user_text, turn.created);
     renderSavedTrace(thread.id, turn);
     if (turn.response) {
-      const output = turn.response_sent_at
-        ? addMessage("assistant", turn.response, turn.response_sent_at)
-        : addMessage("assistant", turn.response, turn.created, "Turn started · ");
-      if (configuration?.settings.pipeline) {
-        output.container.append(makeButton("Play reply", () => playSpeech(turn.response)));
-      }
+      if (turn.response_sent_at) addMessage("assistant", turn.response, turn.response_sent_at);
+      else addMessage("assistant", turn.response, turn.created, "Turn started · ");
     }
     if (turn.status === "interrupted") addMessage("assistant", "Reply interrupted.");
   }

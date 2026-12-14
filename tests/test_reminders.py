@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.errors import AppError
-from bratan_ai.home import HomeAssistant
+from bratan_ai.home import HomeAssistant, HomeBase
 from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.provider import ModelResult, tool_definitions
 from bratan_ai.reminders import (
@@ -61,7 +61,7 @@ def person(entity_id, name, user_id=None, phones=(PHONE,)):
 ALEX = person("person.alex", "Alex", "user-alex")
 
 
-class FakeHome:
+class FakeHome(HomeBase):
     """The parts of Home Assistant that reminders use."""
 
     def __init__(self, people=(ALEX,), speakers=(KITCHEN, STUDY)):
@@ -709,7 +709,7 @@ def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplo
         app = create_app(tmp_path, demo=True)
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
-            runtime.store.save_settings("", 1_000_000, 10_000_000, live_pause_ms=2000)
+            runtime.store.save_settings(daily=1_000_000, monthly=10_000_000, live_pause_ms=2000)
             home = FakeHome(speakers=[KITCHEN])
             runtime.home = home
             runtime.satellites.enabled = True

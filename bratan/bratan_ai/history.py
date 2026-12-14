@@ -786,11 +786,7 @@ class HistoryAnalysis:
                 raise AnalysisError(
                     "unsupported", "The target list contains two identifiers for the same entity."
                 )
-            timezone = (
-                self.home.clock_context()["timezone"]
-                if hasattr(self.home, "clock_context")
-                else "UTC"
-            )
+            timezone = self.home.clock_context()["timezone"]
             period = (
                 previous[0]["period"]
                 if previous and arguments.get("period") is None and not arguments.get("refresh")

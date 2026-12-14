@@ -6,7 +6,6 @@ import re
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
@@ -169,7 +168,41 @@ def change_outcome(row: dict, desired, service: str) -> str | None:
     return None
 
 
-class HomeAssistant:
+class HomeBase:
+    """What the assistant uses of a home. The defaults describe a home without Home Assistant's
+    optional services, such as the demo; HomeAssistant provides every one of them."""
+
+    watching = False  # Whether state events keep the snapshot current.
+    mcp = None  # Exposed-entity summaries through Home Assistant's MCP server.
+    setup_mcp = None  # Registry setup through Home Assistant's MCP server.
+    analysis_statistics = analysis_segments = None  # History analysis over the recorder.
+
+    async def catalog(self) -> list[Entity]:
+        raise NotImplementedError
+
+    async def refresh(self, *, force=False) -> None:
+        """Read the home again; force skips the freshness checks."""
+
+    async def discovery_profile(self):
+        return None
+
+    async def read(self, entity: Entity) -> Entity | None:
+        return next((item for item in await self.catalog() if item.identity == entity.identity),
+                    None)
+
+    def clock_context(self) -> dict:
+        now = datetime.now(UTC)
+        return {"now": now.isoformat(), "weekday": f"{now:%A}", "timezone": "UTC"}
+
+    async def history(self, entity: Entity, hours: int | None = None, *, start=None,
+                      end=None) -> dict:
+        raise AppError("Raw recorded history is unavailable.", 503)
+
+    async def statistics(self, entity: Entity, scope: str, *, start=None, end=None) -> dict:
+        raise AppError("Home Assistant statistics are unavailable.", 503)
+
+
+class HomeAssistant(HomeBase):
     SETTLE_SECONDS = 1
     REPORT_SECONDS = 1.5
     ADMIN_SECONDS = 30
@@ -945,79 +978,3 @@ class HomeAssistant:
                     row = await updates.get()
             except TimeoutError:
                 return None
-
-    async def local_pipelines(self, ws=None) -> list[dict]:
-        if ws is None:
-            async with self.socket() as socket:
-                return await self.local_pipelines(socket)
-        config = await self.call(ws, 1, "assist_pipeline/pipeline/list")
-        registry = await self.call(ws, 2, "config/entity_registry/list")
-        wyoming = {entry["entity_id"] for entry in registry if entry.get("platform") == "wyoming"}
-        return [
-            {"id": pipe["id"], "name": pipe["name"], "language": pipe["language"]}
-            for pipe in config["pipelines"]
-            if pipe.get("stt_engine") in wyoming and pipe.get("tts_engine") in wyoming
-        ]
-
-    async def speech(self, pipeline: str, stage: str, value: str | bytes, rate: int = 16000):
-        async with self.socket(timeout=29) as ws:
-            available = await self.local_pipelines(ws)
-            if not any(item["id"] == pipeline for item in available):
-                raise AppError("Select a local Whisper and Piper Assist pipeline in Settings.")
-            args = {"sample_rate": rate} if stage == "stt" else {"text": value}
-            await ws.send(json.dumps({
-                "id": 3, "type": "assist_pipeline/run", "pipeline": pipeline,
-                "start_stage": stage, "end_stage": stage, "input": args, "timeout": 23,
-            }))
-            while True:
-                message = json.loads(await ws.recv())
-                if message.get("id") != 3:
-                    continue
-                if message.get("type") == "result" and not message.get("success"):
-                    raise AppError("Home Assistant could not start the speech pipeline.", 503)
-                event = message.get("event", {})
-                name, data = event.get("type"), event.get("data") or {}
-                if name == "run-start" and stage == "stt":
-                    prefix = bytes([data["runner_data"]["stt_binary_handler_id"]])
-                    for offset in range(0, len(value), 8192):
-                        await ws.send(prefix + value[offset:offset + 8192])
-                    await ws.send(prefix)
-                if name == "stt-end":
-                    text = data["stt_output"].get("text", "").strip()
-                    if text:
-                        return text
-                if name == "tts-end":
-                    return data["tts_output"]["url"]
-                if name in {"error", "run-end"}:
-                    raise AppError("The local speech engine did not return a result.", 503)
-
-    async def speech_audio(self, pipeline: str, text: str) -> tuple[bytes, str]:
-        url = await self.speech(pipeline, "tts", text)
-        parsed = urlsplit(url)
-        if not re.fullmatch(r"/api/tts_(?:proxy|stream)/[\w.-]+", parsed.path):
-            raise AppError("Home Assistant returned an unsupported speech audio URL.", 503)
-        # Keep the HA bearer token on the fixed Supervisor origin.
-        return await asyncio.to_thread(self._get_audio, parsed.path, parsed.query)
-
-    def _get_audio(self, path: str, query: str) -> tuple[bytes, str]:
-        url = CORE + path + (f"?{query}" if query else "")
-        try:
-            with requests.Session() as client:
-                client.trust_env = False
-                with client.get(
-                    url, headers={"Authorization": f"Bearer {self.token}"},
-                    timeout=(4, 20), stream=True, allow_redirects=False,
-                ) as response:
-                    mime = response.headers.get("Content-Type", "").split(";", 1)[0]
-                    if response.status_code != 200 or mime not in {
-                        "audio/mpeg", "audio/wav", "audio/x-wav", "audio/ogg", "audio/flac",
-                    }:
-                        raise AppError("Home Assistant speech playback failed.", 503)
-                    audio = bytearray()
-                    for chunk in response.iter_content(16384):
-                        audio.extend(chunk)
-                        if len(audio) > 2 * 1024 * 1024:
-                            raise AppError("The speech audio exceeded the playback limit.", 503)
-                    return bytes(audio), mime
-        except requests.RequestException as error:
-            raise AppError("Home Assistant speech playback is unavailable.", 503) from error

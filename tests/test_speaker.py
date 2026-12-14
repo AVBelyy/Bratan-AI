@@ -159,7 +159,7 @@ def session_app(tmp_path):
 
 
 def configure(runtime, **settings):
-    runtime.store.save_settings("", 1_000_000, 10_000_000, live_pause_ms=2000, **settings)
+    runtime.store.save_settings(daily=1_000_000, monthly=10_000_000, live_pause_ms=2000, **settings)
 
 
 @pytest.mark.parametrize("end_reason", ["stopped", "idle"])
@@ -649,7 +649,7 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
         ):
             async with app.router.lifespan_context(app):
                 runtime = app.state.runtime
-                runtime.store.save_settings("", 1_000_000, 10_000_000, live_pause_ms=2000)
+                runtime.store.save_settings(daily=1_000_000, monthly=10_000_000, live_pause_ms=2000)
                 thread = runtime.journal.create(user)["id"]
                 headers = ((b"x-remote-user-id", user.encode()),)
                 status, body = await HTTP(app, SUPERVISOR_PEER).request(

@@ -11,7 +11,7 @@ import pytest
 from bratan_ai.assistant import HomeTools, entity_handle, reply
 from bratan_ai.discovery import DiscoveryProfile
 from bratan_ai.errors import AppError
-from bratan_ai.home import Entity, HomeAssistant
+from bratan_ai.home import Entity, HomeAssistant, HomeBase
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
@@ -31,7 +31,7 @@ def measurement():
     )
 
 
-class Home:
+class Home(HomeBase):
     def __init__(self, *entities):
         self.entities = list(entities)
         self.read = AsyncMock(side_effect=lambda _: self.entities[0])

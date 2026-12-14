@@ -1,16 +1,12 @@
 import asyncio
 import base64
 import hashlib
-import io
 import json
 import logging
-import math
 import os
 import re
 import secrets
 import sqlite3
-import struct
-import wave
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
@@ -30,7 +26,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 from .assistant import DemoProvider, HomeTools, capture_camera_frame, change_batch, reply
 from .discovery import control_domain
 from .errors import AppError
-from .home import Entity, HomeAssistant
+from .home import Entity, HomeAssistant, HomeBase
 from .inventory import Inventory
 from .journal import HOUSEHOLD, TRACE_RETENTION, Journal, retention_period, utcnow
 from .knowledge import Knowledge
@@ -46,7 +42,6 @@ from .voice_session import VoiceSession
 STATIC = Path(__file__).with_name("static")
 SUPERVISOR_PEER = "172.30.32.2"
 LOGGER = logging.getLogger(__name__)
-MAX_AUDIO = 2 * 1024 * 1024
 MAX_MESSAGES = 9
 VOICE_PROTOCOL = "bratan-voice"
 LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*")
@@ -92,7 +87,6 @@ class Runtime:
     tickets: VoiceTickets
     demo: bool
     text_slots: asyncio.Semaphore
-    audio_slot: asyncio.Lock
     voice_slot: asyncio.Lock
     satellites: Satellites
     reply_voice_id: str = ""
@@ -101,7 +95,7 @@ class Runtime:
     reminders: Reminders | None = None
 
 
-class DemoHome:
+class DemoHome(HomeBase):
     def __init__(self):
         self.temperature = Entity("sensor.example_temperature", "demo-1",
                                   "Example temperature", "22.5", "°C")
@@ -110,21 +104,6 @@ class DemoHome:
 
     async def catalog(self):
         return [self.temperature, self.lamp]
-
-    async def local_pipelines(self):
-        return [{"id": "demo", "name": "Synthetic speech fixture", "language": "en"}]
-
-    async def speech(self, pipeline, stage, value, rate=16000):
-        return "What is the temperature?"
-
-    async def speech_audio(self, pipeline, text):
-        audio = io.BytesIO()
-        with wave.open(audio, "wb") as output:
-            output.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))
-            samples = (int(2000 * math.sin(index * math.tau * 440 / 16000))
-                       for index in range(3200))
-            output.writeframes(struct.pack("<3200h", *samples))
-        return audio.getvalue(), "audio/wav"
 
     async def change(self, entity, desired, is_allowed):
         if not is_allowed():
@@ -330,14 +309,6 @@ async def settings(request: Request) -> Response:
     body = await json_body(request, maximum=64_000)
     prior = app.store.settings()
     changed = {}
-    if "pipeline" in body:
-        pipeline = body["pipeline"]
-        if not isinstance(pipeline, str) or len(pipeline) > 128:
-            raise AppError("Select a valid local pipeline.")
-        if pipeline and not any(pipeline == row["id"] for row in await app.home.local_pipelines()):
-            raise AppError("Select an Assist pipeline that uses local Wyoming speech engines.")
-        changed["pipeline"] = pipeline
-
     model_labels = {
         "model": "text",
         "live_stt_model": "live transcription",
@@ -453,35 +424,14 @@ async def api_key(request: Request) -> Response:
     return JSONResponse({"has_key": bool(app.store.read_key() or os.getenv("OPENAI_API_KEY"))})
 
 
-async def pipelines(request: Request) -> Response:
-    return JSONResponse(await runtime(request).home.local_pipelines())
-
-
 async def home_view(request: Request) -> Response:
     app = runtime(request)
     available = await app.home.catalog()
-    grants = app.store.grants()
     return JSONResponse({
-        "entities": [{**asdict(item), "writable": item.writable, "approved": item.identity in grants,
+        "entities": [{**asdict(item), "writable": item.writable,
                       "supports_on_off": bool(control_domain(item) and {"on", "off"} <= dict(item.actions).keys())}
                      for item in available],
     })
-
-
-async def grant(request: Request) -> Response:
-    app = runtime(request)
-    body = await json_body(request)
-    identity = body.get("identity")
-    enabled = body.get("enabled")
-    if not isinstance(identity, str) or not isinstance(enabled, bool):
-        raise AppError("Choose a device and grant state.")
-    if enabled and not any(
-        item.identity == identity and control_domain(item) and {"on", "off"} <= dict(item.actions).keys()
-        for item in await app.home.catalog()
-    ):
-        raise AppError("Choose a registered entity with on/off actions.")
-    app.store.save_grant(identity, enabled)
-    return Response(status_code=204)
 
 
 async def control_permissions(request: Request) -> Response:
@@ -543,14 +493,13 @@ async def review(request: Request) -> Response:
         if question:
             result = await review_camera(app, entity, Entity(**power) if power else None, question,
                                          turn_id=receipt["turn_id"], debug=body.get("debug") is True)
-        elif batch:
-            result = {"outcome": "batch", "changes": await change_batch(
-                app.home, app.store, tuple((Entity(**data), target) for data, target in batch), confirmed=True,
-            )}
         else:
-            result = await app.home.change(
-                entity, receipt["target"], lambda: entity.identity in app.store.grants(),
-            )
+            # A review saved before every review carried its batch changes its one entity.
+            changes = (tuple((Entity(**data), target) for data, target in batch)
+                       or ((entity, receipt["target"]),))
+            result = {"outcome": "batch", "changes": await change_batch(
+                app.home, app.store, changes, confirmed=True,
+            )}
     except AppError as error:
         app.journal.settle_review(key, {"outcome": "blocked", "reason": str(error)})
         raise
@@ -740,46 +689,6 @@ async def chat(request: Request) -> Response:
     )
 
 
-def selected_pipeline(app: Runtime) -> str:
-    pipeline = app.store.settings()["pipeline"]
-    if not pipeline:
-        raise AppError("Choose a local Assist speech pipeline in Settings.")
-    return pipeline
-
-
-async def transcribe(request: Request) -> Response:
-    app = runtime(request)
-    pipeline = selected_pipeline(app)
-    try:
-        rate = int(request.headers.get("x-bratan-sample-rate", "0"))
-    except ValueError as error:
-        raise AppError("Invalid microphone sample rate.") from error
-    if not 8000 <= rate <= 96000:
-        raise AppError("Unsupported microphone sample rate.")
-    if request.headers.get("content-type") != "application/octet-stream":
-        raise AppError("Expected raw mono PCM audio.", 415)
-    audio = await request_body(request, MAX_AUDIO)
-    if not rate // 5 <= len(audio) <= 26 * rate or len(audio) % 2:
-        raise AppError("Record between 0.1 and 13 seconds of speech.")
-    if app.audio_slot.locked():
-        raise AppError("The speech engine is busy. Try again shortly.", 429)
-    async with app.audio_slot:
-        return JSONResponse({"text": await app.home.speech(pipeline, "stt", audio, rate)})
-
-
-async def speak(request: Request) -> Response:
-    app = runtime(request)
-    pipeline = selected_pipeline(app)
-    text = (await json_body(request)).get("text")
-    if not isinstance(text, str) or not 1 <= len(text) <= 2000:
-        raise AppError("Speech needs a response of 1 to 2,000 characters.")
-    if app.audio_slot.locked():
-        raise AppError("The speech engine is busy. Try again shortly.", 429)
-    async with app.audio_slot:
-        audio, mime = await app.home.speech_audio(pipeline, text)
-        return Response(audio, media_type=mime)
-
-
 async def describe_frame(app, frame, question, *, debug=False, turn_id=None, camera=None):
     image, mime = frame
     content = [
@@ -951,10 +860,8 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
                 reply_voice_key = speech_vault.read()
             except (AppError, OSError):
                 LOGGER.warning("The dedicated reply voice credential could not be loaded")
-        if demo and not store.settings()["pipeline"]:
-            current = store.settings()
-            store.save_settings("demo", current["daily"], current["monthly"])
-            store.save_grant("demo-2", True)
+        if demo and not store.control_permissions():
+            store.save_control_permission("light", "", "confirm")  # Shows the review card.
         inventory = Inventory(store)
         home = DemoHome() if demo else HomeAssistant(token, inventory)
         if demo:
@@ -968,7 +875,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             store=store, home=home, provider=DemoProvider() if demo else OpenAIProvider(store),
             journal=Journal(store), knowledge=Knowledge(store), inventory=inventory,
             tickets=VoiceTickets(), demo=demo, text_slots=asyncio.Semaphore(2),
-            audio_slot=asyncio.Lock(), voice_slot=asyncio.Lock(),
+            voice_slot=asyncio.Lock(),
             satellites=Satellites(store, enabled=satellite_tls is not None and not demo),
             reply_voice_id=reply_voice_id, reply_voice_prompt=reply_voice_prompt,
             reply_voice_key=reply_voice_key,
@@ -1006,9 +913,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/usage", spending_history),
         Route("/api/settings", settings, methods=["POST"]),
         Route("/api/key", api_key, methods=["POST"]),
-        Route("/api/pipelines", pipelines),
         Route("/api/home", home_view),
-        Route("/api/grant", grant, methods=["POST"]),
         Route("/api/control-permissions", control_permissions, methods=["GET", "POST"]),
         Route("/api/review", review, methods=["GET", "POST"]),
         Route("/api/threads", threads, methods=["GET", "POST"]),
@@ -1019,8 +924,6 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/tools", tool_permission, methods=["POST"]),
         Route("/api/inventory", inventory_view, methods=["GET", "POST"]),
         Route("/api/chat", chat, methods=["POST"]),
-        Route("/api/transcribe", transcribe, methods=["POST"]),
-        Route("/api/speak", speak, methods=["POST"]),
         Route("/api/voice-ticket", voice_ticket, methods=["POST"]),
         WebSocketRoute("/api/voice-audio", voice_audio),
         Route("/api/satellites", satellites_view, methods=["GET", "POST"]),

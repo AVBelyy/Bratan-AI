@@ -2,14 +2,11 @@ import asyncio
 import json
 import tempfile
 import unittest
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
-
 from bratan_ai.errors import AppError
-from bratan_ai.home import HomeAssistant
 from bratan_ai.provider import TOOLS, CacheOptionsRejected, OpenAIProvider
 from bratan_ai.store import DEFAULT_MODELS, Store
 from bratan_ai.web import VoiceTickets
@@ -19,7 +16,7 @@ class StoreTests(unittest.TestCase):
     def test_spending_history_preserves_exact_receipts_and_utc_caps(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory))
-            store.save_settings("", 500_000, 2_500_000)
+            store.save_settings(daily=500_000, monthly=2_500_000)
             with patch("bratan_ai.store.datetime", wraps=datetime) as clock:
                 def reserve_at(when, cost):
                     clock.now.return_value = datetime.fromisoformat(when)
@@ -73,7 +70,7 @@ class StoreTests(unittest.TestCase):
     def test_reservation_applies_to_voice_and_responses(self):
         with tempfile.TemporaryDirectory() as directory:
             db = Store(Path(directory))
-            db.save_settings("", 57_000, 57_000)
+            db.save_settings(daily=57_000, monthly=57_000)
             voice = db.reserve(55_000)
             with self.assertRaises(AppError):
                 db.reserve()
@@ -235,29 +232,3 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(sent[3]["tool_choice"], "none")
 
-    async def test_assist_stt_uses_pcm_frames_and_explicit_pipeline(self):
-        ws = FakeSocket()
-        ws.put({"id": 3, "type": "event", "event": {
-            "type": "run-start", "data": {"runner_data": {"stt_binary_handler_id": 1}},
-        }})
-        ws.put({"id": 3, "type": "event", "event": {
-            "type": "stt-end", "data": {"stt_output": {"text": "Привет"}},
-        }})
-        home = HomeAssistant("fixture")
-
-        @asynccontextmanager
-        async def socket(**options):
-            yield ws
-
-        async def pipelines(ws=None):
-            return [{"id": "example-pipeline"}]
-
-        with patch.object(home, "socket", socket), patch.object(home, "local_pipelines", pipelines):
-            heard = await home.speech("example-pipeline", "stt", b"\0\0")
-
-        command = json.loads(ws.sent[0])
-        self.assertEqual(command["start_stage"], "stt")
-        self.assertEqual(command["end_stage"], "stt")
-        self.assertEqual(command["pipeline"], "example-pipeline")
-        self.assertEqual(ws.sent[1:], [b"\1\0\0", b"\1"])
-        self.assertEqual(heard, "Привет")
