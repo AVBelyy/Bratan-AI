@@ -147,7 +147,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(one["token"].encode(), self.store.path.read_bytes())
         results = await asyncio.gather(satellites.elect(one["id"], 600), satellites.elect(two["id"], 900))
         self.assertEqual(results, [False, True])
-        self.assertFalse(await satellites.elect(one["id"], 1000))
+        with self.assertLogs("uvicorn.error.voice", "INFO") as logs:
+            self.assertFalse(await satellites.elect(one["id"], 1000))
+        # A late wake says how long the winner's call has run: an echo comes within moments.
+        self.assertRegex(logs.output[0], r"reason=voice_active active_ms=\d+$")
         await satellites.revoke(two["id"])
         self.assertIsNone(satellites.authenticate("Bearer " + two["token"]))
 

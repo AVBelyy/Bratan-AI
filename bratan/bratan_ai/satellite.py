@@ -45,6 +45,7 @@ class Satellites:
         self.candidates = {}
         self.election_task = None
         self.active_id = None
+        self.active_since = None  # Event-loop time when the active speaker call began.
         self.active_socket = None
         # Due reminders by speaker entity, each waiting for its speaker to call back.
         self.announcements = {}
@@ -83,6 +84,13 @@ class Satellites:
             db.execute("DELETE FROM satellite WHERE id=?", (identifier,))
         if self.active_id == identifier and self.active_socket is not None:
             await self.active_socket.close(code=1008)
+
+    def active_ms(self) -> int | None:
+        """How long the current speaker call has held the voice, for skip logs: a wake from a
+        second speaker soon after is usually the same request heard twice."""
+        if self.active_id is None or self.active_since is None:
+            return None
+        return round((asyncio.get_running_loop().time() - self.active_since) * 1000)
 
     @staticmethod
     def digest(token: str) -> str:
@@ -132,15 +140,16 @@ class Satellites:
         LOGGER.info("speaker election winner=%s reason=%s decided_ms=%d candidates=%s",
                     leader.call_id if leader else None, reason, decided_ms, json.dumps(summary))
         self.active_id = winner
+        self.active_since = asyncio.get_running_loop().time()
         for identifier, entry in candidates.items():
             if not entry.result.done():
                 entry.result.set_result(identifier == winner)
 
     async def elect(self, identifier, confidence, *, call_id=None, speaker_entity=None) -> bool:
         if self.active_id or identifier in self.candidates:
-            LOGGER.info("speaker skipped call=%s speaker=%s reason=%s",
+            LOGGER.info("speaker skipped call=%s speaker=%s reason=%s active_ms=%s",
                         call_id, speaker_entity or identifier[:8],
-                        "voice_active" if self.active_id else "same_pairing")
+                        "voice_active" if self.active_id else "same_pairing", self.active_ms())
             return False
         loop = asyncio.get_running_loop()
         result = loop.create_future()
@@ -192,8 +201,8 @@ class Satellites:
                 await socket.close(code=1008, reason="Use a token paired to this HA speaker")
                 return
             if app.voice_slot.locked():
-                LOGGER.info("speaker skipped call=%s speaker=%s reason=voice_active",
-                            call_id, speaker_entity or identifier[:8])
+                LOGGER.info("speaker skipped call=%s speaker=%s reason=voice_active active_ms=%s",
+                            call_id, speaker_entity or identifier[:8], self.active_ms())
                 await socket.send('{"type":"skip","value":null}')
                 return
             if not await self.elect(identifier, confidence, call_id=call_id,
@@ -239,6 +248,7 @@ class Satellites:
             return
         announcement.claimed.set()
         self.active_id, self.active_socket = pairing["id"], socket
+        self.active_since = asyncio.get_running_loop().time()
         try:
             await VoiceSession(
                 AudioSocket(socket), app, HOUSEHOLD, household=True, call_id=call_id,
