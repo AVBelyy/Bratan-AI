@@ -307,6 +307,12 @@ def test_pending_plan_requires_model_resolution_and_never_runs_for_new_question(
         class Model:
             async def stream(self, context, allowed, **kwargs):
                 assert "pending_home_action" in json.dumps(context)
+                # The pending plan belongs to this turn, so it follows the cached prefix.
+                cached = max(index for index, item in enumerate(context)
+                             if "prompt_cache_breakpoint" in json.dumps(item))
+                pending = next(index for index, item in enumerate(context)
+                               if "pending_home_action" in json.dumps(item))
+                assert pending > cached
                 yield "There are two lamps."
                 yield ModelResult([])
 

@@ -89,7 +89,8 @@ def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
                 "integration": entity.integration,
                 "dashboard": list(entity.dashboard),
                 "options": list(entity.options),
-                "members": [by_id.get(key, key) for key in entity.members],
+                # Home Assistant reports group members in no fixed order.
+                "members": sorted(by_id.get(key, key) for key in entity.members),
                 "power_handle": identity_handle(entity.camera_power)
                 if entity.camera_power
                 else None,

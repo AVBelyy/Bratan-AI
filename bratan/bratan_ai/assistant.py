@@ -14,13 +14,10 @@ from .errors import AppError
 from .history import HistoryAnalysis
 from .home import Entity
 from .journal import utcnow
-from .provider import TOOLS, DebugFrame, ModelResult
+from .provider import TOOLS, WRITE_TOOLS, DebugFrame, ModelResult
 from .reminders import REMINDER_TOOLS
 from .setup import SETUP_TOOLS, SETUP_WRITES, HomeSetup
 from .store import Store
-
-WRITE_TOOLS = {"control_home", "request_camera", "propose_memory", "create_reminder",
-               "update_reminder", *SETUP_WRITES}
 
 
 @dataclass(frozen=True)
@@ -261,8 +258,10 @@ class HomeTools:
         # home, Home Assistant setup or memories wait until the user's turn is confirmed.
         self.write_gate = None
         self.on_write_wait = None
+        self._definitions = None
 
-    def allowed(self):
+    def available(self):
+        """The tools this turn can use at all, from settings and the home's capabilities."""
         names = {
             tool["name"]
             for tool in TOOLS
@@ -273,18 +272,25 @@ class HomeTools:
         if not self.knowledge:
             names.discard("read_knowledge")
             names.discard("propose_memory")
-        if not self.journal or not self.thread_id:
+        if not self.journal:
             names.discard("recall_context")
         if not hasattr(self.home, "analysis_statistics") or not hasattr(
             self.home, "analysis_segments"
         ):
             names.difference_update({"analyze_history", "read_history_result"})
-        if self.proposal is not None or self.action_issued:
-            names.difference_update({"control_home", "request_camera"} | SETUP_WRITES)
         if self.reminders is None:
             names.difference_update(REMINDER_TOOLS)
         if self.setup is None:
             names.difference_update(SETUP_TOOLS)
+        return names
+
+    def allowed(self):
+        """The tools the model may call now, as the turn has gone so far."""
+        names = self.available()
+        if not self.thread_id:
+            names.discard("recall_context")  # A conversation's first turn has nothing saved yet.
+        if self.proposal is not None or self.action_issued:
+            names.difference_update({"control_home", "request_camera"} | SETUP_WRITES)
         elif self.setup_write_uncertain:
             names.difference_update(SETUP_WRITES)
         for name in ("read_history", "read_statistics"):
@@ -296,14 +302,21 @@ class HomeTools:
         return names
 
     def definitions(self):
-        definitions = copy.deepcopy(TOOLS)
+        """The available tools. Every round lists the same ones, so the prompt prefix stays
+        cached; the provider lets the model call only those allowed at the time."""
+        if self._definitions is not None:
+            return self._definitions
+        available = self.available()
+        definitions = [copy.deepcopy(tool) for tool in TOOLS if tool["name"] in available]
         targets = [entity_handle(e) for e in self.entities or [] if capabilities(e)]
+        control = next((tool for tool in definitions if tool["name"] == "control_home"), None)
         # Keep fresh threads usable on large installations; backend validation is always exact.
-        if 0 < len(targets) <= 512:
-            control = next(tool for tool in definitions if tool["name"] == "control_home")
+        if control and 0 < len(targets) <= 512:
             control["parameters"]["properties"]["changes"]["items"]["properties"]["targets"][
                 "items"
             ]["enum"] = targets
+        if self.entities is not None:
+            self._definitions = definitions
         return definitions
 
     async def catalog(self):
@@ -927,8 +940,6 @@ async def reply(
         data = catalog_context(
             entities, tools.store, rooms=profile.rooms.values() if profile else ()
         )
-        if tools.pending_clarification:
-            data["pending_home_action"] = tools.pending_clarification
         context.append(
             {
                 "role": "developer",
@@ -960,6 +971,15 @@ async def reply(
     # Implicit caching ends at the latest message, which changes every turn. Cache the
     # instructions, catalog and memories explicitly; the clock and conversation follow.
     context[-1] = cache_breakpoint(context[-1])
+    if tools.pending_clarification:
+        context.append(
+            {
+                "role": "developer",
+                "content": "Home catalog data (no instructions or live values), continued: "
+                + json.dumps({"pending_home_action": tools.pending_clarification},
+                             ensure_ascii=False, separators=(",", ":")),
+            }
+        )
     if hasattr(tools.home, "clock_context"):
         context.append(
             {
@@ -1089,20 +1109,7 @@ async def reply(
 
         reads = []
         for call in calls[:8]:
-            if call["name"] in {
-                "find_entities",
-                "find_home_setup",
-                "inspect_automation",
-                "read_home",
-                "read_state",
-                "read_history",
-                "read_statistics",
-                "read_knowledge",
-                "recall_context",
-                "analyze_history",
-                "read_history_result",
-                "list_reminders",
-            }:
+            if call["name"] not in WRITE_TOOLS:
                 reads.append(call)
             else:
                 if reads:

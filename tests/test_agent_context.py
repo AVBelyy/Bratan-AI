@@ -8,6 +8,7 @@ from bratan_ai.assistant import HomeTools, entity_handle, reply
 from bratan_ai.controls import capabilities
 from bratan_ai.errors import AppError
 from bratan_ai.home import Entity, HomeAssistant
+from bratan_ai.journal import Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.mcp import HomeContextMCP
 from bratan_ai.prompts import TEXT_PROMPT
@@ -228,5 +229,40 @@ def test_large_installations_do_not_expand_the_control_schema_without_bound(tmp_
         assert "enum" not in target["items"]
         found = await tools.find_entities({"query": "Light 599"})
         assert found["matches"][0]["handle"] == entity_handle(tools.entities[-1])
+
+    asyncio.run(scenario())
+
+
+def test_every_round_lists_the_same_tools_and_allows_what_the_turn_permits(tmp_path):
+    """A stable tool list keeps the cached prompt prefix; tool_choice narrows what can run."""
+    async def scenario():
+        store = Store(tmp_path)
+        journal = Journal(store)
+        lamp = Entity("light.example", "lamp", "Lamp", "off", area="Study",
+                      actions=(("on", "turn_on"), ("off", "turn_off")))
+        home = Home()
+        home.item = lamp
+        rounds = []
+
+        class Provider:
+            async def stream(self, context, allowed, **kwargs):
+                rounds.append(([tool["name"] for tool in kwargs["definitions"]], set(allowed)))
+                if len(rounds) == 1:
+                    yield ModelResult([{"type": "function_call", "name": "control_home",
+                                        "call_id": "one", "arguments": "{}"}])
+                else:
+                    yield ModelResult([])
+
+        # The first turn of a voice conversation has no thread yet.
+        tools = HomeTools(home, store, "household", knowledge=Knowledge(store), journal=journal)
+        tools.run = AsyncMock(side_effect=lambda *_: setattr(tools, "action_issued", True) or {})
+        events = [event async for event in reply(Provider(), tools,
+                                                 [{"role": "user", "content": "Turn on the lamp"}])]
+        assert events == []
+        (first_list, first_allowed), (second_list, second_allowed) = rounds
+        assert first_list == second_list and "recall_context" in first_list
+        assert "recall_context" not in first_allowed
+        assert "control_home" in first_allowed and "control_home" not in second_allowed
+        assert not {"find_home_setup", "create_reminder"} & set(first_list)
 
     asyncio.run(scenario())

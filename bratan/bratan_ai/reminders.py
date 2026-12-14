@@ -34,10 +34,11 @@ from websockets.exceptions import WebSocketException
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .live_speech import synthesize_live_reply
+from .provider import tools_in
 from .speech import SPEECH_RATE, stream_reply
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("reminders")
-REMINDER_TOOLS = {"create_reminder", "update_reminder", "list_reminders"}
+REMINDER_TOOLS = tools_in("reminders")
 PARTS_OF_DAY = ("morning", "afternoon", "evening", "night")
 URGENCIES = ("quiet", "normal", "urgent")
 AFTER_SPEAKER = ("quiet", "normal", "none")

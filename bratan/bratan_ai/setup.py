@@ -7,9 +7,10 @@ from dataclasses import dataclass
 
 from .context import entity_handle, local_reading
 from .errors import AppError
+from .provider import tools_in
 
-SETUP_WRITES = {"update_device_setup", "update_room_setup"}
-SETUP_TOOLS = SETUP_WRITES | {"find_home_setup", "inspect_automation"}
+SETUP_WRITES = tools_in("setup", writes=True)
+SETUP_TOOLS = tools_in("setup")
 AUTOMATION_ID = re.compile(r"automation\.[a-z0-9_]+")
 TRACE_ID = re.compile(r"automation:[a-zA-Z0-9_-]{4,64}")
 PRIVATE_FIELD = re.compile(

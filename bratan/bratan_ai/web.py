@@ -768,7 +768,7 @@ async def describe_frame(app, frame, question, *, debug=False, turn_id=None, cam
         })
     answer, trace = [], []
     async for item in app.provider.stream([{"role": "user", "content": content}], set(),
-                                          debug=debug or turn_id is not None):
+                                          debug=debug or turn_id is not None, definitions=[]):
         if isinstance(item, str):
             answer.append(item)
         elif hasattr(item, "view"):
