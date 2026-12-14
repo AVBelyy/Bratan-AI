@@ -6,7 +6,6 @@ const modelFields = {
   live_stt_model: "live-stt-model",
   upload_stt_model: "upload-stt-model",
   tts_model: "tts-model",
-  live_tts_model: "live-tts-model",
 };
 let configuration;
 let activeThreadId = null;

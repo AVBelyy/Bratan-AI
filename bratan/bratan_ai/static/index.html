@@ -342,10 +342,6 @@
             <label for="reply-voice">Reply voice <small>For the speech model above, such as cedar or marin.</small></label>
             <input id="reply-voice" type="text" required maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off">
           </div>
-          <div class="setting-row">
-            <label for="live-tts-model">Custom GPT-Live speech model <small>Used when a custom voice ID is configured in the Home Assistant app.</small></label>
-            <input id="live-tts-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
-          </div>
           <p class="muted">Usage estimates for custom model IDs use built-in rates.</p>
           <div class="button-row"><button type="submit" class="primary" disabled>Save model settings</button><p id="model-status" class="status" role="status"></p></div>
         </form>

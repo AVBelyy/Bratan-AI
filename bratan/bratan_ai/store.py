@@ -15,7 +15,6 @@ from .vault import Vault
 RESERVATION = 10_000
 DEFAULT_DAILY = 1_000_000
 DEFAULT_MONTHLY = 10_000_000
-LIVE_MICRO_USD_PER_MINUTE = 50_000
 # SHA-256 of the system prompts that earlier versions stored as their default. A stored prompt
 # with one of these was never edited, so it is dropped and the default in prompts.py applies.
 FORMER_DEFAULT_PROMPTS = {
@@ -28,12 +27,7 @@ DEFAULT_MODELS = {
     "live_stt_model": "gpt-live-transcribe",
     "upload_stt_model": "gpt-transcribe",
     "tts_model": "gpt-realtime-2.1-mini",
-    "live_tts_model": "gpt-live-1.1",
 }
-
-
-def voice_cost(seconds: int) -> int:
-    return (LIVE_MICRO_USD_PER_MINUTE * seconds + 59) // 60
 
 
 def listed(value: str) -> list[str]:
@@ -294,9 +288,6 @@ class Store:
                 cache_read_tokens=?, cache_write_tokens=?, settled=1 WHERE id=? AND settled=0
             """, (estimate, input_tokens, output_tokens, cache_read, cache_write, receipt))
 
-    def settle_voice(self, receipt: int, seconds: int) -> None:
-        self.settle_voice_session([receipt], seconds)
-
     def settle_transcription(self, receipt: int, amount: int) -> None:
         with self.connect() as db:
             db.execute(
@@ -310,27 +301,6 @@ class Store:
                 "UPDATE usage SET micro_usd = ?, settled = 1, billing = ? WHERE id = ? AND settled = 0",
                 (amount, "speech-estimate" if estimated else "speech", receipt),
             )
-
-    def settle_voice_session(self, receipts: list[int], seconds: int, *, estimated=False) -> None:
-        """Replace all reservations for a call with billed or measured seconds."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            billing = "voice-estimate" if estimated else "voice"
-            for index, receipt in enumerate(receipts):
-                row = db.execute(
-                    "SELECT micro_usd FROM usage WHERE id = ? AND settled = 0", (receipt,),
-                ).fetchone()
-                if row is None:
-                    continue
-                used = seconds
-                if index < len(receipts) - 1:
-                    reserved_seconds = row[0] * 60 // LIVE_MICRO_USD_PER_MINUTE
-                    used = min(seconds, reserved_seconds)
-                db.execute("""
-                    UPDATE usage SET micro_usd = ?, voice_seconds = ?, settled = 1, billing = ?
-                    WHERE id = ?
-                """, (voice_cost(used), used, billing, receipt))
-                seconds -= used
 
     # `created` is a UTC ISO timestamp, so a UTC day or month is a range of strings that the
     # index on it can serve.

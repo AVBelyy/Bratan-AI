@@ -18,7 +18,6 @@ import os
 import re
 import struct
 from collections import Counter, deque
-from contextlib import suppress
 from math import sqrt
 from time import monotonic
 from uuid import uuid4
@@ -27,9 +26,8 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .errors import AppError
-from .live_speech import open_live_socket, synthesize_live_reply
 from .provider import DebugFrame
-from .speech import MAX_SPEECH_BYTES, SPEECH_RATE, speech_parts, stream_reply, transcribe
+from .speech import MAX_SPEECH_BYTES, SPEECH_RATE, stream_reply, transcribe
 from .streaming import LiveTranscriber, SentenceChunker, SpeechStream
 from .voice import VOICE_REQUEST_SECONDS, VoiceConversation, VoiceTurn
 
@@ -173,36 +171,11 @@ class Speculation:
         self.answering = asyncio.Event()
         self.speech = SpeechStream(session.app.store, key, self.mark, session.reply_voice,
                                    model=session.tts_model)
-        self.opening = None if session.reply_voice_id else asyncio.create_task(self.open_speech())
-        # A Live voice session needs the finished script, but its connection can open now.
-        self.voice_key = session.reply_voice_key or key
-        self.live_socket = (asyncio.create_task(open_live_socket(self.voice_key))
-                            if session.reply_voice_id else None)
+        self.opening = asyncio.create_task(self.open_speech())
         self.task = asyncio.create_task(self.run())
 
     def mark(self, event, **fields):
         self.session.mark(event, gen=self.generation, **fields)
-
-    async def take_live_socket(self):
-        """The early Live connection, or None to connect when the reply starts."""
-        task, self.live_socket = self.live_socket, None
-        if task is None:
-            return None
-        try:
-            return await task
-        except SPEECH_ERRORS as error:
-            self.mark("tts_preopen_failed", error=type(error).__name__)
-            return None
-
-    async def close_live_socket(self):
-        task, self.live_socket = self.live_socket, None
-        if task is None:
-            return
-        task.cancel()
-        (socket,) = await asyncio.gather(task, return_exceptions=True)
-        if not isinstance(socket, BaseException):
-            with suppress(OSError, WebSocketException):
-                await socket.close()
 
     async def open_speech(self):
         try:
@@ -244,9 +217,7 @@ class Speculation:
             self.answering.set()
 
     async def answer(self):
-        # A Live voice renders a bounded, complete script with a fresh session. Give it
-        # the whole short answer so it can sustain the accent and delivery across sentences.
-        chunker = None if self.session.reply_voice_id else SentenceChunker()
+        chunker = SentenceChunker()
         segments = asyncio.Queue()
         self.speaker_task = asyncio.create_task(self.speak(segments))
         fed = []
@@ -256,9 +227,8 @@ class Speculation:
             if not fed:
                 self.mark("agent_first_text", ms=round((monotonic() - first) * 1000))
             fed.append(text)
-            if chunker is not None:
-                for segment in chunker.feed(text):
-                    segments.put_nowait(segment)
+            for segment in chunker.feed(text):
+                segments.put_nowait(segment)
 
         self.mark("agent_started")
         self.agent_task = asyncio.create_task(self.session.answer(self.turn, on_delta))
@@ -280,7 +250,7 @@ class Speculation:
             self.mark("agent_finished", source=turn.work.answer_source, complete=turn.complete,
                       chars=len(turn.result), ms=round((monotonic() - first) * 1000))
             streamed = "".join(fed)
-            if chunker is None or not streamed:
+            if not streamed:
                 segments.put_nowait(turn.result)
             else:
                 for segment in chunker.flush():
@@ -294,25 +264,10 @@ class Speculation:
 
     async def speak(self, segments):
         try:
-            if self.opening:
-                await self.opening
+            await self.opening
             while (segment := await segments.get()) is not None:
                 self.spoken_text.append(segment)
-                if self.session.reply_voice_id:
-                    parts = list(speech_parts(segment))
-                    for number, part in enumerate(parts, 1):
-                        socket = await self.take_live_socket()
-                        if number < len(parts):
-                            # The next part connects while this one is being spoken.
-                            self.live_socket = asyncio.create_task(
-                                open_live_socket(self.voice_key))
-                        await synthesize_live_reply(
-                            self.session.app.store, self.voice_key, self.session.reply_voice_id,
-                            self.session.reply_voice_prompt, part, self.emit, self.mark,
-                            socket=socket, model=self.session.live_tts_model,
-                        )
-                else:
-                    await self.speech.speak(segment, self.emit)
+                await self.speech.speak(segment, self.emit)
         except SPEECH_ERRORS as error:
             if self.pcm_bytes:
                 self.speech_failure = "midstream"
@@ -333,7 +288,6 @@ class Speculation:
                 self.mark("tts_failed", error=type(fallback).__name__)
         finally:
             await self.speech.close()
-            await self.close_live_socket()
             self.pcm.put_nowait(None)
 
     async def emit(self, pcm: bytes):
@@ -356,7 +310,6 @@ class Speculation:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await self.speech.close()
-        await self.close_live_socket()
 
     async def stop_speech(self):
         """The listener stopped playback: stop synthesizing, but let the answer finish."""
@@ -378,15 +331,11 @@ class VoiceSession(VoiceConversation):
         if announcement is not None:
             self.notes.append({"role": "developer", "content": announcement.note})
         settings = app.store.settings()
-        self.reply_voice_id = getattr(app, "reply_voice_id", None) or ""
-        self.reply_voice_prompt = getattr(app, "reply_voice_prompt", None) or ""
-        self.reply_voice_key = getattr(app, "reply_voice_key", None) or ""
         self.pause_ms = settings["live_pause_ms"]
         self.reply_voice = settings["reply_voice"]
         self.live_stt_model = settings["live_stt_model"]
         self.upload_stt_model = settings["upload_stt_model"]
         self.tts_model = settings["tts_model"]
-        self.live_tts_model = settings["live_tts_model"]
         self.wake_sound_ms = wake_sound_ms  # Applies to the first turn of the call only.
         self.idle_seconds = settings["live_idle_seconds"]
         self.max_seconds = settings["live_max_seconds"]

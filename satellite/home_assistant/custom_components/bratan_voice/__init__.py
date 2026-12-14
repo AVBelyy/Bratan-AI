@@ -322,7 +322,7 @@ class Speaker:
         # The device reopens its microphone itself once the reply has played.
         self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "1"})
         # ESPHome ignores TTS_START without text, and with it the reply's stop word and LEDs.
-        # A custom voice can start before the reply text reached the bridge.
+        # Streamed reply audio can start before the reply text reached the bridge.
         self.event(EVENT.VOICE_ASSISTANT_TTS_START, {"text": self.text or "…"})
         sent = self.event(EVENT.VOICE_ASSISTANT_TTS_END, {"url": url})
         mark("tts_event_sent", queued=sent)

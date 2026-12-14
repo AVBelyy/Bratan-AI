@@ -18,9 +18,7 @@ closed while a reply plays.
    conversation's tools and permissions, and the selected speech model (default `gpt-realtime-2.1-mini`) begins rendering the answer
    sentence by sentence in the reply voice setting (`reply_voice`, Cedar by default; a new
    value is checked with OpenAI when saved). Reads run immediately. Tools that change the home,
-   Home Assistant setup or memories wait, and nothing is saved yet. A custom voice
-   (`reply_voice_id`) instead reads the finished answer in a GPT-Live session; its connection
-   opens at this point and the session starts once the answer is complete. The agent's
+   Home Assistant setup or memories wait, and nothing is saved yet. The agent's
    connection to OpenAI is opened when speech starts and kept alive between requests.
 3. The configured speech pause (**Wait through a pause**) confirms the turn. If the
    transcript has no words, Bratan keeps listening on the same microphone stream. Otherwise it

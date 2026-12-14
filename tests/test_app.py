@@ -117,7 +117,6 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
             "live_stt_model": "live-recognizer-test",
             "upload_stt_model": "upload-recognizer-test",
             "tts_model": "realtime-speaker-test",
-            "live_tts_model": "custom-live-speaker-test",
         }
         status, _ = await self.http.post("/api/settings", {**models, "effort": "default"})
         self.assertEqual(status, 200)

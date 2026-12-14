@@ -30,10 +30,7 @@ def main() -> None:
     uvicorn.run(
         create_app(args.data or Path(".local" if args.demo else "/data"), token or "",
                    demo=args.demo, satellite_tls=satellite_tls,
-                   trace_ttl=config.get("trace_ttl", TRACE_RETENTION),
-                   reply_voice_id=config.get("reply_voice_id", ""),
-                   reply_voice_prompt=config.get("reply_voice_prompt", ""),
-                   reply_voice_key_import=Path("/ssl/bratan-reply-voice-import.key")),
+                   trace_ttl=config.get("trace_ttl", TRACE_RETENTION)),
         host="127.0.0.1" if args.demo else "0.0.0.0",
         port=args.port or (8080 if args.demo else 8099),
         proxy_headers=False,

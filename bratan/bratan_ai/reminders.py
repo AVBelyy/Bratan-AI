@@ -33,7 +33,6 @@ from websockets.exceptions import WebSocketException
 
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
-from .live_speech import synthesize_live_reply
 from .provider import tools_in
 from .speech import SPEECH_RATE, stream_reply
 
@@ -316,18 +315,6 @@ async def synthesize(app, text: str) -> bytes:
         pcm.extend(chunk)
 
     async with asyncio.timeout(45):
-        if getattr(app, "reply_voice_id", ""):
-            try:
-                await synthesize_live_reply(
-                    app.store, getattr(app, "reply_voice_key", "") or key, app.reply_voice_id,
-                    getattr(app, "reply_voice_prompt", ""), text, emit, lambda *_, **__: None,
-                    model=settings["live_tts_model"],
-                )
-                return bytes(pcm)
-            except SPEECH_ERRORS as error:
-                LOGGER.info("reminder speech fell back from the live voice error=%s",
-                            type(error).__name__)
-                pcm.clear()
         await stream_reply(app.store, key, text, emit, settings["reply_voice"],
                            model=settings["tts_model"])
     return bytes(pcm)

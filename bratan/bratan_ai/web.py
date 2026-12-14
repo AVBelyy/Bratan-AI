@@ -36,7 +36,6 @@ from .satellite import Satellites, satellite_listener
 from .speech import check_voice
 from .store import Store
 from .streaming import check_languages
-from .vault import Vault
 from .voice_session import VoiceSession
 
 STATIC = Path(__file__).with_name("static")
@@ -89,9 +88,6 @@ class Runtime:
     text_slots: asyncio.Semaphore
     voice_slot: asyncio.Lock
     satellites: Satellites
-    reply_voice_id: str = ""
-    reply_voice_prompt: str = ""
-    reply_voice_key: str = ""
     reminders: Reminders | None = None
 
 
@@ -314,7 +310,6 @@ async def settings(request: Request) -> Response:
         "live_stt_model": "live transcription",
         "upload_stt_model": "fallback transcription",
         "tts_model": "reply speech",
-        "live_tts_model": "custom GPT-Live speech",
     }
     for name, label in model_labels.items():
         if name in body:
@@ -836,9 +831,7 @@ async def prune_traces(journal: Journal, retention: timedelta) -> None:
 
 def create_app(directory: Path, token: str = "", *, demo: bool = False,
                satellite_tls: tuple[Path, Path] | None = None,
-               trace_ttl: str = TRACE_RETENTION,
-               reply_voice_id: str = "", reply_voice_prompt: str = "",
-               reply_voice_key_import: Path | None = None) -> Starlette:
+               trace_ttl: str = TRACE_RETENTION) -> Starlette:
     try:
         retention = retention_period(trace_ttl)
     except ValueError:
@@ -849,17 +842,6 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
     @asynccontextmanager
     async def lifespan(app: Starlette):
         store = Store(directory)
-        reply_voice_key = ""
-        if reply_voice_id and not demo:
-            speech_vault = Vault(directory / "reply-voice")
-            try:
-                if reply_voice_key_import is not None and reply_voice_key_import.is_file():
-                    speech_vault.directory.mkdir(mode=0o700, exist_ok=True)
-                    speech_vault.save(reply_voice_key_import.read_text().strip())
-                    LOGGER.info("Imported the dedicated reply voice credential")
-                reply_voice_key = speech_vault.read()
-            except (AppError, OSError):
-                LOGGER.warning("The dedicated reply voice credential could not be loaded")
         if demo and not store.control_permissions():
             store.save_control_permission("light", "", "confirm")  # Shows the review card.
         inventory = Inventory(store)
@@ -877,8 +859,6 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             tickets=VoiceTickets(), demo=demo, text_slots=asyncio.Semaphore(2),
             voice_slot=asyncio.Lock(),
             satellites=Satellites(store, enabled=satellite_tls is not None and not demo),
-            reply_voice_id=reply_voice_id, reply_voice_prompt=reply_voice_prompt,
-            reply_voice_key=reply_voice_key,
         )
         watcher = None if demo else asyncio.create_task(home.watch())
         pruner = asyncio.create_task(prune_traces(app.state.runtime.journal, retention))

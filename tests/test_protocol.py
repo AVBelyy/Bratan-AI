@@ -12,6 +12,13 @@ from bratan_ai.store import DEFAULT_MODELS, Store
 from bratan_ai.web import VoiceTickets
 
 
+def settle_legacy_voice(store, receipt, seconds):
+    """A row settled by the retired GPT-Live voice, as older databases still hold them."""
+    with store.connect() as db:
+        db.execute("UPDATE usage SET micro_usd=?, voice_seconds=?, settled=1, billing='voice' "
+                   "WHERE id=?", ((50_000 * seconds + 59) // 60, seconds, receipt))
+
+
 class StoreTests(unittest.TestCase):
     def test_spending_history_preserves_exact_receipts_and_utc_caps(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -28,7 +35,7 @@ class StoreTests(unittest.TestCase):
                 store.settle_speech(speech, 10_000, estimated=True)
                 reserve_at("2028-02-29T00:00:00+00:00", 9_000)
                 voice = reserve_at("2028-02-29T00:00:50+00:00", 50_000)
-                store.settle_voice(voice, 12)
+                settle_legacy_voice(store, voice, 12)
                 text = reserve_at("2028-02-29T00:01:10.123456+00:00", 2_000)
                 store.settle(text, 120, 30, 0, 0)
                 clock.now.return_value = datetime(2028, 2, 29, 6, tzinfo=UTC)
@@ -75,7 +82,7 @@ class StoreTests(unittest.TestCase):
             with self.assertRaises(AppError):
                 db.reserve()
             self.assertEqual(db.usage()["unsettled"], 1)
-            db.settle_voice(voice, 12)
+            settle_legacy_voice(db, voice, 12)
             request = db.reserve()
             db.settle(request, 800, 200)
             usage = db.usage()
