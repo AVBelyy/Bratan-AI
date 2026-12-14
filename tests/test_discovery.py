@@ -113,6 +113,78 @@ def test_trace_is_durable_and_scoped(tmp_path):
         reopened.trace(thread_id, turn, "other")
 
 
+def test_repeated_parts_of_debug_frames_are_stored_once_and_expire(tmp_path):
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    from bratan_ai.journal import Journal, retention_period
+
+    store = Store(tmp_path)
+    journal = Journal(store)
+    thread_id = journal.create("person")["id"]
+    catalog = "Home catalog data: " + json.dumps([[f"entity_{n}", f"Lamp {n}"] for n in range(200)])
+    tools = [{"name": "analyze_history", "description": "x" * 4000}, {"name": "read_home"}]
+
+    def request(user):
+        return {"label": "OpenAI Responses request", "data": {
+            "tools": tools, "input": [{"role": "developer", "content": catalog},
+                                      {"role": "user", "content": user}]}}
+
+    turns = []
+    for text in ("first", "second"):
+        turn, _ = journal.start(thread_id, "person", "voice", text, text)
+        journal.append_trace(turn, request(text))
+        journal.finish(turn, "reply", completed=True)
+        turns.append(turn)
+    # Debug frames are kept for every saved turn and read back exactly.
+    assert [journal.trace(thread_id, turn, "person")[0]["data"] for turn in turns] == [
+        request("first")["data"], request("second")["data"]]
+    with store.connect() as db:
+        stored = sum(len(row[0]) for row in db.execute("SELECT payload FROM trace_event"))
+        blobs = db.execute("SELECT COUNT(*), SUM(length(payload)) FROM trace_blob").fetchone()
+    # The catalog and the long tool are stored once each: two frames take the room of one.
+    assert blobs[0] == 2 and stored + blobs[1] < 1.2 * len(json.dumps(request("first")))
+
+    # Frames past the retention expire with the parts only they used; the turns remain.
+    with store.connect() as db:
+        db.execute("UPDATE trace_event SET created=? WHERE turn_id=?",
+                   ((datetime.now(UTC) - timedelta(days=40)).isoformat(), turns[0]))
+    assert journal.prune_traces(retention_period("30d")) == (1, 0)
+    assert journal.trace(thread_id, turns[0], "person") == []
+    assert journal.trace(thread_id, turns[1], "person")[0]["data"] == request("second")["data"]
+    with store.connect() as db:
+        db.execute("UPDATE trace_event SET created=?", ("2000-01-01T00:00:00+00:00",))
+        db.execute("UPDATE trace_blob SET used=?", ("2000-01-01T00:00:00+00:00",))
+    assert journal.prune_traces(retention_period("12h")) == (1, 2)
+    assert [turn["user_text"] for turn in journal.page(thread_id, "person")["turns"]] == [
+        "first", "second"]
+    for wrong in ("", "0d", "30", "2w", "-1d"):
+        with pytest.raises(ValueError):
+            retention_period(wrong)
+    assert retention_period("30D") == timedelta(days=30)
+
+    # Frames saved before this format are repacked once by the migration.
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    with sqlite3.connect(legacy / "bratan.sqlite3") as db:
+        db.execute("""CREATE TABLE thread (id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+            title TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0)""")
+        db.execute("""CREATE TABLE turn (id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL,
+            channel TEXT NOT NULL, user_text TEXT NOT NULL, response TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL, request_id TEXT, created TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE trace_event (id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL,
+            created TEXT NOT NULL, payload TEXT NOT NULL)""")
+        db.execute("INSERT INTO thread VALUES ('t1', 'person', 'Old', 'x', 'x', 0)")
+        db.execute("INSERT INTO turn VALUES (1, 't1', 'text', 'old', 'reply', 'complete', 'r', 'x')")
+        db.execute("INSERT INTO trace_event VALUES (1, 1, ?, ?)",
+                   (datetime.now(UTC).isoformat(), json.dumps(request("old"))))
+    upgraded = Journal(Store(legacy))
+    assert upgraded.trace("t1", 1, "person")[0]["data"] == request("old")["data"]
+    with sqlite3.connect(legacy / "bratan.sqlite3") as db:
+        assert len(db.execute("SELECT payload FROM trace_event").fetchone()[0]) < 1000
+
+
 def test_pending_home_action_survives_a_restart(tmp_path):
     from bratan_ai.journal import Journal
 

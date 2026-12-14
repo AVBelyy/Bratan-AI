@@ -5,6 +5,7 @@ from pathlib import Path
 
 import uvicorn
 
+from .journal import TRACE_RETENTION
 from .web import create_app
 
 
@@ -29,6 +30,7 @@ def main() -> None:
     uvicorn.run(
         create_app(args.data or Path(".local" if args.demo else "/data"), token or "",
                    demo=args.demo, satellite_tls=satellite_tls,
+                   trace_ttl=config.get("trace_ttl", TRACE_RETENTION),
                    reply_voice_id=config.get("reply_voice_id", ""),
                    reply_voice_prompt=config.get("reply_voice_prompt", ""),
                    reply_voice_key_import=Path("/ssl/bratan-reply-voice-import.key")),

@@ -5,6 +5,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+from . import traces
 from .errors import AppError
 
 HOUSEHOLD = "household"
@@ -16,6 +17,18 @@ IMAGE_BYTES = 1_340_000
 
 def utcnow() -> str:
     return datetime.now(UTC).isoformat()
+
+
+TRACE_RETENTION = "30d"
+
+
+def retention_period(text: str) -> timedelta:
+    """A retention such as "30d" or "12h" (the app's trace_ttl option) as a period."""
+    value = str(text).strip().lower()
+    if len(value) >= 2 and value[:-1].isdigit() and int(value[:-1]) > 0 and value[-1] in "dh":
+        amount = int(value[:-1])
+        return timedelta(days=amount) if value[-1] == "d" else timedelta(hours=amount)
+    raise ValueError(f"Use a number of days or hours, such as {TRACE_RETENTION} or 12h.")
 
 
 def review_details(payload):
@@ -108,18 +121,32 @@ class Journal:
                 "before": rows[29]["id"] if len(rows) > 30 else None, "reviews": reviews}
 
     def append_trace(self, turn_id: int, event: dict) -> None:
+        now = utcnow()
         with self.store.connect() as db:
+            payload = json.dumps(traces.pack(db, event, now), ensure_ascii=False)
             db.execute("INSERT INTO trace_event(turn_id, created, payload) VALUES (?,?,?)",
-                       (turn_id, utcnow(), json.dumps(event, ensure_ascii=False)))
+                       (turn_id, now, payload))
 
     def trace(self, thread_id: str, turn_id: int, user: str) -> list[dict]:
         with self.store.connect() as db:
             self.access(db, thread_id, user)
-            if not db.execute("SELECT 1 FROM turn WHERE id=? AND thread_id=?", (turn_id, thread_id)).fetchone():
+            if not db.execute("SELECT 1 FROM turn WHERE id=? AND thread_id=?",
+                              (turn_id, thread_id)).fetchone():
                 raise AppError("This turn is unavailable.", 404)
-            return [{"created": row["created"], **json.loads(row["payload"])} for row in db.execute(
-                "SELECT created, payload FROM trace_event WHERE turn_id=? ORDER BY id", (turn_id,),
-            )]
+            blobs = {}
+            return [
+                {"created": row["created"], **traces.unpack(db, json.loads(row["payload"]), blobs)}
+                for row in db.execute(
+                    "SELECT created, payload FROM trace_event WHERE turn_id=? ORDER BY id",
+                    (turn_id,),
+                ).fetchall()
+            ]
+
+    def prune_traces(self, retention: timedelta) -> tuple[int, int]:
+        """Delete debug frames older than the retention; the turns and their text remain."""
+        cutoff = (datetime.now(UTC) - retention).isoformat()
+        with self.store.connect() as db:
+            return traces.prune(db, cutoff)
 
     def start(
         self, thread_id: str, user: str, channel: str, text: str, request_id: str,

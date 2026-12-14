@@ -5,8 +5,11 @@ one transaction with the version bump, and is written to be safe to repeat. Add 
 MIGRATIONS to change the schema; never edit one that has shipped.
 """
 
+import json
 from datetime import UTC, datetime
 from uuid import uuid4
+
+from . import traces
 
 BASELINE = (
     # Settings, permissions and spending.
@@ -145,12 +148,29 @@ def baseline(db) -> None:
             db.execute("INSERT OR IGNORE INTO tool_permission VALUES (?,0)", (name,))
 
 
-MIGRATIONS = (baseline,)
+def trace_blobs(db) -> None:
+    """Store the large, repeated parts of debug frames once, and expire frames by age."""
+    db.execute("""CREATE TABLE IF NOT EXISTS trace_blob (
+        hash TEXT PRIMARY KEY, payload TEXT NOT NULL, used TEXT NOT NULL
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS trace_blob_used ON trace_blob(used)")
+    db.execute("CREATE INDEX IF NOT EXISTS trace_event_created ON trace_event(created)")
+    rows = db.execute("SELECT id, created, payload FROM trace_event ORDER BY id").fetchall()
+    for identifier, created, payload in rows:
+        packed = json.dumps(traces.pack(db, json.loads(payload), created), ensure_ascii=False)
+        if len(packed) < len(payload):
+            db.execute("UPDATE trace_event SET payload=? WHERE id=?", (packed, identifier))
+
+
+trace_blobs.vacuum = True  # Return the space of the repacked frames to the file system.
+
+MIGRATIONS = (baseline, trace_blobs)
 
 
 def migrate(db) -> int:
     """Apply the migrations this database lacks; return the resulting version."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
+    vacuum = False
     for number, step in enumerate(MIGRATIONS[version:], version + 1):
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -160,4 +180,7 @@ def migrate(db) -> int:
             db.execute("ROLLBACK")
             raise
         db.execute("COMMIT")
+        vacuum = vacuum or getattr(step, "vacuum", False)
+    if vacuum:
+        db.execute("VACUUM")
     return max(version, len(MIGRATIONS))

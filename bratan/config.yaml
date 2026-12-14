@@ -22,7 +22,9 @@ map:
     read_only: true
 options:
   satellite_listener: false
+  trace_ttl: 30d
 schema:
   satellite_listener: bool
+  trace_ttl: match(^[1-9][0-9]{0,4}[dhDH]$)
   reply_voice_id: str?
   reply_voice_prompt: str?

@@ -7,10 +7,12 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import struct
 import wave
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from time import monotonic
@@ -28,7 +30,7 @@ from .discovery import control_domain
 from .errors import AppError
 from .home import Entity, HomeAssistant
 from .inventory import Inventory
-from .journal import HOUSEHOLD, Journal, utcnow
+from .journal import HOUSEHOLD, TRACE_RETENTION, Journal, retention_period, utcnow
 from .knowledge import Knowledge
 from .provider import EFFORTS, OpenAIProvider, tool_definitions
 from .reminders import AFTER_SPEAKER, PARTS_OF_DAY, URGENCIES, Courier, Reminders
@@ -885,10 +887,30 @@ async def unexpected_error(_: Request, error: Exception) -> Response:
     return JSONResponse({"error": "The app could not complete the request."}, 500)
 
 
+async def prune_traces(journal: Journal, retention: timedelta) -> None:
+    """Expire debug frames now and every few hours; the conversation text is kept."""
+    while True:
+        try:
+            frames, blobs = journal.prune_traces(retention)
+            if frames or blobs:
+                LOGGER.info("Expired %d debug frames and %d stored parts", frames, blobs)
+        except sqlite3.Error as error:
+            LOGGER.warning("Could not expire debug frames (%s)", type(error).__name__)
+        await asyncio.sleep(6 * 3600)
+
+
 def create_app(directory: Path, token: str = "", *, demo: bool = False,
                satellite_tls: tuple[Path, Path] | None = None,
+               trace_ttl: str = TRACE_RETENTION,
                reply_voice_id: str = "", reply_voice_prompt: str = "",
                reply_voice_key_import: Path | None = None) -> Starlette:
+    try:
+        retention = retention_period(trace_ttl)
+    except ValueError:
+        LOGGER.warning("trace_ttl %r is not like 30d or 12h; keeping traces %s",
+                       trace_ttl, TRACE_RETENTION)
+        retention = retention_period(TRACE_RETENTION)
+
     @asynccontextmanager
     async def lifespan(app: Starlette):
         store = Store(directory)
@@ -926,6 +948,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             reply_voice_key=reply_voice_key,
         )
         watcher = None if demo else asyncio.create_task(home.watch())
+        pruner = asyncio.create_task(prune_traces(app.state.runtime.journal, retention))
         courier = courier_task = None
         if not demo:
             runtime_state = app.state.runtime
@@ -937,6 +960,9 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             async with satellite_listener(app.state.runtime, *(satellite_tls or (None, None))):
                 yield
         finally:
+            pruner.cancel()
+            with suppress(asyncio.CancelledError):
+                await pruner
             if courier_task:
                 courier_task.cancel()
                 with suppress(asyncio.CancelledError):
