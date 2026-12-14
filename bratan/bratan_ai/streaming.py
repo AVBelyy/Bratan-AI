@@ -1,4 +1,4 @@
-"""Streaming speech services for a voice call: live transcription and reply synthesis."""
+"""Streaming services for a voice call: live transcription, resampling and reply segmentation."""
 
 import asyncio
 import base64
@@ -14,12 +14,7 @@ from websockets.exceptions import WebSocketException
 
 from .errors import AppError
 from .speech import (
-    SPEECH_INSTRUCTIONS,
     SPEECH_PART_LIMIT,
-    SPEECH_RATE,
-    SPEECH_VOICE,
-    reported_cost,
-    speech_socket,
     transcription_prompt,
 )
 from .store import DEFAULT_MODELS
@@ -33,7 +28,6 @@ LIVE_TRANSCRIPTION_RATE = 24_000
 LIVE_TRANSCRIPTION_MICRO_USD_PER_SECOND = 17_000 / 60
 LIVE_RESERVATION_SECONDS = 40
 COMMIT_TIMEOUT = 4
-SEGMENT_TIMEOUT = 30
 
 
 async def check_languages(key: str, languages, *,
@@ -252,95 +246,6 @@ class LiveTranscriber:
         self.settle()
         if self.reader:
             self.reader.cancel()
-        if self.socket is not None:
-            try:
-                await self.socket.close()
-            except (OSError, WebSocketException):
-                pass
-
-
-class SpeechStream:
-    """A Realtime socket opened before the reply text exists; each segment's PCM is forwarded
-    as soon as it is generated."""
-
-    def __init__(self, store, key: str, mark, voice: str = SPEECH_VOICE,
-                 *, model: str = DEFAULT_MODELS["tts_model"]):
-        self.store, self.key, self.mark, self.voice = store, key, mark, voice
-        self.model = model
-        self.socket = None
-        self.segments = 0
-        self.truncated = 0
-
-    async def open(self) -> None:
-        started = monotonic()
-        self.socket = await connect(
-            speech_socket(self.model), additional_headers={"Authorization": f"Bearer {self.key}"},
-            proxy=None, open_timeout=5, close_timeout=0.15, max_size=512 * 1024,
-        )
-        self.mark("tts_opened", connect_ms=round((monotonic() - started) * 1000))
-
-    async def speak(self, script: str, emit) -> int:
-        """Synthesize one segment, forwarding PCM through emit; returns the PCM byte count."""
-        self.segments += 1
-        number = self.segments
-        # Generous cap: the reply is billed by actual tokens, and a truncated segment cannot be
-        # retried after its first audio was already played.
-        limit = 2 * (280 + len(script) * 3)
-        input_budget = ceil((len(script.encode()) + len(SPEECH_INSTRUCTIONS) + 512) * 0.6)
-        receipt = self.store.reserve(input_budget + limit * 20, billing="speech-reserved")
-        pcm, cost, requested, started, first_ms = 0, None, False, monotonic(), None
-        try:
-            await self.socket.send(json.dumps({"type": "response.create", "response": {
-                "conversation": "none", "output_modalities": ["audio"],
-                "max_output_tokens": limit, "instructions": SPEECH_INSTRUCTIONS,
-                "input": [{"type": "message", "role": "user",
-                           "content": [{"type": "input_text", "text": script}]}],
-                "audio": {"output": {"format": {"type": "audio/pcm", "rate": SPEECH_RATE},
-                                     "voice": self.voice}},
-            }}))
-            requested = True
-            async with asyncio.timeout(SEGMENT_TIMEOUT):
-                async for raw in self.socket:
-                    event = json.loads(raw)
-                    kind = event.get("type")
-                    if kind == "response.output_audio.delta":
-                        audio = base64.b64decode(event["delta"], validate=True)
-                        if not audio or len(audio) % 2:
-                            raise AppError("The speech service sent an invalid audio frame.", 502)
-                        if not pcm:
-                            first_ms = round((monotonic() - started) * 1000)
-                            if number == 1:
-                                self.mark("tts_first_audio", ms=first_ms)
-                        pcm += len(audio)
-                        await emit(audio)
-                    elif kind == "response.done":
-                        response = event["response"]
-                        cost = reported_cost(response.get("usage"))
-                        status = response.get("status")
-                        details = response.get("status_details") or {}
-                        if status == "completed" and pcm:
-                            break
-                        if status == "incomplete" and details.get("reason") == "max_output_tokens":
-                            self.truncated += 1
-                            self.mark("tts_segment_truncated", segment=number)
-                            break
-                        raise AppError("The speech service did not finish the reply.", 502)
-                    elif kind == "error":
-                        requested = bool(pcm)
-                        raise AppError("The speech service rejected the request.", 502)
-                else:
-                    raise AppError(
-                        "The speech connection closed before the reply was complete.", 502)
-        finally:
-            estimate = (input_budget + ceil(pcm / (SPEECH_RATE * 2) * 20) * 20) if requested else 0
-            self.store.settle_speech(receipt, estimate if cost is None else cost,
-                                     estimated=cost is None)
-        self.mark("tts_segment_finished", segment=number, chars=len(script),
-                  first_audio_ms=first_ms, audio_ms=pcm * 500 // SPEECH_RATE,
-                  ms=round((monotonic() - started) * 1000))
-        return pcm
-
-    async def close(self) -> None:
         if self.socket is not None:
             try:
                 await self.socket.close()

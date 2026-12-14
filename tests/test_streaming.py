@@ -12,8 +12,9 @@ from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.errors import AppError
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import OpenAIProvider
+from bratan_ai.speech import SpeechStream
 from bratan_ai.store import Store
-from bratan_ai.streaming import LiveTranscriber, Resampler, SentenceChunker, SpeechStream
+from bratan_ai.streaming import LiveTranscriber, Resampler, SentenceChunker
 from test_consent import Home
 
 
@@ -256,7 +257,7 @@ def test_speech_stream_forwards_pcm_as_generated_and_settles_reported_usage(tmp_
         async def emit(pcm):
             emitted.append(pcm)
 
-        with patch("bratan_ai.streaming.connect", connected(socket)):
+        with patch("bratan_ai.speech.connect", connected(socket)):
             stream = SpeechStream(store, "fixture", lambda e, **f: marks.append(e))
             await stream.open()
             assert await stream.speak("Пятьдесят шесть.", emit) == 60
@@ -279,7 +280,7 @@ def test_speech_stream_raises_when_the_service_rejects_a_segment(tmp_path):
         async def emit(pcm):
             raise AssertionError("no audio expected")
 
-        with patch("bratan_ai.streaming.connect", connected(socket)):
+        with patch("bratan_ai.speech.connect", connected(socket)):
             stream = SpeechStream(Store(tmp_path), "fixture", lambda *a, **f: None)
             await stream.open()
             with pytest.raises(AppError, match="rejected"):

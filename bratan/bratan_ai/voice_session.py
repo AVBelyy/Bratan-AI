@@ -27,8 +27,8 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .errors import AppError
 from .provider import DebugFrame
-from .speech import MAX_SPEECH_BYTES, SPEECH_RATE, stream_reply, transcribe
-from .streaming import LiveTranscriber, SentenceChunker, SpeechStream
+from .speech import MAX_SPEECH_BYTES, SPEECH_RATE, SpeechStream, stream_reply, transcribe
+from .streaming import LiveTranscriber, SentenceChunker
 from .voice import VOICE_REQUEST_SECONDS, VoiceConversation, VoiceTurn
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("voice")

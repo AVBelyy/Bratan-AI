@@ -4,7 +4,6 @@ import asyncio
 import io
 import json
 import wave
-from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -57,12 +56,19 @@ def test_voice_settings_are_validated_and_survive_restart(tmp_path):
     asyncio.run(scenario())
 
 
+class SpeechSocket(FakeSocket):
+    closed = False
+
+    async def close(self):
+        self.closed = True
+
+
 def test_realtime_renderer_delivers_audio_and_settles_usage(tmp_path):
     from bratan_ai.speech import stream_reply
 
     async def scenario():
         store = Store(tmp_path)
-        upstream = FakeSocket()
+        upstream = SpeechSocket()
         upstream.put({"type": "response.output_audio.delta", "delta": "YWJjZA=="})
         upstream.put({"type": "response.done", "response": {
             "status": "completed",
@@ -70,10 +76,9 @@ def test_realtime_renderer_delivers_audio_and_settles_usage(tmp_path):
                       "output_token_details": {"audio_tokens": 8}},
         }})
 
-        @asynccontextmanager
         async def connect(url, **_kwargs):
             assert url.endswith("?model=custom%3Arealtime")
-            yield upstream
+            return upstream
 
         emit = AsyncMock()
         with patch("bratan_ai.speech.connect", connect):
@@ -85,36 +90,46 @@ def test_realtime_renderer_delivers_audio_and_settles_usage(tmp_path):
         assert request["input"][0]["content"][0]["text"] == "Привет."
         assert store.spending_history()["daily_breakdown"] == {"speech_reported": 177}
         assert store.usage()["unsettled"] == 0
+        assert upstream.closed
 
     asyncio.run(scenario())
 
 
-def test_synthesis_retries_token_limit_without_replaying_partial_pcm(tmp_path):
-    from bratan_ai.speech import stream_reply
+def test_a_finished_reply_is_spoken_part_by_part_on_one_connection(tmp_path):
+    from bratan_ai.speech import SPEECH_PART_LIMIT, speech_parts, stream_reply
+
+    reply = " ".join(f"This is sentence number {index}." for index in range(20))
+    parts = list(speech_parts(reply))
+    assert len(parts) == 2
 
     async def scenario():
         store = Store(tmp_path)
-        truncated, completed = FakeSocket(), FakeSocket()
-        truncated.put({"type": "response.output_audio.delta", "delta": "cGFydA=="})
-        truncated.put({"type": "response.done", "response": {
-            "status": "incomplete", "status_details": {"reason": "max_output_tokens"},
-        }})
-        completed.put({"type": "response.output_audio.delta", "delta": "ZnVsbA=="})
-        completed.put({"type": "response.done", "response": {"status": "completed"}})
-        attempts = iter((truncated, completed))
+        upstream = SpeechSocket()
+        connections = []
 
-        @asynccontextmanager
         async def connect(*_args, **_kwargs):
-            yield next(attempts)
+            connections.append(upstream)
+            return upstream
 
+        async def send(data):
+            upstream.sent.append(data)
+            number = len(upstream.sent)
+            # The first part runs out of tokens; its audio is kept and the next part follows.
+            upstream.put({"type": "response.output_audio.delta",
+                          "delta": "cGFydA==" if number == 1 else "ZnVsbA=="})
+            upstream.put({"type": "response.done", "response": (
+                {"status": "incomplete", "status_details": {"reason": "max_output_tokens"}}
+                if number == 1 else {"status": "completed"})})
+
+        upstream.send = send
         emit = AsyncMock()
         with patch("bratan_ai.speech.connect", connect):
-            await stream_reply(store, "fixture", "A complete sentence.", emit)
-        emit.assert_awaited_once_with(b"full")
-        first = json.loads(truncated.sent[0])["response"]
-        second = json.loads(completed.sent[0])["response"]
-        assert first["input"] == second["input"]
-        assert second["max_output_tokens"] == first["max_output_tokens"] * 2
+            await stream_reply(store, "fixture", reply, emit)
+        assert [call.args[0] for call in emit.await_args_list] == [b"part", b"full"]
+        requests = [json.loads(raw)["response"] for raw in upstream.sent]
+        assert [item["input"][0]["content"][0]["text"] for item in requests] == parts
+        assert all(len(part) <= SPEECH_PART_LIMIT for part in parts)
+        assert connections == [upstream] and upstream.closed
         assert store.usage()["unsettled"] == 0
 
     asyncio.run(scenario())

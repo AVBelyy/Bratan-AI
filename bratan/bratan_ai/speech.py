@@ -1,4 +1,4 @@
-"""Render one approved reply as a separately bounded audio response."""
+"""Reply speech over the Realtime API, voice checks, and upload transcription."""
 
 import asyncio
 import base64
@@ -9,6 +9,7 @@ import re
 import wave
 from math import ceil
 from textwrap import wrap
+from time import monotonic
 from urllib.parse import urlencode
 
 import requests
@@ -23,6 +24,7 @@ SPEECH_RATE = 24_000
 SPEECH_VOICE = "cedar"
 SPEECH_PART_LIMIT = 380
 MAX_SPEECH_BYTES = SPEECH_RATE * 2 * 100
+SEGMENT_TIMEOUT = 30
 LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 SPEECH_INSTRUCTIONS = (
     "You are the assistant's speech renderer. Read the text in the user message aloud "
@@ -77,14 +79,14 @@ async def check_voice(key: str, voice: str, *, model: str = DEFAULT_MODELS["tts_
 
 async def stream_reply(store, key: str, reply: str, emit, voice: str = SPEECH_VOICE,
                        *, model: str = DEFAULT_MODELS["tts_model"]):
-    for script in speech_parts(reply):
-        limit = 280 + len(script) * 3
-        pcm = await synthesize_part(store, key, script, limit, voice, model=model)
-        if pcm is None:
-            pcm = await synthesize_part(store, key, script, limit * 2, voice, model=model)
-        if pcm is None:
-            raise AppError("The speech service ran out of room to finish the reply.", 502)
-        await emit(pcm)
+    """Speak a finished reply on one connection, part by part, forwarding PCM as it arrives."""
+    speech = SpeechStream(store, key, voice=voice, model=model)
+    try:
+        await speech.open()
+        for script in speech_parts(reply):
+            await speech.speak(script, emit)
+    finally:
+        await speech.close()
 
 
 def speech_parts(reply):
@@ -99,65 +101,100 @@ def speech_parts(reply):
         yield part
 
 
-async def synthesize_part(store, key, script, limit, voice, *, model):
-    input_budget = ceil((len(script.encode()) + len(SPEECH_INSTRUCTIONS) + 512) * 0.6)
-    receipt = store.reserve(input_budget + limit * 20, billing="speech-reserved")
-    requested = False
-    pcm = bytearray()
-    cost = None
-    try:
-        async with asyncio.timeout(30), connect(
-            speech_socket(model), additional_headers={"Authorization": f"Bearer {key}"},
+class SpeechStream:
+    """One Realtime connection that speaks reply segments in order. Each segment's PCM is
+    forwarded as soon as it is generated. A voice call opens it before the reply text exists."""
+
+    def __init__(self, store, key: str, mark=None, voice: str = SPEECH_VOICE,
+                 *, model: str = DEFAULT_MODELS["tts_model"]):
+        self.store, self.key, self.voice, self.model = store, key, voice, model
+        self.mark = mark or (lambda *_, **__: None)
+        self.socket = None
+        self.segments = 0
+        self.truncated = 0
+        self.total = 0
+
+    async def open(self) -> None:
+        started = monotonic()
+        self.socket = await connect(
+            speech_socket(self.model), additional_headers={"Authorization": f"Bearer {self.key}"},
             # The reply and usage are final at response.done. Keep the close
             # handshake from delaying delivery of otherwise complete audio.
             proxy=None, open_timeout=5, close_timeout=0.15, max_size=512 * 1024,
-        ) as socket:
-            await socket.send(json.dumps({
-                "type": "response.create",
-                "response": {
-                    "conversation": "none",
-                    "output_modalities": ["audio"],
-                    "max_output_tokens": limit,
-                    "instructions": SPEECH_INSTRUCTIONS,
-                    "input": [{
-                        "type": "message", "role": "user",
-                        "content": [{"type": "input_text", "text": script}],
-                    }],
-                    "audio": {"output": {
-                        "format": {"type": "audio/pcm", "rate": SPEECH_RATE},
-                        "voice": voice,
-                    }},
-                },
-            }))
+        )
+        self.mark("tts_opened", connect_ms=round((monotonic() - started) * 1000))
+
+    async def speak(self, script: str, emit) -> int:
+        """Synthesize one segment, forwarding PCM through emit; returns the PCM byte count."""
+        self.segments += 1
+        number = self.segments
+        # Generous cap: the reply is billed by actual tokens, and a truncated segment cannot be
+        # retried after its first audio was already played.
+        limit = 2 * (280 + len(script) * 3)
+        input_budget = ceil((len(script.encode()) + len(SPEECH_INSTRUCTIONS) + 512) * 0.6)
+        receipt = self.store.reserve(input_budget + limit * 20, billing="speech-reserved")
+        pcm, cost, requested, started, first_ms = 0, None, False, monotonic(), None
+        try:
+            await self.socket.send(json.dumps({"type": "response.create", "response": {
+                "conversation": "none", "output_modalities": ["audio"],
+                "max_output_tokens": limit, "instructions": SPEECH_INSTRUCTIONS,
+                "input": [{"type": "message", "role": "user",
+                           "content": [{"type": "input_text", "text": script}]}],
+                "audio": {"output": {"format": {"type": "audio/pcm", "rate": SPEECH_RATE},
+                                     "voice": self.voice}},
+            }}))
             requested = True
-            async for raw in socket:
-                event = json.loads(raw)
-                kind = event.get("type")
-                if kind == "response.output_audio.delta":
-                    audio = base64.b64decode(event["delta"], validate=True)
-                    if not audio or len(audio) % 2:
-                        raise AppError("The speech service sent an invalid audio frame.", 502)
-                    if len(pcm) + len(audio) > MAX_SPEECH_BYTES:
-                        raise AppError("The speech service sent too much audio.", 502)
-                    pcm.extend(audio)
-                elif kind == "response.done":
-                    result = event["response"]
-                    cost = reported_cost(result.get("usage"))
-                    if result.get("status") == "completed" and pcm:
-                        return bytes(pcm)
-                    details = result.get("status_details") or {}
-                    if (result.get("status") == "incomplete"
-                            and details.get("reason") == "max_output_tokens"):
-                        LOGGER.info("Voice synthesis hit the token limit for a speech segment")
-                        return None
-                    raise AppError("The speech service did not finish the reply.", 502)
-                elif kind == "error":
-                    requested = bool(pcm)
-                    raise AppError("The speech service rejected the request.", 502)
-            raise AppError("The speech connection closed before the reply was complete.", 502)
-    finally:
-        estimate = input_budget + ceil(len(pcm) / (SPEECH_RATE * 2) * 20) * 20 if requested else 0
-        store.settle_speech(receipt, estimate if cost is None else cost, estimated=cost is None)
+            async with asyncio.timeout(SEGMENT_TIMEOUT):
+                async for raw in self.socket:
+                    event = json.loads(raw)
+                    kind = event.get("type")
+                    if kind == "response.output_audio.delta":
+                        audio = base64.b64decode(event["delta"], validate=True)
+                        if not audio or len(audio) % 2:
+                            raise AppError("The speech service sent an invalid audio frame.", 502)
+                        if self.total + len(audio) > MAX_SPEECH_BYTES:
+                            raise AppError("The speech service sent too much audio.", 502)
+                        if not pcm:
+                            first_ms = round((monotonic() - started) * 1000)
+                            if number == 1:
+                                self.mark("tts_first_audio", ms=first_ms)
+                        pcm += len(audio)
+                        self.total += len(audio)
+                        await emit(audio)
+                    elif kind == "response.done":
+                        response = event["response"]
+                        cost = reported_cost(response.get("usage"))
+                        status = response.get("status")
+                        details = response.get("status_details") or {}
+                        if status == "completed" and pcm:
+                            break
+                        if status == "incomplete" and details.get("reason") == "max_output_tokens":
+                            self.truncated += 1
+                            LOGGER.info("Voice synthesis hit the token limit for a speech segment")
+                            self.mark("tts_segment_truncated", segment=number)
+                            break
+                        raise AppError("The speech service did not finish the reply.", 502)
+                    elif kind == "error":
+                        requested = bool(pcm)
+                        raise AppError("The speech service rejected the request.", 502)
+                else:
+                    raise AppError(
+                        "The speech connection closed before the reply was complete.", 502)
+        finally:
+            estimate = (input_budget + ceil(pcm / (SPEECH_RATE * 2) * 20) * 20) if requested else 0
+            self.store.settle_speech(receipt, estimate if cost is None else cost,
+                                     estimated=cost is None)
+        self.mark("tts_segment_finished", segment=number, chars=len(script),
+                  first_audio_ms=first_ms, audio_ms=pcm * 500 // SPEECH_RATE,
+                  ms=round((monotonic() - started) * 1000))
+        return pcm
+
+    async def close(self) -> None:
+        if self.socket is not None:
+            try:
+                await self.socket.close()
+            except (OSError, WebSocketException):
+                pass
 
 
 TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions"
