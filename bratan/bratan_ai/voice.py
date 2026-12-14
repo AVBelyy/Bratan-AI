@@ -19,6 +19,7 @@ from .assistant import HomeTools, reply
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .provider import DebugFrame
+from .store import SpendingTab, charged_to
 
 VOICE_REQUEST_SECONDS = 25
 SPOKEN_REPLY = {"role": "developer",
@@ -78,6 +79,9 @@ class VoiceConversation:
         self.history_evidence = deque(maxlen=2)
         # Developer notes for every turn of this call, such as the reminder it opened with.
         self.notes = []
+        # The call's spending, charged to its thread. A speaker call has none until its first
+        # confirmed turn opens one; what it spent before then joins that thread.
+        self.spending = SpendingTab(thread_id)
 
     async def send(self, kind: str, value=None) -> None:
         if self.browser is not None and self.browser.client_state == WebSocketState.CONNECTED:
@@ -196,6 +200,7 @@ class VoiceConversation:
                 turn.thread_id = self.app.journal.create(HOUSEHOLD)["id"]
             if turn.thread_id:
                 self.thread_id = turn.thread_id
+                self.app.store.assign(self.spending, turn.thread_id)
                 turn.turn_id, _ = self.app.journal.start(
                     turn.thread_id, self.user, "voice", turn.text, work.id, created=work.created,
                 )
@@ -307,7 +312,8 @@ class VoiceConversation:
             turn.result = str(error)
             await self.finish(turn)
             return
-        answer = asyncio.create_task(self.answer(turn))
+        async with charged_to(self.spending):  # The task keeps the tab it starts with.
+            answer = asyncio.create_task(self.answer(turn))
         try:
             await asyncio.shield(answer)
         except asyncio.CancelledError:

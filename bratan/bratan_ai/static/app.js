@@ -253,6 +253,7 @@ function addReview(review, target = el("messages")) {
         renderMarkdown(summary, response.text);
         const trace = createDebugTrace(card);
         for (const frame of response.debug ?? []) trace.append(frame);
+        if (activeThreadId) refreshThreads().catch(() => {});  // The description added to its cost.
       } else summary.textContent = {
         declined: "Change declined.",
         verified: review.name + " is " + review.target + ".",

@@ -65,6 +65,21 @@ function threadSource(thread) {
   return thread.last_channel === "text" ? "Text chat" : "";
 }
 
+// What a conversation has spent so far, in cents, with its breakdown on hover. The total leaves
+// out amounts still reserved for calls that have not reported their usage; the breakdown shows them.
+function showThreadCost(node, thread) {
+  const lines = spendingLines(thread?.spending);
+  node.hidden = !lines.length;
+  node.textContent = lines.length ? formatCents(lines.reduce((total, { amount, reserved }) =>
+    reserved ? total : total + amount, 0)) : "";
+  const details = lines.map(({ label, amount }) => label + " " + formatCents(amount));
+  if (lines.length && thread.spending_since) {
+    details.push("Turns before " + new Date(thread.spending_since)
+      .toLocaleDateString(undefined, { dateStyle: "medium" }) + " are not counted.");
+  }
+  node.title = details.join("\n");
+}
+
 let threadListSignature;
 let historyRequest = 0;
 async function refreshThreads() {
@@ -88,10 +103,17 @@ async function refreshThreads() {
     time.dateTime = thread.updated;
     time.textContent = relativeTime(thread.updated);
     time.title = new Date(thread.updated).toLocaleString(undefined, { dateStyle: "full", timeStyle: "long" });
-    const source = document.createElement("small");
+    // One line under the title, as under the open conversation's title: "Home speaker · 0.5¢".
+    const source = document.createElement("span");
+    source.className = "thread-source";
     source.textContent = threadSource(thread);
-    source.hidden = !source.textContent;
-    button.replaceChildren(title, time, source);
+    const cost = document.createElement("span");
+    cost.className = "thread-cost";
+    showThreadCost(cost, thread);
+    const meta = document.createElement("small");
+    meta.className = "thread-meta";
+    meta.replaceChildren(source, cost);
+    button.replaceChildren(title, time, meta);
     if (thread.id === activeThreadId) button.setAttribute("aria-current", "true");
     return button;
   });
@@ -102,6 +124,7 @@ async function refreshThreads() {
   if (current) {
     el("thread-title").textContent = current.title;
     el("thread-source").textContent = threadSource(current);
+    showThreadCost(el("thread-cost"), current);
   }
   syncComposer();
   return rows;
@@ -116,6 +139,7 @@ function renderThread() {
   const thread = threadData?.thread;
   el("thread-title").textContent = thread?.title ?? (viewingTrash ? "Trash" : "New conversation");
   el("thread-source").textContent = thread ? threadSource(thread) : "";
+  showThreadCost(el("thread-cost"), thread);
   el("thread-older").hidden = !threadData?.before;
   el("thread-archive").hidden = !thread || threadArchived;
   el("empty").textContent = !thread && viewingTrash ? "Trash is empty." : "Ask about your home.";

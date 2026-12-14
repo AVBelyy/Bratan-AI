@@ -70,13 +70,13 @@ class Journal:
 
     def list(self, user: str, archived: bool = False) -> list[dict]:
         with self.store.connect() as db:
-            return [dict(row) for row in db.execute("""
+            return self.store.thread_spending(db, [dict(row) for row in db.execute("""
                 SELECT thread.*, (
                     SELECT channel FROM turn WHERE turn.thread_id=thread.id ORDER BY turn.id DESC LIMIT 1
                 ) AS last_channel
                 FROM thread WHERE owner IN (?,?) AND archived=?
                 ORDER BY updated DESC LIMIT 200
-            """, (user, HOUSEHOLD, archived))]
+            """, (user, HOUSEHOLD, archived))])
 
     def create(self, owner: str, title: str = "New conversation") -> dict:
         identifier, now = uuid4().hex, utcnow()
@@ -99,7 +99,7 @@ class Journal:
 
     def page(self, thread_id: str, user: str, before: int | None = None) -> dict:
         with self.store.connect() as db:
-            thread = dict(self.access(db, thread_id, user))
+            [thread] = self.store.thread_spending(db, [dict(self.access(db, thread_id, user))])
             rows = db.execute("""
                 SELECT id, channel, user_text, response, status, created, response_sent_at,
                     (SELECT COUNT(*) FROM trace_event WHERE turn_id=turn.id) AS debug_events
@@ -357,7 +357,11 @@ class Journal:
     def claim_review(self, key: str, user: str, confirm: bool, *, authorization=None) -> dict:
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM receipt WHERE id=? AND owner IN (?,?)", (key, user, HOUSEHOLD)).fetchone()
+            row = db.execute("""
+                SELECT receipt.*, turn.thread_id FROM receipt
+                LEFT JOIN turn ON turn.id=receipt.turn_id
+                WHERE receipt.id=? AND receipt.owner IN (?,?)
+            """, (key, user, HOUSEHOLD)).fetchone()
             if not row or row["status"] != "pending":
                 raise AppError("This review is no longer available.", 404)
             if row["expires"] <= utcnow():

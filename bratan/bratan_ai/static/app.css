@@ -77,7 +77,9 @@ main > section { padding-bottom: 1.2rem; }
 }
 .conversation-title { flex: 1; min-width: 0; }
 .conversation-title p { margin: .15rem 0 0; }
-#thread-source:empty { display: none; }
+.thread-meta:has(.thread-source:empty):has(.thread-cost[hidden]) { display: none; }
+.thread-source:not(:empty) + .thread-cost::before { content: " · "; }
+#thread-cost { cursor: help; }
 #messages {
   display: flex;
   flex: 1;
@@ -215,7 +217,8 @@ td:first-child, th:first-child { text-align: left; }
 .thread-label { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .thread-list small { grid-column: 1 / -1; }
 .thread-list small, .thread-list time, details summary small { display: block; color: var(--muted); font-size: .8rem; }
-.thread-list time { white-space: nowrap; }
+.thread-list time, .thread-cost { white-space: nowrap; }
+.thread-cost { font-variant-numeric: tabular-nums; }
 #thread-older { align-self: center; }
 #thread-title { overflow-wrap: anywhere; }
 .mobile-history { display: none; }

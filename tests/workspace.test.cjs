@@ -25,6 +25,7 @@ function createWindow(address) {
     },
     addEventListener(name, callback) { listeners.set(name, callback); },
     removeEventListener(name) { listeners.delete(name); },
+    setInterval() {},
   };
 }
 
@@ -46,13 +47,20 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
     if (!nodes.has(id)) nodes.set(id, element());
     return nodes.get(id);
   };
-  const thread = { id: "a".repeat(32), title: "Saved conversation", updated: "2026-12-11T12:00:00Z", last_channel: "voice" };
-  const latest = { ...thread, id: "b".repeat(32), title: "Latest conversation", updated: "2026-12-11T12:05:00Z" };
-  const newThread = { ...thread, id: "c".repeat(32), title: "New conversation" };
+  const thread = {
+    id: "a".repeat(32), title: "Saved conversation", updated: "2026-12-11T12:00:00Z", last_channel: "voice",
+    spending: { text_reported: 4_100, speech_reported: 9_200, transcription_estimated: 700, speech_reserved: 30_000 },
+    spending_since: null,
+  };
+  const latest = { ...thread, id: "b".repeat(32), title: "Latest conversation", updated: "2026-12-11T12:05:00Z", spending: {} };
+  const newThread = { ...thread, id: "c".repeat(32), title: "New conversation", spending: {} };
   const missing = "d".repeat(32);
   const created = "2026-12-11T11:59:50Z";
   const responseSentAt = thread.updated;
-  const deleted = { ...thread, id: "e".repeat(32), title: "Deleted conversation", archived: 1, owner: "household" };
+  const deleted = {
+    ...thread, id: "e".repeat(32), title: "Deleted conversation", archived: 1, owner: "household",
+    spending: { text_reported: 25_000 }, spending_since: "2026-12-14T15:00:00Z",
+  };
   const requests = [];
   const responses = {
     "api/status": { demo: false, has_key: true, settings: { model: "fixture" } },
@@ -87,14 +95,24 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
       return { ok: true, async json() { return responses[path]; } };
     },
   });
-  for (const file of ["app.js", "voice.js", "workspace.js"]) {
+  for (const file of ["app.js", "usage.js", "voice.js", "workspace.js"]) {
     const source = readFileSync(resolve(__dirname, "../bratan/bratan_ai/static", file), "utf8");
     await vm.runInContext(source, context, { filename: file });
   }
   await new Promise(setImmediate);
 
   assert.equal(get("thread-list").children[0].children[0].textContent, latest.title);
-  assert.equal(get("thread-list").children[1].children[2].textContent, "Browser voice");
+  // The source and the cost share the line under the title, as in the header.
+  const meta = (index) => get("thread-list").children[index].children[2];
+  assert.equal(meta(0).className, "thread-meta");
+  assert.equal(meta(0).children[1].hidden, true, "nothing spent yet");
+  const [source, cost] = meta(1).children;
+  assert.deepEqual([source.className, source.textContent], ["thread-source", "Browser voice"]);
+  // Spent so far, in cents; the amount still reserved for a running call is listed, not added.
+  assert.deepEqual([cost.textContent, cost.hidden], ["1.4¢", false]);
+  assert.equal(cost.title, "TTS 0.9¢\nText LLM 0.4¢\nSTT 0.1¢\nReserved 3.0¢");
+  const headerCost = get("thread-cost");
+  assert.deepEqual([headerCost.textContent, headerCost.title], [cost.textContent, cost.title]);
   assert.equal(get("thread-title").textContent, thread.title);
   const messages = get("messages").children.filter((node) => node.className?.startsWith("message "));
   assert.equal(messages[0].children[0].textContent, "My saved question");
@@ -103,6 +121,15 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
     format(created), format(responseSentAt), format(created), "Turn started · " + format(created),
   ]);
   assert.equal(get("mic").disabled, false);
+
+  // When the conversation gains a turn, the list and header show its new cost.
+  responses["api/threads"] = [latest, {
+    ...thread, spending: { ...thread.spending, speech_reported: 19_200, speech_reserved: 0 },
+  }];
+  await vm.runInContext("refreshThreads()", context);
+  assert.equal(meta(1).children[1].textContent, "2.4¢");
+  assert.deepEqual([get("thread-cost").textContent, get("thread-cost").title],
+    ["2.4¢", "TTS 1.9¢\nText LLM 0.4¢\nSTT 0.1¢"]);
 
   await get("thread-list").children[0].listeners.get("click")();
   assert.equal(window.location.hash, "#chat/" + latest.id);
@@ -126,6 +153,9 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   assert.equal(get("thread-list").children[0].children[0].textContent, deleted.title);
   assert.equal(get("thread-title").textContent, deleted.title);
   assert.equal(get("thread-source").textContent, "Home speaker");
+  const since = new Date(deleted.spending_since).toLocaleDateString(undefined, { dateStyle: "medium" });
+  assert.deepEqual([get("thread-cost").textContent, get("thread-cost").title],
+    ["2.5¢", "Text LLM 2.5¢\nTurns before " + since + " are not counted."]);
   assert.equal(get("composer").hidden, true);
   assert.equal(get("thread-restore-bar").hidden, false);
   await toggle.listeners.get("click")();
@@ -135,6 +165,7 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   await get("thread-new").listeners.get("click")();
   assert.equal(window.location.hash, "#chat/" + newThread.id);
   assert.equal(get("thread-title").textContent, newThread.title);
+  assert.equal(get("thread-cost").hidden, true);
   window.location.hash = "#chat/" + missing;
   await window.listeners.get("hashchange")();
   assert.equal(window.location.hash, "#chat/" + newThread.id);

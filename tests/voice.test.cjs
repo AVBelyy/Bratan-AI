@@ -12,6 +12,7 @@ function loadVoice(overrides = {}) {
     showStatus() {},
     scrollConversation() {},
     createDebugTrace() { return { append() {} }; },
+    refreshThreads: async () => {},
     ...overrides,
   });
   vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/voice.js"), "utf8"), context);
@@ -98,13 +99,16 @@ test("a short reply waits for its last packet, then plays its chunks back to bac
     sources: new Set(), context: audioContext(events, created),
     socket: { readyState: 1, send: (command) => commands.push(command) },
   };
-  const context = loadVoice({ call });
+  let refreshed = 0;
+  const context = loadVoice({ call, refreshThreads: async () => { refreshed++; } });
   vm.runInContext(`voiceCall = call;
     handleVoiceEvent(call, { type: "reply" });
     queueVoiceAudio(call, new Uint8Array([0, 64]).buffer);
     queueVoiceAudio(call, new Uint8Array([0, 128, 0, 0]).buffer);`, context);
   assert.deepEqual(events, []);
+  assert.equal(refreshed, 0);
   vm.runInContext('handleVoiceEvent(call, { type: "audio_end" });', context);
+  assert.equal(refreshed, 1, "the reply's speech is settled: show the thread's new cost");
   assert.deepEqual(created.map((samples) => [...samples]), [[0.5], [-1, 0]]);
   assert.equal(events.length, 2);
   assert.equal(events[0][1], 10.05);

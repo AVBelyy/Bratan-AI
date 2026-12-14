@@ -2,7 +2,8 @@ import hashlib
 import sqlite3
 import threading
 import weakref
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -28,6 +29,55 @@ DEFAULT_MODELS = {
     "upload_stt_model": "gpt-transcribe",
     "tts_model": "gpt-realtime-2.1-mini",
 }
+
+
+# The category of a receipt, from how it was billed. Usage and each conversation's cost both
+# total receipts by it, so the two agree.
+CATEGORY = """CASE
+    WHEN settled = 0 AND billing = 'voice-reserved' THEN 'live_reserved'
+    WHEN settled = 0 AND billing = 'speech-reserved' THEN 'speech_reserved'
+    WHEN settled = 0 AND billing = 'transcription-reserved' THEN 'transcription_reserved'
+    WHEN settled = 0 AND billing = '' AND micro_usd IN (50000, 85000) THEN 'legacy_live_reserved'
+    WHEN settled = 0 THEN 'text_reserved'
+    WHEN billing = 'voice-estimate' THEN 'live_estimated'
+    WHEN billing = 'speech' THEN 'speech_reported'
+    WHEN billing = 'speech-estimate' THEN 'speech_estimated'
+    WHEN billing = 'transcription-estimate' THEN 'transcription_estimated'
+    WHEN voice_seconds IS NOT NULL THEN 'live_reported'
+    ELSE 'text_reported'
+END"""
+
+
+class SpendingTab:
+    """What one conversation spends on OpenAI.
+
+    While a tab is current (see SPENDING), every receipt the store reserves is charged to the
+    tab's thread. A speaker call transcribes and answers speculatively before its thread exists;
+    those receipts wait here until Store.assign() names the thread."""
+
+    def __init__(self, thread_id: str | None = None):
+        self.thread_id = thread_id
+        self.waiting: list[int] = []
+        # Upload transcription reserves from a worker thread.
+        self.lock = threading.Lock()
+
+
+# The tab of the conversation being served. Tasks and worker threads started while it is set
+# inherit it, so the transcription, model rounds, consent checks and reply speech of a
+# conversation are all charged to it without passing it along.
+SPENDING: ContextVar[SpendingTab | None] = ContextVar("spending", default=None)
+
+
+@asynccontextmanager
+async def charged_to(tab: SpendingTab | None):
+    """Charge what the block reserves, including in tasks it starts, to a conversation's tab.
+    None charges no conversation."""
+    token = SPENDING.set(tab)
+    try:
+        yield tab
+    finally:
+        with suppress(ValueError):  # A stream its client abandoned closes in another context.
+            SPENDING.reset(token)
 
 
 def listed(value: str) -> list[str]:
@@ -209,21 +259,8 @@ class Store:
                 WHERE created >= ? AND created < ?
                 ORDER BY created, id
             """, (month.isoformat(), next_month.isoformat()))]
-            breakdown = db.execute("""
-                SELECT CASE
-                    WHEN settled = 0 AND billing = 'voice-reserved' THEN 'live_reserved'
-                    WHEN settled = 0 AND billing = 'speech-reserved' THEN 'speech_reserved'
-                    WHEN settled = 0 AND billing = 'transcription-reserved' THEN 'transcription_reserved'
-                    WHEN settled = 0 AND billing = '' AND micro_usd IN (50000, 85000)
-                        THEN 'legacy_live_reserved'
-                    WHEN settled = 0 THEN 'text_reserved'
-                    WHEN billing = 'voice-estimate' THEN 'live_estimated'
-                    WHEN billing = 'speech' THEN 'speech_reported'
-                    WHEN billing = 'speech-estimate' THEN 'speech_estimated'
-                    WHEN billing = 'transcription-estimate' THEN 'transcription_estimated'
-                    WHEN voice_seconds IS NOT NULL THEN 'live_reported'
-                    ELSE 'text_reported'
-                END AS category,
+            breakdown = db.execute(f"""
+                SELECT {CATEGORY} AS category,
                     SUM(micro_usd) FILTER (WHERE created >= ? AND created < ?),
                     SUM(micro_usd)
                 FROM usage WHERE created >= ? AND created < ? GROUP BY category
@@ -247,9 +284,12 @@ class Store:
         }
 
     def reserve(self, amount: int = RESERVATION, *, billing: str = "") -> int:
+        """Hold an amount within the caps, charged to the current conversation (SPENDING)."""
         now = datetime.now(UTC)
         caps = self._values()
-        with self.connect() as db:
+        tab = SPENDING.get()
+        # The tab's lock outlasts the commit, so assign() updates only receipts that exist.
+        with tab.lock if tab else nullcontext(), self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             periods = (
                 ("daily", self._day(now), DEFAULT_DAILY),
@@ -258,12 +298,46 @@ class Store:
             for name, (start, end), default in periods:
                 if self._total(db, start, end) + amount > int(caps.get(name, default)):
                     raise AppError(f"The {name} OpenAI spending cap was reached.", 429)
+            thread_id = tab.thread_id if tab else None
             receipt = db.execute(
-                "INSERT INTO usage (created, micro_usd, billing) VALUES (?, ?, ?)",
-                (now.isoformat(), amount, billing),
+                "INSERT INTO usage (created, micro_usd, billing, thread_id) VALUES (?, ?, ?, ?)",
+                (now.isoformat(), amount, billing, thread_id),
             ).lastrowid
             assert receipt is not None
-            return receipt
+            if tab and thread_id is None:
+                tab.waiting.append(receipt)
+        return receipt
+
+    def assign(self, tab: SpendingTab, thread_id: str) -> None:
+        """Charge a conversation's tab, and the receipts waiting on it, to its thread."""
+        with tab.lock:
+            tab.thread_id = thread_id
+            waiting, tab.waiting = tab.waiting, []
+        if waiting:
+            with self.connect() as db:
+                db.executemany("UPDATE usage SET thread_id=? WHERE id=?",
+                               ((thread_id, receipt) for receipt in waiting))
+
+    @staticmethod
+    def thread_spending(db: sqlite3.Connection, threads: list[dict]) -> list[dict]:
+        """The conversations, each with what it has spent so far by category (`spending`).
+
+        A conversation older than charging receipts to conversations also gets the time charging
+        began (`spending_since`): its spending leaves out its earlier turns."""
+        if not threads:
+            return []
+        row = db.execute("SELECT value FROM setting WHERE name='thread_spending_since'").fetchone()
+        since = row[0] if row else ""
+        ids = [thread["id"] for thread in threads]
+        spent = {}
+        for thread_id, category, amount in db.execute(f"""
+            SELECT thread_id, {CATEGORY} AS category, SUM(micro_usd) FROM usage
+            WHERE thread_id IN ({",".join("?" * len(ids))}) GROUP BY thread_id, category
+        """, ids):
+            spent.setdefault(thread_id, {})[category] = amount
+        return [{**thread, "spending": spent.get(thread["id"], {}),
+                 "spending_since": since if thread["created"] < since else None}
+                for thread in threads]
 
     def settle(self, receipt: int, input_tokens: int, output_tokens: int,
                cache_read: int | None = None, cache_write: int | None = None,

@@ -166,7 +166,20 @@ def trace_blobs(db) -> None:
 
 trace_blobs.vacuum = True  # Return the space of the repacked frames to the file system.
 
-MIGRATIONS = (baseline, trace_blobs)
+
+def thread_spending(db) -> None:
+    """Charge each spending receipt to the conversation it was spent on.
+
+    Receipts are never deleted with a conversation: the spending caps count them. Earlier
+    receipts stay unassigned, and the setting records when assignment began."""
+    add_column(db, "usage", "thread_id", "TEXT")
+    db.execute("""CREATE INDEX IF NOT EXISTS usage_thread ON usage(thread_id)
+        WHERE thread_id IS NOT NULL""")
+    db.execute("INSERT OR IGNORE INTO setting VALUES ('thread_spending_since', ?)",
+               (datetime.now(UTC).isoformat(),))
+
+
+MIGRATIONS = (baseline, trace_blobs, thread_spending)
 
 
 def migrate(db) -> int:

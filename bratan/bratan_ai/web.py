@@ -34,7 +34,7 @@ from .provider import EFFORTS, OpenAIProvider, tool_definitions
 from .reminders import AFTER_SPEAKER, PARTS_OF_DAY, URGENCIES, Courier, Reminders
 from .satellite import Satellites, satellite_listener
 from .speech import check_voice
-from .store import Store
+from .store import SpendingTab, Store, charged_to
 from .streaming import check_languages
 from .voice_session import VoiceSession
 
@@ -486,8 +486,13 @@ async def review(request: Request) -> Response:
     entity = Entity(**payload)
     try:
         if question:
-            result = await review_camera(app, entity, Entity(**power) if power else None, question,
-                                         turn_id=receipt["turn_id"], debug=body.get("debug") is True)
+            # Describing the frame is spent on the conversation that asked for it.
+            thread_id = receipt["thread_id"]
+            async with charged_to(SpendingTab(thread_id) if thread_id else None):
+                result = await review_camera(
+                    app, entity, Entity(**power) if power else None, question,
+                    turn_id=receipt["turn_id"], debug=body.get("debug") is True,
+                )
         else:
             # A review saved before every review carried its batch changes its one entity.
             changes = (tuple((Entity(**data), target) for data, target in batch)
@@ -627,8 +632,9 @@ async def chat(request: Request) -> Response:
         completed = False
         turn_id = None
         response_sent_at = None
+        tab = SpendingTab(thread_id) if thread_id else None
         try:
-            async with app.text_slots, asyncio.timeout(60):
+            async with app.text_slots, asyncio.timeout(60), charged_to(tab):
                 context = messages
                 if thread_id:
                     channel = "local_voice" if body.get("channel") == "local_voice" else "text"

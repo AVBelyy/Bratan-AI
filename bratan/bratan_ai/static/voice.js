@@ -179,6 +179,7 @@ function handleVoiceEvent(call, { type, value }) {
       call.audioEnded = true;
       if (call.playhead === undefined) playVoiceAudio(call);
       else if (call.phase === "playing" && !call.sources.size) resumeVoice(call, true);
+      refreshThreads().catch(() => {});  // The reply's speech is paid for now.
       break;
     case "no_speech":
       resumeVoice(call, false, value);

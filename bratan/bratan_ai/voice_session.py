@@ -28,6 +28,7 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 from .errors import AppError
 from .provider import DebugFrame
 from .speech import MAX_SPEECH_BYTES, SPEECH_RATE, SpeechStream, stream_reply, transcribe
+from .store import charged_to
 from .streaming import LiveTranscriber, SentenceChunker
 from .voice import VOICE_REQUEST_SECONDS, VoiceConversation, VoiceTurn
 
@@ -683,7 +684,7 @@ class VoiceSession(VoiceConversation):
         warning = asyncio.create_task(self.warn_at_limit())
         reason = "ended"
         try:
-            async with deadline:
+            async with deadline, charged_to(self.spending):
                 await self.conversation(key)
         except EndCall as stop:
             reason = str(stop)

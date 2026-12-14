@@ -1,0 +1,226 @@
+"""Each conversation's OpenAI spending: charged where it was spent, totalled like Usage."""
+
+import asyncio
+import json
+import sqlite3
+import time
+from contextlib import closing
+from unittest.mock import patch
+
+import pytest
+from bratan_ai import schema
+from bratan_ai.assistant import Proposal
+from bratan_ai.home import Entity
+from bratan_ai.journal import HOUSEHOLD, Journal
+from bratan_ai.provider import ModelResult
+from bratan_ai.store import SpendingTab, Store, charged_to
+from bratan_ai.voice_session import VoiceSession
+from test_app import HTTP
+from test_speaker import SpeakerSocket, configure, services, session_app, wait_for
+
+
+def charges(store):
+    """Each receipt's conversation, by receipt."""
+    with store.connect() as db:
+        return dict(db.execute("SELECT id, thread_id FROM usage ORDER BY id").fetchall())
+
+
+class PayingModel:
+    """Spends like the OpenAI provider: a reservation per round, settled from reported usage."""
+
+    def __init__(self, store, text="Done."):
+        self.store, self.text = store, text
+
+    async def stream(self, context, allowed, **kwargs):
+        receipt = self.store.reserve()
+        self.store.settle(receipt, 2_000, 40, 1_500, 0)
+        yield self.text
+        yield ModelResult([])
+
+
+def test_receipts_are_charged_to_the_conversation_being_served(tmp_path):
+    async def scenario():
+        store = Store(tmp_path)
+        journal = Journal(store)
+        chat = journal.create("reader")["id"]
+        call = journal.create(HOUSEHOLD)["id"]
+        unrelated = store.reserve()
+        async with charged_to(SpendingTab(chat)):
+            text = store.reserve()
+            # Upload transcription reserves from a worker thread.
+            heard = await asyncio.to_thread(store.reserve, 300, billing="transcription-reserved")
+        store.settle(text, 2_000, 40, 1_500, 0)
+        store.settle_transcription(heard, 225)
+        # A speaker call spends before its first confirmed turn opens its thread.
+        tab = SpendingTab()
+        async with charged_to(tab):
+            early = store.reserve(300, billing="transcription-reserved")
+            store.assign(tab, call)
+            later = store.reserve(5_000, billing="speech-reserved")
+        store.settle_transcription(early, 150)
+        assert charges(store) == {
+            unrelated: None, text: chat, heard: chat, early: call, later: call,
+        }
+
+        rows = {row["id"]: row for row in journal.list("reader")}
+        assert rows[chat]["spending"] == {"text_reported": 85, "transcription_estimated": 225}
+        # A call still producing speech shows the amount held for it as reserved.
+        assert rows[call]["spending"] == {"transcription_estimated": 150, "speech_reserved": 5_000}
+        assert journal.page(call, "reader")["thread"]["spending"] == rows[call]["spending"]
+        assert rows[chat]["spending_since"] is None
+
+        # Usage and conversations total the same receipts by the same categories.
+        monthly = store.spending_history()["monthly_breakdown"]
+        assert monthly == {"text_reported": 85, "transcription_estimated": 375,
+                           "speech_reserved": 5_000, "text_reserved": 10_000}
+
+        # Costs are what each call recorded, not what current settings would charge.
+        store.save_settings(model="another-model", tts_model="another-voice-model")
+        assert journal.list("reader") == list(rows.values())
+
+    asyncio.run(scenario())
+
+
+def test_conversations_from_before_charging_say_since_when(tmp_path):
+    # A database as the previous release left it, with a receipt and a conversation.
+    with closing(sqlite3.connect(tmp_path / "bratan.sqlite3")) as db, db:
+        for step in schema.MIGRATIONS[:2]:
+            step(db)
+        db.execute("PRAGMA user_version = 2")
+        db.execute("INSERT INTO usage (created, micro_usd, settled) VALUES (?, 4000, 1)",
+                   ("2026-12-13T10:00:00+00:00",))
+        db.execute("INSERT INTO thread VALUES ('earlier', 'reader', 'Earlier', ?, ?, 0)",
+                   ("2026-12-13T09:59:00+00:00", "2026-12-13T10:00:00+00:00"))
+    store = Store(tmp_path)
+    journal = Journal(store)
+    assert list(charges(store).values()) == [None]
+    later = journal.create("reader")["id"]
+
+    async def spend():
+        async with charged_to(SpendingTab("earlier")):
+            store.settle(store.reserve(), 1_000, 10, 0, 0)
+
+    asyncio.run(spend())
+    rows = {row["id"]: row for row in journal.list("reader")}
+    since = rows["earlier"]["spending_since"]
+    assert since > "2026-12-13T10:00:00+00:00"
+    assert rows["earlier"]["spending"] == {"text_reported": 105}
+    assert (rows[later]["spending"], rows[later]["spending_since"]) == ({}, None)
+
+
+def test_a_chat_charges_its_thread_and_a_threadless_request_charges_none(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            runtime.provider = PayingModel(runtime.store)
+            client = HTTP(app)
+            _, raw = await client.post("/api/threads", {})
+            thread = json.loads(raw)["id"]
+            for number in (1, 2):
+                status, raw = await client.post("/api/chat", {
+                    "thread_id": thread, "request_id": str(number), "text": "Hello",
+                })
+                assert status == 200 and b'"type": "done"' in raw
+            await client.ask("Hello without a thread")
+            _, raw = await client.request("/api/threads")
+            [row] = json.loads(raw)
+            assert row["spending"] == {"text_reported": 170}
+            _, raw = await client.request("/api/threads/" + thread)
+            assert json.loads(raw)["thread"]["spending"] == {"text_reported": 170}
+            assert list(charges(runtime.store).values()) == [thread, thread, None]
+
+    asyncio.run(scenario())
+
+
+def test_describing_a_confirmed_camera_frame_charges_its_conversation(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            thread = runtime.journal.create("local-demo-user")["id"]
+            turn, _ = runtime.journal.start(thread, "local-demo-user", "text", "Who is there?", "a")
+            runtime.journal.finish(turn, "Confirm the frame.", completed=True)
+            camera = Entity("camera.example", "camera-id", "Example camera", "idle")
+            review = runtime.journal.add_review(Proposal(
+                camera, "frame", "local-demo-user", time.monotonic() + 90,
+                camera=True, question="Who is there?",
+            ), turn)
+
+            async def describe(app, *args, **kwargs):
+                receipt = app.store.reserve(100_000)
+                app.store.settle(receipt, 3_000, 60, 0, 0)
+                return {"outcome": "camera", "text": "Nobody."}
+
+            with patch("bratan_ai.web.review_camera", describe):
+                status, _ = await HTTP(app).post(
+                    "/api/review", {"id": review["id"], "confirm": True})
+            assert status == 200
+            assert list(charges(runtime.store).values()) == [thread]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_a_speaker_call_charges_the_thread_it_opens_with_what_it_spent_before(tmp_path, saved):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            store = runtime.store
+            configure(runtime, save_household_voice=int(saved))
+            runtime.provider = PayingModel(store, "Готово.")
+            Transcriber, Speech, transcribers, _ = services(["Привет"])
+
+            class PaidTranscriber(Transcriber):
+                """Reserves at the start of speech, before the call has a thread."""
+
+                receipt = None
+
+                async def begin(self):
+                    await super().begin()
+                    self.receipt = store.reserve(11_334, billing="transcription-reserved")
+
+                def settle(self):
+                    if self.receipt is not None:
+                        store.settle_transcription(self.receipt, 567)
+                        self.receipt = None
+
+            class PaidSpeech(Speech):
+                async def speak(self, script, emit):
+                    receipt = store.reserve(30_000, billing="speech-reserved")
+                    try:
+                        return await super().speak(script, emit)
+                    finally:
+                        store.settle_speech(receipt, 2_345, estimated=False)
+
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", PaidTranscriber),
+                patch("bratan_ai.voice_session.SpeechStream", PaidSpeech),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                await socket.event("audio_end")
+                socket.put(command="playback_finished")
+                socket.put(command="listen")
+                socket.put(command="stop")
+                assert (await socket.event("closed"))["reason"] == "stopped"
+                await call
+
+            threads = runtime.journal.list(HOUSEHOLD)
+            charged = set(charges(store).values())
+            if not saved:
+                assert threads == [] and charged == {None}
+                return
+            [thread] = threads
+            assert charged == {thread["id"]}
+            assert thread["spending"] == {
+                "transcription_estimated": 567, "text_reported": 85, "speech_reported": 2_345,
+            }
+
+    asyncio.run(scenario())

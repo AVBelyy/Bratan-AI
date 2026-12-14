@@ -20,10 +20,34 @@ const usageTime = new Intl.DateTimeFormat("en-GB", {
   month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit",
   hourCycle: "h23", timeZone: "UTC",
 });
+const usageCents = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 1, maximumFractionDigits: 1,
+});
 const usagePlot = { width: 440, height: 220, left: 55, right: 408, top: 16, bottom: 172 };
 
 function formatUsageCost(amount) {
   return amount > 0 && amount < 5_000 ? "<$0.01" : usageMoney.format(amount / 1e6);
+}
+
+function formatCents(amount) {
+  return amount > 0 && amount < 500 ? "<0.1¢" : usageCents.format(amount / 10_000) + "¢";
+}
+
+// Spending by category, as Usage and each conversation list it: what was spent, largest first,
+// then what is reserved. A reserved amount is held for a call that has not reported its usage
+// yet; it is not spent.
+function spendingLines(summary = {}) {
+  const sum = (...names) => names.reduce((total, name) => total + (summary[name] ?? 0), 0);
+  return [
+    { label: "Audio LLM", amount: sum("live_reported", "live_estimated") },
+    { label: "TTS", amount: sum("speech_reported", "speech_estimated") },
+    { label: "STT", amount: sum("transcription_estimated") },
+    { label: "Text LLM", amount: sum("text_reported") },
+    { label: "Reserved", reserved: true,
+      amount: sum("live_reserved", "speech_reserved", "text_reserved", "transcription_reserved") },
+    { label: "Legacy Live reserves", reserved: true, amount: sum("legacy_live_reserved") },
+  ].filter((line) => line.amount).sort((left, right) =>
+    Boolean(left.reserved) - Boolean(right.reserved) || right.amount - left.amount);
 }
 
 function plotElement(name, attributes, label) {
@@ -218,18 +242,9 @@ function renderUsage(period, { start, end, limit }, asOf, receipts) {
 }
 
 function renderUsageBreakdown(period, summary = {}) {
-  const reserved = (summary.live_reserved ?? 0) + (summary.speech_reserved ?? 0) +
-    (summary.text_reserved ?? 0) + (summary.transcription_reserved ?? 0);
-  const lines = [
-    ["Audio LLM", (summary.live_reported ?? 0) + (summary.live_estimated ?? 0)],
-    ["TTS", (summary.speech_reported ?? 0) + (summary.speech_estimated ?? 0)],
-    ["STT", summary.transcription_estimated],
-    ["Text LLM", summary.text_reported],
-    ["Reserved", reserved],
-    ["Legacy Live reserves", summary.legacy_live_reserved],
-  ].filter(([, amount]) => amount).sort((left, right) => right[1] - left[1]);
+  const lines = spendingLines(summary);
   const breakdown = el(period + "-breakdown");
-  breakdown.textContent = lines.map(([label, amount]) =>
+  breakdown.textContent = lines.map(({ label, amount }) =>
     label + " " + formatUsageCost(amount)).join(" · ");
   breakdown.hidden = !lines.length;
   const details = el(period + "-details");
