@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 
 import pytest
 from bratan_ai.assistant import HomeTools, reply
@@ -15,9 +16,8 @@ from test_agent_context import Home
 
 
 def test_upgrade_migrates_aliases_once_and_retires_skill_context(tmp_path):
-    store, home = Store(tmp_path), Home()
-    Journal(store)
-    with store.connect() as db:
+    # A database from a release with separate alias and skill tables and no schema version.
+    with sqlite3.connect(tmp_path / "bratan.sqlite3") as db:
         db.executescript("""
             CREATE TABLE alias (name TEXT PRIMARY KEY, label TEXT, identity TEXT);
             CREATE TABLE skill (name TEXT PRIMARY KEY, description TEXT, markdown TEXT,
@@ -27,6 +27,8 @@ def test_upgrade_migrates_aliases_once_and_retires_skill_context(tmp_path):
             INSERT INTO skill VALUES ('legacy', 'Old procedure', 'Legacy instructions', 1, '');
         """)
         db.execute("INSERT INTO alias VALUES (?,?,?)", ("room reading", "Room reading", "fixture"))
+    store, home = Store(tmp_path), Home()
+    Journal(store)
     knowledge = Knowledge(store)
     migrated = knowledge.view("reader")["memories"]
     assert len(migrated) == 1 and migrated[0]["entity_ref"] == "fixture"

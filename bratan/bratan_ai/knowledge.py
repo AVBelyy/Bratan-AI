@@ -6,19 +6,11 @@ import sqlite3
 from uuid import uuid4
 
 from .errors import AppError
-from .journal import HOUSEHOLD, utcnow
+from .journal import utcnow
 
 SECRET = re.compile(
     r"\b(?:sk-[a-z0-9_-]{15,}|gh[pousr]_[a-z0-9_]{15,}|github_pat_[a-z0-9_]{15,})", re.I
 )
-DDL = """
-CREATE TABLE IF NOT EXISTS memory (
-    id TEXT PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL,
-    source TEXT NOT NULL, entity_ref TEXT, created TEXT NOT NULL, updated TEXT NOT NULL,
-    approved INTEGER NOT NULL, UNIQUE(owner, body)
-);
-CREATE TABLE IF NOT EXISTS tool_permission (name TEXT PRIMARY KEY, enabled INTEGER NOT NULL);
-"""
 
 
 def memory_text(body: str) -> str:
@@ -33,41 +25,7 @@ def memory_text(body: str) -> str:
 class Knowledge:
     def __init__(self, store):
         self.store = store
-        with store.connect() as db:
-            db.executescript(DDL)
-            # Retire the separate alias store without losing existing device bindings.
-            if db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alias'"
-            ).fetchone():
-                now = utcnow()
-                for row in db.execute("SELECT label,identity FROM alias").fetchall():
-                    db.execute(
-                        "INSERT OR IGNORE INTO memory VALUES (?,?,?,?,?,?,?,1)",
-                        (
-                            uuid4().hex,
-                            HOUSEHOLD,
-                            f"Use “{row['label']}” as another name "
-                            "for the linked Home Assistant entity.",
-                            "alias migration",
-                            row["identity"],
-                            now,
-                            now,
-                        ),
-                    )
-                db.execute("DELETE FROM alias")
-            # Legacy skill tables are left untouched, but are no longer read or used.
-            # Preserve opt-outs from the old tool layout when upgrading.
-            for name, previous in {
-                "control_home": ("home_request", "apply_home_action", "propose_on_off"),
-                "read_home": ("read_state",),
-            }.items():
-                if any(
-                    db.execute(
-                        "SELECT 1 FROM tool_permission WHERE name=? AND enabled=0", (old,)
-                    ).fetchone()
-                    for old in previous
-                ):
-                    db.execute("INSERT OR IGNORE INTO tool_permission VALUES (?,0)", (name,))
+        self._permissions = None  # The tool_permission table; checked for every tool and round.
 
     def view(self, user: str):
         del user  # Memories are shared across HA users, browser Live and speakers.
@@ -122,11 +80,15 @@ class Knowledge:
     def set_tool(self, name: str, enabled: bool):
         with self.store.connect() as db:
             db.execute("INSERT OR REPLACE INTO tool_permission VALUES (?,?)", (name, enabled))
+        self._permissions = None
 
     def enabled(self, name: str) -> bool:
-        with self.store.connect() as db:
-            row = db.execute("SELECT enabled FROM tool_permission WHERE name=?", (name,)).fetchone()
-            return not row or bool(row["enabled"])
+        permissions = self._permissions
+        if permissions is None:
+            with self.store.connect() as db:
+                permissions = dict(db.execute("SELECT name, enabled FROM tool_permission"))
+            self._permissions = permissions
+        return bool(permissions.get(name, True))
 
     def for_turn(self, query: str, user: str, thread_id: str | None = None) -> dict:
         # No query-dependent filtering: a different language must not hide saved context.

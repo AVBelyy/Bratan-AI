@@ -1,0 +1,163 @@
+"""The SQLite schema of every module, and its ordered migrations.
+
+`PRAGMA user_version` records how many migrations a database has applied. Each migration runs in
+one transaction with the version bump, and is written to be safe to repeat. Add a function to
+MIGRATIONS to change the schema; never edit one that has shipped.
+"""
+
+from datetime import UTC, datetime
+from uuid import uuid4
+
+BASELINE = (
+    # Settings, permissions and spending.
+    "CREATE TABLE IF NOT EXISTS setting (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS write_grant (identity TEXT PRIMARY KEY)",
+    """CREATE TABLE IF NOT EXISTS control_permission (
+        domain TEXT NOT NULL, area TEXT NOT NULL, mode TEXT NOT NULL,
+        PRIMARY KEY (domain, area)
+    )""",
+    """CREATE TABLE IF NOT EXISTS usage (
+        id INTEGER PRIMARY KEY, created TEXT NOT NULL, micro_usd INTEGER NOT NULL,
+        input_tokens INTEGER, output_tokens INTEGER, settled INTEGER NOT NULL DEFAULT 0,
+        voice_seconds INTEGER
+    )""",
+    "CREATE INDEX IF NOT EXISTS usage_created ON usage(created)",
+    # Threads, turns, evidence and action receipts.
+    """CREATE TABLE IF NOT EXISTS thread (
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL,
+        created TEXT NOT NULL, updated TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0
+    )""",
+    "CREATE INDEX IF NOT EXISTS thread_owner ON thread(owner, archived, updated DESC)",
+    """CREATE TABLE IF NOT EXISTS turn (
+        id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
+        channel TEXT NOT NULL, user_text TEXT NOT NULL, response TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL, request_id TEXT, created TEXT NOT NULL, response_sent_at TEXT,
+        UNIQUE(thread_id, request_id)
+    )""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS one_running_turn ON turn(thread_id)
+        WHERE status = 'running'""",
+    "CREATE INDEX IF NOT EXISTS turn_thread_latest ON turn(thread_id, id DESC)",
+    """CREATE TABLE IF NOT EXISTS home_clarification (
+        turn_id INTEGER PRIMARY KEY REFERENCES turn(id) ON DELETE CASCADE,
+        owner TEXT NOT NULL, payload TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS trace_event (
+        id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turn(id) ON DELETE CASCADE,
+        created TEXT NOT NULL, payload TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS trace_event_turn ON trace_event(turn_id, id)",
+    """CREATE TABLE IF NOT EXISTS turn_observation (
+        id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turn(id) ON DELETE CASCADE,
+        created TEXT NOT NULL, source TEXT NOT NULL, payload TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS turn_observation_turn ON turn_observation(turn_id, id)",
+    """CREATE TABLE IF NOT EXISTS history_result (
+        id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
+        created TEXT NOT NULL, metadata TEXT NOT NULL, data TEXT,
+        data_bytes INTEGER NOT NULL DEFAULT 0
+    )""",
+    "CREATE INDEX IF NOT EXISTS history_result_thread ON history_result(thread_id, created DESC)",
+    """CREATE INDEX IF NOT EXISTS history_result_cached ON history_result(created DESC)
+        WHERE data IS NOT NULL""",
+    """CREATE TABLE IF NOT EXISTS receipt (
+        id TEXT PRIMARY KEY, turn_id INTEGER REFERENCES turn(id) ON DELETE CASCADE,
+        owner TEXT NOT NULL, entity TEXT NOT NULL, target TEXT NOT NULL,
+        expires TEXT NOT NULL, status TEXT NOT NULL, result TEXT
+    )""",
+    # Shared memories and agent tool permissions.
+    """CREATE TABLE IF NOT EXISTS memory (
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, body TEXT NOT NULL,
+        source TEXT NOT NULL, entity_ref TEXT, created TEXT NOT NULL, updated TEXT NOT NULL,
+        approved INTEGER NOT NULL, UNIQUE(owner, body)
+    )""",
+    "CREATE TABLE IF NOT EXISTS tool_permission (name TEXT PRIMARY KEY, enabled INTEGER NOT NULL)",
+    # The installation's catalog and user overrides.
+    """CREATE TABLE IF NOT EXISTS inventory (
+        identity TEXT PRIMARY KEY, entity_id TEXT NOT NULL, payload TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS inventory_override (
+        identity TEXT PRIMARY KEY, label TEXT NOT NULL, area TEXT NOT NULL,
+        note TEXT NOT NULL, updated TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS discovery_profile (
+        id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL
+    )""",
+    # Paired speakers and reminders.
+    """CREATE TABLE IF NOT EXISTS satellite (
+        id TEXT PRIMARY KEY, label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+        created TEXT NOT NULL, speaker_entity TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS reminder (
+        id TEXT PRIMARY KEY, text TEXT NOT NULL, due TEXT NOT NULL,
+        person TEXT NOT NULL, person_name TEXT NOT NULL, speaker TEXT, room TEXT,
+        urgency TEXT NOT NULL, icon TEXT, status TEXT NOT NULL, origin TEXT NOT NULL,
+        owner TEXT NOT NULL, thread_id TEXT, created TEXT NOT NULL, updated TEXT NOT NULL,
+        delivered TEXT, outcome TEXT, repeats INTEGER NOT NULL DEFAULT 0, spoken TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS reminder_due ON reminder(status, due)",
+)
+
+
+def columns(db, table: str) -> set[str]:
+    return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
+def add_column(db, table: str, column: str, definition: str) -> bool:
+    if column in columns(db, table):
+        return False
+    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    return True
+
+
+def baseline(db) -> None:
+    """Bring a database from any earlier release, none of which set a version, up to date."""
+    for statement in BASELINE:
+        db.execute(statement)
+    add_column(db, "usage", "voice_seconds", "INTEGER")
+    add_column(db, "usage", "billing", "TEXT NOT NULL DEFAULT ''")
+    for name in ("cache_read_tokens", "cache_write_tokens"):
+        add_column(db, "usage", name, "INTEGER NOT NULL DEFAULT 0")
+    add_column(db, "turn", "response_sent_at", "TEXT")
+    if add_column(db, "history_result", "data_bytes", "INTEGER NOT NULL DEFAULT 0"):
+        db.execute("UPDATE history_result SET data_bytes=COALESCE(length(CAST(data AS BLOB)),0)")
+    add_column(db, "inventory_override", "camera_power", "TEXT NOT NULL DEFAULT ''")
+    add_column(db, "satellite", "speaker_entity", "TEXT")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS satellite_speaker ON satellite(speaker_entity)")
+    add_column(db, "reminder", "spoken", "TEXT")
+    # Retire the separate alias store without losing existing device bindings.
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='alias'").fetchone():
+        now = datetime.now(UTC).isoformat()
+        for label, identity in db.execute("SELECT label, identity FROM alias").fetchall():
+            db.execute(
+                "INSERT OR IGNORE INTO memory VALUES (?,?,?,?,?,?,?,1)",
+                (uuid4().hex, "household",
+                 f"Use “{label}” as another name for the linked Home Assistant entity.",
+                 "alias migration", identity, now, now),
+            )
+        db.execute("DELETE FROM alias")
+    # Preserve opt-outs from the old tool layout. Legacy skill tables stay unread.
+    for name, previous in {
+        "control_home": ("home_request", "apply_home_action", "propose_on_off"),
+        "read_home": ("read_state",),
+    }.items():
+        if any(db.execute("SELECT 1 FROM tool_permission WHERE name=? AND enabled=0",
+                          (old,)).fetchone() for old in previous):
+            db.execute("INSERT OR IGNORE INTO tool_permission VALUES (?,0)", (name,))
+
+
+MIGRATIONS = (baseline,)
+
+
+def migrate(db) -> int:
+    """Apply the migrations this database lacks; return the resulting version."""
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    for number, step in enumerate(MIGRATIONS[version:], version + 1):
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            step(db)
+            db.execute(f"PRAGMA user_version = {number}")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        db.execute("COMMIT")
+    return max(version, len(MIGRATIONS))

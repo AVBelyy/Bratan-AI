@@ -8,33 +8,11 @@ from pathlib import Path
 from .errors import AppError
 from .journal import utcnow
 
-DDL = """
-CREATE TABLE IF NOT EXISTS inventory (
-    identity TEXT PRIMARY KEY, entity_id TEXT NOT NULL, payload TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS inventory_override (
-    identity TEXT PRIMARY KEY, label TEXT NOT NULL, area TEXT NOT NULL,
-    note TEXT NOT NULL, updated TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS discovery_profile (
-    id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL
-);
-"""
-
 
 class Inventory:
     def __init__(self, store):
         self.store = store
         self.export_path = store.path.parent / "inventory.toml"
-        with store.connect() as db:
-            db.executescript(DDL)
-            if "camera_power" not in {
-                row[1] for row in db.execute("PRAGMA table_info(inventory_override)")
-            }:
-                db.execute(
-                    "ALTER TABLE inventory_override ADD COLUMN camera_power "
-                    "TEXT NOT NULL DEFAULT ''"
-                )
         self.export_current = False
         self.export()
 

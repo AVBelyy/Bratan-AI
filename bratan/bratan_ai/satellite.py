@@ -27,12 +27,6 @@ SUBPROTOCOL = "bratan-satellite.v2"
 SPEAKER_ENTITY = re.compile(r"assist_satellite\.[a-z0-9_]{1,238}\Z")
 ELECTION_SECONDS = .22
 SATELLITE_PORT = 8102
-SATELLITE_DDL = """
-CREATE TABLE IF NOT EXISTS satellite (
-    id TEXT PRIMARY KEY, label TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
-    created TEXT NOT NULL, speaker_entity TEXT
-);
-"""
 
 
 @dataclass(slots=True)
@@ -54,14 +48,6 @@ class Satellites:
         self.active_socket = None
         # Due reminders by speaker entity, each waiting for its speaker to call back.
         self.announcements = {}
-        with store.connect() as db:
-            db.executescript(SATELLITE_DDL)
-            columns = {row[1] for row in db.execute("PRAGMA table_info(satellite)")}
-            if "speaker_entity" not in columns:
-                db.execute("ALTER TABLE satellite ADD COLUMN speaker_entity TEXT")
-            db.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS satellite_speaker ON satellite(speaker_entity)"
-            )
 
     def paired(self) -> list[dict]:
         with self.store.connect() as db:

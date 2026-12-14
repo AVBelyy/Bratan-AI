@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from struct import pack
 from types import SimpleNamespace
@@ -17,7 +18,6 @@ from bratan_ai.home import HomeAssistant
 from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.provider import ModelResult, tool_definitions
 from bratan_ai.reminders import (
-    DDL,
     REMINDER_TOOLS,
     Courier,
     Reminders,
@@ -471,13 +471,19 @@ def test_the_agents_sentence_stays_until_the_text_changes(tmp_path):
 
 
 def test_reminders_stored_before_spoken_sentences_still_play(tmp_path):
-    store = Store(tmp_path)
-    with store.connect() as db:
-        db.executescript(DDL.replace(", spoken TEXT", ""))
+    # A database from the release before `spoken`, which had no schema version.
+    with sqlite3.connect(tmp_path / "bratan.sqlite3") as db:
+        db.execute("""CREATE TABLE reminder (
+            id TEXT PRIMARY KEY, text TEXT NOT NULL, due TEXT NOT NULL,
+            person TEXT NOT NULL, person_name TEXT NOT NULL, speaker TEXT, room TEXT,
+            urgency TEXT NOT NULL, icon TEXT, status TEXT NOT NULL, origin TEXT NOT NULL,
+            owner TEXT NOT NULL, thread_id TEXT, created TEXT NOT NULL, updated TEXT NOT NULL,
+            delivered TEXT, outcome TEXT, repeats INTEGER NOT NULL DEFAULT 0)""")
         db.execute("INSERT INTO reminder (id, text, due, person, person_name, urgency, status, "
                    "origin, owner, created, updated) VALUES ('r_old234', 'buy milk', "
                    "'2030-01-01T00:00:00+00:00', 'person.alex', 'Alex', 'normal', 'scheduled', "
                    "'chat', 'user-alex', 'x', 'x')")
+    store = Store(tmp_path)
     stored = Reminders(store, FakeHome(), Speakers()).get("r_old234")
     assert stored["spoken"] is None and spoken_phrase(stored) == "Alex, buy milk"
 

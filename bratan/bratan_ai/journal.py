@@ -12,46 +12,6 @@ CONTEXT_BYTES = 12_000
 OBSERVATION_BYTES = 12_000
 IMAGE_BYTES = 1_340_000
 
-DDL = """
-CREATE TABLE IF NOT EXISTS thread (
-    id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL,
-    created TEXT NOT NULL, updated TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS thread_owner ON thread(owner, archived, updated DESC);
-CREATE TABLE IF NOT EXISTS turn (
-    id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
-    channel TEXT NOT NULL, user_text TEXT NOT NULL, response TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL, request_id TEXT, created TEXT NOT NULL, response_sent_at TEXT,
-    UNIQUE(thread_id, request_id)
-);
-CREATE UNIQUE INDEX IF NOT EXISTS one_running_turn ON turn(thread_id) WHERE status = 'running';
-CREATE INDEX IF NOT EXISTS turn_thread_latest ON turn(thread_id, id DESC);
-CREATE TABLE IF NOT EXISTS home_clarification (
-    turn_id INTEGER PRIMARY KEY REFERENCES turn(id) ON DELETE CASCADE,
-    owner TEXT NOT NULL, payload TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS trace_event (
-    id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turn(id) ON DELETE CASCADE,
-    created TEXT NOT NULL, payload TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS trace_event_turn ON trace_event(turn_id, id);
-CREATE TABLE IF NOT EXISTS turn_observation (
-    id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turn(id) ON DELETE CASCADE,
-    created TEXT NOT NULL, source TEXT NOT NULL, payload TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS turn_observation_turn ON turn_observation(turn_id, id);
-CREATE TABLE IF NOT EXISTS history_result (
-    id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
-    created TEXT NOT NULL, metadata TEXT NOT NULL, data TEXT, data_bytes INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS history_result_thread ON history_result(thread_id, created DESC);
-CREATE INDEX IF NOT EXISTS history_result_cached ON history_result(created DESC) WHERE data IS NOT NULL;
-CREATE TABLE IF NOT EXISTS receipt (
-    id TEXT PRIMARY KEY, turn_id INTEGER REFERENCES turn(id) ON DELETE CASCADE,
-    owner TEXT NOT NULL, entity TEXT NOT NULL, target TEXT NOT NULL,
-    expires TEXT NOT NULL, status TEXT NOT NULL, result TEXT
-);
-"""
 
 
 def utcnow() -> str:
@@ -75,12 +35,6 @@ class Journal:
     def __init__(self, store):
         self.store = store
         with store.connect() as db:
-            db.executescript(DDL)
-            if "response_sent_at" not in {row[1] for row in db.execute("PRAGMA table_info(turn)")}:
-                db.execute("ALTER TABLE turn ADD COLUMN response_sent_at TEXT")
-            if "data_bytes" not in {row[1] for row in db.execute("PRAGMA table_info(history_result)")}:
-                db.execute("ALTER TABLE history_result ADD COLUMN data_bytes INTEGER NOT NULL DEFAULT 0")
-                db.execute("UPDATE history_result SET data_bytes=COALESCE(length(CAST(data AS BLOB)),0)")
             db.execute("UPDATE turn SET status='interrupted' WHERE status='running'")
             db.execute("UPDATE receipt SET status='uncertain' WHERE status='dispatching'")
             # Recover previously saved action/analysis results; old image bytes were never stored.

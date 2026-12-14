@@ -37,16 +37,6 @@ from .live_speech import synthesize_live_reply
 from .speech import SPEECH_RATE, stream_reply
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("reminders")
-DDL = """
-CREATE TABLE IF NOT EXISTS reminder (
-    id TEXT PRIMARY KEY, text TEXT NOT NULL, due TEXT NOT NULL,
-    person TEXT NOT NULL, person_name TEXT NOT NULL, speaker TEXT, room TEXT,
-    urgency TEXT NOT NULL, icon TEXT, status TEXT NOT NULL, origin TEXT NOT NULL,
-    owner TEXT NOT NULL, thread_id TEXT, created TEXT NOT NULL, updated TEXT NOT NULL,
-    delivered TEXT, outcome TEXT, repeats INTEGER NOT NULL DEFAULT 0, spoken TEXT
-);
-CREATE INDEX IF NOT EXISTS reminder_due ON reminder(status, due);
-"""
 REMINDER_TOOLS = {"create_reminder", "update_reminder", "list_reminders"}
 PARTS_OF_DAY = ("morning", "afternoon", "evening", "night")
 URGENCIES = ("quiet", "normal", "urgent")
@@ -371,10 +361,6 @@ class Reminders:
     def __init__(self, store, home, satellites=None):
         self.store, self.home, self.satellites = store, home, satellites
         self.on_change = None
-        with store.connect() as db:
-            db.executescript(DDL)
-            if "spoken" not in {row[1] for row in db.execute("PRAGMA table_info(reminder)")}:
-                db.execute("ALTER TABLE reminder ADD COLUMN spoken TEXT")
 
     def changed(self):
         if self.on_change is not None:

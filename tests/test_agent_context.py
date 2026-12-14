@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import sqlite3
 from unittest.mock import AsyncMock
 
 import pytest
@@ -161,9 +162,14 @@ def test_only_an_edited_prompt_is_stored_and_tool_optouts_survive_a_restart(tmp_
     store.save_settings(text_prompt=TEXT_PROMPT.strip())
     assert stored(store) is None and store.settings()["text_prompt"] == TEXT_PROMPT
 
-    Knowledge(store).set_tool("home_request", False)
-    knowledge = Knowledge(Store(tmp_path))
-    assert not knowledge.enabled("control_home")
+    # A tool switched off under its old name stays off after an upgrade and a restart.
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    with sqlite3.connect(legacy / "bratan.sqlite3") as db:
+        db.execute("CREATE TABLE tool_permission (name TEXT PRIMARY KEY, enabled INTEGER NOT NULL)")
+        db.execute("INSERT INTO tool_permission VALUES ('home_request', 0)")
+    assert not Knowledge(Store(legacy)).enabled("control_home")
+    assert not Knowledge(Store(legacy)).enabled("control_home")
 
 
 def test_security_domains_and_truncated_groups_are_not_writable():
