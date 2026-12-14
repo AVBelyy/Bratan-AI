@@ -928,3 +928,36 @@ def test_only_the_first_turn_waits_out_the_wake_sound(tmp_path):
             assert spoken == [DEMO_REPLY]
 
     asyncio.run(scenario())
+
+
+def test_live_transcription_receives_audio_only_until_the_tentative_end(tmp_path):
+    """The tentative end commits the transcript; the rest of the pause is not streamed."""
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            speaker.idle_seconds = 0.2
+            Transcriber, Speech, transcribers, _ = services(["Привет"])
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                await socket.event("processing")
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await socket.event("closed")
+                await call
+            streamed = bytes(transcribers[0].audio)
+            assert transcribers[0].commits == 1
+            assert VOICE * 4 in streamed
+            assert len(streamed) <= len(VOICE * 4 + QUIET * TENTATIVE_QUIET)
+
+    asyncio.run(scenario())

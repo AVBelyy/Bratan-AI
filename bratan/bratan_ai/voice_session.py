@@ -484,7 +484,9 @@ class VoiceSession(VoiceConversation):
                     live_turn, streamed = True, 0
                     if "onset" not in events:
                         self.mark("stt_late_start", audio_ms=len(detector.audio) * 500 // MIC_RATE)
-                if live_turn and not resumed and self.stt.available:
+                # The tentative endpoint commits what was said. Later audio has no use there:
+                # a confirmed turn keeps that transcript, a resumed one is uploaded whole.
+                if live_turn and not resumed and not generation and self.stt.available:
                     await self.stt.append(bytes(detector.audio[streamed:]))
                     streamed = len(detector.audio)
                 for event in events:
