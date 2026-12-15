@@ -19,7 +19,7 @@ from .assistant import HomeTools, reply
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .provider import DebugFrame
-from .store import SpendingTab, charged_to
+from .store import SPENDING, SpendingTab, charged_to
 
 VOICE_REQUEST_SECONDS = 25
 SPOKEN_REPLY = {"role": "developer",
@@ -80,8 +80,14 @@ class VoiceConversation:
         # Developer notes for every turn of this call, such as the reminder it opened with.
         self.notes = []
         # The call's spending, charged to its thread. A speaker call has none until its first
-        # confirmed turn opens one; what it spent before then joins that thread.
+        # confirmed turn opens one; what it spent before then joins that thread. Each utterance
+        # spends on a tab of its own (turn_spending), which joins its turn too.
         self.spending = SpendingTab(thread_id)
+
+    def turn_spending(self) -> SpendingTab:
+        """A tab for one utterance: its transcription, speculative answers and reply. What it
+        spends joins the call's thread and, once commit() records the turn, that turn."""
+        return SpendingTab(self.thread_id, awaits_turn=True)
 
     async def send(self, kind: str, value=None) -> None:
         if self.browser is not None and self.browser.client_state == WebSocketState.CONNECTED:
@@ -205,6 +211,8 @@ class VoiceConversation:
                     turn.thread_id, self.user, "voice", turn.text, work.id, created=work.created,
                 )
                 turn.tools.turn_id = turn.turn_id
+                if (tab := SPENDING.get()) is not None and tab.awaits_turn:
+                    self.app.store.assign(tab, turn.thread_id, turn.turn_id)
         turn.committed = True
         self.history.append({"role": "user", "content": turn.text})
         while (
@@ -305,14 +313,14 @@ class VoiceConversation:
 
     async def request(self, work: VoiceTurn) -> None:
         """Answer a confirmed utterance without speculation."""
-        turn = self.begin(work)
-        try:
-            await self.commit(turn)
-        except AppError as error:
-            turn.result = str(error)
-            await self.finish(turn)
-            return
-        async with charged_to(self.spending):  # The task keeps the tab it starts with.
+        async with charged_to(self.turn_spending()):  # The task keeps the tab it starts with.
+            turn = self.begin(work)
+            try:
+                await self.commit(turn)
+            except AppError as error:
+                turn.result = str(error)
+                await self.finish(turn)
+                return
             answer = asyncio.create_task(self.answer(turn))
         try:
             await asyncio.shield(answer)

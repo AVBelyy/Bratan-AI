@@ -198,7 +198,15 @@ def openai_prices(db) -> None:
     )""")
 
 
-MIGRATIONS = (baseline, trace_blobs, thread_spending, openai_prices)
+def turn_spending(db) -> None:
+    """Receipts name the turn they were spent on, so each turn's model, tokens and cost can be
+    totalled. Receipts from before stay without a turn."""
+    add_column(db, "usage", "turn_id", "INTEGER")
+    db.execute("""CREATE INDEX IF NOT EXISTS usage_turn ON usage(turn_id)
+        WHERE turn_id IS NOT NULL""")
+
+
+MIGRATIONS = (baseline, trace_blobs, thread_spending, openai_prices, turn_spending)
 
 
 def migrate(db) -> int:

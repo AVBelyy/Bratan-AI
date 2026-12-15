@@ -64,11 +64,19 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   const requests = [];
   const responses = {
     "api/status": { demo: false, has_key: true, settings: { model: "fixture" }, costs: {
-      admin_key: true, synced: "2026-12-14T19:00:00+00:00", error: null, unpriced: 1, prices: [
-        { model: "gpt-6-luna", kind: "input", micro_usd: 0.1, line_item: "gpt-6-luna, input", observed: "2026-12-13" },
-        { model: "gpt-live-transcribe", kind: "seconds", micro_usd: 17_000 / 60,
-          line_item: "gpt-live-transcribe", observed: "2026-12-13" },
-        { model: "tts-1", kind: "characters", micro_usd: 15, line_item: "tts", observed: "2026-12-12" },
+      admin_key: true, synced: "2026-12-14T19:00:00+00:00", error: null, unpriced: 1, models: [
+        { setting: "model", model: "gpt-6-luna", billed_as: "gpt-6-luna", prices: [
+          { kind: "output", micro_usd: 0.5, line_item: "gpt-6-luna, output" },
+          { kind: "input_cached", micro_usd: 0.01, line_item: "gpt-6-luna, cached input" },
+          { kind: "input", micro_usd: 0.1, line_item: "gpt-6-luna, input" },
+        ] },
+        { setting: "live_stt_model", model: "gpt-live-transcribe", billed_as: "gpt-live-transcribe",
+          prices: [{ kind: "seconds", micro_usd: 17_000 / 60, line_item: "gpt-live-transcribe" }] },
+        { setting: "upload_stt_model", model: "gpt-x-transcribe", billed_as: null, prices: [] },
+        { setting: "tts_model", model: "gpt-voice", billed_as: "gpt-voice-2026-11-01", prices: [
+          { kind: "audio_output", micro_usd: 20, line_item: "gpt-voice-2026-11-01 audio, output" },
+          { kind: "text_input", micro_usd: 0.6, line_item: "gpt-voice-2026-11-01 text, input" },
+        ] },
       ],
     } },
     "api/satellites": { enabled: false, paired: [] },
@@ -108,17 +116,17 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   }
   await new Promise(setImmediate);
 
-  // Settings → OpenAI lists OpenAI's prices in the units of its pricing page.
-  assert.deepEqual(get("prices").children.map((item) => item.textContent), [
-    "gpt-6-luna, input: $0.10 per 1M tokens",
-    "gpt-live-transcribe: $0.017 per minute",
-    "tts: $15.00 per 1M characters",
+  // Each model setting shows what OpenAI charges for that model, in its pricing page's units.
+  assert.deepEqual(["text", "live-stt", "upload-stt", "tts"].map((name) => get(name + "-model-price").textContent), [
+    "OpenAI charges input $0.10 · cached input $0.01 · output $0.50 per 1M tokens.",
+    "OpenAI charges $0.017 per minute.",
+    "OpenAI has not billed gpt-x-transcribe in the last month: its calls are priced once it does.",
+    "Priced as gpt-voice-2026-11-01: text input $0.60 · audio output $20.00 per 1M tokens.",
   ]);
-  assert.equal(get("prices").children[2].title, "tts-1 · last billed 2026-12-12");
+  assert.equal(get("tts-model-price").hidden, false);
   assert.equal(get("admin-key-status").textContent,
     "Prices read from OpenAI 14 Dec, 19:00 UTC. 1 call waits for its price.");
-  assert.deepEqual([get("price-list").hidden, get("admin-key-clear").hidden, get("admin-key-panel").hidden],
-    [false, false, false]);
+  assert.deepEqual([get("admin-key-clear").hidden, get("admin-key-panel").hidden], [false, false]);
 
   assert.equal(get("thread-list").children[0].children[0].textContent, latest.title);
   // The source and the cost share the line under the title, as in the header.

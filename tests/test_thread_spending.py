@@ -26,6 +26,12 @@ def charges(store):
         return dict(db.execute("SELECT id, thread_id FROM usage ORDER BY id").fetchall())
 
 
+def turns(store):
+    """Each receipt's turn, by receipt."""
+    with store.connect() as db:
+        return dict(db.execute("SELECT id, turn_id FROM usage ORDER BY id").fetchall())
+
+
 class PayingModel:
     """Spends like the OpenAI provider: a reservation per round, settled from reported usage."""
 
@@ -86,6 +92,39 @@ def test_receipts_are_charged_to_the_conversation_being_served(tmp_path):
     asyncio.run(scenario())
 
 
+def test_an_utterance_spends_on_its_turn_once_the_turn_is_recorded(tmp_path):
+    async def scenario():
+        store = Store(tmp_path)
+        journal = Journal(store)
+        thread = journal.create(HOUSEHOLD)["id"]
+        # A speaker call hears and answers its first utterance before the thread exists.
+        first = SpendingTab(awaits_turn=True)
+        async with charged_to(first):
+            heard = store.reserve(billing="transcription-reserved")
+            turn, _ = journal.start(thread, HOUSEHOLD, "voice", "Hello", "a")
+            store.assign(first, thread, turn)
+            spoken = store.reserve(billing="speech-reserved")
+        journal.finish(turn, "Hi.", completed=True)
+        # The next utterance joins the thread at once, and its turn once recorded.
+        second = SpendingTab(thread, awaits_turn=True)
+        async with charged_to(second):
+            heard_next = store.reserve(billing="transcription-reserved")
+            assert (charges(store)[heard_next], turns(store)[heard_next]) == (thread, None)
+            # The first reply is still being spoken on its own tab.
+            async with charged_to(first):
+                still_spoken = store.reserve(billing="speech-reserved")
+            next_turn, _ = journal.start(thread, HOUSEHOLD, "voice", "And?", "b")
+            store.assign(second, thread, next_turn)
+        # Spending outside any turn, such as an announcement, joins the thread alone.
+        async with charged_to(SpendingTab(thread)):
+            announced = store.reserve(billing="speech-reserved")
+        assert turns(store) == {heard: turn, spoken: turn, heard_next: next_turn,
+                                still_spoken: turn, announced: None}
+        assert set(charges(store).values()) == {thread}
+
+    asyncio.run(scenario())
+
+
 def test_conversations_from_before_charging_say_since_when(tmp_path):
     # A database as the previous release left it, with a receipt and a conversation.
     with closing(sqlite3.connect(tmp_path / "bratan.sqlite3")) as db, db:
@@ -134,8 +173,12 @@ def test_a_chat_charges_its_thread_and_a_threadless_request_charges_none(tmp_pat
             [row] = json.loads(raw)
             assert row["spending"] == {"text_reported": 170}
             _, raw = await client.request("/api/threads/" + thread)
-            assert json.loads(raw)["thread"]["spending"] == {"text_reported": 170}
+            page = json.loads(raw)
+            assert page["thread"]["spending"] == {"text_reported": 170}
             assert list(charges(runtime.store).values()) == [thread, thread, None]
+            # Each turn's model call names that turn.
+            assert list(turns(runtime.store).values()) == [
+                *(turn["id"] for turn in page["turns"]), None]
 
     asyncio.run(scenario())
 
@@ -164,8 +207,67 @@ def test_describing_a_confirmed_camera_frame_charges_its_conversation(tmp_path):
                     "/api/review", {"id": review["id"], "confirm": True})
             assert status == 200
             assert list(charges(runtime.store).values()) == [thread]
+            assert list(turns(runtime.store).values()) == [turn]
 
     asyncio.run(scenario())
+
+
+def paid_services(store, transcripts):
+    """Speaker fixtures that spend like live transcription and reply speech."""
+    Transcriber, Speech, transcribers, _ = services(transcripts)
+
+    class PaidTranscriber(Transcriber):
+        """Reserves at the start of speech, before the call has a thread."""
+
+        receipt = None
+
+        async def begin(self):
+            await super().begin()
+            self.receipt = store.reserve(billing="transcription-reserved")
+
+        def settle(self):
+            if self.receipt is not None:
+                store.settle_transcription(self.receipt, "gpt-live-transcribe",
+                                           {"seconds": 2}, estimated=True)
+                self.receipt = None
+
+    class PaidSpeech(Speech):
+        async def speak(self, script, emit):
+            receipt = store.reserve(billing="speech-reserved")
+            try:
+                return await super().speak(script, emit)
+            finally:
+                store.settle_speech(receipt, "gpt-realtime-2.1-mini",
+                                    {"text_input": 75, "audio_output": 115},
+                                    estimated=False)
+
+    return PaidTranscriber, PaidSpeech, transcribers
+
+
+async def speaker_call(runtime, transcripts):
+    """A paired speaker hears each transcript in turn, plays each reply, and is stopped."""
+    store = runtime.store
+    runtime.provider = PayingModel(store, "Готово.")
+    Transcriber, Speech, transcribers = paid_services(store, list(transcripts))
+    socket = SpeakerSocket()
+    speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+    with (
+        patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+        patch("bratan_ai.voice_session.SpeechStream", Speech),
+        patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+    ):
+        call = asyncio.create_task(speaker.run())
+        await socket.event("ready")
+        await wait_for(lambda: transcribers and transcribers[0].available)
+        for _ in transcripts:
+            socket.speak()
+            await socket.event("audio_end")
+            socket.put(command="playback_finished")
+            socket.put(command="listen")
+            await wait_for(lambda: speaker.phase == "listening")
+        socket.put(command="stop")
+        assert (await socket.event("closed"))["reason"] == "stopped"
+        await call
 
 
 @pytest.mark.parametrize("saved", [True, False])
@@ -177,61 +279,42 @@ def test_a_speaker_call_charges_the_thread_it_opens_with_what_it_spent_before(tm
             store = runtime.store
             price(store)
             configure(runtime, save_household_voice=int(saved))
-            runtime.provider = PayingModel(store, "Готово.")
-            Transcriber, Speech, transcribers, _ = services(["Привет"])
-
-            class PaidTranscriber(Transcriber):
-                """Reserves at the start of speech, before the call has a thread."""
-
-                receipt = None
-
-                async def begin(self):
-                    await super().begin()
-                    self.receipt = store.reserve(billing="transcription-reserved")
-
-                def settle(self):
-                    if self.receipt is not None:
-                        store.settle_transcription(self.receipt, "gpt-live-transcribe",
-                                                   {"seconds": 2}, estimated=True)
-                        self.receipt = None
-
-            class PaidSpeech(Speech):
-                async def speak(self, script, emit):
-                    receipt = store.reserve(billing="speech-reserved")
-                    try:
-                        return await super().speak(script, emit)
-                    finally:
-                        store.settle_speech(receipt, "gpt-realtime-2.1-mini",
-                                            {"text_input": 75, "audio_output": 115},
-                                            estimated=False)
-
-            socket = SpeakerSocket()
-            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
-            with (
-                patch("bratan_ai.voice_session.LiveTranscriber", PaidTranscriber),
-                patch("bratan_ai.voice_session.SpeechStream", PaidSpeech),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
-            ):
-                call = asyncio.create_task(speaker.run())
-                await socket.event("ready")
-                await wait_for(lambda: transcribers and transcribers[0].available)
-                socket.speak()
-                await socket.event("audio_end")
-                socket.put(command="playback_finished")
-                socket.put(command="listen")
-                socket.put(command="stop")
-                assert (await socket.event("closed"))["reason"] == "stopped"
-                await call
+            await speaker_call(runtime, ["Привет"])
 
             threads = runtime.journal.list(HOUSEHOLD)
             charged = set(charges(store).values())
             if not saved:
                 assert threads == [] and charged == {None}
+                assert set(turns(store).values()) == {None}
                 return
             [thread] = threads
             assert charged == {thread["id"]}
             assert thread["spending"] == {
                 "transcription_estimated": 567, "text_reported": 85, "speech_reported": 2_345,
             }
+
+    asyncio.run(scenario())
+
+
+def test_each_utterance_of_a_speaker_call_is_spent_on_its_own_turn(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            price(runtime.store)
+            configure(runtime, save_household_voice=1)
+            await speaker_call(runtime, ["Привет", "Пока"])
+
+            [thread] = runtime.journal.list(HOUSEHOLD)
+            page = runtime.journal.page(thread["id"], HOUSEHOLD)
+            first, second = (turn["id"] for turn in page["turns"])
+            # Hearing, answering and speaking each utterance: one receipt each, on its turn.
+            with runtime.store.connect() as db:
+                rows = db.execute(
+                    "SELECT turn_id, billing FROM usage ORDER BY turn_id, billing").fetchall()
+            assert [tuple(row) for row in rows] == [
+                (turn, billing) for turn in (first, second)
+                for billing in ("", "speech", "transcription-estimate")
+            ]
 
     asyncio.run(scenario())

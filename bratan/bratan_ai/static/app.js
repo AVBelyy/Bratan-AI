@@ -91,15 +91,43 @@ async function refreshStatus() {
   syncComposer();
 }
 
-// OpenAI's price for one kind of usage, in the unit its pricing page uses. A price is in
-// micro-USD per token, per second of audio or per character.
-function formatPrice({ kind, micro_usd: price }) {
-  if (kind === "seconds") return priceMoney.format(price * 60 / 1e6) + " per minute";
-  return priceMoney.format(price) + (kind === "characters" ? " per 1M characters" : " per 1M tokens");
+// The order OpenAI's pricing page lists a model's prices in: input before output, text before audio.
+const priceKinds = ["input", "input_cached", "input_cache_write_30m", "input_cache_write_12h", "output"];
+const priceModalities = ["text_", "audio_", "image_"];
+
+function priceRank({ kind }) {
+  const modality = priceModalities.findIndex((prefix) => kind.startsWith(prefix));
+  const base = modality < 0 ? kind : kind.slice(priceModalities[modality].length);
+  return [priceKinds.indexOf(base), modality];
 }
 
-// The Admin key that reads OpenAI's prices, and the prices it read.
-function showPrices({ admin_key: hasKey, synced, error, prices = [], unpriced = 0 } = {}) {
+// One price, in the unit OpenAI's pricing page uses. A price is in micro-USD per token, per second
+// of audio or per character.
+function priceParts({ kind, micro_usd: price }) {
+  if (kind === "seconds") return [priceMoney.format(price * 60 / 1e6), "per minute"];
+  return [priceMoney.format(price), kind === "characters" ? "per 1M characters" : "per 1M tokens"];
+}
+
+// A model's prices on one line, labelled as OpenAI bills them: "input $0.10 · output $0.50 per 1M
+// tokens".
+function priceSummary(model, prices) {
+  const units = new Map();
+  const ordered = [...prices].sort((left, right) => {
+    const [a, b] = [priceRank(left), priceRank(right)];
+    return a[0] - b[0] || a[1] - b[1];
+  });
+  for (const price of ordered) {
+    const [amount, unit] = priceParts(price);
+    const label = price.line_item.startsWith(model) ?
+      price.line_item.slice(model.length).replace(/^[\s,]+/, "").replace(", ", " ") : price.line_item;
+    units.set(unit, [...(units.get(unit) ?? []), label ? label + " " + amount : amount]);
+  }
+  return [...units].map(([unit, items]) => items.join(" · ") + " " + unit).join("; ");
+}
+
+// The Admin key that reads OpenAI's prices, and next to each model setting the prices OpenAI
+// charges for that model.
+function showPrices({ admin_key: hasKey, synced, error, models = [], unpriced = 0 } = {}) {
   const waiting = !unpriced ? "" : unpriced === 1 ? " 1 call waits for its price." :
     " " + unpriced + " calls wait for their prices.";
   el("admin-key-status").textContent = (!hasKey ? "No Admin key: new calls wait for their prices." :
@@ -108,13 +136,14 @@ function showPrices({ admin_key: hasKey, synced, error, prices = [], unpriced = 
     "Reading prices from OpenAI…") + waiting;
   el("admin-key-change").textContent = hasKey ? "Change key" : "Add key";
   el("admin-key-clear").hidden = !hasKey;
-  el("price-list").hidden = !prices.length;
-  el("prices").replaceChildren(...prices.map((price) => {
-    const item = document.createElement("li");
-    item.textContent = price.line_item + ": " + formatPrice(price);
-    item.title = price.model + " · last billed " + price.observed;
-    return item;
-  }));
+  for (const { setting, model, billed_as: billed, prices } of models) {
+    if (!(setting in modelFields)) continue;
+    const node = el(modelFields[setting] + "-price");
+    node.hidden = !hasKey && !prices.length;
+    node.textContent = !prices.length ?
+      "OpenAI has not billed " + model + " in the last month: its calls are priced once it does." :
+      (billed === model ? "OpenAI charges " : "Priced as " + billed + ": ") + priceSummary(billed, prices) + ".";
+  }
 }
 
 function option(value, label) {

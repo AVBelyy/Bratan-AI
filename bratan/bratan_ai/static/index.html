@@ -333,16 +333,12 @@
               <button type="button" id="admin-key-clear">Remove key</button>
             </div>
           </form>
-          <details id="price-list" hidden>
-            <summary>Prices from OpenAI</summary>
-            <ul id="prices" class="price-list"></ul>
-          </details>
           <p id="costs-status" class="status" role="status"></p>
         </div>
         <form id="model-form">
           <h3>Models</h3>
           <div class="setting-row">
-            <label for="text-model">Text model <small>Used for chat and voice answers.</small></label>
+            <label for="text-model">Text model <small>Used for chat and voice answers.</small><small id="text-model-price" class="model-price" hidden></small></label>
             <input id="text-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
           </div>
           <div class="setting-row">
@@ -350,22 +346,22 @@
             <select id="effort"></select>
           </div>
           <div class="setting-row">
-            <label for="live-stt-model">Live transcription (STT) <small>Used while you speak.</small></label>
+            <label for="live-stt-model">Live transcription (STT) <small>Used while you speak.</small><small id="live-stt-model-price" class="model-price" hidden></small></label>
             <input id="live-stt-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
           </div>
           <div class="setting-row">
-            <label for="upload-stt-model">Fallback transcription (STT) <small>Used when live transcription is unavailable.</small></label>
+            <label for="upload-stt-model">Fallback transcription (STT) <small>Used when live transcription is unavailable.</small><small id="upload-stt-model-price" class="model-price" hidden></small></label>
             <input id="upload-stt-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
           </div>
           <div class="setting-row">
-            <label for="tts-model">Speech model (TTS) <small>Used to speak the reply.</small></label>
+            <label for="tts-model">Speech model (TTS) <small>Used to speak the reply.</small><small id="tts-model-price" class="model-price" hidden></small></label>
             <input id="tts-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
           </div>
           <div class="setting-row">
             <label for="reply-voice">Reply voice <small>For the speech model above, such as cedar or marin.</small></label>
             <input id="reply-voice" type="text" required maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off">
           </div>
-          <p class="muted">Each model is priced at what OpenAI charges for it.</p>
+          <p class="muted">Each model is priced at what OpenAI charges for it, read with the Admin key above.</p>
           <div class="button-row"><button type="submit" class="primary" disabled>Save model settings</button><p id="model-status" class="status" role="status"></p></div>
         </form>
       </section>

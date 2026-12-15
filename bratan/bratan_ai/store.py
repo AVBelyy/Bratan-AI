@@ -71,17 +71,24 @@ def price_kinds(kind: str) -> list[str]:
 
 
 class SpendingTab:
-    """What one conversation spends on OpenAI.
+    """What one conversation, or one turn of it, spends on OpenAI.
 
     While a tab is current (see SPENDING), every receipt the store reserves is charged to the
-    tab's thread. A speaker call transcribes and answers speculatively before its thread exists;
-    those receipts wait here until Store.assign() names the thread."""
+    tab's thread and turn. A voice call transcribes and answers each utterance speculatively,
+    before its turn is recorded and, for a speaker call, before its thread exists. Those
+    receipts wait here until Store.assign() names the thread and the turn."""
 
-    def __init__(self, thread_id: str | None = None):
-        self.thread_id = thread_id
+    def __init__(self, thread_id: str | None = None, turn_id: int | None = None, *,
+                 awaits_turn: bool = False):
+        self.thread_id, self.turn_id = thread_id, turn_id
+        # The tab of one turn that is not recorded yet: its receipts wait for the turn too.
+        self.awaits_turn = awaits_turn and turn_id is None
         self.waiting: list[int] = []
         # Upload transcription reserves from a worker thread.
         self.lock = threading.Lock()
+
+    def waits(self) -> bool:
+        return self.thread_id is None or self.awaits_turn
 
 
 # The tab of the conversation being served. Tasks and worker threads started while it is set
@@ -268,17 +275,22 @@ class Store:
 
         return self._cached("price", load)
 
+    def _billed_as(self, model: str) -> str | None:
+        """The model whose charges price this one: itself, or the latest billed of its dated
+        snapshots or alias, since a snapshot and its alias are one product."""
+        book = self._price_book()
+        if model in book:
+            return model
+        related = [name for name in book
+                   if name.startswith(model + "-") or model.startswith(name + "-")]
+        return max(related, key=lambda name: max(seen for _, seen in book[name].values()),
+                   default=None)
+
     def _rates(self, model: str) -> dict[str, float]:
         """OpenAI's price per unit for each kind a model bills, in micro-USD."""
-        book = self._price_book()
-        if model not in book:
-            # A dated snapshot and its alias are one product: either prices the other.
-            related = [name for name in book
-                       if name.startswith(model + "-") or model.startswith(name + "-")]
-            if not related:
-                return {}
-            model = max(related, key=lambda name: max(seen for _, seen in book[name].values()))
-        return {kind: micro_usd for kind, (micro_usd, _) in book[model].items()}
+        billed = self._billed_as(model)
+        return {kind: micro_usd for kind, (micro_usd, _) in self._price_book()[billed].items()} \
+            if billed else {}
 
     def cost(self, model: str | None, quantities: dict | list[dict]) -> int | None:
         """What a call used, at OpenAI's prices, in micro-USD; None until OpenAI has priced it.
@@ -338,7 +350,10 @@ class Store:
         return len(priced)
 
     def prices(self) -> dict:
-        """OpenAI's prices as last read, when, and how many receipts still wait for one."""
+        """OpenAI's prices as last read, when, and how many receipts still wait for one.
+
+        `prices` holds every model OpenAI billed the organization for lately; `models` lists the
+        models Bratan is set to use, each with the prices that apply to it, if any."""
         values = self._values()
         with self.connect() as db:
             rows = [dict(row) for row in db.execute(
@@ -347,8 +362,16 @@ class Store:
             unpriced = db.execute(
                 "SELECT COUNT(*) FROM usage WHERE settled=1 AND price_source IS NULL"
             ).fetchone()[0]
+        current = self.settings()
+        models = []
+        for setting in DEFAULT_MODELS:
+            model = current[setting]
+            billed = self._billed_as(model)
+            models.append({"setting": setting, "model": model, "billed_as": billed,
+                           "prices": [row for row in rows if row["model"] == billed]})
         return {"synced": values.get("costs_synced") or None,
-                "error": values.get("costs_error") or None, "prices": rows, "unpriced": unpriced}
+                "error": values.get("costs_error") or None, "prices": rows, "models": models,
+                "unpriced": unpriced}
 
     def usage(self) -> dict:
         now = datetime.now(UTC)
@@ -429,25 +452,30 @@ class Store:
             for name, (start, end), default in periods:
                 if self._total(db, start, end) + amount > int(caps.get(name, default)):
                     raise AppError(f"The {name} OpenAI spending cap was reached.", 429)
-            thread_id = tab.thread_id if tab else None
             receipt = db.execute(
-                "INSERT INTO usage (created, micro_usd, billing, thread_id) VALUES (?, ?, ?, ?)",
-                (now.isoformat(), amount, billing, thread_id),
+                "INSERT INTO usage (created, micro_usd, billing, thread_id, turn_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (now.isoformat(), amount, billing, tab and tab.thread_id, tab and tab.turn_id),
             ).lastrowid
             assert receipt is not None
-            if tab and thread_id is None:
+            if tab and tab.waits():
                 tab.waiting.append(receipt)
         return receipt
 
-    def assign(self, tab: SpendingTab, thread_id: str) -> None:
-        """Charge a conversation's tab, and the receipts waiting on it, to its thread."""
+    def assign(self, tab: SpendingTab, thread_id: str, turn_id: int | None = None) -> None:
+        """Charge a tab, and the receipts waiting on it, to its thread and, once it is recorded,
+        to its turn."""
         with tab.lock:
             tab.thread_id = thread_id
-            waiting, tab.waiting = tab.waiting, []
+            if turn_id is not None:
+                tab.turn_id, tab.awaits_turn = turn_id, False
+            turn_id, waiting = tab.turn_id, list(tab.waiting)
+            if not tab.waits():
+                tab.waiting = []
         if waiting:
             with self.connect() as db:
-                db.executemany("UPDATE usage SET thread_id=? WHERE id=?",
-                               ((thread_id, receipt) for receipt in waiting))
+                db.executemany("UPDATE usage SET thread_id=?, turn_id=? WHERE id=?",
+                               ((thread_id, turn_id, receipt) for receipt in waiting))
 
     @staticmethod
     def thread_spending(db: sqlite3.Connection, threads: list[dict]) -> list[dict]:

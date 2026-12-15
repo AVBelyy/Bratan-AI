@@ -245,7 +245,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--canvas);
 .settings-panel > form:first-child { margin-top: 0; }
 .settings-panel form h3:not(:first-child) { margin-top: .45rem; }
 #admin-key-panel { margin-top: 1.1rem; }
-.price-list { margin: .3rem 0 0; padding-left: 1.2rem; color: var(--muted); font-size: .87rem; font-variant-numeric: tabular-nums; }
+.setting-row .model-price { font-variant-numeric: tabular-nums; }
 .setting-row { display: flex; justify-content: space-between; align-items: center; gap: .75rem; border-top: 1px solid var(--line); padding-block: .55rem; }
 .setting-row label, .setting-row > span { min-width: 0; }
 .setting-row small { display: block; margin-top: .18rem; color: var(--muted); font-weight: 400; }

@@ -521,9 +521,10 @@ async def review(request: Request) -> Response:
     entity = Entity(**payload)
     try:
         if question:
-            # Describing the frame is spent on the conversation that asked for it.
+            # Describing the frame is spent on the conversation, and the turn, that asked.
             thread_id = receipt["thread_id"]
-            async with charged_to(SpendingTab(thread_id) if thread_id else None):
+            tab = SpendingTab(thread_id, receipt["turn_id"]) if thread_id else None
+            async with charged_to(tab):
                 result = await review_camera(
                     app, entity, Entity(**power) if power else None, question,
                     turn_id=receipt["turn_id"], debug=body.get("debug") is True,
@@ -677,6 +678,7 @@ async def chat(request: Request) -> Response:
                     turn_id, context = app.journal.start(
                         thread_id, actor, channel, text, request_id, created=created,
                     )
+                    app.store.assign(tab, thread_id, turn_id)
                     tools.turn_id = turn_id
                     tools.pending_clarification = app.journal.pending_home_clarification(turn_id, actor)
                 show_trace = body.get("debug") is True

@@ -620,13 +620,16 @@ class VoiceSession(VoiceConversation):
             while True:
                 self.phase = "listening"
                 self.mark("listening")
-                speculation = await self.capture_turn(key)
-                if self.stop_command and self.stop_command.match(speculation.transcript):
-                    await speculation.cancel("stop_command")  # Nothing was saved or changed.
-                    self.end_turn("stop_command")
-                    raise EndCall("stopped")
-                elif not await self.respond(speculation):
-                    return
+                # What hearing and answering this utterance spends joins its turn. Tasks it
+                # starts, such as a reply still being spoken, keep its tab.
+                async with charged_to(self.turn_spending()):
+                    speculation = await self.capture_turn(key)
+                    if self.stop_command and self.stop_command.match(speculation.transcript):
+                        await speculation.cancel("stop_command")  # Nothing was saved or changed.
+                        self.end_turn("stop_command")
+                        raise EndCall("stopped")
+                    elif not await self.respond(speculation):
+                        return
         finally:
             if self.previous_answer is not None:
                 await asyncio.gather(asyncio.shield(self.previous_answer), return_exceptions=True)

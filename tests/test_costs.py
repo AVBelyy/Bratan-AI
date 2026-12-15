@@ -83,6 +83,30 @@ def test_a_price_follows_the_latest_week_openai_billed():
     assert latest["observed"] == "2026-12-14"
 
 
+
+def test_settings_show_the_prices_of_the_models_bratan_uses(tmp_path):
+    store = Store(tmp_path)
+    price(store, {
+        "gpt-6-luna": {"input": 0.1, "output": 0.5},
+        "gpt-voice-2026-11-01": {"audio_output": 20},
+        "gpt-6.2-sol": {"input": 2, "output": 10},
+    })
+    store.save_settings(tts_model="gpt-voice", upload_stt_model="gpt-x-transcribe")
+    view = store.prices()
+    models = {entry["setting"]: entry for entry in view["models"]}
+    assert list(models) == ["model", "live_stt_model", "upload_stt_model", "tts_model"]
+    assert [(row["model"], row["kind"]) for row in models["model"]["prices"]] == [
+        ("gpt-6-luna", "input"), ("gpt-6-luna", "output")]
+    # An alias is priced as its latest billed snapshot.
+    assert models["tts_model"]["billed_as"] == "gpt-voice-2026-11-01"
+    assert [row["kind"] for row in models["tts_model"]["prices"]] == ["audio_output"]
+    # A model OpenAI has not billed has no price yet.
+    assert models["upload_stt_model"] == {"setting": "upload_stt_model",
+                                          "model": "gpt-x-transcribe", "billed_as": None,
+                                          "prices": []}
+    # Models Bratan does not use keep their prices, for a later switch to them.
+    assert "gpt-6.2-sol" in {row["model"] for row in view["prices"]}
+
 def test_a_call_is_priced_by_model_kind_and_modality(tmp_path):
     store = Store(tmp_path)
     price(store, {

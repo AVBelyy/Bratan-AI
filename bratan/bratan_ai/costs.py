@@ -17,7 +17,8 @@ import requests
 
 from .provider import get_openai
 
-LOGGER = logging.getLogger(__name__)
+# Uvicorn's logger is the one the app log shows.
+LOGGER = logging.getLogger("uvicorn.error").getChild("costs")
 
 COSTS = "https://api.openai.com/v1/organization/costs"
 # Prices are read again every hour; a receipt OpenAI has not priced yet waits for that.
