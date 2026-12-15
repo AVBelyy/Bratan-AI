@@ -409,7 +409,7 @@ class Store:
                 "SELECT name, value FROM setting WHERE name IN ('daily', 'monthly')"
             ))
             receipts = [tuple(row) for row in db.execute(f"""
-                SELECT created, micro_usd, input_tokens, output_tokens, {CATEGORY} FROM usage
+                SELECT created, micro_usd, input_tokens, output_tokens, {CATEGORY}, model FROM usage
                 WHERE created >= ? AND created < ?
                 ORDER BY created, id
             """, (month.isoformat(), next_month.isoformat()))]

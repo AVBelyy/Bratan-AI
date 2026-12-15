@@ -44,27 +44,18 @@ function spendingLines(summary = {}) {
     Boolean(left.reserved) - Boolean(right.reserved) || right.amount - left.amount);
 }
 
-const usageSeries = [
-  { name: "STT", color: "#1685ad" },
-  { name: "LLM", color: "#8664c5" },
-  { name: "TTS", color: "#c67917" },
-  { name: "Other", color: "#7b8794" },
-];
-const usageLegendNames = ["Total", ...usageSeries.map(({ name }) => name)];
-const usageSeriesByCategory = new Map([
-  ["transcription_reported", "STT"], ["transcription_estimated", "STT"],
-  ["text_reported", "LLM"], ["live_reported", "LLM"], ["live_estimated", "LLM"],
-  ["speech_reported", "TTS"], ["speech_estimated", "TTS"],
-]);
+const usageModelPalette = ["#1685ad", "#8664c5", "#c67917", "#258968", "#bf577d", "#7c8433", "#a86642", "#626cc7"];
+const usageModelColors = new Map();
 
 function cumulativeUsage(receipts, from, now) {
   const points = [];
-  const costs = Object.fromEntries(usageSeries.map(({ name }) => [name, 0]));
+  const costs = {};
   let amount = 0, input = null, output = null;
-  for (const [time, cost, inputTokens, outputTokens, category] of receipts) {
+  for (const [time, cost, inputTokens, outputTokens, , model] of receipts) {
     if (time < from || time > now) continue;
+    const id = model ? "model:" + model : "Other";
     amount += cost;
-    costs[usageSeriesByCategory.get(category) ?? "Other"] += cost;
+    costs[id] = (costs[id] ?? 0) + cost;
     if (inputTokens !== null) input = (input ?? 0) + inputTokens;
     if (outputTokens !== null) output = (output ?? 0) + outputTokens;
     const point = { time, amount, costs: { ...costs }, input, output };
@@ -72,6 +63,18 @@ function cumulativeUsage(receipts, from, now) {
     else points.push(point);
   }
   return points;
+}
+
+function usageSeriesStyle(id) {
+  if (id === "Other") return { label: "Other", color: "#7b8794" };
+  if (!usageModelColors.has(id)) usageModelColors.set(id, usageModelPalette[usageModelColors.size % usageModelPalette.length]);
+  return { label: id.slice("model:".length), color: usageModelColors.get(id) };
+}
+
+function usageBalance(limit, total) {
+  if (!limit) return "Paused";
+  const remaining = Math.max(0, limit - total);
+  return formatUsageCost(remaining) + " · " + ((remaining / limit) * 100).toFixed(1) + "% left";
 }
 
 function usageIndexAt(points, time) {
@@ -137,9 +140,9 @@ function createUsageChart(container) {
   const legend = document.createElement("div");
   legend.className = "usage-legend";
   legend.setAttribute("role", "group");
-  legend.setAttribute("aria-label", container.id === "daily-chart" ? "Daily cost categories" : "Monthly cost categories");
+  legend.setAttribute("aria-label", container.id === "daily-chart" ? "Daily cost series" : "Monthly cost series");
   container.append(legend);
-  const visible = new Set(usageLegendNames);
+  const hiddenSeries = new Set();
   const tip = document.createElement("div");
   tip.className = "usage-tooltip";
   tip.id = container.id + "-tooltip";
@@ -158,40 +161,53 @@ function createUsageChart(container) {
   let period;
   let inspected;
   let selecting = false;
+  let rows = [];
 
-  function addLegendButton(name, className) {
+  function legendButton(id, label, className) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = className;
-    button.textContent = name;
-    button.setAttribute("aria-pressed", "true");
-    if (name === "Other") button.title = "Includes reservations and calls awaiting OpenAI prices";
+    button.textContent = label;
+    button.setAttribute("aria-pressed", String(!hiddenSeries.has(id)));
+    if (id === "Other") button.title = "Includes receipts without a model and reservations";
     button.addEventListener("click", () => {
-      if (visible.has(name)) visible.delete(name);
-      else visible.add(name);
-      button.setAttribute("aria-pressed", String(visible.has(name)));
+      if (hiddenSeries.has(id)) hiddenSeries.delete(id);
+      else hiddenSeries.add(id);
+      button.setAttribute("aria-pressed", String(!hiddenSeries.has(id)));
       updateScale();
       hideInspection();
     });
-    legend.append(button);
     return button;
   }
 
-  addLegendButton("Total", "usage-total-key");
-  const rows = usageSeries.map(({ name, color }) => {
-    const button = addLegendButton(name, "usage-swatch");
+  const totalButton = legendButton("total", "Total", "usage-total-key");
+  legend.append(totalButton);
+
+  function createRow(id) {
+    const { label, color } = usageSeriesStyle(id);
+    const button = legendButton(id, label, "usage-swatch");
     button.style.setProperty("--series-color", color);
 
     const row = document.createElement("div");
-    const label = document.createElement("span");
-    label.className = "usage-swatch";
-    label.style.setProperty("--series-color", color);
-    label.textContent = name;
+    const swatch = document.createElement("span");
+    swatch.className = "usage-swatch";
+    swatch.style.setProperty("--series-color", color);
+    swatch.textContent = label;
     const value = document.createElement("span");
-    row.append(label, value);
-    breakdown.append(row);
-    return { name, button, row, value };
-  });
+    row.append(swatch, value);
+    return { id, color, button, row, value };
+  }
+
+  function updateLegend(costs) {
+    // Keep Other last and retain the same controls across refreshes when the series are unchanged.
+    const ids = Object.keys(costs).filter((id) => id !== "Other" && costs[id]);
+    if (costs.Other) ids.push("Other");
+    if (ids.length === rows.length && ids.every((id, index) => rows[index].id === id)) return;
+    const previous = new Map(rows.map((row) => [row.id, row]));
+    rows = ids.map((id) => previous.get(id) ?? createRow(id));
+    legend.replaceChildren(totalButton, ...rows.map(({ button }) => button));
+    breakdown.replaceChildren(...rows.map(({ row }) => row));
+  }
 
   chart.setOption({
     animation: false,
@@ -202,7 +218,7 @@ function createUsageChart(container) {
       { type: "value", min: 0 },
       { type: "value", min: 0, position: "right", splitLine: { show: false } },
     ],
-    legend: { show: false, data: usageLegendNames },
+    legend: { show: false },
     axisPointer: { triggerOn: "none" },
     dataZoom: [{
       id: usageZoom.dataZoomId, type: "inside", xAxisIndex: 0, filterMode: "none",
@@ -214,14 +230,11 @@ function createUsageChart(container) {
       left: Number.MAX_SAFE_INTEGER, iconStyle: { opacity: 0 },
       feature: { dataZoom: { yAxisIndex: false, filterMode: "none", showTitle: false } },
     },
-    series: [...usageSeries.map(({ name, color }) => ({
-      id: name, name, type: "line", stack: "cost", step: "end", showSymbol: false, silent: true,
-      lineStyle: { width: 0 }, areaStyle: { color, opacity: 0.66 },
-    })), {
+    series: [{
       id: "limit", type: "line", silent: true,
       markLine: { silent: true, symbol: "none", label: { show: false }, data: [] },
     }, {
-      id: "total", name: "Total", type: "line", step: "end", showSymbol: false, silent: true, z: 6,
+      id: "total", name: "total", type: "line", step: "end", showSymbol: false, silent: true, z: 6,
       lineStyle: { width: 2.5, type: "dashed" },
     }],
   });
@@ -246,18 +259,18 @@ function createUsageChart(container) {
       { amount: 0, costs: {}, input: null, output: null };
     let visibleAmount = 0;
     let filtered = false;
-    for (const { name, button, row, value } of rows) {
-      row.hidden = button.hidden || !visible.has(name);
-      filtered ||= !button.hidden && row.hidden;
+    for (const { id, row, value } of rows) {
+      row.hidden = hiddenSeries.has(id);
+      filtered ||= row.hidden;
       if (row.hidden) continue;
-      const cost = costs[name] ?? 0;
+      const cost = costs[id] ?? 0;
       visibleAmount += cost;
       value.textContent = formatUsageCost(cost);
     }
     const formatSpending = (cost) => formatUsageCost(cost) +
       (limit ? " · " + formatUsagePercent(cost / limit) : " · $0 limit");
     stamp.textContent = usageTime.format(time) + " UTC";
-    spending.hidden = !visible.has("Total");
+    spending.hidden = hiddenSeries.has("total");
     spending.textContent = "Total " + formatSpending(amount);
     visibleSpending.hidden = !filtered && !spending.hidden;
     visibleSpending.textContent = "Visible total " + formatSpending(visibleAmount);
@@ -294,11 +307,12 @@ function createUsageChart(container) {
     const { points, limit } = period;
     // Cumulative costs peak at the last point in the visible time range.
     const point = first <= last ? points[usageIndexAt(points, last)] : undefined;
-    const peak = visible.has("Total") ? point?.amount ?? 0 : rows.reduce((sum, { name }) =>
-      sum + (visible.has(name) ? point?.costs[name] ?? 0 : 0), 0);
+    const peak = hiddenSeries.has("total") ? rows.reduce((sum, { id }) =>
+      sum + (hiddenSeries.has(id) ? 0 : point?.costs[id] ?? 0), 0) : point?.amount ?? 0;
     const yAxis = usageAxisScale(peak, limit);
+    const names = ["total", ...rows.map(({ id }) => id)];
     chart.setOption({
-      legend: { selected: Object.fromEntries(usageLegendNames.map((name) => [name, visible.has(name)])) },
+      legend: { data: names, selected: Object.fromEntries(names.map((id) => [id, !hiddenSeries.has(id)])) },
       yAxis,
       series: [{ id: "limit", markLine: { data: limit && limit <= yAxis[0].max ? [{ yAxis: limit }] : [] } }],
     });
@@ -389,17 +403,19 @@ function createUsageChart(container) {
     const { from, until, now, points } = period;
     const latest = points.at(-1);
     const total = latest?.amount ?? 0;
-    const series = rows.map(({ name, button }) => {
-      const cost = latest?.costs[name] ?? 0;
-      button.hidden = cost === 0;
-      return { id: name, data: cost ? [[from, 0], ...points.map(({ time, costs }) => [time, costs[name]]), [now, cost]] : [] };
-    });
+    updateLegend(latest?.costs ?? {});
+    const series = rows.map(({ id, color }) => ({
+      id, name: id, type: "line", stack: "cost", step: "end", showSymbol: false, silent: true,
+      lineStyle: { width: 0 }, areaStyle: { color, opacity: 0.66 },
+      data: [[from, 0], ...points.map(({ time, costs }) => [time, costs[id] ?? 0]), [now, latest.costs[id]]],
+    }));
     chart.setOption({
       xAxis: { min: from, max: until },
       series: [...series,
+        { id: "limit" },
         { id: "total", data: [[from, 0], ...points.map(({ time, amount }) => [time, amount]), [now, total]] },
       ],
-    });
+    }, { replaceMerge: ["series"] });
     // Keep an open zoom through live updates. Reset only when the UTC day or month rolls over.
     if (newPeriod) chart.dispatchAction({ ...usageZoom, start: 0, end: 100 });
     else {
@@ -416,9 +432,7 @@ function renderUsage(period, { start, end, limit }, asOf, receipts) {
   const points = cumulativeUsage(receipts, from, now);
   const total = points.at(-1)?.amount ?? 0;
   const fraction = limit ? total / limit : 0;
-  const remaining = limit - total;
-  el(period + "-remaining").textContent = !limit ? "Paused" :
-    remaining > 0 ? formatUsageCost(remaining) + " left" : "Limit reached";
+  el(period + "-remaining").textContent = usageBalance(limit, total);
   const reset = new Date(until);
   const time = reset.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", timeZoneName: "short" });
   const date = period === "daily" ? "" : reset.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " ";
@@ -428,7 +442,7 @@ function renderUsage(period, { start, end, limit }, asOf, receipts) {
   const container = el(period + "-chart");
   if (!usageCharts.has(period)) usageCharts.set(period, createUsageChart(container));
   container.querySelector(".usage-plot").setAttribute("aria-label",
-    (period === "daily" ? "Daily" : "Monthly") + " cumulative total and costs by category, UTC. " +
+    (period === "daily" ? "Daily" : "Monthly") + " cumulative costs by model, UTC. " +
     (limit ? formatUsagePercent(fraction) + " of the limit used." : "The limit is zero dollars."));
   usageCharts.get(period)({ from, until, now, limit, points });
 }
