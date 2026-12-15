@@ -200,7 +200,9 @@ function createUsageChart(container) {
 
   function updateLegend(costs) {
     // Keep Other last and retain the same controls across refreshes when the series are unchanged.
-    const ids = Object.keys(costs).filter((id) => id !== "Other" && costs[id]);
+    const ids = Object.keys(costs)
+      .filter((id) => id !== "Other" && costs[id])
+      .sort((first, second) => first.localeCompare(second, "en-US"));
     if (costs.Other) ids.push("Other");
     if (ids.length === rows.length && ids.every((id, index) => rows[index].id === id)) return;
     const previous = new Map(rows.map((row) => [row.id, row]));
