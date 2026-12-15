@@ -84,7 +84,7 @@ function usageIndexAt(points, time) {
 
 let usageChartLibrary;
 const usageCharts = new Map();
-const usageChartGrid = { left: 46, right: 16, top: 10, bottom: 29 };
+const usageChartGrid = { left: 46, right: 22, top: 10, bottom: 29, outerBoundsMode: "none" };
 const usageXAxis = { xAxisIndex: 0 };
 const usageZoom = { type: "dataZoom", dataZoomId: "usage-range" };
 
@@ -229,10 +229,10 @@ function createUsageChart(container) {
     if (next !== undefined) showInspection(Math.max(first, Math.min(last, next)));
   });
 
-  chart.on("datazoom", () => {
-    const first = chart.convertFromPixel(usageXAxis, usageChartGrid.left);
-    const last = chart.convertFromPixel(usageXAxis, plot.clientWidth - usageChartGrid.right);
-    reset.hidden = Math.abs(first - period.from) < 1 && Math.abs(last - period.until) < 1;
+  chart.on("datazoom", (event) => {
+    const { start, end, startValue, endValue } = event.batch?.[0] ?? event;
+    reset.hidden = (start === 0 && end === 100) ||
+      (startValue <= period.from && endValue >= period.until);
     hideInspection();
   });
 
