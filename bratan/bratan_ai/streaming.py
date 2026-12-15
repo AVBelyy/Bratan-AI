@@ -166,10 +166,13 @@ class LiveTranscriber:
                 elif kind == "conversation.item.input_audio_transcription.completed":
                     if usage := transcription_usage(event.get("usage")):
                         self.reported.append(usage)
+                    transcript = event.get("transcript") or ""
+                    # Logged even when resumed speech abandoned the commit that waited for it.
+                    self.mark("stt_live_result", chars=len(transcript.strip()))
                     future = self.transcripts.setdefault(
                         event.get("item_id"), asyncio.get_running_loop().create_future())
                     if not future.done():
-                        future.set_result(event.get("transcript") or "")
+                        future.set_result(transcript)
                 elif kind == "conversation.item.input_audio_transcription.failed":
                     future = self.transcripts.get(event.get("item_id"))
                     if future and not future.done():

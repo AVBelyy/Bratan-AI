@@ -42,6 +42,16 @@ def test_detector_resumes_only_on_sustained_speech_after_a_tentative_end():
     assert short.feed(VOICE + QUIET * TENTATIVE_QUIET) == ["tentative"]  # gaps before 600 ms
 
 
+def test_detector_measures_the_speech_and_the_sound_that_resumes_it_for_the_logs():
+    faint = pack("<h", 300) * (MIC_BLOCK // 2)
+    detector = TurnDetector(2000, 600)
+    detector.feed(QUIET * 20 + VOICE * 6 + QUIET * TENTATIVE_QUIET)
+    assert detector.onset_level == 1000 and detector.speech_level == 1000
+    assert detector.feed(faint * 3) == ["resumed"]  # measured; the decision is unchanged
+    assert detector.resume_level == 300
+    assert detector.speech_level == 1000  # sound after the first pause is not the speech level
+
+
 def test_capture_rejects_overlong_utterance_before_transcribing_partial_command():
     # Speech-like: loud syllables with short dips to the room's level (a constant level would be
     # background).
@@ -388,6 +398,67 @@ def test_resumed_speech_abandons_speculation_and_transcribes_the_whole_turn(tmp_
     assert any("event=speculation_cancelled" in line and "reason=speech_resumed" in line
                and "stage=answering" in line for line in lines)
     assert any("event=stt_commit" in line and "mode=upload" in line for line in lines)
+    [resumed] = [line for line in lines if "event=speech_resumed" in line]
+    assert "gen=1 rms=1000 speech_rms=1000 floor=0" in resumed
+    [summary] = [line for line in lines if "event=turn_summary" in line]
+    uploaded_ms = int(summary.split("uploaded_ms=")[1].split()[0])
+    assert "uploads=1 " in summary and uploaded_ms > 0 and "speech_rms=1000 " in summary
+
+
+def test_an_upload_abandoned_by_resumed_speech_logs_what_it_heard(tmp_path, caplog):
+    def logged(event):
+        return [r.getMessage() for r in caplog.records if f"event={event}" in r.getMessage()]
+
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime)
+            model = SlowModel()
+            model.release.set()
+            runtime.provider = model
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, _ = services(["Включи свет"])
+            first_upload = asyncio.Event()
+            uploads = []
+
+            async def upload(store, key, pcm, rate, *, model):
+                uploads.append(len(pcm))
+                if len(uploads) == 1:
+                    await first_upload.wait()  # still running when the user goes on
+                    return "Включи свет"
+                return "Включи свет на кухне"
+
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", upload),
+                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak(quiet_blocks=TENTATIVE_QUIET + 5)
+                await wait_for(lambda: model.requests == ["Включи свет"])
+                socket.speak(voice_blocks=6, quiet_blocks=TENTATIVE_QUIET + 5)
+                await wait_for(lambda: len(uploads) == 1)
+                socket.speak(voice_blocks=6, quiet_blocks=PAUSE_QUIET)
+                await socket.event("audio_end")
+                assert model.requests[-1] == "Включи свет на кухне"
+                assert not logged("stt_late_result")
+                first_upload.set()
+                await wait_for(lambda: logged("stt_late_result"))
+                socket.put(command="stop")
+                await call
+            assert len(uploads) == 2 and uploads[0] < uploads[1]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    [late] = logged("stt_late_result")
+    assert " turn=1 " in late and "gen=2 mode=upload chars=11 ms=" in late
+    [summary] = logged("turn_summary")
+    assert "uploads=2 " in summary and "stt=upload" in summary
 
 
 def test_memory_writes_wait_for_confirmation_and_never_run_when_abandoned(tmp_path, caplog):

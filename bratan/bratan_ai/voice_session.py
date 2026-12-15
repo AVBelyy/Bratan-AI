@@ -58,6 +58,11 @@ FOLLOW_UP_TIMEOUT = 7
 SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
 
 
+def new_turn_stats() -> dict:
+    """What an utterance uploaded for transcription, and the level of its speech (logs only)."""
+    return {"uploads": 0, "uploaded_ms": 0, "speech_rms": 0}
+
+
 def stop_command(words):
     """The pattern of a turn that only says stop words, or None when the home set none.
 
@@ -93,6 +98,14 @@ class TurnDetector:
         self.quiet = 0
         self.loud_run = 0
         self.levels = deque(maxlen=FLOOR_BLOCKS) if levels is None else levels
+        # Measured for the logs only; no decision uses them. The speech level is that of the loud
+        # blocks before the first tentative end, so a resumed sound can be compared with it.
+        self.onset_levels = deque(maxlen=ONSET_BLOCKS)
+        self.run_levels = deque(maxlen=RESUME_BLOCKS)
+        self.speech_levels = []
+        self.paused = False
+        self.onset_level = 0.0
+        self.resume_level = 0.0
 
     @property
     def noise(self) -> float:
@@ -103,6 +116,12 @@ class TurnDetector:
     @property
     def speaking(self) -> bool:
         return bool(self.audio)
+
+    @property
+    def speech_level(self) -> float:
+        """The median RMS of the turn's loud blocks before its first tentative end."""
+        levels = sorted(self.speech_levels)
+        return levels[len(levels) // 2] if levels else 0.0
 
     def trimmed(self) -> bytes:
         """The utterance with at most TAIL_BLOCKS of trailing quiet."""
@@ -125,23 +144,33 @@ class TurnDetector:
             if not self.audio:
                 self.lead_in.append(block)
                 loud = rms > max(120, self.noise * ONSET_RATIO)
+                if loud:
+                    self.onset_levels.append(rms)
                 self.onset = self.onset + 1 if loud else max(0, self.onset - 1)
                 if self.onset >= ONSET_BLOCKS:
                     self.audio.extend(b"".join(self.lead_in))
+                    self.onset_level = sum(self.onset_levels) / len(self.onset_levels)
+                    self.speech_levels.extend(self.onset_levels)
                     events.append("onset")
                 continue
             self.audio.extend(block)
             if rms > max(90, self.noise * QUIET_RATIO):
                 self.loud_run += 1
+                self.run_levels.append(rms)
+                if not self.paused:
+                    self.speech_levels.append(rms)
                 if self.loud_run >= RESUME_BLOCKS:
                     # A click or a brief noise does not end a pause; sustained sound does.
                     if self.quiet >= self.tentative_blocks:
+                        self.resume_level = sum(self.run_levels) / len(self.run_levels)
                         events.append("resumed")
                     self.quiet = 0
             else:
                 self.loud_run = 0
+                self.run_levels.clear()
                 self.quiet += 1
                 if self.quiet == self.tentative_blocks:
+                    self.paused = True
                     events.append("tentative")
                 if self.quiet == self.pause_blocks:
                     events.append("confirmed")
@@ -158,6 +187,9 @@ class Speculation:
         self.session, self.key, self.generation = session, key, generation
         self.audio = audio
         self.live = live
+        # Shared by every speculation of the utterance: what it uploaded, for its turn summary.
+        self.stats = session.turn_stats
+        self.abandoned = None
         self.transcript = None
         self.stt_mode = "live" if live else "upload"
         self.transcribed = asyncio.Event()
@@ -194,8 +226,26 @@ class Speculation:
             except AppError as error:
                 self.mark("stt_fallback", reason=type(error).__name__)
                 self.stt_mode = "upload_after_live_failure"
-        self.mark("stt_commit", mode="upload", audio_ms=len(self.audio) * 500 // MIC_RATE)
-        return await transcribe(session.app.store, self.key, self.audio, MIC_RATE, model=session.upload_stt_model)
+        audio_ms = len(self.audio) * 500 // MIC_RATE
+        self.mark("stt_commit", mode="upload", audio_ms=audio_ms)
+        self.stats["uploads"] += 1
+        self.stats["uploaded_ms"] += audio_ms
+        # A sent upload runs to the end and OpenAI bills it, even when resumed speech abandons
+        # this speculation first. What it heard then is logged, not used.
+        started = monotonic()
+        upload = asyncio.ensure_future(transcribe(
+            session.app.store, self.key, self.audio, MIC_RATE, model=session.upload_stt_model))
+        upload.add_done_callback(lambda done: self.heard_late(done, started))
+        return await asyncio.shield(upload)
+
+    def heard_late(self, upload, started):
+        """Log what an upload heard if this speculation was abandoned before it returned."""
+        if upload.cancelled():
+            return
+        error = upload.exception()  # Retrieved here too: an abandoned upload has no waiter.
+        if self.abandoned is not None and error is None:
+            self.mark("stt_late_result", mode="upload", chars=len(upload.result()),
+                      ms=round((monotonic() - started) * 1000))
 
     async def run(self):
         session = self.session
@@ -302,6 +352,7 @@ class Speculation:
         stage = ("transcribing" if not self.transcribed.is_set()
                  else "answering" if self.agent_task and not self.agent_task.done()
                  else "speaking")
+        self.abandoned = reason
         self.mark("speculation_cancelled", reason=reason, stage=stage)
         tasks = [
             task for task in (self.task, self.opening, self.agent_task, self.speaker_task)
@@ -356,6 +407,7 @@ class VoiceSession(VoiceConversation):
         self.outcomes = []
         self.ready_at = None
         self.first_onset_ms = None
+        self.turn_stats = new_turn_stats()
 
     def mark(self, event, **fields):
         elapsed = (monotonic() - self.started) * 1000
@@ -421,7 +473,9 @@ class VoiceSession(VoiceConversation):
                 if "onset" in events:
                     self.turn_number += 1
                     self.timeline, self.counts = {}, Counter()
-                    self.mark("speech_started")
+                    self.turn_stats = new_turn_stats()
+                    self.mark("speech_started", rms=round(detector.onset_level),
+                              floor=round(detector.noise))
                     if self.first_onset_ms is None and self.ready_at is not None:
                         self.first_onset_ms = round(self.timeline["speech_started"] - self.ready_at)
                     await self.send("speech_started")
@@ -445,13 +499,17 @@ class VoiceSession(VoiceConversation):
                         live = live_turn and not resumed and self.stt.available
                         self.mark("tentative_endpoint", gen=generation,
                                   stt="live" if live else "upload")
+                        self.turn_stats["speech_rms"] = round(detector.speech_level)
                         speculation = Speculation(
                             self, key, generation, detector.trimmed(), live=live,
                         )
                     elif event == "resumed" and speculation is not None:
                         # The turn continues; the next speculation transcribes it whole.
                         resumed = True
-                        self.mark("speech_resumed", gen=generation)
+                        self.mark("speech_resumed", gen=generation,
+                                  rms=round(detector.resume_level),
+                                  speech_rms=round(detector.speech_level),
+                                  floor=round(detector.noise))
                         await speculation.cancel("speech_resumed")
                         speculation = None
                     elif event == "confirmed":
@@ -466,7 +524,7 @@ class VoiceSession(VoiceConversation):
                         if not speculation.transcript:
                             heard, speculation = speculation, None
                             await heard.cancel("no_speech")
-                            self.end_turn("no_speech")
+                            self.end_turn("no_speech", **heard.stats)
                             detector = TurnDetector(self.pause_ms, TENTATIVE_MS if SPECULATIVE
                                                     else self.pause_ms, self.levels)
                             generation, resumed, streamed, live_turn = 0, False, 0, False
@@ -592,7 +650,8 @@ class VoiceSession(VoiceConversation):
         timing = self.turn_timing(speculation)
         summary = {"outcome": outcome, "ttfu_ms": timing.pop("first_audio_sent_ms", "none"),
                    "cancelled": self.counts["speculation_cancelled"],
-                   "write_waits": self.counts["write_gate_wait"], **timing}
+                   "write_waits": self.counts["write_gate_wait"], **speculation.stats,
+                   **timing}
         self.end_turn(**summary)
         return summary
 
@@ -626,7 +685,7 @@ class VoiceSession(VoiceConversation):
                     speculation = await self.capture_turn(key)
                     if self.stop_command and self.stop_command.match(speculation.transcript):
                         await speculation.cancel("stop_command")  # Nothing was saved or changed.
-                        self.end_turn("stop_command")
+                        self.end_turn("stop_command", **speculation.stats)
                         raise EndCall("stopped")
                     elif not await self.respond(speculation):
                         return

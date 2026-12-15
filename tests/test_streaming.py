@@ -121,6 +121,8 @@ def test_live_transcriber_pairs_commits_with_their_transcripts_and_bills_streame
         assert usage["unsettled"] == 0
         assert usage["daily"] == 283  # OpenAI's $0.017 per minute for one streamed second
         assert ("stt_opened", ) == marks[0][:1]
+        assert [fields for event, fields in marks if event == "stt_live_result"] == [
+            {"chars": 14}, {"chars": 14}]
 
     asyncio.run(scenario())
 

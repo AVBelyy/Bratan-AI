@@ -39,7 +39,10 @@ The speech pause bounds how quickly a reply can start, and it is what prevents r
 unfinished sentence. Shortening it makes replies faster for complete requests and cuts off users
 who pause to think.
 
-If live transcription is unavailable, Bratan uses the configured fallback transcription model (default `gpt-transcribe`). Edit model IDs and the reply voice in **Settings → OpenAI**.
+The configured fallback transcription model (default `gpt-transcribe`) transcribes the whole
+utterance as one upload at each tentative end after speech resumed, so a turn that resumes
+several times is uploaded several times. It also replaces live transcription when that is
+unavailable. Edit model IDs and the reply voice in **Settings → OpenAI**.
 If the reply synthesis socket fails before any audio, Bratan renders the reply with separate
 requests. Both fallbacks are logged.
 
@@ -74,8 +77,17 @@ generation replaces an abandoned one. Each turn ends with one `event=turn_summar
 | `ttfu_ms` | End of the user's speech to the first reply audio sent to the client |
 | `stt` | `live`, `upload` (after resumed speech) or `upload_after_live_failure` |
 | `speculations`, `cancelled` | Speculative attempts and how many were discarded |
+| `uploads`, `uploaded_ms` | Fallback transcription requests of the utterance and the audio they sent, each counted, abandoned ones included; OpenAI bills every one |
+| `speech_rms` | Median level of the utterance's loud 20 ms blocks before its first tentative end |
 | `*_ms` | Milestones after the end of speech: tentative end, final transcript, first agent text, agent finished, first synthesized audio, confirmation, last audio sent |
 | `write_waits` | Home, setup or memory changes that waited for confirmation |
+
+`speech_started rms=… floor=…` gives the level of the sound that started the turn and the
+background level then. `speech_resumed rms=… speech_rms=… floor=…` gives the level of the 60 ms
+of sound that resumed the turn, the turn's speech level before its first pause and the
+background, so resumed noise can be told from resumed speech. An upload abandoned before it
+returned still completes and logs `stt_late_result chars=…`; every live transcript logs
+`stt_live_result chars=…`. Comparing their lengths shows whether a resume added words.
 
 Other events include `stt_late_start` (the live session opened after speech began and received
 the earlier audio at once), `speech_resumed` with `speculation_cancelled stage=<step>`,
