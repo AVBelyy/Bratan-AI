@@ -50,6 +50,10 @@ def source_errors(path: str, source: bytes) -> set[str]:
         # The published, fixed HA Supervisor ingress peer is the same for every install.
         ingress_peer = ".".join(("172", "30", "32", "2"))
         contents = contents.replace(f'SUPERVISOR_PEER = "{ingress_peer}"', "")
+    if path == "bratan/bratan_ai/static/vendor/echarts-6.1.0.min.js":
+        # The vendored ZRender bundle reads the local flag on its text config object.
+        contents = contents.replace("this.textConfig,i=n." "local,r=e.innerTransformable",
+                                    'this.textConfig,i=n["local"],r=e.innerTransformable', 1)
     violations = {message for message, pattern in RULES.items() if pattern.search(contents)}
     literal_contents = contents
     if entry.suffix == ".py":

@@ -220,7 +220,7 @@
       </section>
     </section>
 
-    <section id="spending" aria-labelledby="spending-title" hidden>
+    <section id="spending" aria-labelledby="spending-title" data-chart-library="static/vendor/echarts-6.1.0.min.js" hidden>
       <h2 class="page-title" id="spending-title">Usage</h2>
       <p id="spending-prices" class="muted" hidden></p>
       <p id="spending-status" class="status" role="status"></p>
@@ -230,7 +230,10 @@
           <p class="usage-summary"><strong id="daily-remaining"></strong></p>
           <p class="usage-cost" id="daily-cost"></p>
           <p class="muted" id="daily-reset"></p>
-          <div id="daily-chart" class="usage-chart"></div>
+          <div id="daily-chart" class="usage-chart">
+            <div class="usage-chart-toolbar"><span>UTC</span><button type="button" aria-label="Reset daily zoom" hidden>Reset zoom</button></div>
+            <div class="usage-plot" role="img" tabindex="0"></div>
+          </div>
           <details id="daily-details" hidden><summary>Cost breakdown</summary><p class="hint" id="daily-breakdown" hidden></p></details>
         </article>
         <article class="panel usage-panel">
@@ -238,7 +241,10 @@
           <p class="usage-summary"><strong id="monthly-remaining"></strong></p>
           <p class="usage-cost" id="monthly-cost"></p>
           <p class="muted" id="monthly-reset"></p>
-          <div id="monthly-chart" class="usage-chart"></div>
+          <div id="monthly-chart" class="usage-chart">
+            <div class="usage-chart-toolbar"><span>UTC</span><button type="button" aria-label="Reset monthly zoom" hidden>Reset zoom</button></div>
+            <div class="usage-plot" role="img" tabindex="0"></div>
+          </div>
           <details id="monthly-details" hidden><summary>Cost breakdown</summary><p class="hint" id="monthly-breakdown" hidden></p></details>
         </article>
       </div>

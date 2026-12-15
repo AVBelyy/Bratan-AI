@@ -55,6 +55,7 @@ test("spending breakdown groups costs and orders each period by amount", async (
     showStatus() {},
   });
   vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/usage.js"), "utf8"), context);
+  context.loadUsageChartLibrary = async () => {};
   context.renderUsage = () => {};
   await context.loadUsage();
   assert.deepEqual(elements["daily-breakdown"], {

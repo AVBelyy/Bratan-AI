@@ -280,19 +280,22 @@ dialog::backdrop { background: #0008; }
 .usage-panel { margin: 0; }
 .usage-summary { display: flex; align-items: baseline; gap: .5rem .8rem; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
 .usage-summary strong { color: var(--ink); font-size: 1.65rem; font-weight: 600; }
-.usage-plot { display: block; width: 100%; margin-top: .55rem; }
-.usage-plot text { fill: var(--muted); font-size: 16px; }
-.usage-gridline, .usage-cap, .usage-step { fill: none; vector-effect: non-scaling-stroke; }
-.usage-gridline { stroke: var(--line); }
-.usage-cap { stroke: var(--muted); stroke-dasharray: 4 4; }
-.usage-step { stroke: var(--accent); stroke-width: 2; }
-.usage-point { fill: var(--accent); }
-.usage-chart { position: relative; }
-.usage-hitbox { fill: transparent; cursor: crosshair; }
-.usage-cursor { stroke: var(--muted); stroke-dasharray: 2 3; vector-effect: non-scaling-stroke; }
+.usage-chart { position: relative; margin-top: .45rem; }
+.usage-chart-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 2rem;
+  padding-inline: .3rem;
+  font-size: .78rem;
+  color: var(--muted);
+}
+.usage-chart-toolbar button { padding: .3rem .5rem; }
+.usage-plot { width: 100%; height: clamp(190px, 25vw, 265px); }
+/* Keep vertical page scrolling and let the chart handle horizontal gestures and pinches. */
+.usage-plot, .usage-plot canvas, .usage-plot div { touch-action: pan-y !important; }
 .usage-tooltip {
   position: absolute;
-  top: 0;
   z-index: 1;
   max-width: 100%;
   padding: .45rem .6rem;
@@ -307,9 +310,6 @@ dialog::backdrop { background: #0008; }
 }
 .usage-tooltip strong { display: block; margin-bottom: .15rem; }
 .usage-tooltip-tokens { color: var(--muted); }
-@media (max-width: 800px) {
-  .usage-plot text { font-size: 19px; }
-}
 @media (max-width: 660px) {
   .shell { width: calc(100% - 20px); }
   .header > nav { justify-content: space-between; }
