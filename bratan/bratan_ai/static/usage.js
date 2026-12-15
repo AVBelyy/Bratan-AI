@@ -1,16 +1,10 @@
 "use strict";
 
 const usageMoney = new Intl.NumberFormat("en-US", {
-  style: "currency", currency: "USD", maximumFractionDigits: 2,
+  style: "currency", currency: "USD", maximumFractionDigits: 3,
 });
 const usagePercent = new Intl.NumberFormat("en-US", {
-  style: "percent", maximumFractionDigits: 2,
-});
-const usageExactMoney = new Intl.NumberFormat("en-US", {
-  style: "currency", currency: "USD", maximumFractionDigits: 6,
-});
-const usageExactPercent = new Intl.NumberFormat("en-US", {
-  style: "percent", maximumFractionDigits: 4,
+  style: "percent", maximumFractionDigits: 1,
 });
 const usageTime = new Intl.DateTimeFormat("en-GB", {
   month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit",
@@ -21,7 +15,11 @@ const usageCents = new Intl.NumberFormat("en-US", {
 });
 
 function formatUsageCost(amount) {
-  return amount > 0 && amount < 5_000 ? "<$0.01" : usageMoney.format(amount / 1e6);
+  return amount > 0 && amount < 500 ? "<$0.001" : usageMoney.format(amount / 1e6);
+}
+
+function formatUsagePercent(fraction) {
+  return fraction > 0 && fraction < 0.0005 ? "<0.1%" : usagePercent.format(fraction);
 }
 
 function formatCents(amount) {
@@ -125,11 +123,12 @@ function createUsageChart(container) {
   tip.hidden = true;
   const stamp = document.createElement("strong");
   const spending = document.createElement("div");
+  const visibleSpending = document.createElement("div");
   const breakdown = document.createElement("div");
   breakdown.className = "usage-tooltip-categories";
   const tokens = document.createElement("div");
   tokens.className = "usage-tooltip-tokens";
-  tip.append(stamp, spending, breakdown, tokens);
+  tip.append(stamp, spending, visibleSpending, breakdown, tokens);
   container.append(tip);
 
   let period;
@@ -163,6 +162,10 @@ function createUsageChart(container) {
     breakdown.append(row);
     return { name, button, row, value };
   });
+  const totalKey = document.createElement("span");
+  totalKey.className = "usage-total-key";
+  totalKey.textContent = "Total";
+  legend.append(totalKey);
 
   chart.setOption({
     animation: false,
@@ -170,8 +173,9 @@ function createUsageChart(container) {
     grid: usageChartGrid,
     xAxis: { type: "time", axisPointer: { show: true, label: { show: false }, snap: false } },
     yAxis: [
-      { type: "value", min: 0, axisLabel: { formatter: (value) => usageExactMoney.format(value / 1e6) } },
-      { type: "value", min: 0, position: "right", splitLine: { show: false }, axisLabel: { formatter: "{value}%" } },
+      { type: "value", min: 0, axisLabel: { formatter: (value) => formatUsageCost(value) } },
+      { type: "value", min: 0, position: "right", splitLine: { show: false },
+        axisLabel: { formatter: (value) => formatUsagePercent(value / 100) } },
     ],
     legend: { show: false, data: usageSeries.map(({ name }) => name) },
     axisPointer: { triggerOn: "none" },
@@ -191,6 +195,9 @@ function createUsageChart(container) {
     })), {
       id: "limit", type: "line", silent: true,
       markLine: { silent: true, symbol: "none", label: { show: false }, data: [] },
+    }, {
+      id: "total", type: "line", step: "end", showSymbol: false, silent: true, z: 6,
+      lineStyle: { width: 2.5, type: "dashed" },
     }],
   });
 
@@ -210,23 +217,24 @@ function createUsageChart(container) {
       return;
     }
     const { limit, points } = period;
-    const { costs, input, output } = points[usageIndexAt(points, time)] ??
-      { costs: {}, input: null, output: null };
-    let amount = 0;
+    const { amount, costs, input, output } = points[usageIndexAt(points, time)] ??
+      { amount: 0, costs: {}, input: null, output: null };
+    let visibleAmount = 0;
     let filtered = false;
     for (const { name, button, row, value } of rows) {
       row.hidden = button.hidden || !visible.has(name);
       filtered ||= !button.hidden && row.hidden;
       if (row.hidden) continue;
       const cost = costs[name] ?? 0;
-      amount += cost;
-      value.textContent = usageExactMoney.format(cost / 1e6);
+      visibleAmount += cost;
+      value.textContent = formatUsageCost(cost);
     }
-    const fraction = limit ? amount / limit : 0;
-    const percent = fraction > 0 && fraction < 0.000001 ? "<0.0001%" : usageExactPercent.format(fraction);
+    const formatSpending = (cost) => formatUsageCost(cost) +
+      (limit ? " · " + formatUsagePercent(cost / limit) : " · $0 limit");
     stamp.textContent = usageTime.format(time) + " UTC";
-    spending.textContent = (filtered ? "Visible total " : "Total ") +
-      usageExactMoney.format(amount / 1e6) + (limit ? " · " + percent : " · $0 limit");
+    spending.textContent = "Total " + formatSpending(amount);
+    visibleSpending.hidden = !filtered;
+    visibleSpending.textContent = filtered ? "Visible total " + formatSpending(visibleAmount) : "";
     tokens.hidden = input === null && output === null;
     tokens.textContent = "Total tokens · Input " + (input?.toLocaleString("en-US") ?? "—") +
       " · Output " + (output?.toLocaleString("en-US") ?? "—");
@@ -307,6 +315,7 @@ function createUsageChart(container) {
   function applyTheme() {
     const style = getComputedStyle(plot);
     const muted = style.getPropertyValue("--muted").trim();
+    const ink = style.getPropertyValue("--ink").trim();
     const line = style.getPropertyValue("--line").trim();
     const accent = style.getPropertyValue("--accent").trim();
     const axis = {
@@ -320,7 +329,10 @@ function createUsageChart(container) {
       xAxis: { ...axis, axisPointer: { lineStyle: { color: accent, type: "dashed" } } },
       yAxis: [axis, { ...axis, splitLine: { show: false } }],
       toolbox: { feature: { dataZoom: { brushStyle: { color: accent, opacity: 0.2 } } } },
-      series: [{ id: "limit", markLine: { lineStyle: { color: muted } } }],
+      series: [
+        { id: "limit", markLine: { lineStyle: { color: muted } } },
+        { id: "total", lineStyle: { color: ink } },
+      ],
     });
   }
 
@@ -351,7 +363,10 @@ function createUsageChart(container) {
         { max: ticks * interval, interval },
         { show: Boolean(limit), max: ticks * step * 25, interval: step * 25 },
       ],
-      series: [...series, { id: "limit", markLine: { data: limit ? [{ yAxis: limit }] : [] } }],
+      series: [...series,
+        { id: "limit", markLine: { data: limit ? [{ yAxis: limit }] : [] } },
+        { id: "total", data: [[from, 0], ...points.map(({ time, amount }) => [time, amount]), [now, total]] },
+      ],
     });
     // Keep an open zoom through live updates. Reset only when the UTC day or month rolls over.
     if (newPeriod) chart.dispatchAction({ ...usageZoom, start: 0, end: 100 });
@@ -378,8 +393,8 @@ function renderUsage(period, { start, end, limit }, asOf, receipts) {
   const container = el(period + "-chart");
   if (!usageCharts.has(period)) usageCharts.set(period, createUsageChart(container));
   container.querySelector(".usage-plot").setAttribute("aria-label",
-    (period === "daily" ? "Daily" : "Monthly") + " cumulative costs by category, UTC. " +
-    (limit ? usagePercent.format(fraction) + " of the limit used." : "The limit is zero dollars."));
+    (period === "daily" ? "Daily" : "Monthly") + " cumulative total and costs by category, UTC. " +
+    (limit ? formatUsagePercent(fraction) + " of the limit used." : "The limit is zero dollars."));
   usageCharts.get(period)({ from, until, now, limit, points });
 }
 

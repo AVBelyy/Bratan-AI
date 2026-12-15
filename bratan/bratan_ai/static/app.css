@@ -295,15 +295,18 @@ dialog::backdrop { background: #0008; }
 /* Keep vertical page scrolling and let the chart handle horizontal gestures and pinches. */
 .usage-plot, .usage-plot canvas, .usage-plot div { touch-action: pan-y !important; }
 .usage-legend { display: flex; justify-content: center; flex-wrap: wrap; gap: .15rem .35rem; }
-.usage-legend button {
+.usage-legend button, .usage-total-key {
   display: inline-flex;
   align-items: center;
   gap: .35rem;
-  background: transparent;
-  border-color: transparent;
   padding: .35rem .5rem;
   font-size: .78rem;
 }
+.usage-legend button {
+  background: transparent;
+  border-color: transparent;
+}
+.usage-total-key::before { content: ""; width: 1.15rem; border-top: 2px dashed currentColor; }
 .usage-legend button:hover { background: var(--soft); }
 .usage-legend button[aria-pressed="false"] { color: var(--muted); }
 .usage-swatch::before {

@@ -68,7 +68,10 @@ test("usage loads categorized receipts for both charts and shows when prices wer
   usage.costs = { admin_key: false, synced: null, unpriced: 2 };
   await context.loadUsage();
   assert.equal(prices.textContent, "Costs are based on OpenAI's prices.");
-  assert.equal(context.formatUsageCost(1_000), "<$0.01");
+  assert.deepEqual([0, 499, 1_000, 67_756].map(context.formatUsageCost),
+    ["$0.00", "<$0.001", "$0.001", "$0.068"]);
+  assert.deepEqual([0, 0.0003, 0.067756, 0.25].map(context.formatUsagePercent),
+    ["0%", "<0.1%", "6.8%", "25%"]);
   assert.deepEqual([0, 499, 500, 9_249, 123_456_789].map(context.formatCents),
     ["0.0¢", "<0.1¢", "0.1¢", "0.9¢", "12,345.7¢"]);
 });
