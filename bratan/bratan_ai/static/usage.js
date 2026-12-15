@@ -34,20 +34,34 @@ function formatCents(amount) {
 }
 
 // Spending by category, as Usage and each conversation list it: what was spent, largest first,
-// then what is reserved. A reserved amount is held for a call that has not reported its usage
-// yet; it is not spent.
+// then what is held. A reserved amount is held for a call that has not reported its usage yet;
+// a pending one for a call that OpenAI has not priced yet. Neither is spent.
 function spendingLines(summary = {}) {
   const sum = (...names) => names.reduce((total, name) => total + (summary[name] ?? 0), 0);
   return [
     { label: "Audio LLM", amount: sum("live_reported", "live_estimated") },
     { label: "TTS", amount: sum("speech_reported", "speech_estimated") },
-    { label: "STT", amount: sum("transcription_estimated") },
+    { label: "STT", amount: sum("transcription_reported", "transcription_estimated") },
     { label: "Text LLM", amount: sum("text_reported") },
     { label: "Reserved", reserved: true,
       amount: sum("live_reserved", "speech_reserved", "text_reserved", "transcription_reserved") },
+    { label: "Awaiting OpenAI prices", reserved: true, pending: true, amount: sum("unpriced") },
     { label: "Legacy Live reserves", reserved: true, amount: sum("legacy_live_reserved") },
   ].filter((line) => line.amount).sort((left, right) =>
     Boolean(left.reserved) - Boolean(right.reserved) || right.amount - left.amount);
+}
+
+// Where Usage's amounts come from, and what still waits for a price. Calls that OpenAI has not
+// priced yet count toward the limits at the amount held for them.
+function pricesNote({ admin_key: hasKey, synced, error, unpriced } = {}) {
+  const source = !hasKey ? "Costs are OpenAI's prices, read with an Admin key: add one in Settings → OpenAI." :
+    error ? "OpenAI's prices could not be refreshed. " + error :
+    synced ? "Costs are OpenAI's prices, read " + usageTime.format(new Date(synced)) + " UTC." :
+    "Costs are OpenAI's prices.";
+  const waiting = !unpriced ? "" : unpriced === 1 ?
+    " Until OpenAI prices it, 1 call counts toward the limits at the amount reserved for it." :
+    " Until OpenAI prices them, " + unpriced + " calls count toward the limits at the amounts reserved for them.";
+  return source + waiting;
 }
 
 function plotElement(name, attributes, label) {
@@ -283,7 +297,9 @@ async function saveLimit(event) {
 
 function loadUsage() {
   usageRequest ??= api("usage").then((response) => response.json())
-    .then(({ as_of, daily, monthly, receipts, daily_breakdown, monthly_breakdown }) => {
+    .then(({ as_of, daily, monthly, receipts, daily_breakdown, monthly_breakdown, costs }) => {
+      el("spending-prices").textContent = costs ? pricesNote(costs) : "";
+      el("spending-prices").hidden = !costs;
       const asOf = Date.parse(as_of);
       const dated = receipts.map(([created, ...values]) => [Date.parse(created), ...values]);
       renderUsage("daily", daily, asOf, dated);

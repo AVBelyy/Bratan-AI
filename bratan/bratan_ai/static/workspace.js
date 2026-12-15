@@ -67,12 +67,15 @@ function threadSource(thread) {
 
 // What a conversation has spent so far, in cents, with its breakdown on hover. The total leaves
 // out amounts still reserved for calls that have not reported their usage; the breakdown shows them.
+// While OpenAI has not priced some of its calls, the total is what it has spent at least.
 function showThreadCost(node, thread) {
   const lines = spendingLines(thread?.spending);
+  const spent = lines.reduce((total, { amount, reserved }) => reserved ? total : total + amount, 0);
+  const waiting = lines.some(({ pending }) => pending);
   node.hidden = !lines.length;
-  node.textContent = lines.length ? formatCents(lines.reduce((total, { amount, reserved }) =>
-    reserved ? total : total + amount, 0)) : "";
-  const details = lines.map(({ label, amount }) => label + " " + formatCents(amount));
+  node.textContent = !lines.length ? "" : !waiting ? formatCents(spent) :
+    spent ? "≥" + formatCents(spent) : "…";
+  const details = lines.map(({ label, amount, pending }) => pending ? label : label + " " + formatCents(amount));
   if (lines.length && thread.spending_since) {
     details.push("Turns before " + new Date(thread.spending_since)
       .toLocaleDateString(undefined, { dateStyle: "medium" }) + " are not counted.");

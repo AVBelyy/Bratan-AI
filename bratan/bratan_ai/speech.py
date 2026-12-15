@@ -18,13 +18,16 @@ from websockets.exceptions import WebSocketException
 
 from .errors import AppError
 from .provider import post_openai
-from .store import DEFAULT_MODELS
+from .store import CALL_HOLD, DEFAULT_MODELS
 
 SPEECH_RATE = 24_000
 SPEECH_VOICE = "cedar"
 SPEECH_PART_LIMIT = 380
 MAX_SPEECH_BYTES = SPEECH_RATE * 2 * 100
 SEGMENT_TIMEOUT = 30
+# Realtime speech carries about 20 audio tokens a second: the count for a segment whose usage
+# OpenAI did not report.
+AUDIO_TOKENS_PER_SECOND = 20
 LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 SPEECH_INSTRUCTIONS = (
     "You are the assistant's speech renderer. Read the text in the user message aloud "
@@ -38,19 +41,58 @@ def speech_socket(model: str) -> str:
     return "wss://api.openai.com/v1/realtime?" + urlencode({"model": model})
 
 
-def reported_cost(usage):
+def counted(value, limit: int | None = None) -> int | None:
+    """A token count as OpenAI reports one, at most limit; None for anything else."""
+    if type(value) is int and value >= 0 and (limit is None or value <= limit):
+        return value
+    return None
+
+
+def details(usage: dict, name: str) -> dict:
+    value = usage.get(name)
+    return value if isinstance(value, dict) else {}
+
+
+def speech_usage(usage) -> dict | None:
+    """What one spoken response used, by kind, as OpenAI reported it; None without a report."""
     if not isinstance(usage, dict):
         return None
-    input_tokens, output_tokens = usage.get("input_tokens"), usage.get("output_tokens")
-    if any(type(value) is not int or value < 0 for value in (input_tokens, output_tokens)):
+    input_tokens = counted(usage.get("input_tokens"))
+    output_tokens = counted(usage.get("output_tokens"))
+    if input_tokens is None or output_tokens is None:
         return None
-    detail = usage.get("output_token_details")
-    if not isinstance(detail, dict):
-        detail = {}
-    audio_tokens = detail.get("audio_tokens", output_tokens)
-    if type(audio_tokens) is not int or not 0 <= audio_tokens <= output_tokens:
-        audio_tokens = output_tokens
-    return (6 * input_tokens + 24 * (output_tokens - audio_tokens) + 200 * audio_tokens + 9) // 10
+    inputs, outputs = details(usage, "input_token_details"), details(usage, "output_token_details")
+    audio_in = counted(inputs.get("audio_tokens"), input_tokens) or 0
+    cached = counted(inputs.get("cached_tokens"), input_tokens) or 0
+    cached_audio = counted(details(inputs, "cached_tokens_details").get("audio_tokens"),
+                           min(audio_in, cached)) or 0
+    cached_text = min(cached - cached_audio, input_tokens - audio_in)
+    audio_out = counted(outputs.get("audio_tokens"), output_tokens)
+    if audio_out is None:
+        audio_out = output_tokens  # The reply asks for audio only.
+    return {
+        "text_input": input_tokens - audio_in - cached_text, "text_input_cached": cached_text,
+        "audio_input": audio_in - cached_audio, "audio_input_cached": cached_audio,
+        "text_output": output_tokens - audio_out, "audio_output": audio_out,
+    }
+
+
+def transcription_usage(usage) -> dict | None:
+    """What one transcription used as OpenAI reported it, in tokens or in seconds of audio."""
+    if not isinstance(usage, dict):
+        return None
+    if usage.get("type") == "duration":
+        seconds = usage.get("seconds")
+        valid = isinstance(seconds, int | float) and not isinstance(seconds, bool) and seconds >= 0
+        return {"seconds": seconds} if valid else None
+    input_tokens = counted(usage.get("input_tokens"))
+    output_tokens = counted(usage.get("output_tokens"))
+    if input_tokens is None or output_tokens is None:
+        return None
+    audio = counted(details(usage, "input_token_details").get("audio_tokens"), input_tokens)
+    if audio is None:
+        audio = input_tokens
+    return {"audio_input": audio, "text_input": input_tokens - audio, "text_output": output_tokens}
 
 
 async def check_voice(key: str, voice: str, *, model: str = DEFAULT_MODELS["tts_model"]) -> str | None:
@@ -131,9 +173,8 @@ class SpeechStream:
         # Generous cap: the reply is billed by actual tokens, and a truncated segment cannot be
         # retried after its first audio was already played.
         limit = 2 * (280 + len(script) * 3)
-        input_budget = ceil((len(script.encode()) + len(SPEECH_INSTRUCTIONS) + 512) * 0.6)
-        receipt = self.store.reserve(input_budget + limit * 20, billing="speech-reserved")
-        pcm, cost, requested, started, first_ms = 0, None, False, monotonic(), None
+        receipt = self.store.reserve(CALL_HOLD, billing="speech-reserved")
+        pcm, used, requested, started, first_ms = 0, None, False, monotonic(), None
         try:
             await self.socket.send(json.dumps({"type": "response.create", "response": {
                 "conversation": "none", "output_modalities": ["audio"],
@@ -163,7 +204,7 @@ class SpeechStream:
                         await emit(audio)
                     elif kind == "response.done":
                         response = event["response"]
-                        cost = reported_cost(response.get("usage"))
+                        used = speech_usage(response.get("usage"))
                         status = response.get("status")
                         details = response.get("status_details") or {}
                         if status == "completed" and pcm:
@@ -181,9 +222,14 @@ class SpeechStream:
                     raise AppError(
                         "The speech connection closed before the reply was complete.", 502)
         finally:
-            estimate = (input_budget + ceil(pcm / (SPEECH_RATE * 2) * 20) * 20) if requested else 0
-            self.store.settle_speech(receipt, estimate if cost is None else cost,
-                                     estimated=cost is None)
+            # Without OpenAI's report, count the script as text tokens (at most one a byte, with
+            # the instructions) and the audio by its length.
+            estimate = {
+                "text_input": len(script.encode()) + len(SPEECH_INSTRUCTIONS) + 512,
+                "audio_output": ceil(pcm / (SPEECH_RATE * 2) * AUDIO_TOKENS_PER_SECOND),
+            } if requested else {}
+            self.store.settle_speech(receipt, self.model, estimate if used is None else used,
+                                     estimated=used is None)
         self.mark("tts_segment_finished", segment=number, chars=len(script),
                   first_audio_ms=first_ms, audio_ms=pcm * 500 // SPEECH_RATE,
                   ms=round((monotonic() - started) * 1000))
@@ -222,10 +268,10 @@ def _transcribe(store, key, pcm, rate, model):
     with wave.open(recording, "wb") as output:
         output.setparams((1, 2, rate, 0, "NONE", "not compressed"))
         output.writeframes(pcm)
-    # $0.0045/min, or 75 microdollars per second.
-    estimate = ceil(len(pcm) / (rate * 2)) * 75
-    receipt = store.reserve(estimate, billing="transcription-reserved")
-    charged = estimate
+    seconds = len(pcm) / (rate * 2)
+    receipt = store.reserve(CALL_HOLD, billing="transcription-reserved")
+    # What OpenAI reports it used, else the recording's duration.
+    used, reported = [{"seconds": seconds}], False
     languages = store.settings()["languages"]
     fields = {"model": model, "prompt": transcription_prompt(languages)}
     if languages and model.startswith(DEFAULT_MODELS["upload_stt_model"]):
@@ -238,9 +284,11 @@ def _transcribe(store, key, pcm, rate, model):
             timeout=(4, 12),
         ) as response:
             if 400 <= response.status_code < 500:
-                charged = 0
+                used = []  # OpenAI does not bill a request it rejects.
             response.raise_for_status()
             body = response.json()
+        if usage := transcription_usage(body.get("usage") if isinstance(body, dict) else None):
+            used, reported = [usage, {"seconds": seconds}], True
         transcript = body.get("text") if isinstance(body, dict) else None
         if not isinstance(transcript, str) or len(transcript) > 6000:
             raise AppError("The transcription service returned an invalid result.", 502)
@@ -248,4 +296,4 @@ def _transcribe(store, key, pcm, rate, model):
     except (requests.RequestException, ValueError) as error:
         raise AppError("The voice service could not transcribe the request.", 502) from error
     finally:
-        store.settle_transcription(receipt, charged)
+        store.settle_transcription(receipt, model, used, estimated=not reported)

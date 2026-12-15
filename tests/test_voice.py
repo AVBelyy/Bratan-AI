@@ -12,6 +12,7 @@ from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
 from bratan_ai.voice import VoiceConversation, VoiceTurn
 from bratan_ai.web import create_app
+from openai_prices import price
 from starlette.websockets import WebSocketState
 from test_app import HTTP
 from test_consent import Home
@@ -68,6 +69,9 @@ def test_realtime_renderer_delivers_audio_and_settles_usage(tmp_path):
 
     async def scenario():
         store = Store(tmp_path)
+        # A custom speech model is priced at what OpenAI charges for it.
+        price(store, {"custom:realtime": {"text_input": 1.2, "text_output": 4.8,
+                                          "audio_output": 40}})
         upstream = SpeechSocket()
         upstream.put({"type": "response.output_audio.delta", "delta": "YWJjZA=="})
         upstream.put({"type": "response.done", "response": {
@@ -88,7 +92,9 @@ def test_realtime_renderer_delivers_audio_and_settles_usage(tmp_path):
         assert request["conversation"] == "none"
         assert request["audio"]["output"]["format"] == {"type": "audio/pcm", "rate": 24000}
         assert request["input"][0]["content"][0]["text"] == "Привет."
-        assert store.spending_history()["daily_breakdown"] == {"speech_reported": 177}
+        # OpenAI's prices for the model that spoke: text in, text and audio out.
+        assert store.spending_history()["daily_breakdown"] == {
+            "speech_reported": round(20 * 1.2 + 2 * 4.8 + 8 * 40)}
         assert store.usage()["unsettled"] == 0
         assert upstream.closed
 

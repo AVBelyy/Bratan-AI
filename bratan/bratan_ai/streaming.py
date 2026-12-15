@@ -6,7 +6,6 @@ import json
 import re
 import sys
 from array import array
-from math import ceil
 from time import monotonic
 
 from websockets.asyncio.client import connect
@@ -16,17 +15,15 @@ from .errors import AppError
 from .speech import (
     SPEECH_PART_LIMIT,
     transcription_prompt,
+    transcription_usage,
 )
-from .store import DEFAULT_MODELS
+from .store import CALL_HOLD, DEFAULT_MODELS
 
 LIVE_TRANSCRIPTION_SOCKET = "wss://api.openai.com/v1/realtime?intent=transcription"
 # Measured on Russian/English requests: "minimal" changed words in complex sentences; "medium"
 # kept them with the same ~0.5 s from commit to the final transcript.
 LIVE_TRANSCRIPTION_DELAY = "medium"
 LIVE_TRANSCRIPTION_RATE = 24_000
-# $0.017 per minute of streamed audio.
-LIVE_TRANSCRIPTION_MICRO_USD_PER_SECOND = 17_000 / 60
-LIVE_RESERVATION_SECONDS = 40
 COMMIT_TIMEOUT = 4
 
 
@@ -110,6 +107,8 @@ class LiveTranscriber:
         self.failure = None
         self.receipt = None
         self.streamed_bytes = 0
+        # What OpenAI reported for the transcripts of the current utterance, if it did.
+        self.reported: list[dict] = []
 
     @property
     def available(self) -> bool:
@@ -165,6 +164,8 @@ class LiveTranscriber:
                         if not future.done():  # A cancelled waiter keeps the commit order.
                             future.set_result(event.get("item_id"))
                 elif kind == "conversation.item.input_audio_transcription.completed":
+                    if usage := transcription_usage(event.get("usage")):
+                        self.reported.append(usage)
                     future = self.transcripts.setdefault(
                         event.get("item_id"), asyncio.get_running_loop().create_future())
                     if not future.done():
@@ -189,13 +190,11 @@ class LiveTranscriber:
             self.fail(f"read:{type(error).__name__}")
 
     async def begin(self) -> None:
-        """Start a new utterance: discard uncommitted audio and reserve its transcription cost."""
+        """Start a new utterance: discard uncommitted audio and hold toward its transcription."""
         self.settle()
-        self.receipt = self.store.reserve(
-            ceil(LIVE_RESERVATION_SECONDS * LIVE_TRANSCRIPTION_MICRO_USD_PER_SECOND),
-            billing="transcription-reserved",
-        )
+        self.receipt = self.store.reserve(CALL_HOLD, billing="transcription-reserved")
         self.streamed_bytes = 0
+        self.reported = []
         self.resampler = Resampler(self.rate, LIVE_TRANSCRIPTION_RATE)
         await self.send({"type": "input_audio_buffer.clear"})
 
@@ -237,10 +236,18 @@ class LiveTranscriber:
 
     def settle(self) -> None:
         if self.receipt is not None:
-            seconds = self.streamed_bytes / (LIVE_TRANSCRIPTION_RATE * 2)
-            self.store.settle_transcription(
-                self.receipt, ceil(seconds * LIVE_TRANSCRIPTION_MICRO_USD_PER_SECOND))
+            # OpenAI bills the audio streamed to the session, unless it reported otherwise.
+            used = [{"seconds": self.streamed_bytes / (LIVE_TRANSCRIPTION_RATE * 2)}]
+            if self.reported:
+                reported = {}
+                for usage in self.reported:
+                    for kind, amount in usage.items():
+                        reported[kind] = reported.get(kind, 0) + amount
+                used.insert(0, reported)
+            self.store.settle_transcription(self.receipt, self.model, used,
+                                            estimated=not self.reported)
             self.receipt = None
+            self.reported = []
 
     async def close(self) -> None:
         self.settle()

@@ -10,19 +10,22 @@ from bratan_ai.errors import AppError
 from bratan_ai.provider import TOOLS, CacheOptionsRejected, OpenAIProvider
 from bratan_ai.store import DEFAULT_MODELS, Store
 from bratan_ai.web import VoiceTickets
+from openai_prices import price
 
 
 def settle_legacy_voice(store, receipt, seconds):
     """A row settled by the retired GPT-Live voice, as older databases still hold them."""
     with store.connect() as db:
-        db.execute("UPDATE usage SET micro_usd=?, voice_seconds=?, settled=1, billing='voice' "
-                   "WHERE id=?", ((50_000 * seconds + 59) // 60, seconds, receipt))
+        db.execute("UPDATE usage SET micro_usd=?, voice_seconds=?, settled=1, billing='voice', "
+                   "price_source='builtin' WHERE id=?",
+                   ((50_000 * seconds + 59) // 60, seconds, receipt))
 
 
 class StoreTests(unittest.TestCase):
     def test_spending_history_preserves_exact_receipts_and_utc_caps(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory))
+            price(store)
             store.save_settings(daily=500_000, monthly=2_500_000)
             with patch("bratan_ai.store.datetime", wraps=datetime) as clock:
                 def reserve_at(when, cost):
@@ -32,7 +35,8 @@ class StoreTests(unittest.TestCase):
                 reserve_at("2028-01-31T23:59:59+00:00", 14_000)
                 reserve_at("2028-02-01T00:00:00+00:00", 30_000)
                 speech = reserve_at("2028-02-28T23:59:59+00:00", 10_000)
-                store.settle_speech(speech, 10_000, estimated=True)
+                store.settle_speech(speech, "gpt-realtime-2.1-mini", {"audio_output": 500},
+                                    estimated=True)
                 reserve_at("2028-02-29T00:00:00+00:00", 9_000)
                 voice = reserve_at("2028-02-29T00:00:50+00:00", 50_000)
                 settle_legacy_voice(store, voice, 12)
@@ -77,6 +81,7 @@ class StoreTests(unittest.TestCase):
     def test_reservation_applies_to_voice_and_responses(self):
         with tempfile.TemporaryDirectory() as directory:
             db = Store(Path(directory))
+            price(db)
             db.save_settings(daily=57_000, monthly=57_000)
             voice = db.reserve(55_000)
             with self.assertRaises(AppError):
@@ -87,7 +92,7 @@ class StoreTests(unittest.TestCase):
             db.settle(request, 800, 200)
             usage = db.usage()
             self.assertEqual(usage["unsettled"], 0)
-            self.assertEqual(usage["daily"], 10_200)
+            self.assertEqual(usage["daily"], 10_000 + 800 * 0.1 + 200 * 0.5)
             self.assertEqual(usage["trends"]["1"]["voice"], 12)
 
     def test_voice_ticket_is_user_bound_and_single_use(self):

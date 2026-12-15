@@ -10,7 +10,7 @@ from urllib3.exceptions import ProtocolError
 
 from .errors import AppError
 from .history import HISTORY_TOOLS
-from .store import DEFAULT_MODELS, Store
+from .store import CALL_HOLD, IMAGE_CALL_HOLD, Store
 
 RESPONSES = "https://api.openai.com/v1/responses"
 # One keep-alive pool for all model requests: on HA Green a new TLS connection to OpenAI takes
@@ -408,6 +408,19 @@ def post_openai(url: str, key: str, *, headers=None, **options) -> requests.Resp
                 raise
 
 
+def get_openai(url: str, key: str, **options) -> requests.Response:
+    """GET from OpenAI on the shared keep-alive pool."""
+    refresh_pool()
+    for attempt in range(2):
+        try:
+            return HTTP.get(url, headers={"Authorization": f"Bearer {key}"},
+                            allow_redirects=False, **options)
+        except requests.ConnectionError as error:
+            # A pooled connection closed by the server fails before the request reaches it.
+            if attempt or not (error.args and isinstance(error.args[0], ProtocolError)):
+                raise
+
+
 def post_responses(key: str, body: dict):
     return post_openai(RESPONSES, key, json=body, headers={"Accept": "text/event-stream"},
                        timeout=(5, 18), stream=True)
@@ -558,9 +571,7 @@ class OpenAIProvider:
         )
         if size > (1_500_000 if has_image else 256_000):
             raise AppError("The conversation is too long. Start a new chat and try again.", 413)
-        receipt = (
-            self.store.reserve(100_000) if model != DEFAULT_MODELS["model"] or has_image else self.store.reserve()
-        )
+        receipt = self.store.reserve(IMAGE_CALL_HOLD if has_image else CALL_HOLD)
         if debug:
             yield DebugFrame("OpenAI Responses request", body)
         events = EventStream(self._events(key, body))
@@ -598,7 +609,8 @@ class OpenAIProvider:
                         usage["output_tokens"],
                         detail.get("cached_tokens", 0),
                         detail.get("cache_write_tokens", 0),
-                        model,
+                        # OpenAI prices the model that answered, which may be a dated snapshot.
+                        response.get("model") or model,
                     )
                     settled = True
                 if kind == "response.completed":

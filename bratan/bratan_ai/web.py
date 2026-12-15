@@ -24,6 +24,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 from .assistant import DemoProvider, HomeTools, capture_camera_frame, change_batch, reply
+from .costs import Costs, CostsError, check_key
 from .discovery import control_domain
 from .errors import AppError
 from .home import Entity, HomeAssistant, HomeBase
@@ -89,6 +90,7 @@ class Runtime:
     voice_slot: asyncio.Lock
     satellites: Satellites
     reminders: Reminders | None = None
+    costs: Costs | None = None
 
 
 class DemoHome(HomeBase):
@@ -266,11 +268,19 @@ async def overview(request: Request) -> Response:
         "has_key": bool(app.store.vault.envelope.exists() or app.store.vault.legacy.exists()
                         or os.getenv("OPENAI_API_KEY")),
         "usage": app.store.usage(),
+        "costs": costs_view(app),
     })
 
 
+def costs_view(app: Runtime) -> dict:
+    """Where prices come from: whether an Admin key reads them, when, and the prices."""
+    return {"admin_key": app.store.admin_vault.exists() or bool(os.getenv("OPENAI_ADMIN_KEY")),
+            **app.store.prices()}
+
+
 async def spending_history(request: Request) -> Response:
-    return JSONResponse(runtime(request).store.spending_history())
+    app = runtime(request)
+    return JSONResponse({**app.store.spending_history(), "costs": costs_view(app)})
 
 
 def language_codes(value) -> list[str]:
@@ -417,6 +427,31 @@ async def api_key(request: Request) -> Response:
     else:
         raise AppError("Enter an OpenAI API key.")
     return JSONResponse({"has_key": bool(app.store.read_key() or os.getenv("OPENAI_API_KEY"))})
+
+
+async def admin_key(request: Request) -> Response:
+    """Save or remove the Admin key that reads OpenAI's prices. A key is saved only once it has
+    read the organization's charges."""
+    app = runtime(request)
+    if app.demo:
+        raise AppError("The demo uses a fixture model and does not accept credentials.", 403)
+    body = await json_body(request)
+    if body.get("clear") is True:
+        app.store.clear_admin_key()
+    elif isinstance(key := body.get("key"), str):
+        key = key.strip()
+        app.store.admin_vault.check(key)
+        try:
+            await asyncio.to_thread(check_key, key)
+        except CostsError as error:
+            raise AppError(str(error), 400) from error
+        except (OSError, ValueError) as error:
+            raise AppError("OpenAI's Costs API could not be reached. Try again.", 502) from error
+        app.store.replace_admin_key(key)
+        await app.costs.refresh()
+    else:
+        raise AppError("Enter an OpenAI Admin key.")
+    return JSONResponse(costs_view(app))
 
 
 async def home_view(request: Request) -> Response:
@@ -867,6 +902,8 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             satellites=Satellites(store, enabled=satellite_tls is not None and not demo),
         )
         watcher = None if demo else asyncio.create_task(home.watch())
+        app.state.runtime.costs = Costs(store)
+        prices = None if demo else asyncio.create_task(app.state.runtime.costs.run())
         pruner = asyncio.create_task(prune_traces(app.state.runtime.journal, retention))
         courier = courier_task = None
         if not demo:
@@ -882,6 +919,10 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             pruner.cancel()
             with suppress(asyncio.CancelledError):
                 await pruner
+            if prices:
+                prices.cancel()
+                with suppress(asyncio.CancelledError):
+                    await prices
             if courier_task:
                 courier_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -899,6 +940,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/usage", spending_history),
         Route("/api/settings", settings, methods=["POST"]),
         Route("/api/key", api_key, methods=["POST"]),
+        Route("/api/admin-key", admin_key, methods=["POST"]),
         Route("/api/home", home_view),
         Route("/api/control-permissions", control_permissions, methods=["GET", "POST"]),
         Route("/api/review", review, methods=["GET", "POST"]),

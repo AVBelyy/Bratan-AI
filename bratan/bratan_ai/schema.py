@@ -179,7 +179,26 @@ def thread_spending(db) -> None:
                (datetime.now(UTC).isoformat(),))
 
 
-MIGRATIONS = (baseline, trace_blobs, thread_spending)
+def openai_prices(db) -> None:
+    """Price receipts at what OpenAI charged instead of rates built into Bratan.
+
+    A receipt keeps its model and the quantities OpenAI reported, so it is priced once OpenAI's
+    Costs API has a price for each of them. Receipts settled earlier used built-in rates, which
+    `price_source` records."""
+    add_column(db, "usage", "model", "TEXT")
+    add_column(db, "usage", "quantities", "TEXT")
+    add_column(db, "usage", "price_source", "TEXT")
+    db.execute("UPDATE usage SET price_source='builtin' WHERE settled=1 AND price_source IS NULL")
+    db.execute("""CREATE INDEX IF NOT EXISTS usage_unpriced ON usage(id)
+        WHERE settled=1 AND price_source IS NULL""")
+    # OpenAI's price per unit (token, second or character) in micro-USD, by model and kind.
+    db.execute("""CREATE TABLE IF NOT EXISTS price (
+        model TEXT NOT NULL, kind TEXT NOT NULL, micro_usd REAL NOT NULL,
+        line_item TEXT NOT NULL, observed TEXT NOT NULL, PRIMARY KEY (model, kind)
+    )""")
+
+
+MIGRATIONS = (baseline, trace_blobs, thread_spending, openai_prices)
 
 
 def migrate(db) -> int:

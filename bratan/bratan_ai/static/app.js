@@ -19,6 +19,13 @@ let voiceBusy = false;
 let voiceActive = false;
 let voiceReplyPlaying = false;
 
+const priceMoney = new Intl.NumberFormat("en-US", {
+  style: "currency", currency: "USD", maximumFractionDigits: 6,
+});
+const priceTime = new Intl.DateTimeFormat("en-GB", {
+  month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "UTC",
+});
+
 function showStatus(section, message = "") {
   el(section + "-status").textContent = message;
   if (section === "chat") el("chat-usage").hidden = !isSpendingCap(message);
@@ -79,7 +86,35 @@ async function refreshStatus() {
   el("key-status").textContent = hasKey ? "API key configured." : "Add your project service-account key.";
   el("key-change").textContent = hasKey ? "Change key" : "Add key";
   el("key-clear").hidden = !hasKey;
+  el("admin-key-panel").hidden = demo;
+  showPrices(configuration.costs);
   syncComposer();
+}
+
+// OpenAI's price for one kind of usage, in the unit its pricing page uses. A price is in
+// micro-USD per token, per second of audio or per character.
+function formatPrice({ kind, micro_usd: price }) {
+  if (kind === "seconds") return priceMoney.format(price * 60 / 1e6) + " per minute";
+  return priceMoney.format(price) + (kind === "characters" ? " per 1M characters" : " per 1M tokens");
+}
+
+// The Admin key that reads OpenAI's prices, and the prices it read.
+function showPrices({ admin_key: hasKey, synced, error, prices = [], unpriced = 0 } = {}) {
+  const waiting = !unpriced ? "" : unpriced === 1 ? " 1 call waits for its price." :
+    " " + unpriced + " calls wait for their prices.";
+  el("admin-key-status").textContent = (!hasKey ? "No Admin key: new calls wait for their prices." :
+    error ? "Prices could not be refreshed. " + error :
+    synced ? "Prices read from OpenAI " + priceTime.format(new Date(synced)) + " UTC." :
+    "Reading prices from OpenAI…") + waiting;
+  el("admin-key-change").textContent = hasKey ? "Change key" : "Add key";
+  el("admin-key-clear").hidden = !hasKey;
+  el("price-list").hidden = !prices.length;
+  el("prices").replaceChildren(...prices.map((price) => {
+    const item = document.createElement("li");
+    item.textContent = price.line_item + ": " + formatPrice(price);
+    item.title = price.model + " · last billed " + price.observed;
+    return item;
+  }));
 }
 
 function option(value, label) {
@@ -577,9 +612,12 @@ saveSettingsForm("advanced", () => ({
   text_prompt: el("text-prompt").value,
   parallel_tools: el("parallel-tools").checked,
 }));
-function closeKeyForm() {
-  el("key").value = "";
-  el("key-form").hidden = true;
+// Closing a key form forgets what was typed in it. Leaving Settings → OpenAI closes both.
+function closeKeyForm(names = ["key", "admin-key"]) {
+  for (const name of names) {
+    el(name).value = "";
+    el(name + "-form").hidden = true;
+  }
 }
 
 el("key-change").addEventListener("click", () => {
@@ -587,7 +625,7 @@ el("key-change").addEventListener("click", () => {
   el("key").focus();
 });
 el("key-cancel").addEventListener("click", () => {
-  closeKeyForm();
+  closeKeyForm(["key"]);
   el("key-change").focus();
 });
 el("key-form").addEventListener("submit", async (event) => {
@@ -597,7 +635,7 @@ el("key-form").addEventListener("submit", async (event) => {
   input.value = "";
   try {
     await post("key", { key });
-    closeKeyForm();
+    closeKeyForm(["key"]);
     await refreshStatus();
     showStatus("secrets", "Key saved on this Home Assistant installation.");
   } catch (error) { showStatus("secrets", error.message); }
@@ -605,10 +643,46 @@ el("key-form").addEventListener("submit", async (event) => {
 el("key-clear").addEventListener("click", async () => {
   try {
     await post("key", { clear: true });
-    closeKeyForm();
+    closeKeyForm(["key"]);
     await refreshStatus();
     showStatus("secrets", "Key removed.");
   } catch (error) { showStatus("secrets", error.message); }
+});
+el("admin-key-change").addEventListener("click", () => {
+  el("admin-key-form").hidden = false;
+  el("admin-key").focus();
+});
+el("admin-key-cancel").addEventListener("click", () => {
+  closeKeyForm(["admin-key"]);
+  el("admin-key-change").focus();
+});
+// OpenAI checks the key before it is saved: it must read the organization's charges.
+el("admin-key-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.submitter;
+  const input = el("admin-key");
+  const key = input.value;
+  input.value = "";
+  button.disabled = true;
+  showStatus("costs", "Checking the key with OpenAI…");
+  try {
+    await post("admin-key", { key });
+    closeKeyForm(["admin-key"]);
+    await refreshStatus();
+    showStatus("costs", "Admin key saved on this Home Assistant installation.");
+  } catch (error) {
+    showStatus("costs", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+el("admin-key-clear").addEventListener("click", async () => {
+  try {
+    await post("admin-key", { clear: true });
+    closeKeyForm(["admin-key"]);
+    await refreshStatus();
+    showStatus("costs", "Admin key removed.");
+  } catch (error) { showStatus("costs", error.message); }
 });
 
 refreshStatus().catch((error) => showStatus("chat", error.message));

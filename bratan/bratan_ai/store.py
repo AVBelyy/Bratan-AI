@@ -1,4 +1,5 @@
 import hashlib
+import json
 import sqlite3
 import threading
 import weakref
@@ -12,8 +13,11 @@ from .prompts import TEXT_PROMPT
 from .schema import migrate
 from .vault import Vault
 
-# Reserve one cent per bounded provider call, including failed or interrupted calls.
-RESERVATION = 10_000
+# What a call holds toward the spending caps while it runs, and afterwards until OpenAI's price
+# for what it used is known: one cent, or ten for a call that sends images. A hold is not a price:
+# once the call is priced, its cost replaces the hold.
+CALL_HOLD = 10_000
+IMAGE_CALL_HOLD = 100_000
 DEFAULT_DAILY = 1_000_000
 DEFAULT_MONTHLY = 10_000_000
 # SHA-256 of the system prompts that earlier versions stored as their default. A stored prompt
@@ -39,13 +43,31 @@ CATEGORY = """CASE
     WHEN settled = 0 AND billing = 'transcription-reserved' THEN 'transcription_reserved'
     WHEN settled = 0 AND billing = '' AND micro_usd IN (50000, 85000) THEN 'legacy_live_reserved'
     WHEN settled = 0 THEN 'text_reserved'
+    WHEN price_source IS NULL THEN 'unpriced'
     WHEN billing = 'voice-estimate' THEN 'live_estimated'
     WHEN billing = 'speech' THEN 'speech_reported'
     WHEN billing = 'speech-estimate' THEN 'speech_estimated'
+    WHEN billing = 'transcription' THEN 'transcription_reported'
     WHEN billing = 'transcription-estimate' THEN 'transcription_estimated'
     WHEN voice_seconds IS NOT NULL THEN 'live_reported'
     ELSE 'text_reported'
 END"""
+
+
+MODALITIES = ("text_", "audio_", "image_")
+
+
+def price_kinds(kind: str) -> list[str]:
+    """The kinds of OpenAI price that can price a quantity of this kind, most specific first.
+
+    A model that bills modalities apart has prices such as "audio_output"; one that does not has
+    one price for all ("output"). Cache writes of unstated retention are the default 30-minute
+    ones."""
+    modality = next((prefix for prefix in MODALITIES if kind.startswith(prefix)), "")
+    base = kind.removeprefix(modality)
+    bases = [base, base + "_30m", base + "_12h"] if base == "input_cache_write" else [base]
+    prefixes = [modality, ""] if modality else ["", "text_"]
+    return [prefix + name for name in bases for prefix in prefixes]
 
 
 class SpendingTab:
@@ -96,6 +118,9 @@ class Store:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "bratan.sqlite3"
         self.vault = Vault(directory)
+        # Read-only access to the organization's Costs API, the source of every price.
+        self.admin_vault = Vault(directory, "openai-admin", prefix="sk-admin-",
+                                 label="an OpenAI Admin key")
         # Settings and permissions change rarely and are read on every model round.
         # Writers below clear the copy after their transaction commits.
         self._lock = threading.Lock()
@@ -219,6 +244,112 @@ class Store:
     def clear_key(self) -> None:
         self.vault.clear()
 
+    def read_admin_key(self) -> str:
+        return self.admin_vault.read()
+
+    def replace_admin_key(self, key: str) -> None:
+        self.admin_vault.save(key)
+
+    def clear_admin_key(self) -> None:
+        self.admin_vault.clear()
+        with self.connect() as db:
+            db.execute("DELETE FROM setting WHERE name='costs_error'")
+        self._changed("setting")
+
+    def _price_book(self) -> dict:
+        def load():
+            book = {}
+            with self.connect() as db:
+                for model, kind, micro_usd, observed in db.execute(
+                    "SELECT model, kind, micro_usd, observed FROM price"
+                ):
+                    book.setdefault(model, {})[kind] = (micro_usd, observed)
+            return book
+
+        return self._cached("price", load)
+
+    def _rates(self, model: str) -> dict[str, float]:
+        """OpenAI's price per unit for each kind a model bills, in micro-USD."""
+        book = self._price_book()
+        if model not in book:
+            # A dated snapshot and its alias are one product: either prices the other.
+            related = [name for name in book
+                       if name.startswith(model + "-") or model.startswith(name + "-")]
+            if not related:
+                return {}
+            model = max(related, key=lambda name: max(seen for _, seen in book[name].values()))
+        return {kind: micro_usd for kind, (micro_usd, _) in book[model].items()}
+
+    def cost(self, model: str | None, quantities: dict | list[dict]) -> int | None:
+        """What a call used, at OpenAI's prices, in micro-USD; None until OpenAI has priced it.
+
+        `quantities` maps kinds ("input", "audio_output", "seconds" …) to amounts. A call that
+        OpenAI may bill in more than one way (by tokens or by duration) lists one map per way,
+        preferred first: the first that OpenAI's prices cover in full counts."""
+        options = quantities if isinstance(quantities, list) else [quantities]
+        rates = self._rates(model) if model else {}
+        for option in options:
+            total = 0.0
+            for kind, amount in option.items():
+                if not amount:
+                    continue
+                rate = next((rates[name] for name in price_kinds(kind) if name in rates), None)
+                if rate is None:
+                    break
+                total += amount * rate
+            else:
+                return round(total)
+        return None if options else 0
+
+    def save_prices(self, prices: list[dict], synced: str) -> int:
+        """Keep OpenAI's latest prices and price the receipts that waited for them; return how
+        many were priced. A model OpenAI has not billed lately keeps its last price."""
+        with self.connect() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO price "
+                "VALUES (:model, :kind, :micro_usd, :line_item, :observed)",
+                prices,
+            )
+            db.executemany("INSERT OR REPLACE INTO setting VALUES (?, ?)",
+                           (("costs_synced", synced), ("costs_error", "")))
+        self._changed("price", "setting")
+        return self.reprice()
+
+    def costs_failed(self, message: str) -> None:
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO setting VALUES ('costs_error', ?)", (message,))
+        self._changed("setting")
+
+    def reprice(self) -> int:
+        """Price the receipts that waited for OpenAI's prices; return how many were priced."""
+        with self.connect() as db:
+            waiting = db.execute("""
+                SELECT id, model, quantities FROM usage
+                WHERE settled=1 AND price_source IS NULL AND quantities IS NOT NULL
+            """).fetchall()
+            costs = ((self.cost(row["model"], json.loads(row["quantities"])), row["id"])
+                     for row in waiting)
+            priced = [(cost, receipt) for cost, receipt in costs if cost is not None]
+            db.executemany(
+                "UPDATE usage SET micro_usd=?, price_source='openai' "
+                "WHERE id=? AND price_source IS NULL",
+                priced,
+            )
+        return len(priced)
+
+    def prices(self) -> dict:
+        """OpenAI's prices as last read, when, and how many receipts still wait for one."""
+        values = self._values()
+        with self.connect() as db:
+            rows = [dict(row) for row in db.execute(
+                "SELECT model, kind, micro_usd, line_item, observed FROM price ORDER BY model, kind"
+            )]
+            unpriced = db.execute(
+                "SELECT COUNT(*) FROM usage WHERE settled=1 AND price_source IS NULL"
+            ).fetchone()[0]
+        return {"synced": values.get("costs_synced") or None,
+                "error": values.get("costs_error") or None, "prices": rows, "unpriced": unpriced}
+
     def usage(self) -> dict:
         now = datetime.now(UTC)
         with self.connect() as db:
@@ -283,7 +414,7 @@ class Store:
             "receipts": receipts,
         }
 
-    def reserve(self, amount: int = RESERVATION, *, billing: str = "") -> int:
+    def reserve(self, amount: int = CALL_HOLD, *, billing: str = "") -> int:
         """Hold an amount within the caps, charged to the current conversation (SPENDING)."""
         now = datetime.now(UTC)
         caps = self._values()
@@ -339,42 +470,50 @@ class Store:
                  "spending_since": since if thread["created"] < since else None}
                 for thread in threads]
 
+    def settle_usage(self, receipt: int, model: str, quantities: dict | list[dict], *,
+                     billing: str | None = None, tokens: tuple | None = None) -> None:
+        """Record what a call used, as OpenAI reported it, and price it at OpenAI's prices.
+
+        A call OpenAI has not priced yet keeps its hold toward the caps until a later refresh of
+        the prices covers it (see reprice)."""
+        options = quantities if isinstance(quantities, list) else [quantities]
+        options = [{kind: amount for kind, amount in option.items() if amount}
+                   for option in options]
+        cost = self.cost(model, options)
+        input_tokens, output_tokens, cache_read, cache_write = tokens or (None, None, 0, 0)
+        with self.connect() as db:
+            db.execute("""
+                UPDATE usage SET settled=1, model=?, quantities=?, billing=COALESCE(?, billing),
+                    micro_usd=COALESCE(?, micro_usd), price_source=?,
+                    input_tokens=COALESCE(?, input_tokens),
+                    output_tokens=COALESCE(?, output_tokens),
+                    cache_read_tokens=?, cache_write_tokens=?
+                WHERE id=? AND settled=0
+            """, (model, json.dumps(options), billing, cost, None if cost is None else "openai",
+                  input_tokens, output_tokens, cache_read, cache_write, receipt))
+
     def settle(self, receipt: int, input_tokens: int, output_tokens: int,
                cache_read: int | None = None, cache_write: int | None = None,
                model: str = DEFAULT_MODELS["model"]) -> None:
-        # Keep the higher of the built-in text estimates for unfamiliar model IDs.
-        ordinary_rate, read_rate, write_rate, output_rate = (
-            (100, 10, 125, 500) if model == DEFAULT_MODELS["model"] else (2000, 100, 2500, 10_000)
-        )
-        if cache_read is None or cache_write is None:
-            # Older receipts do not distinguish cache writes from ordinary input.
-            weighted = input_tokens * write_rate
-            cache_read = cache_write = 0
-        else:
-            cache_read = max(0, min(input_tokens, cache_read))
-            cache_write = max(0, min(input_tokens - cache_read, cache_write))
-            ordinary = input_tokens - cache_read - cache_write
-            weighted = ordinary * ordinary_rate + cache_read * read_rate + cache_write * write_rate
-        estimate = (weighted + output_tokens * output_rate + 999) // 1000
-        with self.connect() as db:
-            db.execute("""
-                UPDATE usage SET micro_usd=?, input_tokens=?, output_tokens=?,
-                cache_read_tokens=?, cache_write_tokens=?, settled=1 WHERE id=? AND settled=0
-            """, (estimate, input_tokens, output_tokens, cache_read, cache_write, receipt))
+        """Record a text model call's tokens as OpenAI reported them."""
+        cache_read = max(0, min(input_tokens, cache_read or 0))
+        cache_write = max(0, min(input_tokens - cache_read, cache_write or 0))
+        self.settle_usage(receipt, model, {
+            "input": input_tokens - cache_read - cache_write, "input_cached": cache_read,
+            "input_cache_write": cache_write, "output": output_tokens,
+        }, tokens=(input_tokens, output_tokens, cache_read, cache_write))
 
-    def settle_transcription(self, receipt: int, amount: int) -> None:
-        with self.connect() as db:
-            db.execute(
-                "UPDATE usage SET micro_usd=?, settled=1, billing='transcription-estimate' "
-                "WHERE id=? AND settled=0", (amount, receipt),
-            )
+    def settle_transcription(self, receipt: int, model: str, quantities: dict | list[dict], *,
+                             estimated: bool) -> None:
+        """Record a transcription. Without OpenAI's report it is its measured audio duration."""
+        self.settle_usage(receipt, model, quantities,
+                          billing="transcription-estimate" if estimated else "transcription")
 
-    def settle_speech(self, receipt: int, amount: int, *, estimated: bool) -> None:
-        with self.connect() as db:
-            db.execute(
-                "UPDATE usage SET micro_usd = ?, settled = 1, billing = ? WHERE id = ? AND settled = 0",
-                (amount, "speech-estimate" if estimated else "speech", receipt),
-            )
+    def settle_speech(self, receipt: int, model: str, quantities: dict | list[dict], *,
+                      estimated: bool) -> None:
+        """Record a spoken segment. Without OpenAI's report it is estimated from its audio."""
+        self.settle_usage(receipt, model, quantities,
+                          billing="speech-estimate" if estimated else "speech")
 
     # `created` is a UTC ISO timestamp, so a UTC day or month is a range of strings that the
     # index on it can serve.

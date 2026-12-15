@@ -15,6 +15,7 @@ from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.provider import ModelResult
 from bratan_ai.store import SpendingTab, Store, charged_to
 from bratan_ai.voice_session import VoiceSession
+from openai_prices import price
 from test_app import HTTP
 from test_speaker import SpeakerSocket, configure, services, session_app, wait_for
 
@@ -41,6 +42,7 @@ class PayingModel:
 def test_receipts_are_charged_to_the_conversation_being_served(tmp_path):
     async def scenario():
         store = Store(tmp_path)
+        price(store)
         journal = Journal(store)
         chat = journal.create("reader")["id"]
         call = journal.create(HOUSEHOLD)["id"]
@@ -50,14 +52,14 @@ def test_receipts_are_charged_to_the_conversation_being_served(tmp_path):
             # Upload transcription reserves from a worker thread.
             heard = await asyncio.to_thread(store.reserve, 300, billing="transcription-reserved")
         store.settle(text, 2_000, 40, 1_500, 0)
-        store.settle_transcription(heard, 225)
+        store.settle_transcription(heard, "gpt-transcribe", {"seconds": 3}, estimated=True)
         # A speaker call spends before its first confirmed turn opens its thread.
         tab = SpendingTab()
         async with charged_to(tab):
             early = store.reserve(300, billing="transcription-reserved")
             store.assign(tab, call)
             later = store.reserve(5_000, billing="speech-reserved")
-        store.settle_transcription(early, 150)
+        store.settle_transcription(early, "gpt-transcribe", {"seconds": 2}, estimated=True)
         assert charges(store) == {
             unrelated: None, text: chat, heard: chat, early: call, later: call,
         }
@@ -74,8 +76,11 @@ def test_receipts_are_charged_to_the_conversation_being_served(tmp_path):
         assert monthly == {"text_reported": 85, "transcription_estimated": 375,
                            "speech_reserved": 5_000, "text_reserved": 10_000}
 
-        # Costs are what each call recorded, not what current settings would charge.
+        # Costs are what each call cost when OpenAI priced it: neither other settings nor new
+        # prices change them.
         store.save_settings(model="another-model", tts_model="another-voice-model")
+        price(store, {"gpt-6-luna": {"input": 1, "input_cached": 1, "output": 1},
+                      "gpt-transcribe": {"seconds": 1}}, observed="2026-12-15")
         assert journal.list("reader") == list(rows.values())
 
     asyncio.run(scenario())
@@ -92,6 +97,7 @@ def test_conversations_from_before_charging_say_since_when(tmp_path):
         db.execute("INSERT INTO thread VALUES ('earlier', 'reader', 'Earlier', ?, ?, 0)",
                    ("2026-12-13T09:59:00+00:00", "2026-12-13T10:00:00+00:00"))
     store = Store(tmp_path)
+    price(store)
     journal = Journal(store)
     assert list(charges(store).values()) == [None]
     later = journal.create("reader")["id"]
@@ -113,6 +119,7 @@ def test_a_chat_charges_its_thread_and_a_threadless_request_charges_none(tmp_pat
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
+            price(runtime.store)
             runtime.provider = PayingModel(runtime.store)
             client = HTTP(app)
             _, raw = await client.post("/api/threads", {})
@@ -168,6 +175,7 @@ def test_a_speaker_call_charges_the_thread_it_opens_with_what_it_spent_before(tm
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
             store = runtime.store
+            price(store)
             configure(runtime, save_household_voice=int(saved))
             runtime.provider = PayingModel(store, "Готово.")
             Transcriber, Speech, transcribers, _ = services(["Привет"])
@@ -179,20 +187,23 @@ def test_a_speaker_call_charges_the_thread_it_opens_with_what_it_spent_before(tm
 
                 async def begin(self):
                     await super().begin()
-                    self.receipt = store.reserve(11_334, billing="transcription-reserved")
+                    self.receipt = store.reserve(billing="transcription-reserved")
 
                 def settle(self):
                     if self.receipt is not None:
-                        store.settle_transcription(self.receipt, 567)
+                        store.settle_transcription(self.receipt, "gpt-live-transcribe",
+                                                   {"seconds": 2}, estimated=True)
                         self.receipt = None
 
             class PaidSpeech(Speech):
                 async def speak(self, script, emit):
-                    receipt = store.reserve(30_000, billing="speech-reserved")
+                    receipt = store.reserve(billing="speech-reserved")
                     try:
                         return await super().speak(script, emit)
                     finally:
-                        store.settle_speech(receipt, 2_345, estimated=False)
+                        store.settle_speech(receipt, "gpt-realtime-2.1-mini",
+                                            {"text_input": 75, "audio_output": 115},
+                                            estimated=False)
 
             socket = SpeakerSocket()
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)

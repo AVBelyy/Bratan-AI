@@ -15,6 +15,7 @@ from bratan_ai.provider import OpenAIProvider
 from bratan_ai.speech import SpeechStream
 from bratan_ai.store import Store
 from bratan_ai.streaming import LiveTranscriber, Resampler, SentenceChunker
+from openai_prices import price
 from test_consent import Home
 
 
@@ -101,6 +102,7 @@ def test_live_transcriber_pairs_commits_with_their_transcripts_and_bills_streame
 
     async def scenario():
         store = Store(tmp_path)
+        price(store)
         socket = Socket(respond)
         with patch("bratan_ai.streaming.connect", connected(socket)):
             transcriber = LiveTranscriber(store, "fixture", lambda e, **f: marks.append((e, f)))
@@ -117,7 +119,7 @@ def test_live_transcriber_pairs_commits_with_their_transcripts_and_bills_streame
             await transcriber.close()
         usage = store.usage()
         assert usage["unsettled"] == 0
-        assert usage["daily"] == 284  # $0.017 per minute for one streamed second
+        assert usage["daily"] == 283  # OpenAI's $0.017 per minute for one streamed second
         assert ("stt_opened", ) == marks[0][:1]
 
     asyncio.run(scenario())
@@ -251,6 +253,7 @@ def test_speech_stream_forwards_pcm_as_generated_and_settles_reported_usage(tmp_
 
     async def scenario():
         store = Store(tmp_path)
+        price(store)
         socket = Socket(respond)
         emitted = []
 
@@ -266,7 +269,7 @@ def test_speech_stream_forwards_pcm_as_generated_and_settles_reported_usage(tmp_
         assert emitted == audio * 2
         usage = store.usage()
         assert usage["unsettled"] == 0
-        assert usage["daily"] == 2 * ((6 * 100 + 200 * 50 + 9) // 10)
+        assert usage["daily"] == 2 * (100 * 0.6 + 50 * 20)  # text in, audio out
 
     asyncio.run(scenario())
     assert marks.count("tts_first_audio") == 1  # logged for the first segment of a reply
@@ -344,6 +347,7 @@ if __name__ == "__main__":
 
 def test_an_abandoned_agent_request_is_settled_from_its_prompt_size(tmp_path):
     store = Store(tmp_path)
+    price(store)
     started = __import__("threading").Event()
     release = __import__("threading").Event()
 

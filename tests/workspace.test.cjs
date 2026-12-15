@@ -63,7 +63,14 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   };
   const requests = [];
   const responses = {
-    "api/status": { demo: false, has_key: true, settings: { model: "fixture" } },
+    "api/status": { demo: false, has_key: true, settings: { model: "fixture" }, costs: {
+      admin_key: true, synced: "2026-12-14T19:00:00+00:00", error: null, unpriced: 1, prices: [
+        { model: "gpt-6-luna", kind: "input", micro_usd: 0.1, line_item: "gpt-6-luna, input", observed: "2026-12-13" },
+        { model: "gpt-live-transcribe", kind: "seconds", micro_usd: 17_000 / 60,
+          line_item: "gpt-live-transcribe", observed: "2026-12-13" },
+        { model: "tts-1", kind: "characters", micro_usd: 15, line_item: "tts", observed: "2026-12-12" },
+      ],
+    } },
     "api/satellites": { enabled: false, paired: [] },
     "api/threads": [latest, thread],
     ["api/threads/" + latest.id]: { thread: latest, turns: [] },
@@ -101,6 +108,18 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   }
   await new Promise(setImmediate);
 
+  // Settings → OpenAI lists OpenAI's prices in the units of its pricing page.
+  assert.deepEqual(get("prices").children.map((item) => item.textContent), [
+    "gpt-6-luna, input: $0.10 per 1M tokens",
+    "gpt-live-transcribe: $0.017 per minute",
+    "tts: $15.00 per 1M characters",
+  ]);
+  assert.equal(get("prices").children[2].title, "tts-1 · last billed 2026-12-12");
+  assert.equal(get("admin-key-status").textContent,
+    "Prices read from OpenAI 14 Dec, 19:00 UTC. 1 call waits for its price.");
+  assert.deepEqual([get("price-list").hidden, get("admin-key-clear").hidden, get("admin-key-panel").hidden],
+    [false, false, false]);
+
   assert.equal(get("thread-list").children[0].children[0].textContent, latest.title);
   // The source and the cost share the line under the title, as in the header.
   const meta = (index) => get("thread-list").children[index].children[2];
@@ -130,6 +149,15 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   assert.equal(meta(1).children[1].textContent, "2.4¢");
   assert.deepEqual([get("thread-cost").textContent, get("thread-cost").title],
     ["2.4¢", "TTS 1.9¢\nText LLM 0.4¢\nSTT 0.1¢"]);
+
+  // While OpenAI has not priced some calls, a conversation shows what it has spent at least.
+  responses["api/threads"] = [{ ...latest, spending: { unpriced: 10_000 } }, {
+    ...thread, spending: { ...thread.spending, speech_reported: 19_200, speech_reserved: 0, unpriced: 10_000 },
+  }];
+  await vm.runInContext("refreshThreads()", context);
+  assert.deepEqual([meta(0).children[1].textContent, meta(0).children[1].title], ["…", "Awaiting OpenAI prices"]);
+  assert.deepEqual([get("thread-cost").textContent, get("thread-cost").title],
+    ["≥2.4¢", "TTS 1.9¢\nText LLM 0.4¢\nSTT 0.1¢\nAwaiting OpenAI prices"]);
 
   await get("thread-list").children[0].listeners.get("click")();
   assert.equal(window.location.hash, "#chat/" + latest.id);
