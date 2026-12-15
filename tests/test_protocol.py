@@ -56,11 +56,11 @@ class StoreTests(unittest.TestCase):
                     "limit": 2_500_000,
                 })
                 self.assertEqual(history["receipts"], [
-                    ("2028-02-01T00:00:00+00:00", 30_000, None, None),
-                    ("2028-02-28T23:59:59+00:00", 10_000, None, None),
-                    ("2028-02-29T00:00:00+00:00", 9_000, None, None),
-                    ("2028-02-29T00:00:50+00:00", 10_000, None, None),
-                    ("2028-02-29T00:01:10.123456+00:00", 27, 120, 30),
+                    ("2028-02-01T00:00:00+00:00", 30_000, None, None, "text_reserved"),
+                    ("2028-02-28T23:59:59+00:00", 10_000, None, None, "speech_estimated"),
+                    ("2028-02-29T00:00:00+00:00", 9_000, None, None, "text_reserved"),
+                    ("2028-02-29T00:00:50+00:00", 10_000, None, None, "live_reported"),
+                    ("2028-02-29T00:01:10.123456+00:00", 27, 120, 30, "text_reported"),
                 ])
                 self.assertEqual(history["daily_breakdown"], {
                     "live_reported": 10_000, "text_reported": 27, "text_reserved": 9_000,

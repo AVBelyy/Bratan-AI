@@ -181,7 +181,7 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["daily"]["limit"], 0)
         self.assertEqual(result["monthly"]["limit"], 100_000)
         self.assertEqual(len(result["receipts"]), 1)
-        self.assertEqual(result["receipts"][0][1:], [3_000, None, None])
+        self.assertEqual(result["receipts"][0][1:], [3_000, None, None, "text_reserved"])
 
 
 class GuardTests(unittest.IsolatedAsyncioTestCase):
