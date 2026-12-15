@@ -75,3 +75,25 @@ test("usage loads categorized receipts for both charts and shows when prices wer
   assert.deepEqual([0, 499, 500, 9_249, 123_456_789].map(context.formatCents),
     ["0.0¢", "<0.1¢", "0.1¢", "0.9¢", "12,345.7¢"]);
 });
+
+test("usage scales both axes to the visible peak with matching ticks", () => {
+  const context = vm.createContext({ window: { setInterval() {} } });
+  vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/usage.js"), "utf8"), context);
+  const { usageAxisScale } = context;
+  const limit = 1_000_000;
+  const [total, totalPercent] = usageAxisScale(67_756, limit);
+  const [stt, sttPercent] = usageAxisScale(42_841, limit);
+  assert.equal(total.max, 80_000);
+  assert.equal(stt.max, 60_000);
+  assert.equal(totalPercent.max, 8);
+  assert.equal(sttPercent.max, 6);
+  assert.equal(sttPercent.interval, (stt.interval / limit) * 100);
+  const [small, smallPercent] = usageAxisScale(8, limit);
+  assert.equal(small.max, 10);
+  assert.equal(small.axisLabel.formatter(small.interval, 1), "<$0.001");
+  assert.equal(small.axisLabel.formatter(2 * small.interval, 2), "");
+  assert.equal(smallPercent.axisLabel.formatter(smallPercent.interval, 1), "<0.1%");
+  assert.ok(usageAxisScale(1_200_000, limit)[0].max > 1_200_000);
+  assert.ok(usageAxisScale(0, limit)[0].max >= limit);
+  assert.equal(usageAxisScale(0, 0)[1].show, false);
+});

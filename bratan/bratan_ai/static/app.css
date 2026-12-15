@@ -295,14 +295,12 @@ dialog::backdrop { background: #0008; }
 /* Keep vertical page scrolling and let the chart handle horizontal gestures and pinches. */
 .usage-plot, .usage-plot canvas, .usage-plot div { touch-action: pan-y !important; }
 .usage-legend { display: flex; justify-content: center; flex-wrap: wrap; gap: .15rem .35rem; }
-.usage-legend button, .usage-total-key {
+.usage-legend button {
   display: inline-flex;
   align-items: center;
   gap: .35rem;
   padding: .35rem .5rem;
   font-size: .78rem;
-}
-.usage-legend button {
   background: transparent;
   border-color: transparent;
 }
