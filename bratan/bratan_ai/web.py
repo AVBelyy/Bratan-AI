@@ -37,13 +37,14 @@ from .inventory import Inventory
 from .journal import HOUSEHOLD, Journal, utcnow
 from .knowledge import Knowledge
 from .options import Options
-from .provider import OpenAIProvider, tool_definitions
+from .provider import OpenAIProvider
 from .reminders import Courier, Reminders
 from .satellite import Satellites, satellite_listener
 from .settings import CHECKED, EFFORTS, SETTINGS, bounds
 from .speech import check_voice
 from .store import NO_KEY, SpendingTab, Store, charged_to
 from .streaming import check_languages
+from .tools import REGISTRY, tool_definitions
 from .voice_session import VoiceSession
 
 STATIC = Path(__file__).with_name("static")
@@ -549,7 +550,7 @@ async def tool_permission(request: Request) -> Response:
     body = await json_body(request)
     name, enabled = body.get("name"), body.get("enabled")
     if (not isinstance(name, str) or type(enabled) is not bool
-            or name not in {item["name"] for item in tool_definitions()}):
+            or name not in REGISTRY):
         raise AppError("Choose a valid tool and enabled state.")
     app.knowledge.set_tool(name, enabled)
     return Response(status_code=204)

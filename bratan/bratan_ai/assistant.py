@@ -14,10 +14,10 @@ from .errors import AppError
 from .history import HistoryAnalysis
 from .home import Entity
 from .journal import utcnow
-from .provider import TOOLS, WRITE_TOOLS, DebugFrame, ModelResult
-from .reminders import REMINDER_TOOLS
-from .setup import SETUP_TOOLS, SETUP_WRITES, HomeSetup
+from .provider import DebugFrame, ModelResult
+from .setup import SETUP_WRITES, HomeSetup
 from .store import Store
+from .tools import REGISTRY, TOOLS, WRITE_TOOLS
 
 
 @dataclass(frozen=True)
@@ -252,27 +252,27 @@ class HomeTools:
         self.on_write_wait = None
         self._definitions = None
 
+    def capabilities(self) -> set[str]:
+        """What this turn has to work with; a tool is offered when it has all it requires."""
+        home = self.home
+        return {name for name, present in (
+            ("knowledge", self.knowledge is not None),
+            ("memory_writes", self.allow_memory),
+            ("journal", self.journal is not None),
+            ("history", home.analysis_statistics is not None
+             and home.analysis_segments is not None),
+            ("reminders", self.reminders is not None),
+            ("setup", self.setup is not None),
+        ) if present}
+
     def available(self):
         """The tools this turn can use at all, from settings and the home's capabilities."""
-        names = {
-            tool["name"]
-            for tool in TOOLS
-            if not self.knowledge or self.knowledge.enabled(tool["name"])
+        present = self.capabilities()
+        return {
+            name for name, tool in REGISTRY.items()
+            if present.issuperset(tool.requires)
+            and (self.knowledge is None or self.knowledge.enabled(name))
         }
-        if not self.allow_memory:
-            names.discard("propose_memory")
-        if not self.knowledge:
-            names.discard("read_knowledge")
-            names.discard("propose_memory")
-        if not self.journal:
-            names.discard("recall_context")
-        if self.home.analysis_statistics is None or self.home.analysis_segments is None:
-            names.difference_update({"analyze_history", "read_history_result"})
-        if self.reminders is None:
-            names.difference_update(REMINDER_TOOLS)
-        if self.setup is None:
-            names.difference_update(SETUP_TOOLS)
-        return names
 
     def allowed(self):
         """The tools the model may call now, as the turn has gone so far."""
@@ -670,110 +670,119 @@ class HomeTools:
     async def _run(self, name, arguments):
         if name not in self.allowed():
             return {"error": "This tool is disabled for the current turn."}
-        if name in SETUP_WRITES:
-            return await self.change_setup(name, arguments)
-        if name == "list_reminders":
-            return self.reminders.list(arguments)
-        if name == "create_reminder":
-            return await self.reminders.create(
-                arguments, user=self.user, speaker_entity=self.speaker_entity,
-                thread_id=self.thread_id,
-            )
-        if name == "update_reminder":
-            return await self.reminders.update(
-                arguments, user=self.user, speaker_entity=self.speaker_entity,
-            )
-        if name == "find_home_setup":
-            return await self.setup.find(arguments, await self.catalog())
-        if name == "inspect_automation":
-            return await self.setup.inspect(arguments, await self.catalog())
-        if name == "control_home":
-            return await self.control_home(arguments)
-        if name == "read_home":
-            return await self.read_home(arguments)
-        if name == "find_entities":
-            return await self.find_entities(arguments)
-        if name == "read_knowledge":
-            result = self.knowledge.read(
-                self.user,
-                arguments.get("reference"),
-                0 if arguments.get("offset") is None else arguments["offset"],
-                thread_id=self.thread_id,
-            )
-            identities = {entity.identity: entity_handle(entity) for entity in await self.catalog()}
-            for memory in result.get("items", [result]):
-                if reference := memory.pop("entity_ref", None):
-                    memory["entity_handle"] = identities.get(reference)
-            return result
-        if name == "analyze_history":
-            return await self.history_analysis.analyze(
-                arguments, {entity_handle(e): e for e in await self.catalog()}
-            )
-        if name == "read_history_result":
-            return self.history_analysis.read(arguments)
-        if name == "propose_memory":
-            identifier = self.knowledge.save(arguments.get("text"), self.user, "requested")
-            return {"status": "saved", "memory_id": identifier}
-        if name == "recall_context":
-            identifier, offset = arguments.get("observation_id"), arguments.get("offset") or 0
-            if (
-                (identifier is not None and (type(identifier) is not int or identifier < 1))
-                or type(offset) is not int
-                or offset < 0
-            ):
-                raise AppError("Choose a saved observation id or page offset.")
-            item = self.journal.recall(self.thread_id, self.user, identifier, offset)
-            content = item.pop("content", [])
-            if content and self.attachments:
-                raise AppError("Retrieve one saved image per tool round.")
-            self.attachments.extend(content)
-            return item
+        return await getattr(self, name)(arguments)
+
+    async def find_home_setup(self, arguments):
+        return await self.setup.find(arguments, await self.catalog())
+
+    async def update_device_setup(self, arguments):
+        return await self.change_setup("update_device_setup", arguments)
+
+    async def update_room_setup(self, arguments):
+        return await self.change_setup("update_room_setup", arguments)
+
+    async def inspect_automation(self, arguments):
+        return await self.setup.inspect(arguments, await self.catalog())
+
+    async def create_reminder(self, arguments):
+        return await self.reminders.create(
+            arguments, user=self.user, speaker_entity=self.speaker_entity,
+            thread_id=self.thread_id,
+        )
+
+    async def update_reminder(self, arguments):
+        return await self.reminders.update(
+            arguments, user=self.user, speaker_entity=self.speaker_entity,
+        )
+
+    async def list_reminders(self, arguments):
+        return self.reminders.list(arguments)
+
+    async def read_knowledge(self, arguments):
+        result = self.knowledge.read(
+            self.user,
+            arguments.get("reference"),
+            0 if arguments.get("offset") is None else arguments["offset"],
+            thread_id=self.thread_id,
+        )
+        identities = {entity.identity: entity_handle(entity) for entity in await self.catalog()}
+        for memory in result.get("items", [result]):
+            if reference := memory.pop("entity_ref", None):
+                memory["entity_handle"] = identities.get(reference)
+        return result
+
+    async def propose_memory(self, arguments):
+        identifier = self.knowledge.save(arguments.get("text"), self.user, "requested")
+        return {"status": "saved", "memory_id": identifier}
+
+    async def analyze_history(self, arguments):
+        return await self.history_analysis.analyze(
+            arguments, {entity_handle(e): e for e in await self.catalog()}
+        )
+
+    async def read_history_result(self, arguments):
+        return self.history_analysis.read(arguments)
+
+    async def recall_context(self, arguments):
+        identifier, offset = arguments.get("observation_id"), arguments.get("offset") or 0
+        if (
+            (identifier is not None and (type(identifier) is not int or identifier < 1))
+            or type(offset) is not int
+            or offset < 0
+        ):
+            raise AppError("Choose a saved observation id or page offset.")
+        item = self.journal.recall(self.thread_id, self.user, identifier, offset)
+        content = item.pop("content", [])
+        if content and self.attachments:
+            raise AppError("Retrieve one saved image per tool round.")
+        self.attachments.extend(content)
+        return item
+
+    async def request_camera(self, arguments):
         entity = await self.exact(arguments.get("handle"))
         if entity is None:
             raise AppError("Choose an exact discovered entity handle.", 404)
-        if name == "request_camera":
-            if entity.domain != "camera":
-                raise AppError("Choose a camera entity.")
-            power = await self.exact(arguments.get("power_handle"))
-            if arguments.get("power_handle") and power is None:
-                raise AppError("The camera power switch is unavailable.")
-            if power is None and entity.camera_power:
-                power = next(
-                    (e for e in await self.catalog() if e.identity == entity.camera_power), None
-                )
-                if power is None:
-                    raise AppError("The configured camera power control is unavailable.", 409)
-            validate_camera_power(entity, power)
-            if power and power.state == "on":
-                power = None  # No power change is needed or included in the consent plan.
-            if camera_mode(self.store, entity) == "block":
-                raise AppError("Camera captures are blocked.", 403)
-            if entity.state in {"off", "unknown", "unavailable"} and not power:
-                raise AppError(
-                    "The camera is off or unavailable; select its registered power switch or "
-                    "enable it first."
-                )
-            if (
-                power
-                and control_mode(self.store, ((power, "on"),), await self.catalog())[0] == "block"
-            ):
-                raise AppError("Camera power control is blocked.", 403)
-            self.proposal = Proposal(
-                entity,
-                "camera",
-                self.user,
-                time.monotonic() + 90,
-                camera=True,
-                power=power,
-                question=self.request_text[:500],
+        if entity.domain != "camera":
+            raise AppError("Choose a camera entity.")
+        power = await self.exact(arguments.get("power_handle"))
+        if arguments.get("power_handle") and power is None:
+            raise AppError("The camera power switch is unavailable.")
+        if power is None and entity.camera_power:
+            power = next(
+                (e for e in await self.catalog() if e.identity == entity.camera_power), None
             )
-            return {
-                "status": "waiting_for_user_confirmation",
-                "camera": entity.name,
-                "will_enable_camera": bool(power),
-                "will_send_one_frame_to_openai": True,
-            }
-        raise AppError("Unknown tool.")
+            if power is None:
+                raise AppError("The configured camera power control is unavailable.", 409)
+        validate_camera_power(entity, power)
+        if power and power.state == "on":
+            power = None  # No power change is needed or included in the consent plan.
+        if camera_mode(self.store, entity) == "block":
+            raise AppError("Camera captures are blocked.", 403)
+        if entity.state in {"off", "unknown", "unavailable"} and not power:
+            raise AppError(
+                "The camera is off or unavailable; select its registered power switch or "
+                "enable it first."
+            )
+        if (
+            power
+            and control_mode(self.store, ((power, "on"),), await self.catalog())[0] == "block"
+        ):
+            raise AppError("Camera power control is blocked.", 403)
+        self.proposal = Proposal(
+            entity,
+            "camera",
+            self.user,
+            time.monotonic() + 90,
+            camera=True,
+            power=power,
+            question=self.request_text[:500],
+        )
+        return {
+            "status": "waiting_for_user_confirmation",
+            "camera": entity.name,
+            "will_enable_camera": bool(power),
+            "will_send_one_frame_to_openai": True,
+        }
 
 
 def cache_breakpoint(message):
@@ -988,7 +997,7 @@ async def reply(
                 {
                     "catalog_entities": len(tools.entities or []),
                     "context_bytes": len(json.dumps(context, ensure_ascii=False).encode()),
-                    "tools": sorted(tools.allowed() & {tool["name"] for tool in TOOLS}),
+                    "tools": sorted(tools.allowed()),
                     "mcp": tools.home.mcp.state if tools.home.mcp else "not_configured",
                 },
             ).view(),
@@ -1102,10 +1111,8 @@ async def reply(
 class DemoProvider:
     """A deterministic demo using the same tool loop with synthetic devices."""
 
-    async def stream(
-        self, items: list[dict], allowed=None, *, debug=False, definitions=None
-    ):
-        del allowed
+    async def stream(self, items: list[dict], allowed=None, *, definitions, debug=False):
+        del allowed, definitions
         if debug:
             yield DebugFrame("Demo request", {"input": items})
         prompt = next(item["content"] for item in reversed(items) if item.get("role") == "user")

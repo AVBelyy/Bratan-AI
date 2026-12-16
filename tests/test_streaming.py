@@ -15,6 +15,7 @@ from bratan_ai.provider import OpenAIProvider
 from bratan_ai.speech import SpeechStream
 from bratan_ai.store import Store
 from bratan_ai.streaming import LiveTranscriber, Resampler, SentenceChunker
+from bratan_ai.tools import TOOLS
 from openai_prices import price
 from test_consent import Home
 
@@ -336,7 +337,7 @@ def test_agent_requests_cache_the_stable_prefix_explicitly(tmp_path):
         provider = OpenAIProvider(store)
         with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch.object(
                 provider, "_events", plain_events):
-            async for _ in provider.stream([{"role": "user", "content": "x"}]):
+            async for _ in provider.stream([{"role": "user", "content": "x"}], definitions=[]):
                 pass
 
     asyncio.run(consent_like())
@@ -363,7 +364,9 @@ def test_an_abandoned_agent_request_is_settled_from_its_prompt_size(tmp_path):
         with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch.object(
                 provider, "_events", events):
             async def consume():
-                async for _ in provider.stream([{"role": "user", "content": "x" * 4000}]):
+                async for _ in provider.stream(
+                    [{"role": "user", "content": "x" * 4000}], definitions=TOOLS,
+                ):
                     pass
             task = asyncio.create_task(consume())
             while not started.is_set():
@@ -466,7 +469,9 @@ def test_a_failed_model_stream_is_raised_on_the_event_loop(tmp_path):
         with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch.object(
                 model, "_events", events):
             with pytest.raises(AppError, match="interrupted"):
-                async for item in model.stream([{"role": "user", "content": "x"}]):
+                async for item in model.stream(
+                    [{"role": "user", "content": "x"}], definitions=TOOLS,
+                ):
                     received.append(item)
         assert received == ["Част"]
 

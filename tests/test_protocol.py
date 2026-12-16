@@ -7,8 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from bratan_ai.errors import AppError
-from bratan_ai.provider import TOOLS, CacheOptionsRejected, OpenAIProvider
+from bratan_ai.provider import CacheOptionsRejected, OpenAIProvider
 from bratan_ai.store import DEFAULT_MODELS, Store
+from bratan_ai.tools import TOOLS
 from bratan_ai.web import VoiceTickets
 from openai_prices import price
 
@@ -147,7 +148,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 provider, "_events", fixture,
             ):
                 events = [event async for event in provider.stream(
-                    [{"role": "user", "content": "Hi"}],
+                    [{"role": "user", "content": "Hi"}], definitions=TOOLS,
                 )]
             self.assertEqual(events[0], "Hello")
             self.assertEqual(captured["model"], DEFAULT_MODELS["model"])
@@ -176,7 +177,9 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 provider, "_events", fixture,
             ):
                 for _ in range(2):
-                    async for _ in provider.stream([{"role": "developer", "content": [part]}]):
+                    async for _ in provider.stream(
+                        [{"role": "developer", "content": [part]}], definitions=TOOLS,
+                    ):
                         pass
             # The model rejected explicit caching once; the same context followed without it.
             self.assertEqual(len(sent), 3)
@@ -237,7 +240,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             ):
                 for allowed in (None, {tool["name"] for tool in TOOLS}, {"read_home", "unknown"},
                                 set()):
-                    async for _ in provider.stream([], allowed):
+                    async for _ in provider.stream([], allowed, definitions=TOOLS):
                         pass
             self.assertTrue(all(body["tools"] == TOOLS for body in sent))
             self.assertEqual([body["tool_choice"] for body in sent[:2]], ["auto", "auto"])

@@ -17,7 +17,7 @@ from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant, HomeBase
 from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.options import Options
-from bratan_ai.provider import ModelResult, tool_definitions
+from bratan_ai.provider import ModelResult
 from bratan_ai.reminders import (
     REMINDER_TOOLS,
     Courier,
@@ -29,6 +29,8 @@ from bratan_ai.reminders import (
     spoken_phrase,
 )
 from bratan_ai.store import Store
+from bratan_ai.toolkit import names
+from bratan_ai.tools import tool_definitions
 from bratan_ai.voice_session import MIC_BLOCK
 from bratan_ai.web import create_app
 from websockets.exceptions import ConnectionClosed
@@ -378,10 +380,11 @@ def test_the_agent_sees_reminder_tools_and_upcoming_reminders_after_the_clock(tm
 
     async def scenario():
         reminders, store, home = book(tmp_path)
-        assert {item["name"] for item in tool_definitions()} >= REMINDER_TOOLS
-        assert not HomeTools(home, store, "user-alex").allowed() & REMINDER_TOOLS
+        reminder_tools = names(REMINDER_TOOLS)
+        assert {item["name"] for item in tool_definitions()} >= reminder_tools
+        assert not HomeTools(home, store, "user-alex").allowed() & reminder_tools
         tools = HomeTools(home, store, "user-alex", reminders=reminders)
-        assert REMINDER_TOOLS <= tools.allowed()
+        assert reminder_tools <= tools.allowed()
         provider = Provider()
         assert [event async for event in reply(provider, tools, [])] == []
         assert not any("Upcoming reminders" in str(item["content"]) for item in provider.items)

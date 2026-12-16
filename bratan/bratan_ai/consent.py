@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from .errors import AppError
-from .provider import DebugFrame, ModelResult, function
+from .provider import DebugFrame, ModelResult
+from .toolkit import function
 
 INSTRUCTIONS = """
 You check whether a user's own CURRENT message authorizes an exact action plan. You do not plan

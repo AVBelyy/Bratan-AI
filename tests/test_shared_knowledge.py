@@ -10,8 +10,9 @@ from bratan_ai.context import entity_handle
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.knowledge import Knowledge
-from bratan_ai.provider import ModelResult, tool_definitions
+from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
+from bratan_ai.tools import tool_definitions
 from test_agent_context import Home
 
 

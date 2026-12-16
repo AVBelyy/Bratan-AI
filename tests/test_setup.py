@@ -12,6 +12,7 @@ from bratan_ai.mcp import ADMIN_READS, ADMIN_WRITES, HomeSetupMCP, SetupMCPClien
 from bratan_ai.provider import ModelResult
 from bratan_ai.setup import SETUP_TOOLS
 from bratan_ai.store import Store
+from bratan_ai.toolkit import names
 from bratan_ai.voice import VoiceConversation
 from bratan_ai.web import create_app
 from test_app import HTTP
@@ -287,7 +288,7 @@ def test_setup_does_not_guess_or_replay_writes(tmp_path, failure):
             assert "error" in await tools.run("update_device_setup", args)
         else:
             assert not home.setup_mcp.writes
-        assert not (HomeTools(home, tools.store, "speaker").allowed() & SETUP_TOOLS)
+        assert not (HomeTools(home, tools.store, "speaker").allowed() & names(SETUP_TOOLS))
 
     asyncio.run(scenario())
 

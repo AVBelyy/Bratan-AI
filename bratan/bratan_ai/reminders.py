@@ -32,12 +32,11 @@ from websockets.exceptions import WebSocketException
 
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
-from .provider import tools_in
 from .settings import PARTS_OF_DAY, URGENCIES
 from .speech import SPEECH_RATE, stream_reply
+from .toolkit import NULL_STRING, STRING, Tool, enum, function, object_schema
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("reminders")
-REMINDER_TOOLS = tools_in("reminders")
 UPCOMING = ("scheduled", "delivering")
 MAX_TEXT = 200
 MAX_SPOKEN = 300
@@ -46,6 +45,90 @@ CONTEXT_ITEMS = 8
 HORIZON = timedelta(days=366)
 # A delay keeps the unit the user said it in, so the model never converts '30 seconds'.
 DELAY_UNITS = {"seconds": 1, "minutes": 60, "hours": 3600, "days": 86400, "weeks": 604800}
+DELIVERIES = ("push", "speaker")
+WHEN = {
+    **object_schema({
+        "date": {"type": ["string", "null"],
+                 "description": "YYYY-MM-DD of the day the user names (tomorrow, the day after "
+                 "tomorrow, on Friday, on the 18th), counted from the HA clock and weekday; null "
+                 "only when no day is named, for the next occurrence of the time."},
+        "time": {"type": ["string", "null"], "description": "HH:MM, 24-hour, when stated."},
+        "part_of_day": {"type": ["string", "null"], "enum": [*PARTS_OF_DAY, None],
+                        "description": "For a vague time such as 'in the evening'; time stays "
+                        "null."},
+        "delay": {"type": ["number", "null"],
+                  "description": "For a delay such as 'in 30 seconds', 'in 2 hours' or 'in 3 "
+                  "days': the amount as said, in delay_unit; date, time and part_of_day stay "
+                  "null."},
+        "delay_unit": {"type": ["string", "null"], "enum": [*DELAY_UNITS, None],
+                       "description": "The unit the user said the delay in; do not convert."},
+    }),
+    "description": "HA local time. Fill the fields the user gave and set the rest to null.",
+}
+REMINDER_TOOLS = (
+    Tool(
+        function(
+            "create_reminder",
+            "Schedule a reminder when the user asks to be reminded. A reminder fires once: there "
+            "are no repeating reminders, so for 'every day' or 'on weekdays' create only the next "
+            "one and say plainly that it will not repeat. It arrives as a push on the "
+            "recipient's phone. It is said on a home speaker instead only when the user names the "
+            "room to say it in (room) or asks for the speaker, e.g. 'on the speaker' (delivery "
+            "speaker; from a speaker that means this speaker). A room where the task happens, as "
+            "in 'water the plants in the living room', is not a delivery room. text: what to "
+            "remind about, short, in the user's language, without the time ('go to the store'). "
+            "person: null for the requester, else the household member's name. urgency: normal "
+            "unless the user calls it urgent or important, or asks for a silent one (quiet). "
+            "icon: an MDI icon for the task, such as mdi:cart, or null. spoken: for a speaker, "
+            "the sentence it will say when the reminder is due, in the language that fits this "
+            "conversation; address the recipient by name if you know it, say what to do, and "
+            "leave out the time; null for a push. A status other than scheduled created "
+            "nothing: ask one short question. On success confirm when it is due as returned "
+            "(local time, or from_now for a delay) and where it will sound.",
+            {
+                "text": STRING,
+                "when": WHEN,
+                "person": NULL_STRING,
+                "delivery": enum(*DELIVERIES),
+                "room": NULL_STRING,
+                "urgency": enum(*URGENCIES),
+                "icon": NULL_STRING,
+                "spoken": NULL_STRING,
+            },
+        ),
+        writes=True, requires=("reminders",),
+    ),
+    Tool(
+        function(
+            "update_reminder",
+            "Change, finish or cancel a reminder by its id from the upcoming reminders or "
+            "list_reminders. change: give only what changes and null for the rest; a new when "
+            "also reschedules a delivered reminder (snooze). With a new text, or when it moves to "
+            "a speaker, give spoken as in create_reminder. done marks it completed; cancel "
+            "removes it.",
+            {
+                "id": STRING,
+                "operation": enum("change", "done", "cancel"),
+                "when": {"anyOf": [{"type": "null"}, WHEN]},
+                "text": NULL_STRING,
+                "delivery": {"type": ["string", "null"], "enum": [*DELIVERIES, None]},
+                "room": NULL_STRING,
+                "urgency": {"type": ["string", "null"], "enum": [*URGENCIES, None]},
+                "spoken": NULL_STRING,
+            },
+        ),
+        writes=True, requires=("reminders",),
+    ),
+    Tool(
+        function(
+            "list_reminders",
+            "List reminders with ids, local times, recipients and where they sound: upcoming, or "
+            "recent ones (delivered, done, cancelled or failed in the last 7 days) with outcomes.",
+            {"scope": enum("upcoming", "recent")},
+        ),
+        requires=("reminders",),
+    ),
+)
 LATE = timedelta(minutes=2)  # A later push shows the time it was due.
 STALE = timedelta(hours=1)  # Too late to say aloud: the phone gets it instead.
 SPEAKER_WAIT = 120  # How long a reminder waits for a speaker that is in a conversation.
@@ -405,7 +488,7 @@ class Reminders:
         urgency = arguments.get("urgency") or "normal"
         delivery = arguments.get("delivery") or "push"
         room = arguments.get("room")
-        if urgency not in URGENCIES or delivery not in ("push", "speaker"):
+        if urgency not in URGENCIES or delivery not in DELIVERIES:
             raise AppError("Choose a valid urgency and delivery.")
         if room is not None and (not isinstance(room, str) or len(room) > 80):
             raise AppError("Name the room in at most 80 characters.")
@@ -517,7 +600,7 @@ class Reminders:
             if room is not None and (not isinstance(room, str) or len(room) > 80):
                 raise AppError("Name the room in at most 80 characters.")
             room = (room or "").strip() or None
-            if delivery not in (None, "push", "speaker"):
+            if delivery is not None and delivery not in DELIVERIES:
                 raise AppError("Choose push or speaker.")
             if room or delivery == "speaker":
                 speaker, question = choose_speaker(room, speaker_entity, await self.speakers())

@@ -7,10 +7,60 @@ from dataclasses import dataclass
 
 from .context import entity_handle, local_reading
 from .errors import AppError
-from .provider import tools_in
+from .toolkit import NULL_STRING, OFFSET, STRING, Tool, enum, function, names
 
-SETUP_WRITES = tools_in("setup", writes=True)
-SETUP_TOOLS = tools_in("setup")
+SETUP_TOOLS = (
+    Tool(
+        function(
+            "find_home_setup",
+            "Find registered HA devices, rooms (including empty rooms), or existing labels. "
+            "Use this or find_entities to resolve names and aliases before editing setup. "
+            "Results contain exact IDs and, for devices, handles usable by existing entity tools.",
+            {"kind": enum("device", "room", "label"), "query": NULL_STRING, "offset": OFFSET},
+        ),
+        requires=("setup",),
+    ),
+    Tool(
+        function(
+            "update_device_setup",
+            "On an explicit request, move or rename one registered HA device or add an existing "
+            "label. Device is an exact device ID, an exact entity handle/ID on the device, or a "
+            "unique exact catalog name or alias. Room and label accept exact IDs or unique names "
+            "(including registered room aliases). Use null for unchanged fields. Ask if ambiguous. "
+            "Use control_home for ordinary operation and update_room_setup for room changes.",
+            {"device": STRING, "room": NULL_STRING, "new_name": NULL_STRING,
+             "add_label": NULL_STRING},
+        ),
+        writes=True, requires=("setup",),
+    ),
+    Tool(
+        function(
+            "update_room_setup",
+            "On an explicit request, create a Home Assistant room with new_name, or update a "
+            "room's name or add one spoken alias while preserving existing aliases. Resolve the "
+            "target using its exact room ID, name, or unique alias. Other fields are null.",
+            {"operation": enum("create", "update"), "room": NULL_STRING,
+             "new_name": NULL_STRING, "add_alias": NULL_STRING},
+        ),
+        writes=True, requires=("setup",),
+    ),
+    Tool(
+        function(
+            "inspect_automation",
+            "Read existing automation setup and runs; never runs an automation. List discovers "
+            "automation IDs (all other fields null except offset). Config gives triggers, "
+            "conditions and actions. Traces lists retained runs; trace reads one exact trace_id "
+            "from those runs. For the last three operations, use an exact automation entity ID, "
+            "entity handle, or unique exact automation name/alias. Use find_entities with "
+            "entity_type=automation to resolve aliases. Use null for unused fields. No stored "
+            "trace is not proof it never ran.",
+            {"operation": enum("list", "config", "traces", "trace"),
+             "automation": NULL_STRING, "trace_id": NULL_STRING, "offset": OFFSET},
+        ),
+        requires=("setup",),
+    ),
+)
+SETUP_WRITES = names(SETUP_TOOLS, writes=True)
 AUTOMATION_ID = re.compile(r"automation\.[a-z0-9_]+")
 TRACE_ID = re.compile(r"automation:[a-zA-Z0-9_-]{4,64}")
 PRIVATE_FIELD = re.compile(

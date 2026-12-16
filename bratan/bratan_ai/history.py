@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .errors import AppError
 from .history_compute import MAX_BYTES, MAX_ROWS, METRICS, AnalysisError, number, timestamp
 from .journal import utcnow
+from .toolkit import NULL_STRING, OFFSET, STRING, Tool, enum, function, object_schema
 
 MAX_TARGETS = 4
 TURN_SOURCE_ROWS = 16_384
@@ -21,31 +22,16 @@ MAX_OUTPUT_ROWS = 40
 CACHE_BYTES = 48_000_000
 
 
-def schema(properties):
-    return {
-        "type": "object",
-        "properties": properties,
-        "required": list(properties),
-        "additionalProperties": False,
-    }
-
-
-def enum(*values):
-    return {"type": "string", "enum": list(values)}
-
-
-STRING = {"type": "string"}
-NULL_STRING = {"type": ["string", "null"]}
 INTEGER = {"type": "integer"}
 VALUE = {"type": ["number", "string"]}
-PREDICATE = schema(
+PREDICATE = object_schema(
     {"op": enum("eq", "ne", "lt", "lte", "gt", "gte"), "value": VALUE, "unit": NULL_STRING}
 )
 PERIODS = [
-    schema({"type": enum("all_available")}),
-    schema({"type": enum("interval"), "start": STRING, "end": NULL_STRING}),
-    schema({"type": enum("rolling"), "hours": {"type": "number", "exclusiveMinimum": 0}}),
-    schema(
+    object_schema({"type": enum("all_available")}),
+    object_schema({"type": enum("interval"), "start": STRING, "end": NULL_STRING}),
+    object_schema({"type": enum("rolling"), "hours": {"type": "number", "exclusiveMinimum": 0}}),
+    object_schema(
         {
             "type": enum("calendar"),
             "unit": enum("hour", "day", "week", "month", "year"),
@@ -55,24 +41,26 @@ PERIODS = [
     ),
 ]
 ANALYSES = [
-    schema(
+    object_schema(
         {"type": enum("aggregate"), "metrics": {"type": "array", "items": enum(*sorted(METRICS))}}
     ),
-    schema(
+    object_schema(
         {
             "type": enum("series"),
             "bucket": enum("5minute", "hour", "day", "week", "month"),
             "metrics": {"type": "array", "items": enum(*sorted(METRICS))},
         }
     ),
-    schema({"type": enum("duration"), "predicate": PREDICATE}),
-    schema({"type": enum("transitions"), "from_state": NULL_STRING, "to_state": NULL_STRING}),
+    object_schema({"type": enum("duration"), "predicate": PREDICATE}),
+    object_schema(
+        {"type": enum("transitions"), "from_state": NULL_STRING, "to_state": NULL_STRING}
+    ),
 ]
 ORDER = enum("ascending", "descending")
 TRANSFORMS = [
-    schema({"op": enum("subtract"), "left": STRING, "right": STRING, "as": STRING}),
-    schema({"op": enum("sort"), "by": STRING, "order": ORDER}),
-    schema(
+    object_schema({"op": enum("subtract"), "left": STRING, "right": STRING, "as": STRING}),
+    object_schema({"op": enum("sort"), "by": STRING, "order": ORDER}),
+    object_schema(
         {
             "op": enum("top_k"),
             "by": STRING,
@@ -80,7 +68,7 @@ TRANSFORMS = [
             "k": {"type": "integer", "minimum": 1, "maximum": 100},
         }
     ),
-    schema(
+    object_schema(
         {
             "op": enum("filter"),
             "column": STRING,
@@ -88,7 +76,7 @@ TRANSFORMS = [
             "value": VALUE,
         }
     ),
-    schema(
+    object_schema(
         {
             "op": enum("rolling_mean"),
             "column": STRING,
@@ -96,47 +84,45 @@ TRANSFORMS = [
             "as": STRING,
         }
     ),
-    schema({"op": enum("difference"), "column": STRING, "as": STRING}),
-    schema(
+    object_schema({"op": enum("difference"), "column": STRING, "as": STRING}),
+    object_schema(
         {"op": enum("compare"), "column": STRING, "left": STRING, "right": STRING, "as": STRING}
     ),
 ]
-HISTORY_TOOLS = [
-    {
-        "type": "function",
-        "name": "analyze_history",
-        "strict": True,
-        "description": "Analyze discovered entities' history with aggregate, series, "
-        "duration or transitions. "
-        "Targets accept returned entity_ handles or exact discovered "
-        "entity_id values; prefer handles. "
-        "Choose an explicit period; calendar periods use HA's timezone "
-        "(offset -1 means previous period). "
-        "min/max/mean use retained HA statistics; bounded min/max can fall back to raw states. "
-        "last returns the numeric raw state immediately before the period "
-        "ends, or null if unknown; "
-        "use last for a past daily/resetting counter, not max or transitions. "
-        "time_mean integrates numeric raw state durations; change is "
-        "meter consumption from recorded sums. duration returns seconds "
-        "matching a predicate (supply the "
-        "display unit for numeric thresholds); transitions counts actual "
-        "from/to changes, not an initial state. "
-        "Transforms run after the base analysis: subtract, compare "
-        "targets, difference, rolling_mean (window "
-        "in consecutive buckets), filter, sort, top_k. Nulls stay "
-        "unknown. For a follow-up, pass previous_result "
-        "and null for unchanged targets/period/analysis/transforms. A "
-        "supplied transforms array REPLACES the "
-        "previous pipeline over its FULL BASE data, never over a "
-        "truncated preview or top-k subset. [] clears "
-        "transforms. Period bounds stay frozen unless replaced or "
-        "refresh=true. Read status, coverage and "
-        "accuracy; never treat requested dates as retention. Limits may "
-        "require a narrower request; never "
-        "silently change dates or precision. Results and unsuccessful "
-        "valid requests have durable result_ref "
-        "handles within this thread. Exact occurrence times are unavailable from statistics.",
-        "parameters": schema(
+HISTORY_TOOLS = (
+    Tool(
+        function(
+            "analyze_history",
+            "Analyze discovered entities' history with aggregate, series, "
+            "duration or transitions. "
+            "Targets accept returned entity_ handles or exact discovered "
+            "entity_id values; prefer handles. "
+            "Choose an explicit period; calendar periods use HA's timezone "
+            "(offset -1 means previous period). "
+            "min/max/mean use retained HA statistics; bounded min/max can fall back to raw states. "
+            "last returns the numeric raw state immediately before the period "
+            "ends, or null if unknown; "
+            "use last for a past daily/resetting counter, not max or transitions. "
+            "time_mean integrates numeric raw state durations; change is "
+            "meter consumption from recorded sums. duration returns seconds "
+            "matching a predicate (supply the "
+            "display unit for numeric thresholds); transitions counts actual "
+            "from/to changes, not an initial state. "
+            "Transforms run after the base analysis: subtract, compare "
+            "targets, difference, rolling_mean (window "
+            "in consecutive buckets), filter, sort, top_k. Nulls stay "
+            "unknown. For a follow-up, pass previous_result "
+            "and null for unchanged targets/period/analysis/transforms. A "
+            "supplied transforms array REPLACES the "
+            "previous pipeline over its FULL BASE data, never over a "
+            "truncated preview or top-k subset. [] clears "
+            "transforms. Period bounds stay frozen unless replaced or "
+            "refresh=true. Read status, coverage and "
+            "accuracy; never treat requested dates as retention. Limits may "
+            "require a narrower request; never "
+            "silently change dates or precision. Results and unsuccessful "
+            "valid requests have durable result_ref "
+            "handles within this thread. Exact occurrence times are unavailable from statistics.",
             {
                 "previous_result": NULL_STRING,
                 "targets": {
@@ -155,24 +141,24 @@ HISTORY_TOOLS = [
                 },
                 "allow_approximation": {"type": ["boolean", "null"]},
                 "refresh": {"type": "boolean"},
-            }
+            },
         ),
-    },
-    {
-        "type": "function",
-        "name": "read_history_result",
-        "strict": True,
-        "description": "Read a saved analysis result or the next page using result_ref "
-        "and next_offset. "
-        "No new HA query occurs. For corrections or another calculation, "
-        "use analyze_history(previous_result=ref). "
-        "Offsets index the complete computed result; coverage and the "
-        "original request accompany every page.",
-        "parameters": schema(
-            {"result_ref": STRING, "offset": {"type": ["integer", "null"], "minimum": 0}}
+        requires=("history",),
+    ),
+    Tool(
+        function(
+            "read_history_result",
+            "Read a saved analysis result or the next page using result_ref "
+            "and next_offset. "
+            "No new HA query occurs. For corrections or another calculation, "
+            "use analyze_history(previous_result=ref). "
+            "Offsets index the complete computed result; coverage and the "
+            "original request accompany every page.",
+            {"result_ref": STRING, "offset": OFFSET},
         ),
-    },
-]
+        requires=("history",),
+    ),
+)
 
 
 def validate_object(value, choices):

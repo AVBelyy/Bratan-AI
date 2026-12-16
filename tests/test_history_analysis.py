@@ -10,14 +10,15 @@ from unittest.mock import AsyncMock
 import pytest
 from bratan_ai.assistant import HomeTools, entity_handle, reply
 from bratan_ai.errors import AppError
-from bratan_ai.history import HISTORY_TOOLS, HistoryAnalysis, resolve_period
+from bratan_ai.history import HistoryAnalysis, resolve_period
 from bratan_ai.history_compute import AnalysisError, compute
 from bratan_ai.home import Entity, HomeAssistant, HomeBase
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.options import Options
-from bratan_ai.provider import ModelResult, tool_definitions
+from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
+from bratan_ai.tools import TOOLS, tool_definitions
 from bratan_ai.voice import VoiceConversation
 from test_voice import spoken_turn
 
@@ -511,7 +512,7 @@ def test_tool_schema_is_strict_and_keeps_operations_discriminated():
             for child in value:
                 walk(child)
 
-    walk(HISTORY_TOOLS)
+    walk(TOOLS)
 
 
 def test_discovered_entity_ids_normalize_to_handles_and_bad_identifiers_do_not_claim_data_loss(
