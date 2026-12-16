@@ -142,7 +142,9 @@ async def check_session(url: str, key: str, session: dict, subject: str) -> str 
     raise AppError(f"OpenAI closed the connection while checking the {subject}.", 502)
 
 
-async def check_voice(key: str, voice: str, *, model: str = DEFAULT_MODELS["tts_model"]) -> str | None:
+async def check_voice(
+    key: str, voice: str, *, model: str = DEFAULT_MODELS["tts_model"]
+) -> str | None:
     """OpenAI's reason the reply model cannot use this voice, or None when it can."""
     return await check_session(speech_socket(model), key, {
         "type": "realtime", "audio": {"output": {"voice": voice}}}, "reply voice")

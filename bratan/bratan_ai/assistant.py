@@ -55,7 +55,8 @@ RESTRICTION = ("allow", "consent", "confirm", "block")
 
 
 def permission(rules, domain, area, default):
-    """The mode for one device type in one room; an unassigned device takes the strictest room rule."""
+    """The mode for one device type in one room. An unassigned device takes the strictest room
+    rule."""
     mode = rules.get((domain, area), rules.get((domain, ""), default))
     if not area:
         exceptions = (value for (kind, room), value in rules.items() if kind == domain and room)
@@ -887,7 +888,8 @@ async def run_calls(tools: HomeTools, calls: list[dict]) -> dict[str, dict]:
         try:
             arguments = json.loads(call.get("arguments", "{}"))
             async with slots:
-                return await tools.run(call["name"], arguments if isinstance(arguments, dict) else {})
+                return await tools.run(
+                    call["name"], arguments if isinstance(arguments, dict) else {})
         except json.JSONDecodeError:
             return {"error": "Invalid tool arguments."}
         except AppError as error:

@@ -90,14 +90,16 @@ async def settings(request: Request) -> Response:
 
     if "reply_voice" in body or "tts_model" in changed:
         reply_voice = body.get("reply_voice", prior["reply_voice"])
-        if not isinstance(reply_voice, str) or not re.fullmatch(r"[\w.-]{1,64}", reply_voice.strip()):
+        if (not isinstance(reply_voice, str)
+                or not re.fullmatch(r"[\w.-]{1,64}", reply_voice.strip())):
             raise AppError(SETTINGS["reply_voice"].message)
         reply_voice = reply_voice.strip().lower()
         tts_model = changed.get("tts_model", prior["tts_model"])
         if (reply_voice, tts_model) != (prior["reply_voice"], prior["tts_model"]) and not app.demo:
             if key := app.store.api_key():
                 if reason := await check_voice(key, reply_voice, model=tts_model):
-                    raise AppError(f"OpenAI cannot speak replies with {tts_model} and voice “{reply_voice}”: {reason}")
+                    raise AppError(f"OpenAI cannot speak replies with {tts_model} and voice "
+                                   f"“{reply_voice}”: {reason}")
             elif reply_voice != prior["reply_voice"]:
                 raise AppError(NO_KEY)
             changed.update(reply_voice=reply_voice, tts_model=tts_model)

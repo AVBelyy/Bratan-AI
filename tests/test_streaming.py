@@ -202,7 +202,8 @@ def test_cancelled_commit_keeps_later_commits_aligned(tmp_path):
         store = Store(tmp_path)
         socket = Socket()
         with patch("bratan_ai.streaming.connect", connected(socket)):
-            transcriber = LiveTranscriber(store, "fixture", lambda *a, **f: None, model="alternate-stt")
+            transcriber = LiveTranscriber(
+                store, "fixture", lambda *a, **f: None, model="alternate-stt")
             await transcriber.open()
             settings = socket.sent[0]["session"]["audio"]["input"]["transcription"]
             assert settings["model"] == "alternate-stt"

@@ -27,7 +27,11 @@ from .mcp import HomeContextMCP, HomeSetupMCP
 
 CORE = "http://supervisor/core"
 CORE_SOCKET = "ws://supervisor/core/websocket"
-INVENTORY_FIELDS = ("friendly_name", "device_class", "unit_of_measurement")
+# A change to these attributes refreshes the inventory.
+INVENTORY_ATTRIBUTES = (
+    "friendly_name", "device_class", "unit_of_measurement", "options", "entity_id",
+    "supported_features", "supported_color_modes",
+)
 LOGGER = logging.getLogger(__name__)
 
 
@@ -225,10 +229,13 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
                                                      **({"url_path": path} if path else {}))
                         except AppError as error:
                             # An auto-generated dashboard has no saved configuration.
-                            complete = complete and getattr(error, "code", None) == "config_not_found"
+                            complete = complete and (
+                                getattr(error, "code", None) == "config_not_found"
+                            )
                             continue
                         if isinstance(config, dict):
-                            for entity_id, views in dashboard_entities(config, path or "lovelace").items():
+                            found = dashboard_entities(config, path or "lovelace")
+                            for entity_id, views in found.items():
                                 discovered.setdefault(entity_id, set()).update(views)
             except AppError:
                 LOGGER.info("Lovelace discovery unavailable. Using entity registry metadata.")
@@ -308,7 +315,7 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         before = (old or {}).get("attributes", {})
         after = incoming.get("attributes", {})
         if old is None or any(before.get(field) != after.get(field)
-                              for field in (*INVENTORY_FIELDS, "options", "entity_id", "supported_features", "supported_color_modes")):
+                              for field in INVENTORY_ATTRIBUTES):
             self.schedule_inventory()
 
     def stop(self):
@@ -339,7 +346,9 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
                 "device": device.get("name_by_user") or device.get("name") or "",
                 "model": device.get("model") or "",
                 "integration": registry.get("platform") or "",
-                "device_class": attributes.get("device_class") or registry.get("device_class") or "",
+                "device_class": (
+                    attributes.get("device_class") or registry.get("device_class") or ""
+                ),
                 "unit": attributes.get("unit_of_measurement"),
                 "enabled": not bool(registry.get("disabled_by")),
                 "hidden": bool(registry.get("hidden_by")),
@@ -460,7 +469,8 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         return replace(item, state=str(state.get("state", "unavailable"))[:160],
                        values=reading_attributes(attrs),
                        changed=state.get("last_changed"), updated=state.get("last_updated"),
-                       observed_at=next((attrs[key] for key in ("measurement_timestamp", "measured_at")
+                       observed_at=next((attrs[key]
+                                         for key in ("measurement_timestamp", "measured_at")
                                          if isinstance(attrs.get(key), str)), None))
 
     def clock_context(self):
@@ -548,20 +558,24 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
                     data.extend(part)
                     if len(data) > maximum:
                         raise AppError("The Home Assistant response exceeded the size limit.", 413)
-                return bytes(data), response.headers.get("Content-Type", "").partition(";")[0].lower()
+                mime = response.headers.get("Content-Type", "").partition(";")[0].lower()
+                return bytes(data), mime
         except requests.RequestException as error:
             raise AppError("Home Assistant could not provide this reading.", 503) from error
 
     async def snapshot(self, identity: str) -> tuple[bytes, str]:
         await self.refresh(force=True)
         matches = [key for key, row in self._registry.items() if key.startswith("camera.")
-                   and row.get("id") == identity and not row.get("hidden_by") and not row.get("disabled_by")]
+                   and row.get("id") == identity
+                   and not row.get("hidden_by") and not row.get("disabled_by")]
         if len(matches) != 1 or not ENTITY_ID.fullmatch(matches[0]):
             raise AppError("Choose an enabled camera from the inventory.", 404)
         key = matches[0]
         if self._states.get(key, {}).get("state") not in {"idle", "streaming", "recording", "on"}:
-            raise AppError("This camera is off or unavailable. Check its state in Home Assistant.", 409)
-        frame, mime = await asyncio.to_thread(self.fetch_core, "camera_proxy/" + key, maximum=1_000_000)
+            raise AppError(
+                "This camera is off or unavailable. Check its state in Home Assistant.", 409)
+        frame, mime = await asyncio.to_thread(
+            self.fetch_core, "camera_proxy/" + key, maximum=1_000_000)
         signatures = {"image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG\r\n\x1a\n"}
         if mime not in signatures or not frame.startswith(signatures[mime]):
             raise AppError("Home Assistant did not return a JPEG or PNG frame.", 502)

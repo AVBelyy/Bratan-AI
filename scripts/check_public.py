@@ -20,7 +20,9 @@ CONTENT_RULES = {
     "GitHub credential": r"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}\b",
     "private key material": r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----",
     "JWT credential": r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b",
-    "literal IP address": r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b",
+    "literal IP address": (
+        r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"
+    ),
 }
 RULES = {message: re.compile(pattern) for message, pattern in CONTENT_RULES.items()}
 ENTITY_ID = re.compile(
@@ -64,12 +66,13 @@ def source_errors(path: str, source: bytes) -> set[str]:
             violations.add("invalid Python source requires review")
         else:
             literal_contents = "\n".join(
-                node.value.decode("utf-8", errors="replace") if isinstance(node.value, bytes) else node.value
+                node.value.decode("utf-8", errors="replace")
+                if isinstance(node.value, bytes) else node.value
                 for node in ast.walk(tree) if isinstance(node, ast.Constant)
                 and isinstance(node.value, (str, bytes))
             )
-            comments = (token.string for token in tokenize.generate_tokens(io.StringIO(contents).readline)
-                        if token.type == tokenize.COMMENT)
+            tokens = tokenize.generate_tokens(io.StringIO(contents).readline)
+            comments = (token.string for token in tokens if token.type == tokenize.COMMENT)
             literal_contents += "\n" + "\n".join(comments)
     if any(not FIXTURE_ENTITY.fullmatch(value) for value in ENTITY_ID.findall(literal_contents)):
         violations.add("literal HA entity ID")

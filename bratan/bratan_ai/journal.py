@@ -23,7 +23,8 @@ def review_details(payload):
     from .controls import action_label
 
     if "_camera" in payload:
-        return {"name": payload["name"], "camera": True, "will_enable_camera": bool(payload.get("_power"))}
+        return {"name": payload["name"], "camera": True,
+                "will_enable_camera": bool(payload.get("_power"))}
     if "_batch" in payload:
         return {"name": payload["name"], "changes": [
             {"name": entity["name"], "area": entity["area"], "target": action_label(target)}
@@ -60,7 +61,8 @@ class Journal:
         with self.store.connect() as db:
             return self.store.thread_spending(db, [dict(row) for row in db.execute("""
                 SELECT thread.*, (
-                    SELECT channel FROM turn WHERE turn.thread_id=thread.id ORDER BY turn.id DESC LIMIT 1
+                    SELECT channel FROM turn WHERE turn.thread_id=thread.id
+                    ORDER BY turn.id DESC LIMIT 1
                 ) AS last_channel
                 FROM thread WHERE owner IN (?,?) AND archived=?
                 ORDER BY updated DESC LIMIT 200
@@ -78,7 +80,8 @@ class Journal:
             db.execute("BEGIN IMMEDIATE")
             self.access(db, thread_id, user)
             if operation in {"delete", "restore"}:
-                db.execute("UPDATE thread SET archived=? WHERE id=?", (operation == "delete", thread_id))
+                db.execute("UPDATE thread SET archived=? WHERE id=?",
+                           (operation == "delete", thread_id))
                 if operation == "delete":
                     db.execute("""UPDATE receipt SET status='expired' WHERE status='pending'
                         AND turn_id IN (SELECT id FROM turn WHERE thread_id=?)""", (thread_id,))
@@ -172,10 +175,15 @@ class Journal:
                     INSERT INTO turn(thread_id,channel,user_text,status,request_id,created)
                     VALUES(?,?,?,'running',?,?)
                 """, (thread_id, channel, text, request_id, now))
-                title = text.splitlines()[0][:78] if thread["title"] == "New conversation" else thread["title"]
-                db.execute("UPDATE thread SET updated=?, title=? WHERE id=?", (now, title, thread_id))
+                title = thread["title"]
+                if title == "New conversation":
+                    title = text.splitlines()[0][:78]
+                db.execute("UPDATE thread SET updated=?, title=? WHERE id=?",
+                           (now, title, thread_id))
         except sqlite3.IntegrityError as error:
-            raise AppError("A reply is already running or this request was submitted before.", 409) from error
+            raise AppError(
+                "A reply is already running or this request was submitted before.", 409
+            ) from error
         return cursor.lastrowid, messages
 
     def preview(self, thread_id: str, user: str, text: str) -> list[dict]:
@@ -254,7 +262,8 @@ class Journal:
     def pending_review(self, thread_id, user):
         with self.store.connect() as db:
             self.access(db, thread_id, user, active=True)
-            rows = db.execute("""SELECT r.*, t.user_text FROM receipt r JOIN turn t ON t.id=r.turn_id
+            rows = db.execute("""SELECT r.*, t.user_text FROM receipt r
+                JOIN turn t ON t.id=r.turn_id
                 WHERE t.thread_id=? AND r.owner=? AND r.status='pending' AND r.expires>?
                 AND t.id=(SELECT MAX(id) FROM turn WHERE thread_id=? AND status!='running')
                 ORDER BY r.rowid DESC LIMIT 2""", (thread_id, user, utcnow(), thread_id)).fetchall()
@@ -300,7 +309,8 @@ class Journal:
                     raise AppError("This saved observation is unavailable.", 404)
                 return self._observation(row)
             rows = db.execute("""SELECT o.*, t.user_text FROM turn_observation o
-                JOIN turn t ON t.id=o.turn_id WHERE t.thread_id=? ORDER BY o.id DESC LIMIT 13 OFFSET ?""",
+                JOIN turn t ON t.id=o.turn_id WHERE t.thread_id=?
+                ORDER BY o.id DESC LIMIT 13 OFFSET ?""",
                               (thread_id, offset)).fetchall()
         return {"observations": [{"id": row["id"], "created": row["created"],
                                   "source": row["source"], "request": row["user_text"][:200],
@@ -317,8 +327,10 @@ class Journal:
                 ORDER BY id DESC LIMIT 100""", (thread_id,)):
             row = dict(row)
             if row["status"] == "interrupted":
-                row["response"] = ("[Request interrupted; do not assume actions failed or completed.] "
-                                   + row["response"])
+                row["response"] = (
+                    "[Request interrupted; do not assume actions failed or completed.] "
+                    + row["response"]
+                )
             size = len((row["user_text"] + row["response"]).encode())
             if size > remaining:
                 break
@@ -343,7 +355,8 @@ class Journal:
                     size = len(json.dumps(part).encode())
                     if part.get("type") == "input_image" and size <= image_remaining:
                         parts.append(part)
-                        image_remaining = 0  # Include the latest frame; older ones remain retrievable.
+                        # Include the latest frame; older ones remain retrievable.
+                        image_remaining = 0
                 evidence.setdefault(turn["id"], []).append({"role": "user", "content": parts})
         messages = []
         for turn in reversed(turns):
@@ -374,13 +387,18 @@ class Journal:
 
     def settle_review(self, key: str, outcome: dict) -> None:
         with self.store.connect() as db:
-            changed = db.execute("UPDATE receipt SET status=?, result=? WHERE id=? AND status='dispatching'",
-                                 (outcome["outcome"], json.dumps(outcome), key))
+            changed = db.execute(
+                "UPDATE receipt SET status=?, result=? WHERE id=? AND status='dispatching'",
+                (outcome["outcome"], json.dumps(outcome), key),
+            )
             if changed.rowcount:
                 row = db.execute("SELECT turn_id FROM receipt WHERE id=?", (key,)).fetchone()
                 if row["turn_id"] is not None:
                     self._insert_observation(db, row["turn_id"], {
                         "source": "review:" + key, "data": {"result": outcome},
                     })
-                    db.execute("UPDATE thread SET updated=? WHERE id=(SELECT thread_id FROM turn WHERE id=?)",
-                               (utcnow(), row["turn_id"]))
+                    db.execute(
+                        "UPDATE thread SET updated=? "
+                        "WHERE id=(SELECT thread_id FROM turn WHERE id=?)",
+                        (utcnow(), row["turn_id"]),
+                    )

@@ -24,7 +24,8 @@ def earlier(directory, migration):
 
 def test_an_unedited_former_default_prompt_is_dropped_once(tmp_path, monkeypatch):
     old = "You are an older default.\n"
-    monkeypatch.setattr(schema, "FORMER_DEFAULT_PROMPTS", {hashlib.sha256(old.encode()).hexdigest()})
+    monkeypatch.setattr(
+        schema, "FORMER_DEFAULT_PROMPTS", {hashlib.sha256(old.encode()).hexdigest()})
     with closing(earlier(tmp_path / "old", schema.former_default_prompts)) as db, db:
         db.execute("INSERT INTO setting VALUES ('text_prompt', ?)", (old,))
     store = Store(tmp_path / "old")

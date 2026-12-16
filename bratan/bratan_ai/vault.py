@@ -51,7 +51,9 @@ class Vault:
         except AppError:
             raise
         except Exception as error:
-            raise AppError("The saved credential could not be opened. Restore or replace it.", 503) from error
+            raise AppError(
+                "The saved credential could not be opened. Restore or replace it.", 503
+            ) from error
 
     def check(self, key: str) -> None:
         """Reject what cannot be this credential before anything sends or stores it."""

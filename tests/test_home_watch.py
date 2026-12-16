@@ -38,7 +38,8 @@ def test_state_events_that_arrive_during_a_snapshot_are_kept():
         refresh = asyncio.create_task(home.refresh(force=True))
         await read.wait()
         # Newer than the snapshot: kept. Older than the snapshot: ignored.
-        home.apply_state_event({"entity_id": "light.example_lamp", "new_state": lamp("on", "10:00:02")})
+        home.apply_state_event(
+            {"entity_id": "light.example_lamp", "new_state": lamp("on", "10:00:02")})
         release.set()
         await refresh
         assert home._states["light.example_lamp"]["state"] == "on"
@@ -47,7 +48,8 @@ def test_state_events_that_arrive_during_a_snapshot_are_kept():
         release.clear(), read.clear()
         refresh = asyncio.create_task(home.refresh(force=True))
         await read.wait()
-        home.apply_state_event({"entity_id": "light.example_lamp", "new_state": lamp("on", "10:00:03")})
+        home.apply_state_event(
+            {"entity_id": "light.example_lamp", "new_state": lamp("on", "10:00:03")})
         release.set()
         await refresh
         assert home._states["light.example_lamp"]["state"] == "off"
@@ -86,7 +88,8 @@ def test_only_the_first_catalog_waits_for_dashboards():
         home = HomeAssistant("fixture")
         home.refresh = AsyncMock()
         listed, gate = [], asyncio.Event()
-        config = {"views": [{"path": "main", "cards": [{"type": "tile", "entity": "light.example_lamp"}]}]}
+        config = {"views": [{"path": "main",
+                             "cards": [{"type": "tile", "entity": "light.example_lamp"}]}]}
         failure = None
 
         async def call(_, number, command, **fields):
@@ -123,7 +126,8 @@ def test_only_the_first_catalog_waits_for_dashboards():
         assert home._dashboard == {}
 
         # A dashboard that cannot be read yet keeps the known placement.
-        config = {"views": [{"path": "main", "cards": [{"type": "tile", "entity": "light.example_lamp"}]}]}
+        config = {"views": [{"path": "main",
+                             "cards": [{"type": "tile", "entity": "light.example_lamp"}]}]}
         await home.refresh_dashboards(force=True)
         failure = "home_assistant_error"
         await home.refresh_dashboards(force=True)

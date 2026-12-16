@@ -178,7 +178,8 @@ def test_repeated_parts_of_debug_frames_are_stored_once_and_expire(tmp_path):
         db.execute("""CREATE TABLE trace_event (id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL,
             created TEXT NOT NULL, payload TEXT NOT NULL)""")
         db.execute("INSERT INTO thread VALUES ('t1', 'person', 'Old', 'x', 'x', 0)")
-        db.execute("INSERT INTO turn VALUES (1, 't1', 'text', 'old', 'reply', 'complete', 'r', 'x')")
+        db.execute(
+            "INSERT INTO turn VALUES (1, 't1', 'text', 'old', 'reply', 'complete', 'r', 'x')")
         db.execute("INSERT INTO trace_event VALUES (1, 1, ?, ?)",
                    (datetime.now(UTC).isoformat(), json.dumps(request("old"))))
     upgraded = Journal(Store(legacy))

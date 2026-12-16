@@ -53,7 +53,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         home = HomeAssistant("fixture", inventory)
         original = "sensor.example_temperature"
         replacement = ".".join(("sensor", "example_renamed"))
-        states = [{"entity_id": original, "state": "20", "attributes": {"friendly_name": "Fixture"}}]
+        states = [{"entity_id": original, "state": "20",
+                   "attributes": {"friendly_name": "Fixture"}}]
         registry = [{"entity_id": original, "id": "entity-id", "device_id": "device-id"}]
         devices = [{"id": "device-id", "area_id": "first"}]
         areas = [{"area_id": "first", "name": "First"}, {"area_id": "second", "name": "Second"}]
@@ -98,7 +99,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             client = HTTP(app)
             _, body = await client.post("/api/threads", {})
             identifier = json.loads(body)["id"]
-            body = {"thread_id": identifier, "text": "What is the temperature?", "request_id": "first"}
+            body = {"thread_id": identifier, "text": "What is the temperature?",
+                    "request_id": "first"}
             status, response = await client.post("/api/chat", body)
             self.assertEqual(status, 200)
             self.assertIn("22.5 °C", response.decode())
@@ -127,13 +129,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_memory_is_shared_across_text_live_and_speakers(self):
         knowledge = Knowledge(self.store)
         personal = knowledge.save("I prefer concise replies.", "reader", "requested")
-        knowledge.save("Office temperature comes from the wall thermometer.", HOUSEHOLD, "requested")
+        knowledge.save(
+            "Office temperature comes from the wall thermometer.", HOUSEHOLD, "requested")
         context = knowledge.for_turn("office temperature", "reader")
         self.assertEqual(len(context["memories"]), 2)
         self.assertEqual(knowledge.for_turn("office temperature", HOUSEHOLD), context)
         self.assertEqual(knowledge.for_turn("anything", "other"), context)
-        self.assertIn("I prefer concise replies.",
-                      [m["text"] for m in knowledge.for_turn("What time is it?", "reader")["memories"]])
+        memories = knowledge.for_turn("What time is it?", "reader")["memories"]
+        self.assertIn("I prefer concise replies.", [m["text"] for m in memories])
         knowledge.update(personal, "reader", "edit", "I prefer replies in Spanish.")
         self.assertTrue(knowledge.for_turn("hello", "reader")["memories"])
         knowledge.update(personal, "other", "forget")
@@ -144,7 +147,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         one, two = satellites.pair("First speaker"), satellites.pair("Second speaker")
         self.assertEqual(satellites.authenticate("Bearer " + one["token"])["id"], one["id"])
         self.assertNotIn(one["token"].encode(), self.store.path.read_bytes())
-        results = await asyncio.gather(satellites.elect(one["id"], 600), satellites.elect(two["id"], 900))
+        results = await asyncio.gather(
+            satellites.elect(one["id"], 600), satellites.elect(two["id"], 900))
         self.assertEqual(results, [False, True])
         with self.assertLogs("uvicorn.error.voice", "INFO") as logs:
             self.assertFalse(await satellites.elect(one["id"], 1000))
@@ -204,7 +208,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
             runtime.satellites.enabled = True
-            speaker = {"entity_id": "assist_satellite.bedroom", "name": "Voice PE", "room": "Bedroom"}
+            speaker = {"entity_id": "assist_satellite.bedroom", "name": "Voice PE",
+                       "room": "Bedroom"}
             runtime.home.voice_speakers = AsyncMock(return_value=[speaker])
             client = HTTP(app)
             status, body = await client.request("/api/satellites")
@@ -220,9 +225,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             status, listed = await client.request("/api/satellites")
             self.assertEqual(status, 200)
             self.assertNotIn(created["token"].encode(), listed)
-            self.assertEqual(json.loads(listed)["paired"][0]["speaker_entity"], choice["speaker_entity"])
+            self.assertEqual(json.loads(listed)["paired"][0]["speaker_entity"],
+                             choice["speaker_entity"])
             self.assertEqual((await client.post("/api/satellites", choice))[0], 409)
-            self.assertEqual((await client.post("/api/satellites", {"revoke": created["id"]}))[0], 204)
+            revoked = await client.post("/api/satellites", {"revoke": created["id"]})
+            self.assertEqual(revoked[0], 204)
 
     async def test_removed_manual_camera_endpoint_cannot_capture_frames(self):
         app = create_app(self.path, token="supervisor")

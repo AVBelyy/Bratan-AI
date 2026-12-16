@@ -30,7 +30,8 @@ class DeviceControl:
         with self._updates(entity.id) if watched else nullcontext() as updates:
             async with self.socket() as ws:
                 entry = await self.call(ws, 1, "config/entity_registry/get", entity_id=entity.id)
-                if entry["id"] != entity.identity or entry.get("hidden_by") or entry.get("disabled_by"):
+                if (entry["id"] != entity.identity
+                        or entry.get("hidden_by") or entry.get("disabled_by")):
                     raise AppError("The device changed. Start a new request.", 409)
                 if watched:
                     existing = self._states.get(entity.id)
@@ -41,7 +42,8 @@ class DeviceControl:
                         and desired not in existing.get("attributes", {}).get("options", []))):
                     raise AppError("The device is unavailable. No command was sent.", 409)
                 # Re-admit capabilities from the latest state, including numeric feature flags.
-                latest = entity_from_state(existing, entry, self._devices, self._areas, self._services)
+                latest = entity_from_state(
+                    existing, entry, self._devices, self._areas, self._services)
                 if latest is None or service_plan(latest, desired) != (service, data):
                     raise AppError("The device capabilities changed. Ask again.", 409)
                 if not is_allowed():
@@ -68,7 +70,8 @@ class DeviceControl:
                     rows = await self.call(ws, attempt + 1, "get_states")
                     row = next((row for row in rows if row["entity_id"] == entity.id), None)
                     if row and (outcome := change_outcome(row, desired, service)):
-                        entry = await self.call(ws, 5, "config/entity_registry/get", entity_id=entity.id)
+                        entry = await self.call(
+                            ws, 5, "config/entity_registry/get", entity_id=entity.id)
                         if entry["id"] == entity.identity:
                             return {"outcome": outcome, "state": row["state"]}
                         break

@@ -69,7 +69,8 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         version = re.search(rb'"static/app\.js\?v=([0-9a-f]{16})"', html)[1]
         status, _ = await self.http.request("/static/app.js", query=b"v=" + version)
         self.assertEqual(status, 200)
-        self.assertEqual(self.http.headers[b"cache-control"], b"private, max-age=31536000, immutable")
+        self.assertEqual(
+            self.http.headers[b"cache-control"], b"private, max-age=31536000, immutable")
         # A stale or missing version is checked for changes on each use.
         for query in (b"v=0123456789abcdef", b""):
             await self.http.request("/static/app.js", query=query)

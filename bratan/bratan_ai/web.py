@@ -168,7 +168,8 @@ async def home_view(request: Request) -> Response:
     available = await app.home.catalog()
     return JSONResponse({
         "entities": [{**asdict(item), "writable": item.writable,
-                      "supports_on_off": bool(control_domain(item) and {"on", "off"} <= dict(item.actions).keys())}
+                      "supports_on_off": bool(control_domain(item)
+                                              and {"on", "off"} <= dict(item.actions).keys())}
                      for item in available],
     })
 
@@ -192,7 +193,8 @@ async def control_permissions(request: Request) -> Response:
             app.store.save_default_target(domain, target)
             return Response(status_code=204)
         domain, area, mode = (body.get(key) for key in ("domain", "area", "mode"))
-        if (not isinstance(domain, str) or domain not in types or not isinstance(area, str) or len(area) > 120
+        if (not isinstance(domain, str) or domain not in types
+                or not isinstance(area, str) or len(area) > 120
                 or mode not in ("inherit", "confirm", "consent", "allow", "block")
                 or domain == "camera" and mode == "allow"):
             raise AppError("Choose a device type, room and permission.")
@@ -207,7 +209,8 @@ async def control_permissions(request: Request) -> Response:
                   for (domain, area), mode in app.store.control_permissions().items()],
         "defaults": app.store.default_targets(),
         "types": sorted(types),
-        "targets": [{"identity": e.identity, "domain": control_domain(e), "name": e.name, "area": e.area}
+        "targets": [{"identity": e.identity, "domain": control_domain(e), "name": e.name,
+                     "area": e.area}
                     for e in catalog if control_domain(e)],
     })
 
@@ -244,7 +247,8 @@ async def review(request: Request) -> Response:
     except BaseException:
         app.journal.settle_review(key, {"outcome": "uncertain"})
         raise
-    app.journal.settle_review(key, {name: value for name, value in result.items() if name != "debug"})
+    app.journal.settle_review(
+        key, {name: value for name, value in result.items() if name != "debug"})
     return JSONResponse(result)
 
 
@@ -349,7 +353,8 @@ async def chat(request: Request) -> Response:
     thread_id = body.get("thread_id")
     request_id = body.get("request_id")
     if thread_id is not None:
-        if not isinstance(thread_id, str) or not isinstance(request_id, str) or len(request_id) > 64:
+        if (not isinstance(thread_id, str) or not isinstance(request_id, str)
+                or len(request_id) > 64):
             raise AppError("Invalid conversation request.")
         if not isinstance(body.get("text"), str):
             raise AppError("Enter a message.")
@@ -358,7 +363,8 @@ async def chat(request: Request) -> Response:
         messages = parse_messages(body.get("messages"))
     text = messages[-1]["content"]
     tools = HomeTools(app.home, app.store, actor,
-                      knowledge=app.knowledge, request_text=text, allow_memory=thread_id is not None,
+                      knowledge=app.knowledge, request_text=text,
+                      allow_memory=thread_id is not None,
                       journal=app.journal, thread_id=thread_id, admin_setup=True,
                       reminders=app.reminders, history_worker=app.history_worker)
     if app.text_slots.locked():
@@ -381,7 +387,8 @@ async def chat(request: Request) -> Response:
                     )
                     app.store.assign(tab, thread_id, turn_id)
                     tools.turn_id = turn_id
-                    tools.pending_clarification = app.journal.pending_home_clarification(turn_id, actor)
+                    tools.pending_clarification = app.journal.pending_home_clarification(
+                        turn_id, actor)
                 show_trace = body.get("debug") is True
                 async for kind, value in reply(app.provider, tools, context,
                                                debug=show_trace or turn_id is not None):
@@ -409,7 +416,8 @@ async def chat(request: Request) -> Response:
                 yield packet("done", {"turn_id": turn_id})
         except AppError as error:
             if turn_id is not None:
-                app.journal.append_trace(turn_id, {"label": "Request error", "data": {"error": str(error)}})
+                app.journal.append_trace(
+                    turn_id, {"label": "Request error", "data": {"error": str(error)}})
             yield packet("error", str(error), **error.details)
         except TimeoutError:
             yield packet("error", "The assistant timed out. You can send a shorter request.")

@@ -26,7 +26,8 @@ def run(awaitable):
 def measurement():
     # An unregistered dashboard helper, with no room, device or device class.
     return Entity(
-        "sensor.example_pet_visits_today", "unregistered:sensor.example_pet_visits_today", "Visits today", "3",
+        "sensor.example_pet_visits_today", "unregistered:sensor.example_pet_visits_today",
+        "Visits today", "3",
         unit="visits", dashboard=("overview/pet-care",),
     )
 
@@ -104,7 +105,8 @@ def test_chat_replays_original_tool_data_with_debug_disabled(tmp_path):
             assert b'"type": "error"' not in raw
             runtime.journal = Journal(Store(tmp_path))
             _, raw = await client.post("/api/chat", {
-                "thread_id": thread, "request_id": "second", "text": "And what was that exact value?",
+                "thread_id": thread, "request_id": "second",
+                "text": "And what was that exact value?",
             })
             assert b"The saved reading was 3 visits." in raw
             runtime.home.read.assert_awaited_once()
@@ -126,7 +128,8 @@ def test_camera_follow_up_gets_same_image_after_restart_without_new_capture(tmp_
                 yield ModelResult([])
 
         app = SimpleNamespace(journal=journal, provider=CameraModel())
-        await describe_frame(app, (b"fixture-image", "image/png"), "Describe the camera", turn_id=turn)
+        await describe_frame(
+            app, (b"fixture-image", "image/png"), "Describe the camera", turn_id=turn)
         reopened = Journal(Store(tmp_path))
         question = "What is the animal doing in the camera, asleep or sitting?"
         next_turn, context = reopened.start(thread, "reader", "text", question, "two")
@@ -163,7 +166,8 @@ def test_recalling_an_older_image_replaces_the_automatically_included_frame(tmp_
                 "content": [{"type": "input_image", "image_url": "data:image/png;base64," + name}],
             })
         earlier = journal.recall(thread, "reader")["observations"][-1]["id"]
-        _, context = journal.start(thread, "reader", "text", "Look at the earlier frame", "follow-up")
+        _, context = journal.start(
+            thread, "reader", "text", "Look at the earlier frame", "follow-up")
 
         class Model:
             async def stream(self, context, allowed, *, debug, definitions=None):
@@ -198,7 +202,8 @@ def test_partial_search_never_authorizes_a_device_change(tmp_path):
         results = await tools.run("find_entities", {"query": "lamp"})
         match = results["matches"][0]
         assert "action_candidate" not in results
-        assert "error" in await tools.run("propose_on_off", {"handle": match["handle"], "state": "on"})
+        proposal = {"handle": match["handle"], "state": "on"}
+        assert "error" in await tools.run("propose_on_off", proposal)
         exact = await tools.run("find_entities", {"query": "missing lamp", "action": "on"})
         assert exact["total"] == 0
         assert "action_candidate" not in exact

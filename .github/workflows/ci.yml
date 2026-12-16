@@ -28,6 +28,8 @@ jobs:
           uv pip install -r requirements-dev.in
       - name: Review public Git history
         run: .venv/bin/python scripts/check_public.py --history
+      - name: Lint Python
+        run: .venv/bin/ruff check .
       - name: Run Python tests
         run: .venv/bin/python -m pytest -q
       - name: Check browser scripts

@@ -180,7 +180,8 @@ def test_new_wake_has_no_context_from_a_closed_speaker_call(tmp_path, end_reason
             self.user_messages = []
 
         async def stream(self, items, allowed, **kwargs):
-            self.user_messages.append([item["content"] for item in items if item.get("role") == "user"])
+            self.user_messages.append(
+                [item["content"] for item in items if item.get("role") == "user"])
             yield "Готово."
             yield ModelResult([])
 
@@ -203,7 +204,8 @@ def test_new_wake_has_no_context_from_a_closed_speaker_call(tmp_path, end_reason
                     speaker.idle_seconds = 0.25
                     call = asyncio.create_task(speaker.run())
                     await socket.event("ready")
-                    await wait_for(lambda number=number: len(transcribers) > number and transcribers[number].available)
+                    await wait_for(lambda number=number: len(transcribers) > number
+                                   and transcribers[number].available)
                     socket.speak()
                     await socket.event("audio_end")
                     socket.put(command="playback_finished")

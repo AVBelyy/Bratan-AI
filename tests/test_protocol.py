@@ -163,7 +163,8 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             db.save_settings(model="ft:example:team::id", effort="default")
             provider = OpenAIProvider(db)
             sent = []
-            part = {"type": "input_text", "text": "Home details", "prompt_cache_breakpoint": {"mode": "explicit"}}
+            part = {"type": "input_text", "text": "Home details",
+                    "prompt_cache_breakpoint": {"mode": "explicit"}}
 
             def fixture(key, body):
                 sent.append(body)

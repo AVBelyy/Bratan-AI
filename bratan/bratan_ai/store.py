@@ -184,9 +184,11 @@ class Store:
     def save_control_permission(self, domain: str, area: str, mode: str) -> None:
         with self.connect() as db:
             if mode == "inherit":
-                db.execute("DELETE FROM control_permission WHERE domain=? AND area=?", (domain, area))
+                db.execute("DELETE FROM control_permission WHERE domain=? AND area=?",
+                           (domain, area))
             else:
-                db.execute("INSERT OR REPLACE INTO control_permission VALUES (?,?,?)", (domain, area, mode))
+                db.execute("INSERT OR REPLACE INTO control_permission VALUES (?,?,?)",
+                           (domain, area, mode))
         self._changed("control_permission")
 
     def default_targets(self):
@@ -196,7 +198,8 @@ class Store:
 
     def save_default_target(self, domain: str, identity: str):
         with self.connect() as db:
-            db.execute("INSERT OR REPLACE INTO setting VALUES (?, ?)", (f"control_target.{domain}", identity))
+            db.execute("INSERT OR REPLACE INTO setting VALUES (?, ?)",
+                       (f"control_target.{domain}", identity))
         self._changed("setting")
 
     def read_key(self) -> str:
@@ -373,7 +376,8 @@ class Store:
                         COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0)
                     FROM usage WHERE created >= ?
                 """, ((now - timedelta(days=days)).isoformat(),)).fetchone()
-                trends[str(days)] = dict(zip(("cost", "input", "output", "voice", "cache_read", "cache_write"), row, strict=True))
+                fields = ("cost", "input", "output", "voice", "cache_read", "cache_write")
+                trends[str(days)] = dict(zip(fields, row, strict=True))
         return {
             "daily": daily, "monthly": monthly, "input": totals[0],
             "output": totals[1], "unsettled": totals[2], "trends": trends,

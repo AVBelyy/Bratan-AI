@@ -89,15 +89,16 @@ SETTINGS = {
     "max_output_tokens": Setting("number", 800, "Choose a reply limit from 100 to 16,000 tokens.",
                                  100, 16_000),
     "parallel_tools": Setting("flag", True, "Choose whether to enable parallel read tools."),
-    "text_prompt": Setting("text", TEXT_PROMPT, "The system prompt must contain 1–6,000 characters."),
+    "text_prompt": Setting("text", TEXT_PROMPT,
+                           "The system prompt must contain 1–6,000 characters."),
     "save_household_voice": Setting("flag", False,
                                     "Choose whether to save home speaker conversations."),
     "live_pause_ms": Setting("number", 3000, "Choose a voice speech pause from 0.5 to 15 seconds.",
                              500, 15_000),
-    "live_idle_seconds": Setting("number", 15,
-                                 "Choose a voice inactivity timeout from 5 to 300 seconds.", 5, 300),
-    "live_max_seconds": Setting("number", 600,
-                                "Choose a voice call limit from 1 to 30 whole minutes.", 60, 1800, 60),
+    "live_idle_seconds": Setting(
+        "number", 15, "Choose a voice inactivity timeout from 5 to 300 seconds.", 5, 300),
+    "live_max_seconds": Setting(
+        "number", 600, "Choose a voice call limit from 1 to 30 whole minutes.", 60, 1800, 60),
     "reply_voice": Setting("text", "cedar",
                            "Enter the name of an OpenAI voice for spoken replies."),
     # The household's languages (codes) and stop words. Nothing is assumed by default.

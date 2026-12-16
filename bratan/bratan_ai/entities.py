@@ -87,7 +87,14 @@ def entity_area(registry: dict | None, devices=None, areas=None) -> tuple[str, d
     return area_id, {"name": area} if isinstance(area, str) else area
 
 
-def entity_from_state(state: dict, registry: dict | None, devices=None, areas=None, services=None) -> Entity | None:
+def strings(values, limit: int) -> tuple[str, ...]:
+    """The first limit strings of an attribute's list; anything else in it is skipped."""
+    return tuple(value for value in (values or []) if isinstance(value, str))[:limit]
+
+
+def entity_from_state(
+    state: dict, registry: dict | None, devices=None, areas=None, services=None
+) -> Entity | None:
     entity_id = state.get("entity_id", "")
     if not ENTITY_ID.fullmatch(entity_id):
         return None
@@ -119,7 +126,7 @@ def entity_from_state(state: dict, registry: dict | None, devices=None, areas=No
         actions.append(("position", "set_cover_position"))
     if domain == "fan" and "set_percentage" in available and features & 1:
         actions.append(("speed", "set_percentage"))
-    options = tuple(value for value in (attributes.get("options") or []) if isinstance(value, str))[:40]
+    options = strings(attributes.get("options"), 40)
     if "select_option" in available:
         actions.extend((option, "select_option") for option in options)
     # Keep model context bounded even when an integration exposes arbitrary state strings.
@@ -141,9 +148,9 @@ def entity_from_state(state: dict, registry: dict | None, devices=None, areas=No
                           if isinstance(attributes.get(k), str)), None),
         aliases=tuple(str(value)[:100] for value in (registry.get("aliases") or [])[:20]),
         options=options,
-        members=tuple(value for value in (attributes.get("entity_id") or []) if isinstance(value, str))[:100],
+        members=strings(attributes.get("entity_id"), 100),
         area_id=area_id,
-        area_aliases=tuple(value for value in (area.get("aliases") or []) if isinstance(value, str))[:20],
+        area_aliases=strings(area.get("aliases"), 20),
         actions=tuple(actions) if not registry.get("entity_category") else (),
         device_id=registry.get("device_id") or "",
         values=reading_attributes(attributes),
@@ -155,7 +162,8 @@ def change_outcome(row: dict, desired, service: str) -> str | None:
     """verified, moving for a cover on its way, or None while the change is not visible."""
     if state_matches(row, desired, service):
         return "verified"
-    if ((desired in ("open", "closed") or isinstance(desired, dict) and desired["action"] == "position")
-            and row["state"] in {"opening", "closing"}):
+    moving = desired in ("open", "closed") or (
+        isinstance(desired, dict) and desired["action"] == "position")
+    if moving and row["state"] in {"opening", "closing"}:
         return "moving"
     return None
