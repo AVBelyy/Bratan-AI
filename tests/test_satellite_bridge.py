@@ -443,3 +443,14 @@ def test_the_announcement_call_asks_bratan_for_its_reminder(bridge, monkeypatch)
                             "call_id": call.call_id, "speaker_entity": "assist_satellite.example",
                             "vad": {"onset_ratio": 5.0}}]
     assert client.options["headers"] == {"Authorization": "Bearer " + "t" * 43}
+
+
+def test_bratan_the_bridge_and_the_reference_client_speak_one_protocol(bridge):
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    from bratan_ai.satellite import SUBPROTOCOL
+
+    spec = spec_from_file_location("reference_client", COMPONENT.parents[2] / "client.py")
+    client = module_from_spec(spec)
+    spec.loader.exec_module(client)
+    assert bridge.PROTOCOL == client.PROTOCOL == SUBPROTOCOL

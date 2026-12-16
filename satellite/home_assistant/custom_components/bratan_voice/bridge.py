@@ -13,7 +13,15 @@ from uuid import uuid4
 import aiohttp
 from aioesphomeapi import APIConnectionError
 
-from .audio import CAPTURE_BYTES_PER_MS, CaptureBuffer, LevelMeter, WakeClip, wake_levels
+from .audio import (
+    CAPTURE_BYTES_PER_MS,
+    LIVE_RATE,
+    SAMPLE_BYTES,
+    CaptureBuffer,
+    LevelMeter,
+    WakeClip,
+    wake_levels,
+)
 
 _LOGGER = logging.getLogger(__name__)
 PROTOCOL = "bratan-satellite.v2"
@@ -21,8 +29,8 @@ CONNECT_TIMEOUT = 8
 READY_TIMEOUT = 15
 BUFFER_SECONDS = CONNECT_TIMEOUT + READY_TIMEOUT + 1
 # Replies ask the device to continue the conversation itself, which reopens its microphone right
-# after playback (ThirdReality waits 0.5 s by default). If the device has not done so by then, a
-# silent announcement reopens it.
+# after playback, or after a delay the device is configured to wait. If the device has not done so
+# by then, a silent announcement reopens it.
 NATIVE_FOLLOW_UP_SECONDS = 1.5
 # Playback that ends this much before the reply's length was cut short on the device.
 EARLY_STOP_MS = 500
@@ -127,6 +135,11 @@ class BridgeCall:
                 cutoff=f"{wake_audio.probability_cutoff:.2f}",
             )
         self.mark("wake_received", **wake)
+
+    @property
+    def reply_ms(self) -> int:
+        """How long the reply received so far plays."""
+        return self.reply_bytes * 1000 // (LIVE_RATE * SAMPLE_BYTES)
 
     def mark(self, event, *, turn=None, **fields):
         details = "".join(f" {key}={value}" for key, value in fields.items())
@@ -261,7 +274,7 @@ class BridgeCall:
         self.phase = "follow_up"
         self.audio.control("playback_finished")
         # ESPHome reports completion both after the end of the reply and after a local stop.
-        audio_ms = self.reply_bytes * 1000 // (24_000 * 2)
+        audio_ms = self.reply_ms
         played_ms = round((monotonic() - self.published) * 1000)
         if not success:
             self.request_follow_up("playback_failed")
@@ -338,8 +351,7 @@ class BridgeCall:
                         self.speaker.play(event["value"])
                     case "audio_end":
                         self.reply_complete = True
-                        self.mark("reply_audio_complete",
-                                  audio_ms=self.reply_bytes * 1000 // (24_000 * 2))
+                        self.mark("reply_audio_complete", audio_ms=self.reply_ms)
                         self.speaker.end_reply()
                         if self.phase == "buffering":
                             self.publish()

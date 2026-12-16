@@ -614,7 +614,7 @@ class VoiceSession(VoiceConversation):
             await speculation.cancel("commit_failed")
             self.mark("commit_failed", error=type(error).__name__)
             self.summarize(speculation, "commit_failed")
-            await self.send("error", str(error))
+            await self.send("error", str(error), **error.details)
             return False
         self.mark("turn_committed", gen=speculation.generation)
         finisher = asyncio.create_task(self.save_when_answered(speculation))
@@ -792,7 +792,7 @@ class VoiceSession(VoiceConversation):
             await self.send("closed", {"reason": reason})
         except AppError as error:
             reason = type(error).__name__
-            await self.send("error", str(error))
+            await self.send("error", str(error), **error.details)
         except (
             ConnectionClosed, OSError, ValueError, WebSocketDisconnect, WebSocketException,
         ) as error:

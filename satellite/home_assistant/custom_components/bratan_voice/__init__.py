@@ -53,9 +53,9 @@ DOMAIN = "bratan_voice"
 _LOGGER = logging.getLogger(__name__)
 EVENT = VoiceAssistantEventType
 PLAYBACK_PATH = "/api/bratan_voice/playback"
-# Publish a streamed reply once this much audio is buffered (or the reply is complete). The
-# stock ThirdReality player played streamed FLAC through a 1.5 s transport stall with 1.6 s.
-# Voice PE waits through an underrun and resumes, so it can start from a smaller buffer.
+# Publish a streamed reply once this much audio is buffered (or the reply is complete): 1.6 s
+# carries a player through a 1.5 s transport stall. Voice PE waits through an underrun and
+# resumes, so it can start from a smaller buffer (prime_ms).
 PRIME_MS = 1600
 STALL_LOG_MS = 500
 STALL_ABANDON_SECONDS = 30
@@ -417,8 +417,8 @@ class Binding:
         matched = phrase.strip().casefold() in self.wake_words
         heard, self.heard = self.heard, None
         if self.call is not None:
-            # Native follow-ups have no fresh wake audio. ThirdReality can
-            # repeat the original phrase, whereas Voice PE can omit it.
+            # Native follow-ups have no fresh wake audio. Some devices repeat
+            # the original phrase, whereas Voice PE can omit it.
             if (not phrase or matched) and wake_audio is None and self.call.resume():
                 return 0
             if matched:

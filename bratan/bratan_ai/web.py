@@ -160,7 +160,7 @@ class IngressGuard:
                 try:
                     verified = await scope["app"].state.runtime.home.is_admin(user)
                 except AppError as error:
-                    response = JSONResponse({"error": str(error)}, error.status)
+                    response = JSONResponse(error.payload(), error.status)
                 else:
                     response = None if verified else JSONResponse(
                         {"error": "A Home Assistant administrator is required."}, 403
@@ -639,7 +639,7 @@ async def chat(request: Request) -> Response:
         except AppError as error:
             if turn_id is not None:
                 app.journal.append_trace(turn_id, {"label": "Request error", "data": {"error": str(error)}})
-            yield packet("error", str(error))
+            yield packet("error", str(error), **error.details)
         except TimeoutError:
             yield packet("error", "The assistant timed out. You can send a shorter request.")
         except Exception as error:
@@ -781,7 +781,7 @@ async def reminders_view(request: Request) -> Response:
 
 
 async def public_error(_: Request, error: AppError) -> Response:
-    return JSONResponse({"error": str(error)}, error.status)
+    return JSONResponse(error.payload(), error.status)
 
 
 async def unexpected_error(_: Request, error: Exception) -> Response:

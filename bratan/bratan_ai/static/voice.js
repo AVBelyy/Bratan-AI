@@ -113,7 +113,7 @@ function showVoiceResult(call, { id, text, response_sent_at: responseSentAt }) {
   scrollConversation();
 }
 
-function clearVoice(call, message) {
+function clearVoice(call, message, code = "") {
   if (voiceCall !== call) return;
   voiceCall = undefined;
   voiceActive = false;
@@ -126,7 +126,7 @@ function clearVoice(call, message) {
   if (call.socket && call.socket.readyState < WebSocket.CLOSING) call.socket.close();
   call.context?.close().catch(() => {});
   syncComposer();
-  showStatus("chat", message);
+  showStatus("chat", message, code);
   refreshStatus().catch(() => {});
   refreshThreads().catch(() => {});
 }
@@ -147,7 +147,7 @@ function endVoice() {
   call.closeTimer = setTimeout(() => clearVoice(call, "Voice session ended."), 30000);
 }
 
-function handleVoiceEvent(call, { type, value }) {
+function handleVoiceEvent(call, { type, value, code }) {
   if (call.phase === "ending" && !["turn_result", "debug", "review", "error", "closed"].includes(type)) return;
   switch (type) {
     case "ready":
@@ -192,7 +192,7 @@ function handleVoiceEvent(call, { type, value }) {
       showStatus("chat", value);
       break;
     case "error":
-      clearVoice(call, value);
+      clearVoice(call, value, code);
       break;
     case "closed":
       clearVoice(call, value?.reason === "idle" ? "Voice session ended after silence."

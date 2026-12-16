@@ -26,22 +26,20 @@ const priceTime = new Intl.DateTimeFormat("en-GB", {
   month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "UTC",
 });
 
-function showStatus(section, message = "") {
+// code is the error's kind from the server: a spending cap offers the Usage view.
+function showStatus(section, message = "", code = "") {
   el(section + "-status").textContent = message;
-  if (section === "chat") el("chat-usage").hidden = !isSpendingCap(message);
-}
-
-function isSpendingCap(message) {
-  return /^The (daily|monthly) OpenAI spending cap was reached\.$/.test(message ?? "");
+  if (section === "chat") el("chat-usage").hidden = code !== "spending_cap";
 }
 
 async function api(path, options = {}) {
   const headers = { "X-Bratan-Request": "1", ...options.headers };
   const response = await fetch("api/" + path, { ...options, headers });
   if (!response.ok) {
-    let message;
-    try { message = (await response.json()).error; } catch { /* Show generic errors. */ }
-    throw Object.assign(new Error(message || "The app could not complete the request."), { status: response.status });
+    let body = {};
+    try { body = await response.json(); } catch { /* Show generic errors. */ }
+    throw Object.assign(new Error(body.error || "The app could not complete the request."),
+      { status: response.status, code: body.code });
   }
   return response;
 }
@@ -386,7 +384,7 @@ async function sendMessage(text) {
     } else if (event.type === "done") {
       completed = true;
     } else if (event.type === "error") {
-      throw new Error(event.value);
+      throw Object.assign(new Error(event.value), { code: event.code });
     }
   }
 
@@ -415,8 +413,8 @@ async function sendMessage(text) {
     if (!completed) throw new Error("The reply ended before it was complete.");
     if (!finalText.trim()) showStatus("chat", "The assistant returned no text.");
   } catch (error) {
-    if (isSpendingCap(error.message) && !el("message").value) el("message").value = text;
-    showStatus("chat", error.name === "AbortError" ? "Reply stopped." : error.message);
+    if (error.code === "spending_cap" && !el("message").value) el("message").value = text;
+    showStatus("chat", error.name === "AbortError" ? "Reply stopped." : error.message, error.code);
   } finally {
     requestController = undefined;
     syncComposer();

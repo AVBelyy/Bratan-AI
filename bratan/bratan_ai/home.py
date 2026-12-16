@@ -264,9 +264,8 @@ class HomeAssistant(HomeBase):
             result = json.loads(await ws.recv())
             if result.get("id") == number and result.get("type") == "result":
                 if not result.get("success"):
-                    error = AppError("Home Assistant declined a request.", 503)
-                    error.code = (result.get("error") or {}).get("code")
-                    raise error
+                    raise AppError("Home Assistant declined a request.", 503,
+                                   code=(result.get("error") or {}).get("code"))
                 return result.get("result")
 
     async def is_admin(self, user: str) -> bool:

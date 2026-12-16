@@ -46,9 +46,9 @@ api:
           - micro_wake_word.enable_model: bratan_wake_word
           - lambda: id(bratan_wake_word_selected) = true;
 
-# The stock firmware hears "stop" only while it speaks or a timer rings. As on ThirdReality,
-# "stop" also ends a conversation while the device listens and while it prepares the answer,
-# from a second after listening starts, when the wake chime and the wake phrase are over.
+# The stock firmware hears "stop" only while it speaks or a timer rings. Here "stop" also ends
+# a conversation while the device listens and while it prepares the answer, from a second after
+# listening starts, when the wake chime and the wake phrase are over.
 script:
   - id: listen_for_stop
     mode: restart

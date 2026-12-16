@@ -173,6 +173,20 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.http.post("/api/key", {"clear": True}))[0], 403)
         self.assertEqual((await self.http.post("/api/voice-ticket", {}))[0], 400)
 
+    async def test_a_spending_cap_reaches_the_client_as_its_own_kind(self):
+        runtime = self.app.state.runtime
+        runtime.store.save_settings(daily=0)
+
+        class Capped:
+            async def stream(self, items, allowed=None, *, definitions, debug=False):
+                runtime.store.reserve()
+                yield "unreachable"
+
+        runtime.provider = Capped()
+        events = await self.http.ask("Turn on the lamp.")
+        self.assertEqual(events[-1], {"type": "error", "code": "spending_cap",
+                                      "value": "The daily OpenAI spending cap was reached."})
+
     async def test_usage_endpoint_returns_spending_series_with_configured_caps(self):
         store = self.app.state.runtime.store
         store.save_settings(daily=10_000, monthly=100_000)

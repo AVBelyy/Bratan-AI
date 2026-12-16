@@ -422,7 +422,8 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             for name, (start, end) in (("daily", self._day(now)), ("monthly", self._month(now))):
                 if self._total(db, start, end) + amount > SETTINGS[name].load(caps.get(name)):
-                    raise AppError(f"The {name} OpenAI spending cap was reached.", 429)
+                    raise AppError(f"The {name} OpenAI spending cap was reached.", 429,
+                                   code="spending_cap")
             receipt = db.execute(
                 "INSERT INTO usage (created, micro_usd, billing, thread_id, turn_id) "
                 "VALUES (?, ?, ?, ?, ?)",

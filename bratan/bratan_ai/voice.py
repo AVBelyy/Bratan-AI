@@ -99,10 +99,10 @@ class VoiceConversation:
         spends joins the call's thread and, once commit() records the turn, that turn."""
         return SpendingTab(self.thread_id, awaits_turn=True)
 
-    async def send(self, kind: str, value=None) -> None:
+    async def send(self, kind: str, value=None, **extra) -> None:
         if self.browser is not None and self.browser.client_state == WebSocketState.CONNECTED:
             with suppress(WebSocketDisconnect, OSError):
-                await self.browser.send_json({"type": kind, "value": value})
+                await self.browser.send_json({"type": kind, "value": value, **extra})
 
     def begin(self, work: VoiceTurn) -> SpokenTurn:
         """Prepare tools and context for an utterance with words. Reads only: nothing is
