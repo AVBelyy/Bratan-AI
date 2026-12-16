@@ -29,19 +29,28 @@ from .discovery import control_domain
 from .errors import AppError
 from .home import Entity, HomeAssistant, HomeBase
 from .inventory import Inventory
-from .journal import HOUSEHOLD, TRACE_RETENTION, Journal, retention_period, utcnow
+from .journal import (
+    CONVERSATION_RETENTION,
+    HOUSEHOLD,
+    TRACE_RETENTION,
+    Journal,
+    retention_period,
+    utcnow,
+)
 from .knowledge import Knowledge
 from .provider import EFFORTS, OpenAIProvider, tool_definitions
 from .reminders import AFTER_SPEAKER, PARTS_OF_DAY, URGENCIES, Courier, Reminders
 from .satellite import Satellites, satellite_listener
 from .speech import check_voice
-from .store import SpendingTab, Store, charged_to
+from .store import USAGE_RETENTION, SpendingTab, Store, charged_to
 from .streaming import check_languages
 from .voice_session import VoiceSession
 
 STATIC = Path(__file__).with_name("static")
 SUPERVISOR_PEER = "172.30.32.2"
 LOGGER = logging.getLogger(__name__)
+# Only children of uvicorn.error reach the app log at INFO.
+RETENTION_LOGGER = logging.getLogger("uvicorn.error").getChild("retention")
 MAX_MESSAGES = 9
 VOICE_PROTOCOL = "bratan-voice"
 LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*")
@@ -860,15 +869,21 @@ async def unexpected_error(_: Request, error: Exception) -> Response:
     return JSONResponse({"error": "The app could not complete the request."}, 500)
 
 
-async def prune_traces(journal: Journal, retention: timedelta) -> None:
-    """Expire debug frames now and every few hours; the conversation text is kept."""
+async def expire(runtime: Runtime, trace_retention: timedelta) -> None:
+    """Delete what has outlived its retention, now and every few hours."""
     while True:
         try:
-            frames, blobs = journal.prune_traces(retention)
-            if frames or blobs:
-                LOGGER.info("Expired %d debug frames and %d stored parts", frames, blobs)
+            expired = runtime.journal.prune_conversations(CONVERSATION_RETENTION)
+            if runtime.reminders:
+                expired["finished_reminders"] = runtime.reminders.prune(CONVERSATION_RETENTION)
+            expired["spending_receipts"] = runtime.store.prune_usage(USAGE_RETENTION)
+            expired["debug_frames"], expired["trace_parts"] = runtime.journal.prune_traces(
+                trace_retention)
+            if any(expired.values()):
+                RETENTION_LOGGER.info("Expired %s", " ".join(
+                    f"{name}={count}" for name, count in expired.items() if count))
         except sqlite3.Error as error:
-            LOGGER.warning("Could not expire debug frames (%s)", type(error).__name__)
+            RETENTION_LOGGER.warning("Could not expire old data (%s)", type(error).__name__)
         await asyncio.sleep(6 * 3600)
 
 
@@ -906,7 +921,6 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         watcher = None if demo else asyncio.create_task(home.watch())
         app.state.runtime.costs = Costs(store)
         prices = None if demo else asyncio.create_task(app.state.runtime.costs.run())
-        pruner = asyncio.create_task(prune_traces(app.state.runtime.journal, retention))
         courier = courier_task = None
         if not demo:
             runtime_state = app.state.runtime
@@ -914,6 +928,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             courier = Courier(runtime_state)
             runtime_state.reminders.on_change = courier.poke
             courier_task = asyncio.create_task(courier.run())
+        pruner = asyncio.create_task(expire(app.state.runtime, retention))
         try:
             async with satellite_listener(app.state.runtime, *(satellite_tls or (None, None))):
                 yield

@@ -617,6 +617,15 @@ class Reminders:
                 "delivered=?, outcome=?, updated=? WHERE id=?",
                 (status, now, json.dumps(outcome, ensure_ascii=False), now, identifier))
 
+    def prune(self, retention: timedelta) -> int:
+        """Delete reminders that finished before the retention. Upcoming ones stay, however far
+        ahead they are due."""
+        cutoff = (datetime.now(UTC) - retention).isoformat()
+        with self.store.connect() as db:
+            return db.execute(
+                f"DELETE FROM reminder WHERE status NOT IN ({','.join('?' * len(UPCOMING))}) "
+                "AND updated<?", (*UPCOMING, cutoff)).rowcount
+
 
 class Courier:
     """Delivers due reminders: one sleeping task, and a short task per due reminder."""

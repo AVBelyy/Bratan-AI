@@ -20,6 +20,9 @@ def utcnow() -> str:
 
 
 TRACE_RETENTION = "30d"
+# How long a turn is kept, with everything saved for it, a conversation after its last turn, and
+# a reminder after it finished.
+CONVERSATION_RETENTION = timedelta(days=30)
 
 
 def retention_period(text: str) -> timedelta:
@@ -147,6 +150,27 @@ class Journal:
         cutoff = (datetime.now(UTC) - retention).isoformat()
         with self.store.connect() as db:
             return traces.prune(db, cutoff)
+
+    def prune_conversations(self, retention: timedelta) -> dict[str, int]:
+        """Delete turns, history results and empty conversations older than the retention.
+
+        A turn takes its observations, camera frames, action reviews, clarifications and debug
+        frames with it. Spending receipts stay for the caps and Usage, but forget the turn: SQLite
+        may give a deleted turn's id to a later one."""
+        cutoff = (datetime.now(UTC) - retention).isoformat()
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""UPDATE usage SET turn_id=NULL WHERE turn_id IN (
+                SELECT id FROM turn WHERE created<?)""", (cutoff,))
+            turns = db.execute("DELETE FROM turn WHERE created<?", (cutoff,)).rowcount
+            # A review expires 90 seconds after it is made.
+            reviews = db.execute("DELETE FROM receipt WHERE turn_id IS NULL AND expires<?",
+                                 (cutoff,)).rowcount
+            results = db.execute("DELETE FROM history_result WHERE created<?", (cutoff,)).rowcount
+            threads = db.execute("""DELETE FROM thread WHERE updated<? AND NOT EXISTS (
+                SELECT 1 FROM turn WHERE turn.thread_id=thread.id)""", (cutoff,)).rowcount
+        return {"turns": turns, "threads": threads, "history_results": results,
+                "loose_reviews": reviews}
 
     def start(
         self, thread_id: str, user: str, channel: str, text: str, request_id: str,

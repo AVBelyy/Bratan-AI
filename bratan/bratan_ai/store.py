@@ -20,6 +20,8 @@ CALL_HOLD = 10_000
 IMAGE_CALL_HOLD = 100_000
 DEFAULT_DAILY = 1_000_000
 DEFAULT_MONTHLY = 10_000_000
+# How long spending receipts are kept. The caps and Usage need the current month at most.
+USAGE_RETENTION = timedelta(days=365)
 # SHA-256 of the system prompts that earlier versions stored as their default. A stored prompt
 # with one of these was never edited, so it is dropped and the default in prompts.py applies.
 FORMER_DEFAULT_PROMPTS = {
@@ -497,6 +499,12 @@ class Store:
         return [{**thread, "spending": spent.get(thread["id"], {}),
                  "spending_since": since if thread["created"] < since else None}
                 for thread in threads]
+
+    def prune_usage(self, retention: timedelta) -> int:
+        """Delete spending receipts created before the retention."""
+        cutoff = (datetime.now(UTC) - retention).isoformat()
+        with self.connect() as db:
+            return db.execute("DELETE FROM usage WHERE created<?", (cutoff,)).rowcount
 
     def settle_usage(self, receipt: int, model: str, quantities: dict | list[dict], *,
                      billing: str | None = None, tokens: tuple | None = None) -> None:
