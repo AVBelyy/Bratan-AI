@@ -91,6 +91,15 @@ class Entity:
         }
 
 
+def entity_area(registry: dict | None, devices=None, areas=None) -> tuple[str, dict]:
+    """The entity's own room, else its device's room, as (area_id, area registry row)."""
+    registry = registry or {}
+    device = (devices or {}).get(registry.get("device_id"), {})
+    area_id = registry.get("area_id") or device.get("area_id") or ""
+    area = (areas or {}).get(area_id, {})
+    return area_id, {"name": area} if isinstance(area, str) else area
+
+
 def entity_from_state(state: dict, registry: dict | None, devices=None, areas=None, services=None) -> Entity | None:
     entity_id = state.get("entity_id", "")
     if not ENTITY_ID.fullmatch(entity_id):
@@ -101,10 +110,7 @@ def entity_from_state(state: dict, registry: dict | None, devices=None, areas=No
     value = str(state.get("state", "unknown"))
     registry = registry or {}
     device = (devices or {}).get(registry.get("device_id"), {})
-    area_id = registry.get("area_id") or device.get("area_id") or ""
-    area = (areas or {}).get(area_id, {})
-    if isinstance(area, str):
-        area = {"name": area}
+    area_id, area = entity_area(registry, devices, areas)
     domain = entity_id.split(".", 1)[0]
     available = (services or {}).get(domain, {})
     features = attributes.get("supported_features", 0)
@@ -217,6 +223,7 @@ class HomeAssistant(HomeBase):
         self.inventory = inventory
         self._states: dict[str, dict] = {}
         self._registry: dict[str, dict] = {}
+        self._identities: dict[str, str] = {}  # Registry id → entity_id.
         self._devices: dict[str, dict] = {}
         self._areas: dict[str, dict] = {}
         self._services: dict[str, dict] = {}
@@ -319,6 +326,7 @@ class HomeAssistant(HomeBase):
                 replay, self._replay = self._replay, None
             self._states = {row["entity_id"]: row for row in states}
             self._registry = {row["entity_id"]: row for row in registry}
+            self._identities = {row["id"]: row["entity_id"] for row in registry if row.get("id")}
             self._devices = {row["id"]: row for row in devices}
             self._areas = {row["area_id"]: row for row in areas}
             self._services = services if isinstance(services, dict) else {}
@@ -448,8 +456,7 @@ class HomeAssistant(HomeBase):
             registry = self._registry.get(key, {})
             state = self._states.get(key, {})
             device = self._devices.get(registry.get("device_id"), {})
-            area_id = registry.get("area_id") or device.get("area_id") or ""
-            area = self._areas.get(area_id, {})
+            area_id, area = entity_area(registry, self._devices, self._areas)
             attributes = state.get("attributes", {})
             if not ENTITY_ID.fullmatch(key):
                 continue
@@ -479,10 +486,7 @@ class HomeAssistant(HomeBase):
 
     def speaker_room(self, entity_id: str) -> str | None:
         """Use the current registry snapshot, including entities hidden from the agent catalog."""
-        entity = self._registry.get(entity_id, {})
-        device = self._devices.get(entity.get("device_id"), {})
-        area = self._areas.get(entity.get("area_id") or device.get("area_id"), {})
-        return area.get("name")
+        return entity_area(self._registry.get(entity_id), self._devices, self._areas)[1].get("name")
 
     async def voice_speakers(self) -> list[dict]:
         await self.refresh()
@@ -504,9 +508,7 @@ class HomeAssistant(HomeBase):
 
     def room_names(self, entity_id: str) -> list[str]:
         """The name of the entity's room, then that room's aliases."""
-        entity = self._registry.get(entity_id, {})
-        device = self._devices.get(entity.get("device_id"), {})
-        area = self._areas.get(entity.get("area_id") or device.get("area_id"), {})
+        area = entity_area(self._registry.get(entity_id), self._devices, self._areas)[1]
         names = [area.get("name"), *(area.get("aliases") or ())]
         return [name for name in names if isinstance(name, str) and name.strip()]
 
@@ -601,35 +603,37 @@ class HomeAssistant(HomeBase):
             timezone, now = "UTC", datetime.now(UTC)
         return {"now": now.isoformat(), "weekday": f"{now:%A}", "timezone": timezone}
 
+    def _entity(self, key: str, overrides: dict) -> Entity | None:
+        """The one way an entity is built: Home Assistant's state and registries, then the
+        user's Inventory overrides and the dashboards that show it."""
+        item = entity_from_state(self._states[key], self._registry.get(key), self._devices,
+                                 self._areas, self._services)
+        if not item:
+            return None
+        override = overrides.get(item.identity, {})
+        return replace(item, name=override.get("label") or item.name,
+                       area=override.get("area") or item.area,
+                       note=override.get("note") or "",
+                       camera_power=override.get("camera_power") or "",
+                       dashboard=tuple(sorted(self._dashboard.get(key, ()))))
+
+    def _overrides(self) -> dict:
+        return self.inventory.overrides() if self.inventory else {}
+
     def catalog_snapshot(self) -> list[Entity]:
-        overrides = self.inventory.overrides() if self.inventory else {}
-        items = []
-        for key, state in self._states.items():
-            item = entity_from_state(state, self._registry.get(key), self._devices, self._areas, self._services)
-            if item:
-                override = overrides.get(item.identity, {})
-                items.append(replace(item, name=override.get("label") or item.name,
-                                     area=override.get("area") or item.area,
-                                     note=override.get("note") or "",
-                                     camera_power=override.get("camera_power") or "",
-                                     dashboard=tuple(sorted(self._dashboard.get(key, ())))))
+        overrides = self._overrides()
+        items = [item for key in self._states if (item := self._entity(key, overrides))]
         return sorted(items, key=lambda entity: (entity.name.casefold(), entity.id))
 
     async def read(self, entity: Entity) -> Entity | None:
         await self.refresh()
         if not self._watching:
             await self.refresh(force=True)
-        reference = next((key for key, value in self._registry.items()
-                          if value.get("id") == entity.identity), entity.id)
-        state = self._states.get(reference)
-        if not state:
+        reference = self._identities.get(entity.identity, entity.id)
+        if reference not in self._states:
             return None
-        current = entity_from_state(state, self._registry.get(reference), self._devices, self._areas, self._services)
-        if not current or current.identity != entity.identity:
-            return None
-        override = self.inventory.overrides().get(entity.identity, {}) if self.inventory else {}
-        return replace(current, name=override.get("label") or current.name,
-                       area=override.get("area") or current.area)
+        current = self._entity(reference, self._overrides())
+        return current if current and current.identity == entity.identity else None
 
     async def watch(self) -> None:
         events = ("state_changed", "entity_registry_updated", "device_registry_updated",

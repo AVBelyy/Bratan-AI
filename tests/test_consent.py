@@ -178,6 +178,39 @@ def test_manual_only_and_blocked_camera_policies_cannot_be_overridden(tmp_path, 
     asyncio.run(scenario())
 
 
+def test_room_exceptions_never_weaken_a_camera_without_a_room(tmp_path):
+    async def scenario():
+        judge = Judge()
+        tools, home, store = tools_for(tmp_path, judge)
+        store.save_control_permission("camera", "", "block")
+        store.save_control_permission("camera", "kitchen", "confirm")
+        with pytest.raises(AppError):
+            await tools.run("request_camera", {"handle": entity_handle(home.camera)})
+        assert judge.inputs == []
+        home.snapshot.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("rules", "area", "expected"),
+    [
+        ({("camera", ""): "block", ("camera", "kitchen"): "confirm"}, "", "block"),
+        ({("camera", ""): "block", ("camera", "kitchen"): "confirm"}, "kitchen", "confirm"),
+        ({("camera", "kitchen"): "block"}, "", "block"),
+        ({("light", ""): "allow", ("light", "study"): "consent"}, "", "consent"),
+        ({("light", ""): "confirm", ("light", "study"): "consent"}, "", "confirm"),
+        ({("light", "study"): "block"}, "hall", "allow"),
+    ],
+)
+def test_one_permission_rule_for_devices_and_cameras(rules, area, expected):
+    from bratan_ai.assistant import permission
+
+    domain = next(iter(rules))[0]
+    default = "consent" if domain == "camera" else "allow"
+    assert permission(rules, domain, area, default) == expected
+
+
 @pytest.mark.parametrize("change", ["block", "manual", "binding", "area"])
 def test_policy_or_scope_change_while_judge_runs_prevents_dispatch(tmp_path, change):
     async def scenario():

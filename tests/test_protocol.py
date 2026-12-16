@@ -143,7 +143,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                     "output": [],
                 }}
 
-            with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+            with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch.object(
                 provider, "_events", fixture,
             ):
                 events = [event async for event in provider.stream(
@@ -171,7 +171,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                     "usage": {"input_tokens": 200, "output_tokens": 5}, "output": [],
                 }}
 
-            with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+            with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch.object(
                 provider, "_events", fixture,
             ):
                 for _ in range(2):
@@ -231,7 +231,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                     "usage": {"input_tokens": 10, "output_tokens": 1}, "output": [],
                 }}
 
-            with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+            with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch.object(
                 provider, "_events", fixture,
             ):
                 for allowed in (None, {tool["name"] for tool in TOOLS}, {"read_home", "unknown"},

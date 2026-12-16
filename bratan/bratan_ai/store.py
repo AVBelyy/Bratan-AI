@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import weakref
@@ -12,6 +13,8 @@ from .errors import AppError
 from .prompts import TEXT_PROMPT
 from .schema import migrate
 from .vault import Vault
+
+NO_KEY = "Add an OpenAI API key in Settings → OpenAI first."
 
 # What a call holds toward the spending caps while it runs, and afterwards until OpenAI's price
 # for what it used is known: one cent, or ten for a call that sends images. A hold is not a price:
@@ -51,6 +54,7 @@ CATEGORY = """CASE
     WHEN billing = 'speech-estimate' THEN 'speech_estimated'
     WHEN billing = 'transcription' THEN 'transcription_reported'
     WHEN billing = 'transcription-estimate' THEN 'transcription_estimated'
+    WHEN billing = 'text-estimate' THEN 'text_estimated'
     WHEN voice_seconds IS NOT NULL THEN 'live_reported'
     ELSE 'text_reported'
 END"""
@@ -247,23 +251,41 @@ class Store:
     def read_key(self) -> str:
         return self.vault.read()
 
+    def api_key(self) -> str:
+        """The saved OpenAI key, else OPENAI_API_KEY. Decrypted once, until it changes."""
+        return self._cached("api_key", lambda: self.read_key() or os.getenv("OPENAI_API_KEY", ""))
+
+    def require_key(self) -> str:
+        if key := self.api_key():
+            return key
+        raise AppError(NO_KEY)
+
     def replace_key(self, key: str) -> None:
         self.vault.save(key)
+        self._changed("api_key")
 
     def clear_key(self) -> None:
         self.vault.clear()
+        self._changed("api_key")
 
     def read_admin_key(self) -> str:
         return self.admin_vault.read()
 
+    def admin_key(self) -> str:
+        """The saved Admin key, else OPENAI_ADMIN_KEY. Decrypted once, until it changes."""
+        return self._cached(
+            "admin_key", lambda: self.read_admin_key() or os.getenv("OPENAI_ADMIN_KEY", "")
+        )
+
     def replace_admin_key(self, key: str) -> None:
         self.admin_vault.save(key)
+        self._changed("admin_key")
 
     def clear_admin_key(self) -> None:
         self.admin_vault.clear()
         with self.connect() as db:
             db.execute("DELETE FROM setting WHERE name='costs_error'")
-        self._changed("setting")
+        self._changed("setting", "admin_key")
 
     def _price_book(self) -> dict:
         def load():
@@ -530,14 +552,16 @@ class Store:
 
     def settle(self, receipt: int, input_tokens: int, output_tokens: int,
                cache_read: int | None = None, cache_write: int | None = None,
-               model: str = DEFAULT_MODELS["model"]) -> None:
-        """Record a text model call's tokens as OpenAI reported them."""
+               model: str = DEFAULT_MODELS["model"], *, estimated: bool = False) -> None:
+        """Record a text model call's tokens as OpenAI reported them, or, for a call abandoned
+        before OpenAI reported them, as estimated from what it sent."""
         cache_read = max(0, min(input_tokens, cache_read or 0))
         cache_write = max(0, min(input_tokens - cache_read, cache_write or 0))
         self.settle_usage(receipt, model, {
             "input": input_tokens - cache_read - cache_write, "input_cached": cache_read,
             "input_cache_write": cache_write, "output": output_tokens,
-        }, tokens=(input_tokens, output_tokens, cache_read, cache_write))
+        }, tokens=(input_tokens, output_tokens, cache_read, cache_write),
+            billing="text-estimate" if estimated else None)
 
     def settle_transcription(self, receipt: int, model: str, quantities: dict | list[dict], *,
                              estimated: bool) -> None:

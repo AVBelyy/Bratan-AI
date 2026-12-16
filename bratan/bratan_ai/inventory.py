@@ -100,14 +100,21 @@ class Inventory:
                     (identity,label,area,note,updated,camera_power) VALUES (?,?,?,?,?,?)""",
                     (identity, *[value.strip() for value in fields], utcnow(), power),
                 )
+        self.store._changed("inventory_override")
         self.export_current = False
         self.export()
 
-    def overrides(self):
-        with self.store.connect() as db:
-            return {
-                row["identity"]: dict(row) for row in db.execute("SELECT * FROM inventory_override")
-            }
+    def overrides(self) -> dict:
+        """Every catalog build reads these; they change only through set_override. Read-only."""
+
+        def load():
+            with self.store.connect() as db:
+                return {
+                    row["identity"]: dict(row)
+                    for row in db.execute("SELECT * FROM inventory_override")
+                }
+
+        return self.store._cached("inventory_override", load)
 
     def export(self):
         snapshot = self.view()

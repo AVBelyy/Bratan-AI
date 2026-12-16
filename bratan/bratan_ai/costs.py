@@ -7,7 +7,6 @@ rates of its own."""
 
 import asyncio
 import logging
-import os
 import re
 from collections import defaultdict
 from contextlib import suppress
@@ -142,7 +141,7 @@ class Costs:
         self.lock = asyncio.Lock()
 
     def key(self) -> str:
-        return self.store.read_admin_key() or os.getenv("OPENAI_ADMIN_KEY", "")
+        return self.store.admin_key()
 
     async def refresh(self) -> None:
         key = self.key()

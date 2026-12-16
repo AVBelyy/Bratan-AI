@@ -8,15 +8,15 @@ from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.consent import ConsentEvaluator
 from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant
-from bratan_ai.voice import VoiceConversation, VoiceTurn
 from bratan_ai.mcp import ADMIN_READS, ADMIN_WRITES, HomeSetupMCP, SetupMCPClient
 from bratan_ai.provider import ModelResult
-from bratan_ai.setup import SETUP_TOOLS, SETUP_WRITES
+from bratan_ai.setup import SETUP_TOOLS
 from bratan_ai.store import Store
+from bratan_ai.voice import VoiceConversation, VoiceTurn
 from bratan_ai.web import create_app
 from test_app import HTTP
-from test_voice import browser
 from test_mcp import Response, Session
+from test_voice import browser
 
 CAMERA, LAMP, AUTOMATION = "camera.example", "light.example", "automation.example_shades"
 CAMERA_SENSOR = "binary_sensor.example_camera_motion"

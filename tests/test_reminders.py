@@ -743,7 +743,7 @@ def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplo
                 patch("bratan_ai.reminders.stream_reply", synthesized),
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 delivery = asyncio.create_task(courier.deliver(claimed))
                 await socket.event("ready")

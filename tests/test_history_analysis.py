@@ -15,9 +15,9 @@ from bratan_ai.history_compute import AnalysisError, compute
 from bratan_ai.home import Entity, HomeAssistant, HomeBase
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.knowledge import Knowledge
-from bratan_ai.voice import VoiceConversation, VoiceTurn
 from bratan_ai.provider import ModelResult, tool_definitions
 from bratan_ai.store import Store
+from bratan_ai.voice import VoiceConversation, VoiceTurn
 
 FIRST = datetime(2026, 1, 1, tzinfo=UTC)
 

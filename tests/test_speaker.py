@@ -194,7 +194,7 @@ def test_new_wake_has_no_context_from_a_closed_speaker_call(tmp_path, end_reason
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 for number, reason in enumerate((end_reason, "stopped")):
                     socket = SpeakerSocket()
@@ -202,7 +202,7 @@ def test_new_wake_has_no_context_from_a_closed_speaker_call(tmp_path, end_reason
                     speaker.idle_seconds = 0.25
                     call = asyncio.create_task(speaker.run())
                     await socket.event("ready")
-                    await wait_for(lambda: len(transcribers) > number and transcribers[number].available)
+                    await wait_for(lambda number=number: len(transcribers) > number and transcribers[number].available)
                     socket.speak()
                     await socket.event("audio_end")
                     socket.put(command="playback_finished")
@@ -235,7 +235,7 @@ def test_two_household_turns_stream_replies_and_ignore_echo(tmp_path, caplog):
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -303,7 +303,7 @@ def test_reply_audio_and_turn_wait_for_the_confirmed_end_of_speech(tmp_path):
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -366,7 +366,7 @@ def test_resumed_speech_abandons_speculation_and_transcribes_the_whole_turn(tmp_
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -434,7 +434,7 @@ def test_an_upload_abandoned_by_resumed_speech_logs_what_it_heard(tmp_path, capl
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -481,7 +481,7 @@ def test_memory_writes_wait_for_confirmation_and_never_run_when_abandoned(tmp_pa
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -517,7 +517,7 @@ def test_live_transcription_failure_falls_back_to_an_upload(tmp_path, caplog):
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -557,7 +557,7 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.stream_reply", full_reply),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -592,7 +592,7 @@ def test_a_wake_without_a_request_closes_with_no_outcome(tmp_path, caplog):
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -619,7 +619,7 @@ def test_sound_without_words_keeps_the_microphone_open(tmp_path, caplog):
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -657,7 +657,7 @@ def test_local_stop_during_a_reply_keeps_the_answer_and_resumes_listening(tmp_pa
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -838,7 +838,7 @@ def test_saying_stop_ends_the_conversation_without_a_turn(tmp_path):
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -884,7 +884,7 @@ def test_only_the_first_turn_waits_out_the_wake_sound(tmp_path):
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")
@@ -915,7 +915,7 @@ def test_live_transcription_receives_audio_only_until_the_tentative_end(tmp_path
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.os.getenv", return_value="fixture"),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
                 await socket.event("ready")

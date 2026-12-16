@@ -19,7 +19,6 @@ import asyncio
 import json
 import logging
 import math
-import os
 import re
 import secrets
 import sqlite3
@@ -305,9 +304,7 @@ def chime() -> bytes:
 
 async def synthesize(app, text: str) -> bytes:
     """The phrase in the voice that speakers reply with."""
-    key = app.store.read_key() or os.getenv("OPENAI_API_KEY")
-    if not key:
-        raise AppError("Add an OpenAI API key first.")
+    key = app.store.require_key()
     settings = app.store.settings()
     pcm = bytearray()
 

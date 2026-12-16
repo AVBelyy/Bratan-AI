@@ -18,7 +18,6 @@ from bratan_ai.knowledge import Knowledge
 from bratan_ai.satellite import SUBPROTOCOL, Satellites
 from bratan_ai.store import Store
 from bratan_ai.web import create_app
-
 from test_app import HTTP
 
 

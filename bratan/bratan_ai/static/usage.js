@@ -35,7 +35,7 @@ function spendingLines(summary = {}) {
     { label: "Audio LLM", amount: sum("live_reported", "live_estimated") },
     { label: "TTS", amount: sum("speech_reported", "speech_estimated") },
     { label: "STT", amount: sum("transcription_reported", "transcription_estimated") },
-    { label: "Text LLM", amount: sum("text_reported") },
+    { label: "Text LLM", amount: sum("text_reported", "text_estimated") },
     { label: "Reserved", reserved: true,
       amount: sum("live_reserved", "speech_reserved", "text_reserved", "transcription_reserved") },
     { label: "Awaiting OpenAI prices", reserved: true, pending: true, amount: sum("unpriced") },

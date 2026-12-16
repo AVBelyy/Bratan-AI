@@ -311,7 +311,7 @@ def test_agent_requests_cache_the_stable_prefix_explicitly(tmp_path):
     async def scenario():
         tools = HomeTools(Home(), store, "reader", knowledge=knowledge)
         provider = OpenAIProvider(store)
-        with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch.object(
                 provider, "_events", events):
             async for _ in reply(provider, tools, [{"role": "user", "content": "Привет"}]):
                 pass
@@ -334,7 +334,7 @@ def test_agent_requests_cache_the_stable_prefix_explicitly(tmp_path):
 
     async def consent_like():
         provider = OpenAIProvider(store)
-        with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch.object(
                 provider, "_events", plain_events):
             async for _ in provider.stream([{"role": "user", "content": "x"}]):
                 pass
@@ -360,7 +360,7 @@ def test_an_abandoned_agent_request_is_settled_from_its_prompt_size(tmp_path):
 
     async def scenario():
         provider = OpenAIProvider(store)
-        with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch.object(
                 provider, "_events", events):
             async def consume():
                 async for _ in provider.stream([{"role": "user", "content": "x" * 4000}]):
@@ -376,6 +376,8 @@ def test_an_abandoned_agent_request_is_settled_from_its_prompt_size(tmp_path):
     usage = store.usage()
     assert usage["unsettled"] == 0
     assert 0 < usage["daily"] < 10_000  # not the one-cent reservation
+    with store.connect() as db:  # OpenAI reported nothing, so Usage shows it as an estimate.
+        assert [row[0] for row in db.execute("SELECT billing FROM usage")] == ["text-estimate"]
 
 
 class PooledResponse:
@@ -461,7 +463,7 @@ def test_a_failed_model_stream_is_raised_on_the_event_loop(tmp_path):
     async def scenario():
         model = OpenAIProvider(Store(tmp_path))
         received = []
-        with patch("bratan_ai.provider.os.getenv", return_value="fixture"), patch.object(
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch.object(
                 model, "_events", events):
             with pytest.raises(AppError, match="interrupted"):
                 async for item in model.stream([{"role": "user", "content": "x"}]):

@@ -42,7 +42,7 @@ from .provider import EFFORTS, OpenAIProvider, tool_definitions
 from .reminders import AFTER_SPEAKER, PARTS_OF_DAY, URGENCIES, Courier, Reminders
 from .satellite import Satellites, satellite_listener
 from .speech import check_voice
-from .store import USAGE_RETENTION, SpendingTab, Store, charged_to
+from .store import NO_KEY, USAGE_RETENTION, SpendingTab, Store, charged_to
 from .streaming import check_languages
 from .voice_session import VoiceSession
 
@@ -274,8 +274,7 @@ async def overview(request: Request) -> Response:
     return JSONResponse({
         "demo": app.demo, "model": current["model"],
         "efforts": EFFORTS, "settings": current,
-        "has_key": bool(app.store.vault.envelope.exists() or app.store.vault.legacy.exists()
-                        or os.getenv("OPENAI_API_KEY")),
+        "has_key": bool(app.store.vault.exists() or os.getenv("OPENAI_API_KEY")),
         "usage": app.store.usage(),
         "costs": costs_view(app),
     })
@@ -283,7 +282,7 @@ async def overview(request: Request) -> Response:
 
 def costs_view(app: Runtime) -> dict:
     """Where prices come from: whether an Admin key reads them, when, and the prices."""
-    return {"admin_key": app.store.admin_vault.exists() or bool(os.getenv("OPENAI_ADMIN_KEY")),
+    return {"admin_key": bool(app.store.admin_vault.exists() or os.getenv("OPENAI_ADMIN_KEY")),
             **app.store.prices()}
 
 
@@ -383,11 +382,7 @@ async def settings(request: Request) -> Response:
         languages = language_codes(body["languages"])
         if languages and languages != prior["languages"] and not app.demo:
             # An unsupported code would make every transcription fail, so OpenAI checks them.
-            key = app.store.read_key() or os.getenv("OPENAI_API_KEY")
-            if not key:
-                raise AppError(
-                    "Add an OpenAI API key in Settings → OpenAI before choosing languages.")
-            if reason := await check_languages(key, languages):
+            if reason := await check_languages(app.store.require_key(), languages):
                 raise AppError(f"OpenAI speech recognition cannot use these languages: {reason}")
         changed["languages"] = ",".join(languages)
     if "stop_words" in body:
@@ -410,12 +405,11 @@ async def settings(request: Request) -> Response:
         reply_voice = reply_voice.strip().lower()
         tts_model = changed.get("tts_model", prior["tts_model"])
         if (reply_voice, tts_model) != (prior["reply_voice"], prior["tts_model"]) and not app.demo:
-            key = app.store.read_key() or os.getenv("OPENAI_API_KEY")
-            if key:
+            if key := app.store.api_key():
                 if reason := await check_voice(key, reply_voice, model=tts_model):
                     raise AppError(f"OpenAI cannot speak replies with {tts_model} and voice “{reply_voice}”: {reason}")
             elif reply_voice != prior["reply_voice"]:
-                raise AppError("Add an OpenAI API key in Settings → OpenAI before choosing a reply voice.")
+                raise AppError(NO_KEY)
             changed.update(reply_voice=reply_voice, tts_model=tts_model)
         else:
             if "reply_voice" in body:
@@ -435,7 +429,7 @@ async def api_key(request: Request) -> Response:
         app.store.replace_key(key.strip())
     else:
         raise AppError("Enter an OpenAI API key.")
-    return JSONResponse({"has_key": bool(app.store.read_key() or os.getenv("OPENAI_API_KEY"))})
+    return JSONResponse({"has_key": bool(app.store.api_key())})
 
 
 async def admin_key(request: Request) -> Response:
@@ -556,8 +550,7 @@ async def review(request: Request) -> Response:
 
 
 async def review_camera(app, camera, power, question, *, turn_id=None, debug=False):
-    if not (app.store.read_key() or os.getenv("OPENAI_API_KEY")):
-        raise AppError("Add an OpenAI API key in Settings → OpenAI first.")
+    app.store.require_key()
     if app.text_slots.locked():
         raise AppError("The assistant is busy. Try the camera request again.", 429)
     try:
@@ -766,8 +759,7 @@ async def voice_ticket(request: Request) -> Response:
     app = runtime(request)
     if app.demo:
         raise AppError("The demo uses a local voice fixture.")
-    if not (app.store.read_key() or os.getenv("OPENAI_API_KEY")):
-        raise AppError("Add an OpenAI API key in Settings → OpenAI first.")
+    app.store.require_key()
     body = await json_body(request)
     thread_id = body.get("thread_id")
     if not isinstance(thread_id, str):

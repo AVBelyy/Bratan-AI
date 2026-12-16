@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import threading
 from dataclasses import dataclass, field
 from time import monotonic
@@ -533,9 +532,7 @@ class OpenAIProvider:
     ):
         settings = self.store.settings()
         model = settings["model"]
-        key = self.store.read_key() or os.getenv("OPENAI_API_KEY")
-        if not key:
-            raise AppError("Add an OpenAI API key in Settings → OpenAI first.")
+        key = self.store.require_key()
         tools = TOOLS if definitions is None else definitions
         body = {
             "model": model,
@@ -624,9 +621,10 @@ class OpenAIProvider:
             raise AppError("OpenAI ended the connection before completing the response.", 502)
         except (asyncio.CancelledError, GeneratorExit):
             if not settled:
-                # Abandoned requests (speculative voice turns) are routine: count the prompt
-                # they sent at the uncached rate instead of keeping the one-cent reservation.
-                self.store.settle(receipt, size // 4, 0, 0, 0, model)
+                # Abandoned requests (speculative voice turns) are routine: OpenAI reports nothing
+                # for them, so the prompt they sent is estimated at the uncached rate instead of
+                # keeping the one-cent reservation, and shown as an estimate.
+                self.store.settle(receipt, size // 4, 0, 0, 0, model, estimated=True)
             raise
         finally:
             events.stop()

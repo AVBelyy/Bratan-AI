@@ -50,38 +50,29 @@ def affected_entities(entity, catalog):
     return list(found.values())
 
 
+RESTRICTION = ("allow", "consent", "confirm", "block")
+
+
+def permission(rules, domain, area, default):
+    """The mode for one device type in one room; an unassigned device takes the strictest room rule."""
+    mode = rules.get((domain, area), rules.get((domain, ""), default))
+    if not area:
+        exceptions = (value for (kind, room), value in rules.items() if kind == domain and room)
+        mode = max((mode, *exceptions), key=RESTRICTION.index)
+    return mode
+
+
 def control_mode(store, batch, catalog=None):
     permissions = store.control_permissions()
     modes, blocked = set(), []
     for entity, _ in batch:
         affected = affected_entities(entity, catalog) if catalog is not None else [entity]
         for item in affected:
-            domain = control_domain(item)
-            mode = permissions.get(
-                (domain, item.area_id or item.area), permissions.get((domain, ""), "allow")
-            )
-            if not (item.area_id or item.area):
-                exceptions = {
-                    value for (kind, area), value in permissions.items() if kind == domain and area
-                }
-                if "block" in exceptions:
-                    mode = "block"
-                elif "confirm" in exceptions and mode in {"allow", "consent"}:
-                    mode = "confirm"
-                elif "consent" in exceptions and mode == "allow":
-                    mode = "consent"
+            mode = permission(permissions, control_domain(item), item.area_id or item.area, "allow")
             modes.add(mode)
             if mode == "block":
                 blocked.append(item.name)
-    return (
-        "block"
-        if blocked
-        else "confirm"
-        if "confirm" in modes
-        else "consent"
-        if "consent" in modes
-        else "allow"
-    ), list(dict.fromkeys(blocked))
+    return max(modes, key=RESTRICTION.index, default="allow"), list(dict.fromkeys(blocked))
 
 
 async def change_batch(home, store, batch, *, confirmed=False, message_approved=False):
@@ -136,16 +127,9 @@ async def change_batch(home, store, batch, *, confirmed=False, message_approved=
 
 
 def camera_mode(store, camera):
-    rules = store.control_permissions()
-    mode = rules.get(
-        ("camera", camera.area_id or camera.area), rules.get(("camera", ""), "consent")
+    return permission(
+        store.control_permissions(), "camera", camera.area_id or camera.area, "consent"
     )
-    if not (camera.area_id or camera.area):
-        exceptions = {v for (kind, area), v in rules.items() if kind == "camera" and area}
-        for restrictive in ("block", "confirm"):
-            if restrictive in exceptions:
-                return restrictive
-    return mode
 
 
 def validate_camera_power(camera, power):

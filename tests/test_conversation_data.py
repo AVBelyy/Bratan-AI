@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-
 from bratan_ai.assistant import HomeTools, entity_handle, reply
 from bratan_ai.discovery import DiscoveryProfile
 from bratan_ai.errors import AppError

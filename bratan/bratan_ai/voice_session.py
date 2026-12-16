@@ -14,7 +14,6 @@ line that lists the outcome of every turn, so wakes that led to no request can b
 
 import asyncio
 import logging
-import os
 import re
 import struct
 from collections import Counter, deque
@@ -28,7 +27,7 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 from .errors import AppError
 from .provider import DebugFrame
 from .speech import MAX_SPEECH_BYTES, SPEECH_RATE, SpeechStream, stream_reply, transcribe
-from .store import charged_to
+from .store import NO_KEY, charged_to
 from .streaming import LiveTranscriber, SentenceChunker
 from .voice import VOICE_REQUEST_SECONDS, VoiceConversation, VoiceTurn
 
@@ -737,10 +736,10 @@ class VoiceSession(VoiceConversation):
         await self.send("warning", f"Voice session ends in {warning_seconds:g} seconds.")
 
     async def run(self):
-        key = self.app.store.read_key() or os.getenv("OPENAI_API_KEY")
+        key = self.app.store.api_key()
         if not key:
             self.mark_closed("no_api_key")
-            await self.send("error", "Add an OpenAI API key in Secrets first.")
+            await self.send("error", NO_KEY)
             return
         deadline = asyncio.timeout(self.max_seconds)
         warning = asyncio.create_task(self.warn_at_limit())

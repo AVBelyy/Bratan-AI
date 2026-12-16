@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 from bratan_ai.assistant import change_batch
 from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant, HomeBase, entity_from_state
+from bratan_ai.inventory import Inventory
 from bratan_ai.store import Store
 
 SERVICES = {"light": {"turn_on": {}, "turn_off": {}}}
@@ -130,6 +131,29 @@ def test_only_the_first_catalog_waits_for_dashboards():
         failure = "config_not_found"
         await home.refresh_dashboards(force=True)
         assert home._dashboard == {}
+        home.stop()
+
+    asyncio.run(scenario())
+
+
+def test_reading_one_entity_keeps_every_inventory_override(tmp_path):
+    async def scenario():
+        inventory = Inventory(Store(tmp_path))
+        home = HomeAssistant("fixture", inventory)
+        renamed = {**lamp("off", "10:00:01"), "entity_id": "light.example_renamed"}
+        entry = {"id": "lamp-id", "entity_id": "light.example_renamed"}
+
+        async def call(_, number, command, **__):
+            return {"get_states": [renamed], "config/entity_registry/list": [entry],
+                    "get_services": SERVICES, "get_config": {"time_zone": "UTC"}}.get(command, [])
+
+        home.socket, home.call = socket, call
+        await home.refresh(force=True)
+        inventory.set_override("lamp-id", {"label": "Desk lamp", "note": "Left of the monitor"})
+        item = next(e for e in home.catalog_snapshot() if e.identity == "lamp-id")
+        assert (item.name, item.note) == ("Desk lamp", "Left of the monitor")
+        stale = entity_from_state(lamp("off", "10:00:01"), {"id": "lamp-id"}, services=SERVICES)
+        assert await home.read(stale) == item
         home.stop()
 
     asyncio.run(scenario())

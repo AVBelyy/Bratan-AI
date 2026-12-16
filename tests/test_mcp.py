@@ -136,7 +136,7 @@ def test_protocol_errors_do_not_echo_server_secrets():
 
 def test_model_adapter_uses_only_explicit_native_definitions(tmp_path, monkeypatch):
     provider = OpenAIProvider(Store(tmp_path))
-    monkeypatch.setattr("bratan_ai.provider.os.getenv", lambda _: "fixture")
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
     captured = []
 
     def events(_key, body):
