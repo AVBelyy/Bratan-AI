@@ -5,6 +5,7 @@ one transaction with the version bump, and is written to be safe to repeat. Add 
 MIGRATIONS to change the schema; never edit one that has shipped.
 """
 
+import hashlib
 import json
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -206,7 +207,44 @@ def turn_spending(db) -> None:
         WHERE turn_id IS NOT NULL""")
 
 
-MIGRATIONS = (baseline, trace_blobs, thread_spending, openai_prices, turn_spending)
+def review_observations(db) -> None:
+    """Earlier versions saved a confirmed change's result only with its review. Each result
+    becomes an observation of its turn, as results are saved now, so later turns can read it. A
+    review still dispatching is left to the journal's start, which marks its result uncertain."""
+    for row in db.execute("""SELECT r.id, r.turn_id, r.result, t.created FROM receipt r
+            JOIN turn t ON t.id=r.turn_id WHERE r.result IS NOT NULL AND r.status != 'dispatching'
+            AND NOT EXISTS (SELECT 1 FROM turn_observation o WHERE o.source='review:' || r.id)
+            """).fetchall():
+        db.execute("INSERT INTO turn_observation(turn_id,created,source,payload) VALUES(?,?,?,?)",
+                   (row[1], row[3], "review:" + row[0],
+                    json.dumps({"result": json.loads(row[2])}, ensure_ascii=False)))
+
+
+def voice_reserves(db) -> None:
+    """Holds of 5¢ and 8.5¢ that early Live voice calls left unsettled carry no billing label.
+    Label them as voice holds, which is what Usage counted them as."""
+    db.execute("""UPDATE usage SET billing='voice-reserved'
+        WHERE settled=0 AND billing='' AND micro_usd IN (50000, 85000)""")
+
+
+# SHA-256 of the system prompts that earlier versions stored as their default.
+FORMER_DEFAULT_PROMPTS = {
+    "d90145037b1551c839b11900f110752de28e5c6356c8020427bced9ef8c261c3",
+    "fed37eef81119cb220af811f521c00a28a318236600de2bc1a797d12c4902949",
+    "33dc291e0f04f60a8bbca7e92991a152ccc658debcc0929638cf659e08edf944",
+}
+
+
+def former_default_prompts(db) -> None:
+    """A stored prompt that an earlier version saved as its default was never edited: drop it,
+    so the default in prompts.py applies and updates with Bratan."""
+    row = db.execute("SELECT value FROM setting WHERE name='text_prompt'").fetchone()
+    if row and hashlib.sha256(row[0].encode()).hexdigest() in FORMER_DEFAULT_PROMPTS:
+        db.execute("DELETE FROM setting WHERE name='text_prompt'")
+
+
+MIGRATIONS = (baseline, trace_blobs, thread_spending, openai_prices, turn_spending,
+              review_observations, voice_reserves, former_default_prompts)
 
 
 def migrate(db) -> int:

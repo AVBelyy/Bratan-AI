@@ -102,7 +102,7 @@ ESPHOME_VERSION=2026.12.0 VOICE_PE_TAG=26.11.0 satellite/voice_pe/build.sh path/
 | Wait | `skip` means close silently. `ready` means begin sending audio. Keep a short post-wake buffer on device and flush it only after `ready`. |
 | Listen | Send mono 16 kHz signed PCM16 little-endian. Prefer 20–40 ms per frame. On `processing`, stop sending microphone audio. |
 | Reply | After `reply`, mono 24 kHz signed PCM16 little-endian frames arrive while the reply is synthesized. Playback may start before `audio_end`, which marks the end of the reply. |
-| Resume | Send `playback_finished` when the device reports completion or local stop, then `listen` when capture actually reopens. On `no_speech`, reopen capture and send `listen`. |
+| Resume | Send `playback_finished` when the device reports completion or local stop, then `listen` when capture actually reopens. |
 | Close | `error` and `closed` end the call. A `stop` text frame closes the conversation. |
 
 The app and Home Assistant bridge use the same protocol version and should be upgraded together.

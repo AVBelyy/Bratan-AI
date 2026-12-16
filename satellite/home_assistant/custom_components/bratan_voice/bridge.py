@@ -342,11 +342,6 @@ class BridgeCall:
                         self.speaker.end_reply()
                         if self.phase == "buffering":
                             self.publish()
-                    case "no_speech":
-                        self.phase = "follow_up"
-                        self.mark("no_speech")
-                        self.report_levels()
-                        self.speaker.request_follow_up(partial(self.mark, turn=self.turn))
                     case "error":
                         self.speaker.error()
                         self.mark("app_error", phase=self.phase)

@@ -9,7 +9,6 @@ import asyncio
 import logging
 import re
 from collections import defaultdict
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 
 import requests
@@ -137,7 +136,6 @@ class Costs:
 
     def __init__(self, store):
         self.store = store
-        self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
 
     def key(self) -> str:
@@ -167,12 +165,7 @@ class Costs:
                         len(prices), priced)
 
     async def run(self) -> None:
+        """Refresh the prices hourly; saving an Admin key refreshes them at once."""
         while True:
             await self.refresh()
-            with suppress(TimeoutError):
-                await asyncio.wait_for(self.wake.wait(), REFRESH_SECONDS)
-            self.wake.clear()
-
-    def poke(self) -> None:
-        """Refresh the prices now, for example after the Admin key changed."""
-        self.wake.set()
+            await asyncio.sleep(REFRESH_SECONDS)

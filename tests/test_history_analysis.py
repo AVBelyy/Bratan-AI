@@ -17,7 +17,8 @@ from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import ModelResult, tool_definitions
 from bratan_ai.store import Store
-from bratan_ai.voice import VoiceConversation, VoiceTurn
+from bratan_ai.voice import VoiceConversation
+from test_voice import spoken_turn
 
 FIRST = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -876,8 +877,8 @@ def test_unrecorded_live_delegations_replay_query_evidence_before_the_followup(t
             text_slots=asyncio.Semaphore(1),
         )
         session = VoiceConversation(None, app, "reader")
-        await session.request(VoiceTurn(text="Show two historical days."))
-        await session.request(VoiceTurn(text="Actually show seven."))
+        await spoken_turn(session, "Show two historical days.")
+        await spoken_turn(session, "Actually show seven.")
         assert len(contexts) == 2 and len(session.history_evidence) == 2
         home.analysis_statistics.assert_awaited_once()
         with journal.store.connect() as db:

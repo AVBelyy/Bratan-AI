@@ -19,12 +19,23 @@ from .assistant import HomeTools, reply
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .provider import DebugFrame
-from .store import SPENDING, SpendingTab, charged_to
+from .store import SPENDING, SpendingTab
 
 VOICE_REQUEST_SECONDS = 25
 SPOKEN_REPLY = {"role": "developer",
                 "content": "Delivery channel: voice. The reply will be spoken aloud."}
-NOT_HEARD = "I didn't catch which home device you meant. Please ask again."
+# An unsaved call keeps its recent exchanges in memory, up to this many bytes of text.
+HISTORY_BYTES = 24_000
+
+
+def recent(messages) -> list[dict]:
+    """The latest messages within HISTORY_BYTES, dropping the oldest exchange first."""
+    messages = list(messages)
+    while len(messages) > 2 and sum(
+        len(str(message["content"]).encode()) for message in messages
+    ) > HISTORY_BYTES:
+        del messages[:2]
+    return messages
 
 
 @dataclass
@@ -95,11 +106,10 @@ class VoiceConversation:
                 await self.browser.send_json({"type": kind, "value": value})
 
     def begin(self, work: VoiceTurn) -> SpokenTurn:
-        """Prepare tools and context. Reads only: nothing is persisted before commit()."""
+        """Prepare tools and context for an utterance with words. Reads only: nothing is
+        persisted before commit()."""
         turn = SpokenTurn(work)
         text = work.text
-        if not text:
-            return turn
         turn.thread_id = self.thread_id
         # A paired speaker gets a new VoiceConversation on each wake. Only a confirmed
         # first turn creates its journal thread; later turns reuse it within this call.
@@ -140,11 +150,7 @@ class VoiceConversation:
         elif turn.new_thread:
             turn.messages = [{"role": "user", "content": text}]
         else:
-            history = [*self.history, {"role": "user", "content": text}]
-            while len(history) > 2 and sum(
-                len(str(message["content"]).encode()) for message in history
-            ) > 24_000:
-                del history[:2]
+            history = recent([*self.history, {"role": "user", "content": text}])
             turn.messages = [*history[:-1], *self.history_evidence, history[-1]]
         turn.tools = tools
         return turn
@@ -163,9 +169,6 @@ class VoiceConversation:
         """Produce the answer text. Before commit() write tools wait and nothing is saved."""
         if turn.failure is not None:
             turn.result = turn.failure
-            return
-        if not turn.text:
-            turn.result, turn.complete = NOT_HEARD, True
             return
         try:
             async with asyncio.timeout(VOICE_REQUEST_SECONDS), self.app.text_slots:
@@ -201,7 +204,7 @@ class VoiceConversation:
         if turn.committed:
             return
         work = turn.work
-        if turn.text and turn.failure is None:
+        if turn.failure is None:
             if turn.new_thread:
                 turn.thread_id = self.app.journal.create(HOUSEHOLD)["id"]
             if turn.thread_id:
@@ -214,13 +217,9 @@ class VoiceConversation:
                 if (tab := SPENDING.get()) is not None and tab.awaits_turn:
                     self.app.store.assign(tab, turn.thread_id, turn.turn_id)
         turn.committed = True
-        self.history.append({"role": "user", "content": turn.text})
-        while (
-            len(self.history) > 2
-            and sum(len(str(message["content"]).encode()) for message in self.history) > 24_000
-        ):
-            self.history.popleft()
-            self.history.popleft()
+        self.history = deque(
+            recent([*self.history, {"role": "user", "content": turn.text}]), maxlen=100
+        )
         await self.send("input", {"id": work.id, "text": turn.text, "created": work.created})
         frames, turn.frames = turn.frames, []
         for frame in frames:
@@ -310,23 +309,3 @@ class VoiceConversation:
                         ],
                     }
                 )
-
-    async def request(self, work: VoiceTurn) -> None:
-        """Answer a confirmed utterance without speculation."""
-        async with charged_to(self.turn_spending()):  # The task keeps the tab it starts with.
-            turn = self.begin(work)
-            try:
-                await self.commit(turn)
-            except AppError as error:
-                turn.result = str(error)
-                await self.finish(turn)
-                return
-            answer = asyncio.create_task(self.answer(turn))
-        try:
-            await asyncio.shield(answer)
-        except asyncio.CancelledError:
-            # Finish and save a dispatched request even if the caller is cancelled.
-            await asyncio.gather(answer, return_exceptions=True)
-            await self.finish(turn)
-            raise
-        await self.finish(turn)

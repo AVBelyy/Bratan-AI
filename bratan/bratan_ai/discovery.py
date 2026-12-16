@@ -15,21 +15,6 @@ class DiscoveryProfile:
                 self.rooms.setdefault(
                     entity.area, {"name": entity.area, "aliases": entity.area_aliases}
                 )
-        kinds = {}
-        for entity in entities:
-            classes = kinds.setdefault(entity.domain, set())
-            if entity.device_class:
-                classes.add(entity.device_class)
-        self.entity_types = {kind: sorted(classes) for kind, classes in sorted(kinds.items())}
-
-    def control_types(self):
-        from .controls import capabilities
-
-        result = {}
-        for entity in self.entities:
-            if kind := control_domain(entity):
-                result.setdefault(kind, set()).update(capabilities(entity))
-        return {kind: sorted(actions) for kind, actions in sorted(result.items())}
 
     def export(self):
         from .controls import capabilities

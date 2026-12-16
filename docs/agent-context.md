@@ -152,10 +152,9 @@ separate responsibilities.
 
 ## Upgrade and debugging
 
-Existing saved observations and the read-only `read_state`, `read_history` and
-`read_statistics` backend calls remain compatible. They are not extra model-visible
-tools; new requests use `read_home` and `analyze_history`. Existing opt-outs for old
-control tools or `read_state` migrate conservatively to the corresponding facade.
+Existing saved observations remain readable. Readings use `read_home` and recorded
+history uses `analyze_history`. Existing opt-outs for old control tools or `read_state`
+migrate conservatively to the corresponding facade.
 Only an edited system prompt is stored; otherwise the shipped default applies, so it
 updates with Bratan. Saving the default text again removes the edit.
 Data, notes, default targets and household details remain installation-local.

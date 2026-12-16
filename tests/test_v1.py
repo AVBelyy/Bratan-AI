@@ -257,11 +257,11 @@ def test_vault_encrypts_authenticates_and_migrates(tmp_path):
     import pytest
 
     pytest.importorskip("cryptography")
-    store = Store(tmp_path)
     original = "sk-" + "fixture" * 6
-    store.vault.legacy.write_text(original)
+    (tmp_path / "openai.key").write_text(original)  # How the first releases kept it.
+    store = Store(tmp_path)
     assert store.read_key() == original
-    assert not store.vault.legacy.exists()
+    assert not (tmp_path / "openai.key").exists()
     assert original.encode() not in store.vault.envelope.read_bytes()
     assert store.vault.master.stat().st_mode & 0o777 == 0o600
     assert store.vault.envelope.stat().st_mode & 0o777 == 0o600

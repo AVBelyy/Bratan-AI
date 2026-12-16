@@ -49,7 +49,6 @@ ONSET_RATIO = 4
 QUIET_RATIO = 3
 # A tentative end of speech starts speculative work; the configured pause confirms the turn.
 TENTATIVE_MS = 600
-SPECULATIVE = True
 REPLY_CHUNK = 48_000
 SYNTHESIS_TIMEOUT = 45
 PLAYBACK_TIMEOUT = SYNTHESIS_TIMEOUT + MAX_SPEECH_BYTES // (SPEECH_RATE * 2) + 10
@@ -445,8 +444,8 @@ class VoiceSession(VoiceConversation):
     async def capture_turn(self, key):
         """Listen until a confirmed end of speech with words; returns its speculation."""
         await self.ensure_transcriber(key)
-        detector = TurnDetector(self.pause_ms, TENTATIVE_MS if SPECULATIVE else self.pause_ms,
-                                self.levels, wake_sound_ms=self.wake_sound_ms)
+        detector = TurnDetector(self.pause_ms, TENTATIVE_MS, self.levels,
+                                wake_sound_ms=self.wake_sound_ms)
         self.wake_sound_ms = 0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.idle_seconds
@@ -524,8 +523,7 @@ class VoiceSession(VoiceConversation):
                             heard, speculation = speculation, None
                             await heard.cancel("no_speech")
                             self.end_turn("no_speech", **heard.stats)
-                            detector = TurnDetector(self.pause_ms, TENTATIVE_MS if SPECULATIVE
-                                                    else self.pause_ms, self.levels)
+                            detector = TurnDetector(self.pause_ms, TENTATIVE_MS, self.levels)
                             generation, resumed, streamed, live_turn = 0, False, 0, False
                             continue
                         self.phase = "processing"

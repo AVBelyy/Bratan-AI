@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 import sqlite3
@@ -25,13 +24,6 @@ DEFAULT_DAILY = 1_000_000
 DEFAULT_MONTHLY = 10_000_000
 # How long spending receipts are kept. The caps and Usage need the current month at most.
 USAGE_RETENTION = timedelta(days=365)
-# SHA-256 of the system prompts that earlier versions stored as their default. A stored prompt
-# with one of these was never edited, so it is dropped and the default in prompts.py applies.
-FORMER_DEFAULT_PROMPTS = {
-    "d90145037b1551c839b11900f110752de28e5c6356c8020427bced9ef8c261c3",
-    "fed37eef81119cb220af811f521c00a28a318236600de2bc1a797d12c4902949",
-    "33dc291e0f04f60a8bbca7e92991a152ccc658debcc0929638cf659e08edf944",
-}
 DEFAULT_MODELS = {
     "model": "gpt-6-luna",
     "live_stt_model": "gpt-live-transcribe",
@@ -46,7 +38,6 @@ CATEGORY = """CASE
     WHEN settled = 0 AND billing = 'voice-reserved' THEN 'live_reserved'
     WHEN settled = 0 AND billing = 'speech-reserved' THEN 'speech_reserved'
     WHEN settled = 0 AND billing = 'transcription-reserved' THEN 'transcription_reserved'
-    WHEN settled = 0 AND billing = '' AND micro_usd IN (50000, 85000) THEN 'legacy_live_reserved'
     WHEN settled = 0 THEN 'text_reserved'
     WHEN price_source IS NULL THEN 'unpriced'
     WHEN billing = 'voice-estimate' THEN 'live_estimated'
@@ -121,9 +112,8 @@ def listed(value: str) -> list[str]:
 
 
 def default_prompt(text: str) -> bool:
-    """Whether a prompt is the current default or one an earlier version stored, unedited."""
-    return (text.strip() == TEXT_PROMPT.strip()
-            or hashlib.sha256(text.encode()).hexdigest() in FORMER_DEFAULT_PROMPTS)
+    """Whether a prompt is the default, which is never stored, so that it updates with Bratan."""
+    return text.strip() == TEXT_PROMPT.strip()
 
 
 class Store:
@@ -142,9 +132,6 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             migrate(db)
             db.execute("INSERT OR IGNORE INTO setting VALUES ('parallel_tools', '1')")
-            stored = db.execute("SELECT value FROM setting WHERE name='text_prompt'").fetchone()
-            if stored and default_prompt(stored[0]):
-                db.execute("DELETE FROM setting WHERE name='text_prompt'")
         self.path.chmod(0o600)
         # SQLite checkpoints and deletes the WAL whenever its last connection closes. One idle
         # connection keeps it open, so each short-lived connection below costs no file I/O.

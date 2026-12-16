@@ -51,17 +51,17 @@ class Journal:
     def __init__(self, store):
         self.store = store
         with store.connect() as db:
+            # Work that the previous run left unfinished: a turn it was answering is
+            # interrupted, and a confirmed change it was dispatching has an uncertain outcome.
             db.execute("UPDATE turn SET status='interrupted' WHERE status='running'")
-            db.execute("UPDATE receipt SET status='uncertain' WHERE status='dispatching'")
-            # Recover previously saved action/analysis results; old image bytes were never stored.
-            for row in db.execute("""SELECT r.*, t.created AS turn_created FROM receipt r
-                    JOIN turn t ON t.id=r.turn_id WHERE r.turn_id IS NOT NULL
-                    AND r.result IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM turn_observation o WHERE o.source='review:' || r.id)""").fetchall():
-                self._insert_observation(db, row["turn_id"], {
-                    "source": "review:" + row["id"], "created": row["turn_created"],
-                    "data": {"result": json.loads(row["result"])},
-                })
+            for row in db.execute("""SELECT r.id, r.turn_id, r.result, t.created FROM receipt r
+                    LEFT JOIN turn t ON t.id=r.turn_id WHERE r.status='dispatching'""").fetchall():
+                db.execute("UPDATE receipt SET status='uncertain' WHERE id=?", (row["id"],))
+                if row["turn_id"] is not None and row["result"] is not None:
+                    self._insert_observation(db, row["turn_id"], {
+                        "source": "review:" + row["id"], "created": row["created"],
+                        "data": {"result": json.loads(row["result"])},
+                    })
 
     @staticmethod
     def access(db, thread_id: str, user: str, *, active: bool = False):
@@ -324,7 +324,7 @@ class Journal:
                                  for row in rows[:12]],
                 "next_offset": offset + 12 if len(rows) > 12 else None}
 
-    def _context(self, db, thread_id, *, reserved=0, images=True):
+    def _context(self, db, thread_id, *, reserved=0):
         """Replay bounded evidence independently of debug traces and model wording."""
         turns, remaining = [], CONTEXT_BYTES - reserved
         for row in db.execute("""SELECT id,user_text,response,status FROM turn
@@ -339,7 +339,7 @@ class Journal:
                 break
             turns.append(row)
             remaining -= size
-        evidence, remaining, image_remaining = {}, OBSERVATION_BYTES, IMAGE_BYTES if images else 0
+        evidence, remaining, image_remaining = {}, OBSERVATION_BYTES, IMAGE_BYTES
         for turn in turns:
             for row in db.execute("SELECT * FROM turn_observation WHERE turn_id=? ORDER BY id DESC",
                                   (turn["id"],)):
@@ -367,16 +367,6 @@ class Journal:
                 messages.append({"role": "assistant", "content": turn["response"]})
             messages.extend(reversed(evidence.get(turn["id"], [])))
         return messages
-
-    def recent_context(self, thread_id: str, user: str) -> list[dict]:
-        with self.store.connect() as db:
-            self.access(db, thread_id, user, active=True)
-            context = self._context(db, thread_id, images=False)
-        return [{"type": "message", **message,
-                 "content": ([{"type": "output_text" if message["role"] == "assistant" else "input_text",
-                               "text": message["content"]}]
-                             if isinstance(message["content"], str) else message["content"])}
-                for message in context]
 
     def claim_review(self, key: str, user: str, confirm: bool, *, authorization=None) -> dict:
         with self.store.connect() as db:

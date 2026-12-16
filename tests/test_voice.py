@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from bratan_ai.provider import ModelResult
-from bratan_ai.store import Store
+from bratan_ai.store import Store, charged_to
 from bratan_ai.voice import VoiceConversation, VoiceTurn
 from bratan_ai.web import create_app
 from openai_prices import price
@@ -23,6 +23,19 @@ def browser():
     return SimpleNamespace(
         client_state=WebSocketState.CONNECTED, send_json=AsyncMock(), send_bytes=AsyncMock()
     )
+
+
+async def spoken_turn(session, text):
+    """One confirmed utterance in the order a voice call runs it: begin() and answer() start
+    speculatively behind the write gate, commit() opens the journal turn and releases the
+    gate, and finish() saves the answer."""
+    async with charged_to(session.turn_spending()):
+        turn = session.begin(VoiceTurn(text=text))
+        answer = asyncio.create_task(session.answer(turn))
+        await session.commit(turn)
+        await answer
+        await session.finish(turn)
+    return turn
 
 
 def test_voice_settings_are_validated_and_survive_restart(tmp_path):
@@ -231,8 +244,8 @@ def test_bare_yes_uses_prior_clarification_and_original_full_request(tmp_path):
             runtime.home, runtime.provider = Home(), ConfirmMemory()
             thread = runtime.journal.create("reader")["id"]
             session = VoiceConversation(browser(), runtime, "reader", thread_id=thread)
-            await session.request(VoiceTurn(text="Please remember my default sensor is in the office."))
-            await session.request(VoiceTurn(text="Да"))
+            await spoken_turn(session, "Please remember my default sensor is in the office.")
+            await spoken_turn(session, "Да")
             assert len(runtime.knowledge.view("reader")["memories"]) == 1
             assert runtime.journal.page(thread, "reader")["turns"][-1]["response"] == "Saved."
 
@@ -253,7 +266,7 @@ def test_backend_exception_reports_terminal_result_and_next_turn_keeps_request(t
             runtime.home, runtime.provider = Home(), FailingModel()
             thread = runtime.journal.create("reader")["id"]
             session = VoiceConversation(browser(), runtime, "reader", thread_id=thread)
-            await session.request(VoiceTurn(text="Remember the default sensor"))
+            await spoken_turn(session, "Remember the default sensor")
             result = next(
                 c.args[0]["value"]
                 for c in session.browser.send_json.call_args_list

@@ -12,11 +12,11 @@ from bratan_ai.mcp import ADMIN_READS, ADMIN_WRITES, HomeSetupMCP, SetupMCPClien
 from bratan_ai.provider import ModelResult
 from bratan_ai.setup import SETUP_TOOLS
 from bratan_ai.store import Store
-from bratan_ai.voice import VoiceConversation, VoiceTurn
+from bratan_ai.voice import VoiceConversation
 from bratan_ai.web import create_app
 from test_app import HTTP
 from test_mcp import Response, Session
-from test_voice import browser
+from test_voice import browser, spoken_turn
 
 CAMERA, LAMP, AUTOMATION = "camera.example", "light.example", "automation.example_shades"
 CAMERA_SENSOR = "binary_sensor.example_camera_motion"
@@ -415,8 +415,7 @@ def test_chat_and_dashboard_voice_use_the_same_automation_tools(tmp_path):
             events = await HTTP(app).ask(messages[-1]["content"])
             assert events[0] == {"type": "delta", "value": "Не прошло условие."}
             session = VoiceConversation(browser(), runtime, "admin")
-            turn = VoiceTurn(text=messages[-1]["content"])
-            await session.request(turn)
+            turn = await spoken_turn(session, messages[-1]["content"])
             assert turn.result == "Не прошло условие."
             assert len(home.setup_mcp.calls) == 4
 

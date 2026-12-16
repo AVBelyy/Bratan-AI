@@ -85,8 +85,6 @@ async def conversation(socket, args):
                     playback = None
                     await socket.send("playback_finished")
                     microphone, capture_task = await start_listening()
-                case "no_speech":
-                    microphone, capture_task = await start_listening()
                 case "review":
                     print("A change is waiting for confirmation in the Bratan dashboard.")
                 case "error":

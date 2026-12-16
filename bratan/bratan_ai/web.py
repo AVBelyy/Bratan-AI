@@ -23,7 +23,14 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
-from .assistant import DemoProvider, HomeTools, capture_camera_frame, change_batch, reply
+from .assistant import (
+    DemoProvider,
+    HomeTools,
+    capture_camera_frame,
+    change_batch,
+    proposal_from_receipt,
+    reply,
+)
 from .costs import Costs, CostsError, check_key
 from .discovery import control_domain
 from .errors import AppError
@@ -517,27 +524,20 @@ async def review(request: Request) -> Response:
     receipt = app.journal.claim_review(key, request.state.user, body["confirm"])
     if not body["confirm"]:
         return JSONResponse({"outcome": "declined"})
-    payload = json.loads(receipt["entity"])
-    batch = payload.pop("_batch", ())
-    question = payload.pop("_camera", None)
-    power = payload.pop("_power", None)
-    entity = Entity(**payload)
+    proposal = proposal_from_receipt(receipt)
     try:
-        if question:
+        if proposal.camera:
             # Describing the frame is spent on the conversation, and the turn, that asked.
             thread_id = receipt["thread_id"]
             tab = SpendingTab(thread_id, receipt["turn_id"]) if thread_id else None
             async with charged_to(tab):
                 result = await review_camera(
-                    app, entity, Entity(**power) if power else None, question,
+                    app, proposal.entity, proposal.power, proposal.question,
                     turn_id=receipt["turn_id"], debug=body.get("debug") is True,
                 )
         else:
-            # A review saved before every review carried its batch changes its one entity.
-            changes = (tuple((Entity(**data), target) for data, target in batch)
-                       or ((entity, receipt["target"]),))
             result = {"outcome": "batch", "changes": await change_batch(
-                app.home, app.store, changes, confirmed=True,
+                app.home, app.store, proposal.batch, confirmed=True,
             )}
     except AppError as error:
         app.journal.settle_review(key, {"outcome": "blocked", "reason": str(error)})

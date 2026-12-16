@@ -411,9 +411,10 @@ def test_text_and_local_audio_transcript_use_same_checker_and_no_card(tmp_path, 
 def test_voice_spoken_yes_resumes_pending_camera_plan(tmp_path, saved):
     from types import SimpleNamespace
 
-    from bratan_ai.voice import VoiceConversation, VoiceTurn
+    from bratan_ai.voice import VoiceConversation
     from bratan_ai.web import create_app
     from starlette.websockets import WebSocketState
+    from test_voice import spoken_turn
 
     async def scenario():
         app = create_app(tmp_path, demo=True)
@@ -424,7 +425,7 @@ def test_voice_spoken_yes_resumes_pending_camera_plan(tmp_path, saved):
             thread = runtime.journal.create("reader")["id"] if saved else None
             browser = SimpleNamespace(client_state=WebSocketState.CONNECTED, send_json=AsyncMock())
             session = VoiceConversation(browser, runtime, "reader", thread_id=thread)
-            await session.request(VoiceTurn(text="Show a new frame."))
+            await spoken_turn(session, "Show a new frame.")
             home.snapshot.assert_not_awaited()
             assert (
                 runtime.journal.pending_review(thread, "reader")
@@ -432,7 +433,7 @@ def test_voice_spoken_yes_resumes_pending_camera_plan(tmp_path, saved):
                 else session.pending_review_id
             )
             model.approved = True
-            await session.request(VoiceTurn(text="Да, разрешаю."))
+            await spoken_turn(session, "Да, разрешаю.")
             assert model.inputs[-1]["pending"] is not None
             assert model.inputs[-1]["current_user_message"] == "Да, разрешаю."
             home.snapshot.assert_awaited_once()

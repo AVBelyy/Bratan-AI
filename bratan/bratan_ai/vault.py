@@ -1,10 +1,13 @@
 """Encrypt the installation's OpenAI keys using a local master key and AES-GCM."""
 
+import logging
 import os
 import tempfile
 from pathlib import Path
 
 from .errors import AppError
+
+LOGGER = logging.getLogger(__name__)
 
 
 class Vault:
@@ -15,9 +18,17 @@ class Vault:
         self.directory = directory
         self.master = directory / "master.key"
         self.envelope = directory / f"{name}.enc"
-        self.legacy = directory / f"{name}.key"
         self.aad = f"bratan:{name}:v1".encode()
         self.prefix, self.label = prefix, label
+        # The first releases kept the key in plain text: encrypt it once and delete it.
+        legacy = directory / f"{name}.key"
+        if legacy.exists():
+            try:
+                self.save(legacy.read_text(encoding="utf-8").strip())
+            except AppError as error:
+                LOGGER.warning("A plain-text credential was kept as it is: %s", error)
+            else:
+                legacy.unlink()
 
     @staticmethod
     def cipher(key):
@@ -28,23 +39,19 @@ class Vault:
         return AESGCM(key)
 
     def exists(self) -> bool:
-        return self.envelope.exists() or self.legacy.exists()
+        return self.envelope.exists()
 
     def read(self):
+        if not self.envelope.exists():
+            return ""
         try:
-            if self.envelope.exists():
-                data = self.envelope.read_bytes()
-                cipher = self.cipher(self.master.read_bytes())
-                return cipher.decrypt(data[:12], data[12:], self.aad).decode()
-            if self.legacy.exists():
-                key = self.legacy.read_text(encoding="utf-8").strip()
-                self.save(key)
-                return key
+            data = self.envelope.read_bytes()
+            cipher = self.cipher(self.master.read_bytes())
+            return cipher.decrypt(data[:12], data[12:], self.aad).decode()
         except AppError:
             raise
         except Exception as error:
             raise AppError("The saved credential could not be opened. Restore or replace it.", 503) from error
-        return ""
 
     def check(self, key: str) -> None:
         """Reject what cannot be this credential before anything sends or stores it."""
@@ -78,10 +85,8 @@ class Vault:
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(temporary, self.envelope)
-            self.legacy.unlink(missing_ok=True)
         finally:
             Path(temporary).unlink(missing_ok=True)
 
     def clear(self):
         self.envelope.unlink(missing_ok=True)
-        self.legacy.unlink(missing_ok=True)

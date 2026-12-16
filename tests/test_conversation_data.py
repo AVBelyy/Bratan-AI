@@ -2,16 +2,16 @@
 
 import asyncio
 import json
-from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from bratan_ai.assistant import HomeTools, entity_handle, reply
+from bratan_ai.context import catalog_context
 from bratan_ai.discovery import DiscoveryProfile
 from bratan_ai.errors import AppError
-from bratan_ai.home import Entity, HomeAssistant, HomeBase
-from bratan_ai.journal import HOUSEHOLD, Journal
+from bratan_ai.home import Entity, HomeBase
+from bratan_ai.journal import Journal
 from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
 from bratan_ai.web import create_app, describe_frame
@@ -47,7 +47,8 @@ def test_custom_measurements_are_discoverable_and_readable_across_turns(tmp_path
         store, item = Store(tmp_path), measurement()
         home = Home(item)
         first = HomeTools(home, store, "reader")
-        context = first.home_context(await home.discovery_profile())
+        profile = await home.discovery_profile()
+        context = catalog_context(profile.entities, store, rooms=profile.rooms.values())
         assert context["entities"][0][0] == entity_handle(item)
         assert context["entities"][0][1] == item.name
         found = await first.run("find_entities", {"query": "visits today"})
@@ -56,7 +57,7 @@ def test_custom_measurements_are_discoverable_and_readable_across_turns(tmp_path
         assert (await first.run("find_entities", {"query": "pet-care"}))["total"] == 1
         second = HomeTools(home, store, "reader")
         home.entities = [Entity(item.id, item.identity, item.name, "4", unit="visits")]
-        reading = await second.run("read_state", {"handle": handle})
+        reading = (await second.run("read_home", {"targets": [handle]}))["readings"][0]
         assert reading["state"] == "4"
         assert reading["retrieved_at"]
         assert "error" in await second.run("propose_on_off", {"handle": handle, "state": "on"})
@@ -83,9 +84,9 @@ def test_chat_replays_original_tool_data_with_debug_disabled(tmp_path):
                 yield "I found the counter."
                 yield ModelResult([])
             else:
-                yield ModelResult([{"type": "function_call", "name": "read_state",
+                yield ModelResult([{"type": "function_call", "name": "read_home",
                                     "call_id": "read", "arguments": json.dumps({
-                                        "handle": entity_handle(item),
+                                        "targets": [entity_handle(item)],
                                     })}])
 
     async def scenario():
@@ -145,9 +146,6 @@ def test_camera_follow_up_gets_same_image_after_restart_without_new_capture(tmp_
         assert events[-1] == ("delta", "It is sitting in the saved frame.")
         assert tools.proposal is None
         reopened.finish(next_turn, events[-1][1], completed=True)
-        with pytest.raises(AppError):
-            reopened.recent_context(thread, HOUSEHOLD)
-        assert "input_image" not in json.dumps(reopened.recent_context(thread, "reader"))
 
     run(scenario())
 
@@ -248,37 +246,6 @@ def test_older_evidence_can_be_recalled_with_thread_access_checks(tmp_path):
         journal.recall(thread, "reader", identifier)
     journal.edit(thread, "reader", "restore")
     assert journal.recall(thread, "reader", identifier)["result"] == history
-
-
-def test_history_preserves_exact_summary_and_calendar_boundaries(tmp_path):
-    async def scenario():
-        home, item = HomeAssistant("fixture"), measurement()
-        home.read = AsyncMock(return_value=item)
-        end = datetime.now(UTC) - timedelta(days=1)
-        start = end - timedelta(hours=24)
-        readings = [{"state": "99" if i == 1 else str(i % 5),
-                     "last_changed": (start + timedelta(minutes=i)).isoformat()} for i in range(80)]
-        calls = []
-
-        def fetch(path, *, maximum, params):
-            calls.append((path, params))
-            return json.dumps([readings]).encode(), "application/json"
-
-        home.fetch_core = fetch
-        result = await home.history(item, start=start.isoformat(), end=end.isoformat())
-        assert len(result["samples"]) == 24
-        assert result["summary"]["max"] == 99
-        assert result["summary"]["last"]["state"] == readings[-1]["state"]
-        assert result["total_samples"] == 80
-        assert result["samples_downsampled"]
-        assert result["summary_scope"] == "all_returned_states"
-        assert "truncated" not in result
-        assert calls[0][1]["end_time"] == end.isoformat()
-        assert calls[0][0].endswith(start.isoformat())
-        with pytest.raises(AppError):
-            await home.history(item, start="2020-01-01T00:00:00", end=end.isoformat())
-
-    run(scenario())
 
 
 def test_interrupted_live_request_and_evidence_survive_followup_and_restart(tmp_path):

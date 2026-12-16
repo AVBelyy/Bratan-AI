@@ -283,12 +283,6 @@ class HomeTools:
             names.difference_update({"control_home", "request_camera"} | SETUP_WRITES)
         elif self.setup_write_uncertain:
             names.difference_update(SETUP_WRITES)
-        for name in ("read_history", "read_statistics"):
-            if not self.knowledge or self.knowledge.enabled(name):
-                names.add(name)
-        # Saved observations and older clients retain their read-only handles.
-        if "read_home" in names:
-            names.add("read_state")
         return names
 
     def definitions(self):
@@ -314,9 +308,6 @@ class HomeTools:
             if self.entities is None:
                 self.entities = await self.home.catalog()
             return self.entities
-
-    def home_context(self, profile):
-        return catalog_context(profile.entities, self.store, rooms=profile.rooms.values())
 
     async def find_entities(self, arguments):
         fields = ("query", "room", "entity_type", "device_class", "device")
@@ -376,7 +367,7 @@ class HomeTools:
             (e for e in await self.catalog() if entity_handle(e) == handle or e.id == handle), None
         )
 
-    async def read_state(self, entity):
+    async def reading(self, entity):
         current = await self.home.read(entity)
         if not current or current.identity != entity.identity:
             raise AppError("This entity is unavailable.", 404)
@@ -405,7 +396,7 @@ class HomeTools:
 
             async def read(entity):
                 async with slots:
-                    return await self.read_state(entity)
+                    return await self.reading(entity)
 
             return {
                 "source": "ha_registry",
@@ -449,7 +440,7 @@ class HomeTools:
         return {
             "source": "ha_registry",
             "coverage": "all registered entities matching these filters",
-            "readings": [await self.read_state(entity) for entity in selected],
+            "readings": [await self.reading(entity) for entity in selected],
         }
 
     async def control_home(self, arguments):
@@ -740,36 +731,6 @@ class HomeTools:
         entity = await self.exact(arguments.get("handle"))
         if entity is None:
             raise AppError("Choose an exact discovered entity handle.", 404)
-        if name in {"read_history", "read_statistics"}:
-            try:
-                period = {
-                    key: arguments[key]
-                    for key in ("start", "end")
-                    if arguments.get(key) is not None
-                }
-                if any(not isinstance(value, str) or len(value) > 50 for value in period.values()):
-                    return {"error": "Use timezone-aware ISO dates for start and end."}
-                if name == "read_statistics":
-                    return await self.home.statistics(entity, arguments.get("scope"), **period)
-                hours = arguments.get("hours")
-                if hours is None and "start" not in period:
-                    return {
-                        "error": "Choose an explicit history start or rolling hours. "
-                        "For all-time numeric extrema, use read_statistics with "
-                        "scope=all_available."
-                    }
-                if hours is not None and (
-                    type(hours) is not int or not 1 <= hours <= 168 or "start" in period
-                ):
-                    return {
-                        "error": "Supply either start or 1–168 rolling hours. "
-                        "For longer numeric periods, use read_statistics."
-                    }
-                return await self.home.history(entity, hours, **period)
-            except AppError as error:
-                return {"error": str(error)}
-        if name == "read_state":
-            return await self.read_state(entity)
         if name == "request_camera":
             if entity.domain != "camera":
                 raise AppError("Choose a camera entity.")
@@ -1173,15 +1134,15 @@ class DemoProvider:
                         },
                     )
                 else:
-                    yield self.call("read_state", {"handle": handle})
+                    yield self.call("read_home", {"targets": [handle]})
                 return
             if data.get("status") == "waiting_for_user_confirmation":
                 text = "Confirm the change below."
             elif error := data.get("error"):
                 text = error
-            elif data.get("state") is not None:
-                unit = data.get("unit") or ""
-                text = f"{data['name']}: {data['state']} {unit}".strip()
+            elif (reading := (data.get("readings") or [{}])[0]).get("state") is not None:
+                unit = reading.get("unit") or ""
+                text = f"{reading['name']}: {reading['state']} {unit}".strip()
             else:
                 text = "This device is unavailable."
         midpoint = len(text) // 2

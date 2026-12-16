@@ -18,23 +18,24 @@ function setVoicePhase(call, phase) {
   syncComposer();
 }
 
-function resumeVoice(call, afterPlayback = false, status = "Listening…") {
+// After a reply: report that playback finished, then listen again.
+function resumeVoice(call) {
   if (voiceCall !== call || call.phase === "ending" || call.phase === "resuming") return;
   setVoicePhase(call, "resuming");
-  if (afterPlayback) call.socket.send("playback_finished");
+  call.socket.send("playback_finished");
   // Give the speaker's tail a moment to decay before enabling the microphone.
   call.resumeTimer = setTimeout(() => {
     if (voiceCall !== call || call.phase !== "resuming") return;
     call.socket.send("listen");
     setVoicePhase(call, "listening");
-    showStatus("chat", status);
-  }, afterPlayback ? 180 : 0);
+    showStatus("chat", "Listening…");
+  }, 180);
 }
 
 function stopVoiceReply() {
   const call = voiceCall;
   if (call?.phase !== "playing") return;
-  resumeVoice(call, true);
+  resumeVoice(call);
   for (const source of call.sources) source.stop();
   call.sources.clear();
   call.audioChunks = [];
@@ -77,7 +78,7 @@ function scheduleVoiceAudio(call, bytes) {
   call.sources.add(source);
   source.onended = () => {
     call.sources.delete(source);
-    if (call.phase === "playing" && call.audioEnded && !call.sources.size) resumeVoice(call, true);
+    if (call.phase === "playing" && call.audioEnded && !call.sources.size) resumeVoice(call);
   };
   source.start(start);
   call.playhead = start + buffer.duration;
@@ -178,11 +179,8 @@ function handleVoiceEvent(call, { type, value }) {
     case "audio_end":
       call.audioEnded = true;
       if (call.playhead === undefined) playVoiceAudio(call);
-      else if (call.phase === "playing" && !call.sources.size) resumeVoice(call, true);
+      else if (call.phase === "playing" && !call.sources.size) resumeVoice(call);
       refreshThreads().catch(() => {});  // The reply's speech is paid for now.
-      break;
-    case "no_speech":
-      resumeVoice(call, false, value);
       break;
     case "debug":
       call.turn?.frames.push(value);

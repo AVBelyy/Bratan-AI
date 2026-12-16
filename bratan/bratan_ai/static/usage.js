@@ -39,7 +39,6 @@ function spendingLines(summary = {}) {
     { label: "Reserved", reserved: true,
       amount: sum("live_reserved", "speech_reserved", "text_reserved", "transcription_reserved") },
     { label: "Awaiting OpenAI prices", reserved: true, pending: true, amount: sum("unpriced") },
-    { label: "Legacy Live reserves", reserved: true, amount: sum("legacy_live_reserved") },
   ].filter((line) => line.amount).sort((left, right) =>
     Boolean(left.reserved) - Boolean(right.reserved) || right.amount - left.amount);
 }

@@ -29,7 +29,6 @@ class _MCPTransport:
         }
         self.sequence = 0
         self.tools = {}
-        self.timings = []
         self.deadline = time.monotonic() + timeout
 
     def close(self):
@@ -37,17 +36,8 @@ class _MCPTransport:
             self.session.close()
 
     def rpc(self, method, params=None, *, notification=False):
-        if method not in {
-            "initialize",
-            "notifications/initialized",
-            "tools/list",
-            "tools/call",
-            "resources/list",
-            "resources/read",
-            "prompts/list",
-            "prompts/get",
-        }:
-            raise AppError("Unsupported probe method.")
+        if method not in {"initialize", "notifications/initialized", "tools/list", "tools/call"}:
+            raise AppError("Unsupported MCP method.")
         if method == "tools/call":
             self.check_call(params or {})
         self.sequence += 1
@@ -56,8 +46,7 @@ class _MCPTransport:
             body["id"] = self.sequence
         if params is not None:
             body["params"] = params
-        start = time.monotonic()
-        remaining = self.deadline - start
+        remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise AppError("MCP request deadline exceeded.", 503)
         try:
@@ -81,7 +70,7 @@ class _MCPTransport:
                         raise AppError("MCP request deadline exceeded.", 503)
                     data.extend(chunk)
                     if len(data) > MAX_BYTES:
-                        raise AppError("MCP response exceeded the probe byte budget.", 413)
+                        raise AppError("MCP response exceeded the byte budget.", 413)
             message = json.loads(data)
             if (
                 not isinstance(message, dict)
@@ -100,10 +89,6 @@ class _MCPTransport:
             return message["result"]
         except (requests.RequestException, ValueError, TypeError) as error:
             raise AppError("MCP transport failed or returned invalid JSON.", 502) from error
-        finally:
-            self.timings.append(
-                {"method": method, "elapsed_ms": round((time.monotonic() - start) * 1000, 2)}
-            )
 
     def initialize(self):
         result = self.rpc(
@@ -140,7 +125,7 @@ class _MCPTransport:
                     raise AppError("Invalid or duplicate MCP tool definition.", 502)
                 tools[name] = tool
             if len(tools) > 512:
-                raise AppError("MCP tool catalog exceeds the probe budget.", 413)
+                raise AppError("MCP tool catalog exceeds its budget.", 413)
             cursor = result.get("nextCursor")
             if not cursor:
                 self.tools = tools
@@ -148,7 +133,7 @@ class _MCPTransport:
             if not isinstance(cursor, str) or cursor in seen:
                 raise AppError("Invalid MCP catalog pagination.", 502)
             seen.add(cursor)
-        raise AppError("MCP catalog pagination exceeded the probe budget.", 413)
+        raise AppError("MCP catalog pagination exceeded its budget.", 413)
 
 
 class ReadOnlyMCPClient(_MCPTransport):
@@ -171,7 +156,6 @@ class ReadOnlyMCPClient(_MCPTransport):
             and isinstance(tool.get("annotations"), dict)
             and tool["annotations"].get("readOnlyHint") is True
         )
-
 
 
 # HA 2026.12 Home Assistant tool set. Keep the permitted fields narrower than HA's schemas.

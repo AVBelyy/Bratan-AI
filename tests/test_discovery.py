@@ -391,7 +391,9 @@ def test_capabilities_follow_native_features_and_no_room_is_inferred_from_names(
     )
     profile = DiscoveryProfile([select, lamp()])
     assert profile.entities[0].area == ""
-    assert profile.control_types()["select"] == ["select"]
+    assert next(row for row in profile.export() if row["category"] == "select")["actions"] == [
+        "select"
+    ]
 
 
 def test_shared_memory_is_language_independent_but_threads_stay_scoped(tmp_path):

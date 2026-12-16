@@ -1,6 +1,6 @@
 # Historical analysis
 
-`analyze_history` operates on discovered entity handles or exact discovered entity IDs, normalized to stable handles. It uses HA recorder statistics or bounded recorded-state intervals, never SQL against HA's database. The new bounded raw-history action requires Home Assistant 2026.12 or later. The older `read_history` and `read_statistics` interfaces remain callable for compatibility; models receive the unified analysis tool instead when enabled.
+`analyze_history` operates on discovered entity handles or exact discovered entity IDs, normalized to stable handles. It uses HA recorder statistics or bounded recorded-state intervals, never SQL against HA's database. The new bounded raw-history action requires Home Assistant 2026.12 or later.
 
 ## Queries
 
