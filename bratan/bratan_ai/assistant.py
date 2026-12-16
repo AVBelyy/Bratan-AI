@@ -222,6 +222,7 @@ class HomeTools:
         journal=None,
         thread_id=None,
         history_memory=None,
+        history_worker=None,
         admin_setup=False,
         speaker_entity=None,
         reminders=None,
@@ -241,7 +242,9 @@ class HomeTools:
         self.action_issued = False
         self.pending_clarification = None
         self.clarification = None
-        self.history_analysis = HistoryAnalysis(home, journal, user, thread_id, history_memory)
+        self.history_analysis = HistoryAnalysis(
+            home, journal, user, thread_id, history_memory, history_worker
+        )
         self.consent = None
         self.turn_id = None
         self.pending_review = None

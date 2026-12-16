@@ -1,4 +1,4 @@
-"""Closed, bounded history operations. Also runs as a disposable stdlib-only worker."""
+"""Closed, bounded history operations. Also runs as the app's stdlib-only worker process."""
 
 import json
 import math
@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo
 
 MAX_ROWS = 8192
 MAX_BYTES = 2_000_000
+CPU_SECONDS = 2  # Each calculation's CPU budget in the worker, matching the app's time budget.
+FRAME = 4  # Requests and results are framed by their length as 4 big-endian bytes.
 METRICS = {"min", "max", "mean", "time_mean", "change", "last"}
 RESERVED = {"target", "name", "unit", "start", "end", "recorded_intervals"}
 
@@ -414,31 +416,49 @@ def compute(payload):
     return {"base_rows": base, "rows": rows, "coverage": coverage, "approximate": approximate}
 
 
-def main():
-    import resource
-
-    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
-    if sys.platform == "linux":
-        resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
+def answer(raw: bytes) -> bytes:
+    """One calculation's result, or its status and reason, as JSON."""
     try:
-        raw = sys.stdin.buffer.read(MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES:
-            raise AnalysisError("needs_narrowing", "The computation input exceeds its byte limit.")
         result = compute(json.loads(raw))
         body = json.dumps(result, allow_nan=False, separators=(",", ":")).encode()
         if len(body) > MAX_BYTES:
             raise AnalysisError("needs_narrowing", "The computed dataset exceeds its byte limit.")
+        return body
     except AnalysisError as error:
-        body = json.dumps({"status": error.status, "reason": str(error)}).encode()
+        return json.dumps({"status": error.status, "reason": str(error)}).encode()
     except ValueError, TypeError, KeyError, OverflowError:
-        body = json.dumps(
+        return json.dumps(
             {
                 "status": "unsupported",
                 "reason": "Invalid history computation arguments or source data.",
             }
         ).encode()
-    sys.stdout.buffer.write(body)
+
+
+def serve():
+    """Answer framed calculations from stdin one at a time until it closes. Memory is capped for
+    the worker's life; each calculation gets CPU_SECONDS past the CPU time used before it, and
+    one that overruns ends the worker."""
+    import resource
+
+    if sys.platform == "linux":
+        resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
+    _, hard = resource.getrlimit(resource.RLIMIT_CPU)
+    stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+    while len(header := stdin.read(FRAME)) == FRAME:
+        size = int.from_bytes(header, "big")
+        if size > MAX_BYTES:
+            return
+        raw = stdin.read(size)
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        budget = math.ceil(usage.ru_utime + usage.ru_stime + CPU_SECONDS)
+        if hard != resource.RLIM_INFINITY:
+            budget = min(budget, hard)
+        resource.setrlimit(resource.RLIMIT_CPU, (budget, hard))
+        body = answer(raw)
+        stdout.write(len(body).to_bytes(FRAME, "big") + body)
+        stdout.flush()
 
 
 if __name__ == "__main__":
-    main()
+    serve()

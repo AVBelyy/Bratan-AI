@@ -89,7 +89,7 @@ The server owns the limits; model arguments cannot raise them:
 - Series admission accounts for hourly/five-minute source work and bounded raw edge reads, not just returned day/month buckets.
 - Raw reads use recorder.get_history with allow_truncation=false and its SQL-backed 1,000-record-per-entity limit. No fallback to an unbounded REST history fetch occurs.
 - One heavy history read at a time, with source-call limits per turn and a 10-second client deadline. A failed/timed-out HA read enters a cooldown because cancelling the client cannot guarantee cancellation of HA's database executor.
-- Computation runs in a disposable process with a two-second wall deadline and CPU limit; Linux additionally limits its address space to 256 MiB. Worker input/output is capped at 2 MB each.
+- Computation runs in a separate worker process that the app keeps between calculations and uses for one at a time. Each calculation has a two-second wall deadline and a two-second CPU budget; Linux additionally limits the worker's address space to 256 MiB. A calculation that overruns, fails or is cancelled ends the worker, and the next calculation starts a new one. Worker input/output is capped at 2 MB each.
 - Responses contain at most 40 rows and 10 KB. Full rows remain available by reference.
 - Cached datasets are capped at 48 MB on disk or 12 MB per unrecorded speaker session. Eviction preserves the canonical request so a follow-up can rerun the original period, subject to current data availability.
 

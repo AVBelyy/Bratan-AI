@@ -11,7 +11,7 @@ import pytest
 from bratan_ai.assistant import HomeTools, entity_handle, reply
 from bratan_ai.entities import Entity
 from bratan_ai.errors import AppError
-from bratan_ai.history import HistoryAnalysis, resolve_period
+from bratan_ai.history import ComputeWorker, HistoryAnalysis, resolve_period
 from bratan_ai.history_compute import AnalysisError, compute
 from bratan_ai.home import HomeAssistant, HomeBase
 from bratan_ai.journal import HOUSEHOLD, Journal
@@ -21,6 +21,7 @@ from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
 from bratan_ai.tools import TOOLS, tool_definitions
 from bratan_ai.voice import VoiceConversation
+from bratan_ai.web import create_app
 from test_voice import spoken_turn
 
 FIRST = datetime(2026, 1, 1, tzinfo=UTC)
@@ -809,21 +810,81 @@ def test_cancelling_a_calculation_kills_and_reaps_its_worker(tmp_path, monkeypat
     async def scenario():
         entered = asyncio.Event()
 
-        async def communicate(body):
+        async def readexactly(size):
             entered.set()
             await asyncio.Event().wait()
 
-        process = SimpleNamespace(returncode=None, communicate=communicate, wait=AsyncMock())
+        process = SimpleNamespace(
+            returncode=None,
+            stdin=SimpleNamespace(write=lambda body: None, drain=AsyncMock()),
+            stdout=SimpleNamespace(readexactly=readexactly),
+            wait=AsyncMock(),
+        )
         process.kill = lambda: setattr(process, "returncode", -9)
         monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
         engine = HistoryAnalysis(Home(), None, "reader", None)
-        task = asyncio.create_task(engine.worker({}))
+        task = asyncio.create_task(engine.calculate({}))
         await entered.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert process.returncode == -9
         process.wait.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_one_worker_process_serves_calculations_until_it_fails(tmp_path, monkeypatch):
+    async def scenario():
+        worker = ComputeWorker()
+        engine = HistoryAnalysis(Home(), None, "reader", None, worker=worker)
+        try:
+            for _ in range(2):
+                with pytest.raises(AnalysisError, match="Invalid history computation"):
+                    await engine.calculate({})
+                process = worker.process
+                assert process.returncode is None  # A refused calculation keeps the worker.
+            assert worker.process is process
+            # A worker that ends is replaced by the next calculation.
+            process.kill()
+            await process.wait()
+            with pytest.raises(AnalysisError, match="Invalid history computation"):
+                await engine.calculate({})
+            assert worker.process not in (None, process)
+            # One that overruns its time is ended at once, and the next starts another.
+            worker.seconds = 0.000_001
+            overrun = worker.process
+            with pytest.raises(AnalysisError, match="time budget"):
+                await engine.calculate({})
+            assert worker.process is None and overrun.returncode is not None
+            worker.seconds = 2
+            with pytest.raises(AnalysisError, match="Invalid history computation"):
+                await engine.calculate({})
+            # One that dies mid-calculation counts as exceeding its limits.
+            dying = tmp_path / "dying.py"
+            dying.write_text("import sys\nsys.stdin.buffer.read(4)\nsys.exit(3)\n")
+            monkeypatch.setattr(ComputeWorker, "SCRIPT", dying)
+            await worker.stop()
+            with pytest.raises(AnalysisError, match="resource limits"):
+                await engine.calculate({})
+            assert worker.process is None
+        finally:
+            await worker.close()
+
+    asyncio.run(scenario())
+
+
+def test_the_app_ends_its_calculation_worker_when_it_stops(tmp_path):
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            worker = app.state.runtime.history_worker
+            engine = HistoryAnalysis(Home(), None, "reader", None, worker=worker)
+            with pytest.raises(AnalysisError, match="Invalid history computation"):
+                await engine.calculate({})
+            process = worker.process
+            assert process.returncode is None
+        assert process.returncode == 0 and worker.process is None
 
     asyncio.run(scenario())
 

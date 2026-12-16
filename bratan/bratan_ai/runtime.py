@@ -3,13 +3,14 @@
 import asyncio
 import json
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic
 
 from starlette.requests import Request
 
 from .costs import Costs
 from .errors import AppError
+from .history import ComputeWorker
 from .home import HomeAssistant
 from .inventory import Inventory
 from .journal import Journal
@@ -68,6 +69,7 @@ class Runtime:
     reminders: Reminders | None = None
     costs: Costs | None = None
     options: Options = Options()
+    history_worker: ComputeWorker = field(default_factory=ComputeWorker)
 
 
 def runtime(request: Request) -> Runtime:

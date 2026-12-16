@@ -360,7 +360,7 @@ async def chat(request: Request) -> Response:
     tools = HomeTools(app.home, app.store, actor,
                       knowledge=app.knowledge, request_text=text, allow_memory=thread_id is not None,
                       journal=app.journal, thread_id=thread_id, admin_setup=True,
-                      reminders=app.reminders)
+                      reminders=app.reminders, history_worker=app.history_worker)
     if app.text_slots.locked():
         raise AppError("The assistant is busy. Try again once a reply finishes.", 429)
 
@@ -557,6 +557,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
                 watcher.cancel()
                 with suppress(asyncio.CancelledError):
                     await watcher
+            await app.state.runtime.history_worker.close()
 
     routes = [
         Route("/", index),

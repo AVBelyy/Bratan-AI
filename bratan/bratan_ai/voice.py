@@ -127,6 +127,7 @@ class VoiceConversation:
             journal=self.app.journal,
             thread_id=turn.thread_id,
             history_memory=self.history_results,
+            history_worker=getattr(self.app, "history_worker", None),
             admin_setup=not self.household,
             speaker_entity=self.speaker_entity,
             reminders=getattr(self.app, "reminders", None),

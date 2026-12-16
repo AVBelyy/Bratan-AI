@@ -11,7 +11,16 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .errors import AppError
-from .history_compute import MAX_BYTES, MAX_ROWS, METRICS, AnalysisError, number, timestamp
+from .history_compute import (
+    CPU_SECONDS,
+    FRAME,
+    MAX_BYTES,
+    MAX_ROWS,
+    METRICS,
+    AnalysisError,
+    number,
+    timestamp,
+)
 from .journal import utcnow
 from .toolkit import NULL_STRING, OFFSET, STRING, Tool, enum, function, object_schema
 
@@ -350,10 +359,80 @@ def source_kind(period, analysis):
     return "summary" if analysis["type"] == "aggregate" and aligned else "statistics"
 
 
+class ComputeWorker:
+    """The history_compute process, kept between calculations and used by one at a time. A
+    calculation that overruns, fails or is cancelled ends the process; the next one starts
+    another. Starting Python for each calculation cost more than most calculations."""
+
+    SCRIPT = Path(__file__).with_name("history_compute.py")
+
+    def __init__(self, seconds: float = CPU_SECONDS):
+        self.seconds = seconds
+        self.lock = asyncio.Lock()
+        self.process = None
+
+    async def run(self, body: bytes) -> bytes:
+        async with self.lock:
+            process = self.process
+            if process is None or process.returncode is not None:
+                process = self.process = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    str(self.SCRIPT),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+            try:
+                async with asyncio.timeout(self.seconds):
+                    process.stdin.write(len(body).to_bytes(FRAME, "big") + body)
+                    await process.stdin.drain()
+                    size = int.from_bytes(await process.stdout.readexactly(FRAME), "big")
+                    if size > MAX_BYTES:
+                        raise AnalysisError(
+                            "needs_narrowing", "The computed dataset exceeds its byte limit."
+                        )
+                    return await process.stdout.readexactly(size)
+            except TimeoutError as error:
+                await self.stop()
+                raise AnalysisError(
+                    "needs_narrowing", "The isolated computation exceeded its time budget."
+                ) from error
+            except (asyncio.IncompleteReadError, ConnectionError) as error:
+                await self.stop()  # The worker ended mid-calculation: it overran a limit.
+                raise AnalysisError(
+                    "needs_narrowing", "The isolated computation exceeded its resource limits."
+                ) from error
+            except BaseException:
+                await self.stop()
+                raise
+
+    async def stop(self) -> None:
+        """End the process now; a calculation in progress is abandoned."""
+        process, self.process = self.process, None
+        if process is not None:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+
+    async def close(self) -> None:
+        """End the process once a calculation in progress has finished."""
+        async with self.lock:
+            process = self.process
+            if process is not None and process.returncode is None:
+                process.stdin.close()
+                try:
+                    async with asyncio.timeout(self.seconds):
+                        await process.wait()
+                except TimeoutError:
+                    pass
+            await self.stop()
+
+
 class HistoryAnalysis:
-    def __init__(self, home, journal, user, thread_id, memory=None):
+    def __init__(self, home, journal, user, thread_id, memory=None, worker=None):
         self.home, self.journal, self.user, self.thread_id = home, journal, user, thread_id
         self.memory = memory if memory is not None else {}
+        self.compute_worker = worker
         self.remaining = TURN_SOURCE_ROWS
         self.fetches = 0
 
@@ -464,38 +543,25 @@ class HistoryAnalysis:
         meta, data = self.load(arguments.get("result_ref"))
         return self.page(arguments["result_ref"], meta, data, offset)
 
-    async def worker(self, payload):
+    async def calculate(self, payload):
+        """Run a calculation in the isolated worker: the app's, or one of its own without it."""
         body = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode()
         if len(body) > MAX_BYTES:
             raise AnalysisError(
                 "needs_narrowing", "The prepared history exceeds the local byte budget."
             )
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            str(Path(__file__).with_name("history_compute.py")),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            async with asyncio.timeout(2):
-                output, _ = await process.communicate(body)
-            if process.returncode or len(output) > MAX_BYTES:
-                raise AnalysisError(
-                    "needs_narrowing", "The isolated computation exceeded its resource limits."
-                )
-            result = json.loads(output)
-            if "status" in result:
-                raise AnalysisError(result["status"], result["reason"])
-            return result
-        except TimeoutError as error:
-            raise AnalysisError(
-                "needs_narrowing", "The isolated computation exceeded its time budget."
-            ) from error
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
+        if self.compute_worker is not None:
+            output = await self.compute_worker.run(body)
+        else:
+            worker = ComputeWorker()
+            try:
+                output = await worker.run(body)
+            finally:
+                await worker.close()
+        result = json.loads(output)
+        if "status" in result:
+            raise AnalysisError(result["status"], result["reason"])
+        return result
 
     def previous_source(self, previous, request, period, targets, kind, metrics):
         if not previous or not previous[1]:
@@ -825,7 +891,7 @@ class HistoryAnalysis:
                 keep_units(targets, saved_targets)
                 self.check_predicate(analysis, targets)
                 data = previous[1]
-                computed = await self.worker(
+                computed = await self.calculate(
                     {
                         "kind": "base",
                         "records": data["computed"]["base_rows"],
@@ -889,7 +955,7 @@ class HistoryAnalysis:
                         "establish absence of other history or finer statistics outside "
                         "this query.",
                     )
-                computed = await self.worker(
+                computed = await self.calculate(
                     {**source, "targets": targets, "period": period, "request": request}
                 )
             meta["coverage"] = computed["coverage"]
