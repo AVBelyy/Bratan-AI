@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .controls import capabilities
@@ -10,12 +10,17 @@ from .controls import capabilities
 CATALOG_BYTES = 96_000
 
 
+def time_zone(name) -> tuple[tzinfo, str]:
+    """A time zone and its name, or UTC when Home Assistant names none that exists."""
+    try:
+        return ZoneInfo(name), name
+    except ZoneInfoNotFoundError, ValueError, TypeError:
+        return UTC, "UTC"
+
+
 def local_reading(reading, timezone):
     """Render authoritative aware timestamps in HA time; preserve historical key names."""
-    try:
-        zone = ZoneInfo(timezone)
-    except ZoneInfoNotFoundError, ValueError, TypeError:
-        zone, timezone = UTC, "UTC"
+    zone, timezone = time_zone(timezone)
     result = {**reading, "timezone": timezone}
     for key in ("last_changed", "ha_updated_at", "observed_at", "retrieved_at"):
         value = result.get(key)

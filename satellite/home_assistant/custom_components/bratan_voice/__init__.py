@@ -440,25 +440,23 @@ class Binding:
         # An announcement or ordinary Assist run on the same device still owns the mic.
         if internals.pipeline_running(self.native):
             return 0
-        try:
-            speaker = Speaker(self.hass, self.native, self.player, self.view,
-                              self.options["stream"], self.options["prime_ms"])
-        except NoURLAvailableError:
-            _LOGGER.warning("Bratan Live requires an internal Home Assistant URL for playback")
-            return None
-        client, url, tls = self.speakers.endpoint
-        self.call = BridgeCall(client, url, self.options["token"], tls, speaker,
-                               speaker_entity=self.options["satellite"], vad=self.options["vad"],
-                               wake_sound_ms=self.options["wake_sound_ms"], wake_audio=wake_audio,
-                               wake_detection=heard_wake_word(heard, phrase))
-        speaker.start(buffered_wake=wake_audio is not None)
-        self.task = self.hass.async_create_task(self.run(self.call), "Bratan Live satellite")
-        return 0
+        opened = self.open_call(
+            "Bratan Live satellite", listening=True, buffered_wake=wake_audio is not None,
+            wake_sound_ms=self.options["wake_sound_ms"], wake_audio=wake_audio,
+            wake_detection=heard_wake_word(heard, phrase),
+        )
+        return 0 if opened else None
 
     def announce(self, announcement):
         """Open a call that says a due reminder Bratan asked for; False if the speaker is busy."""
         if self.call is not None or internals.pipeline_running(self.native):
             return False
+        return self.open_call("Bratan Live reminder", announcement=announcement)
+
+    def open_call(self, name, *, listening=False, buffered_wake=False, **options):
+        """Call Bratan from this speaker; False without an internal URL to play replies from.
+
+        A call after a wake word starts listening; a reminder's starts by speaking."""
         try:
             speaker = Speaker(self.hass, self.native, self.player, self.view,
                               self.options["stream"], self.options["prime_ms"])
@@ -468,8 +466,10 @@ class Binding:
         client, url, tls = self.speakers.endpoint
         self.call = BridgeCall(client, url, self.options["token"], tls, speaker,
                                speaker_entity=self.options["satellite"], vad=self.options["vad"],
-                               announcement=announcement)
-        self.task = self.hass.async_create_task(self.run(self.call), "Bratan Live reminder")
+                               **options)
+        if listening:
+            speaker.start(buffered_wake=buffered_wake)
+        self.task = self.hass.async_create_task(self.run(self.call), name)
         return True
 
     async def run(self, call):

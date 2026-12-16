@@ -27,6 +27,14 @@ SUBPROTOCOL = "bratan-satellite.v2"
 SPEAKER_ENTITY = re.compile(r"assist_satellite\.[a-z0-9_]{1,238}\Z")
 ELECTION_SECONDS = .22
 SATELLITE_PORT = 8102
+CALL_ID = re.compile("[a-f0-9]{16}")
+SKIP = '{"type":"skip","value":null}'  # Another speaker or conversation has this call.
+
+
+def call_id_of(payload: dict) -> str:
+    """The id the speaker gave its call, which its logs share, or a new one."""
+    call_id = payload.get("call_id")
+    return call_id if isinstance(call_id, str) and CALL_ID.fullmatch(call_id) else uuid4().hex[:16]
 
 
 @dataclass(slots=True)
@@ -187,75 +195,76 @@ class Satellites:
             if type(confidence) is not int or not 0 <= confidence <= 1000:
                 await socket.close(code=1003)
                 return
-            call_id = payload.get("call_id")
-            if not isinstance(call_id, str) or not re.fullmatch("[a-f0-9]{16}", call_id):
-                call_id = uuid4().hex[:16]
+            call_id = call_id_of(payload)
             # A speaker that plays a wake sound while its microphone streams says for how long.
             wake_sound_ms = payload.get("wake_sound_ms", 0)
             if type(wake_sound_ms) is not int or not 0 <= wake_sound_ms <= 3000:
                 wake_sound_ms = 0
             speaker_entity = payload.get("speaker_entity")
             if speaker_entity != pairing["speaker_entity"]:
-                LOGGER.warning("speaker rejected call=%s pairing=%s reason=wrong_speaker",
-                               call_id, identifier[:8])
-                await socket.close(code=1008, reason="Use a token paired to this HA speaker")
+                await self.reject_speaker(socket, call_id, pairing)
                 return
             if app.voice_slot.locked():
                 LOGGER.info("speaker skipped call=%s speaker=%s reason=voice_active active_ms=%s",
                             call_id, speaker_entity or identifier[:8], self.active_ms())
-                await socket.send('{"type":"skip","value":null}')
+                await socket.send(SKIP)
                 return
             if not await self.elect(identifier, confidence, call_id=call_id,
                                     speaker_entity=speaker_entity):
-                await socket.send('{"type":"skip","value":null}')
+                await socket.send(SKIP)
                 return
             self.active_socket = socket
             try:
                 if app.voice_slot.locked():
                     LOGGER.info("speaker skipped call=%s speaker=%s reason=voice_active",
                                 call_id, speaker_entity or identifier[:8])
-                    await socket.send('{"type":"skip","value":null}')
+                    await socket.send(SKIP)
                     return
                 async with app.voice_slot:
-                    await VoiceSession(
-                        AudioSocket(socket), app, HOUSEHOLD, household=True, call_id=call_id,
-                        speaker_entity=speaker_entity, wake_sound_ms=wake_sound_ms,
-                        endpointing=Endpointing.from_payload(payload.get("vad")),
-                    ).run()
+                    await self.session(socket, app, payload, call_id, speaker_entity,
+                                       wake_sound_ms=wake_sound_ms).run()
             finally:
                 self.active_id = self.active_socket = None
         except (ConnectionClosed, ValueError, TimeoutError):
             return
 
+    @staticmethod
+    async def reject_speaker(socket, call_id, pairing):
+        LOGGER.warning("speaker rejected call=%s pairing=%s reason=wrong_speaker",
+                       call_id, pairing["id"][:8])
+        await socket.close(code=1008, reason="Use a token paired to this HA speaker")
+
+    @staticmethod
+    def session(socket, app, payload, call_id, speaker_entity, **options) -> VoiceSession:
+        """The household conversation a speaker's call carries."""
+        return VoiceSession(
+            AudioSocket(socket), app, HOUSEHOLD, household=True, call_id=call_id,
+            speaker_entity=speaker_entity,
+            endpointing=Endpointing.from_payload(payload.get("vad")), **options,
+        )
+
     async def announce(self, socket, app, pairing, payload):
         """A speaker calls back to say a due reminder that Bratan asked it to play.
 
         The reminder's delivery holds the voice slot and hands it to this call."""
-        call_id = payload.get("call_id")
-        if not isinstance(call_id, str) or not re.fullmatch("[a-f0-9]{16}", call_id):
-            call_id = uuid4().hex[:16]
+        call_id = call_id_of(payload)
         speaker_entity = payload.get("speaker_entity")
         if speaker_entity is None or speaker_entity != pairing["speaker_entity"]:
-            LOGGER.warning("speaker rejected call=%s pairing=%s reason=wrong_speaker",
-                           call_id, pairing["id"][:8])
-            await socket.close(code=1008, reason="Use a token paired to this HA speaker")
+            await self.reject_speaker(socket, call_id, pairing)
             return
         announcement = self.announcements.get(speaker_entity)
         if (announcement is None or announcement.claimed.is_set()
                 or announcement.id != payload.get("announcement")):
             LOGGER.info("speaker skipped call=%s speaker=%s reason=unknown_announcement",
                         call_id, speaker_entity)
-            await socket.send('{"type":"skip","value":null}')
+            await socket.send(SKIP)
             return
         announcement.claimed.set()
         self.active_id, self.active_socket = pairing["id"], socket
         self.active_since = asyncio.get_running_loop().time()
         try:
-            await VoiceSession(
-                AudioSocket(socket), app, HOUSEHOLD, household=True, call_id=call_id,
-                speaker_entity=speaker_entity, announcement=announcement,
-                endpointing=Endpointing.from_payload(payload.get("vad")),
-            ).run()
+            await self.session(socket, app, payload, call_id, speaker_entity,
+                               announcement=announcement).run()
         finally:
             self.active_id = self.active_socket = None
             announcement.resolve("call_ended")

@@ -6,12 +6,12 @@ import re
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
+from .context import time_zone
 from .controls import service_plan, state_matches
 from .errors import AppError
 from .mcp import HomeContextMCP, HomeSetupMCP
@@ -589,11 +589,8 @@ class HomeAssistant(HomeBase):
                                          if isinstance(attrs.get(key), str)), None))
 
     def clock_context(self):
-        timezone = self._config.get("time_zone", "UTC")
-        try:
-            now = datetime.now(ZoneInfo(timezone))
-        except (ZoneInfoNotFoundError, ValueError):
-            timezone, now = "UTC", datetime.now(UTC)
+        zone, timezone = time_zone(self._config.get("time_zone", "UTC"))
+        now = datetime.now(zone)
         return {"now": now.isoformat(), "weekday": f"{now:%A}", "timezone": timezone}
 
     def _entity(self, key: str, overrides: dict) -> Entity | None:

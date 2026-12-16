@@ -183,7 +183,7 @@ def test_check_languages_asks_openai_without_sending_audio(reply, reason):
             yield json.dumps(reply)
 
     session = Session()
-    with patch("bratan_ai.streaming.connect", lambda *args, **kwargs: session):
+    with patch("bratan_ai.speech.connect", lambda *args, **kwargs: session):
         assert asyncio.run(check_languages("fixture", ["uk", "xx"])) == reason
     [update] = session.sent
     assert update["type"] == "session.update"

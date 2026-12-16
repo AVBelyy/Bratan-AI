@@ -161,6 +161,15 @@ HISTORY_TOOLS = (
 )
 
 
+def state_number(state) -> float | None:
+    """A numeric state as a finite number; None for text states such as unavailable."""
+    try:
+        value = float(state)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def validate_object(value, choices):
     if not isinstance(value, dict):
         raise AnalysisError("unsupported", "Choose a structured history operation.")
@@ -581,11 +590,7 @@ class HistoryAnalysis:
                                     "insufficient_data",
                                     "Boundary history and statistics use different units.",
                                 )
-                            try:
-                                value = float(segment["state"])
-                                value = value if math.isfinite(value) else None
-                            except ValueError:
-                                value = None
+                            value = state_number(segment["state"])
                             records.append(
                                 {
                                     **segment,
@@ -611,15 +616,11 @@ class HistoryAnalysis:
                                 "insufficient_data",
                                 "Recent history and statistics have different units.",
                             )
-                        values = []
-                        for segment in recent:
-                            if segment["entity_id"] == row["entity_id"]:
-                                try:
-                                    value = float(segment["state"])
-                                    if math.isfinite(value):
-                                        values.append(value)
-                                except ValueError:
-                                    pass
+                        values = [
+                            value for segment in recent
+                            if segment["entity_id"] == row["entity_id"]
+                            and (value := state_number(segment["state"])) is not None
+                        ]
                         for metric, choose in (("min", min), ("max", max)):
                             if metric in metrics and values:
                                 old = number(row.get(metric))

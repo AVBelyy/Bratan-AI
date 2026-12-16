@@ -670,69 +670,46 @@ function closeKeyForm(names = ["key", "admin-key"]) {
   }
 }
 
-el("key-change").addEventListener("click", () => {
-  el("key-form").hidden = false;
-  el("key").focus();
-});
-el("key-cancel").addEventListener("click", () => {
-  closeKeyForm(["key"]);
-  el("key-change").focus();
-});
-el("key-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const input = el("key");
-  const key = input.value;
-  input.value = "";
-  try {
-    await post("key", { key });
-    closeKeyForm(["key"]);
-    await refreshStatus();
-    showStatus("secrets", "Key saved on this Home Assistant installation.");
-  } catch (error) { showStatus("secrets", error.message); }
-});
-el("key-clear").addEventListener("click", async () => {
-  try {
-    await post("key", { clear: true });
-    closeKeyForm(["key"]);
-    await refreshStatus();
-    showStatus("secrets", "Key removed.");
-  } catch (error) { showStatus("secrets", error.message); }
-});
-el("admin-key-change").addEventListener("click", () => {
-  el("admin-key-form").hidden = false;
-  el("admin-key").focus();
-});
-el("admin-key-cancel").addEventListener("click", () => {
-  closeKeyForm(["admin-key"]);
-  el("admin-key-change").focus();
-});
-// OpenAI checks the key before it is saved: it must read the organization's charges.
-el("admin-key-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const button = event.submitter;
-  const input = el("admin-key");
-  const key = input.value;
-  input.value = "";
-  button.disabled = true;
-  showStatus("costs", "Checking the key with OpenAI…");
-  try {
-    await post("admin-key", { key });
-    closeKeyForm(["admin-key"]);
-    await refreshStatus();
-    showStatus("costs", "Admin key saved on this Home Assistant installation.");
-  } catch (error) {
-    showStatus("costs", error.message);
-  } finally {
-    button.disabled = false;
-  }
-});
-el("admin-key-clear").addEventListener("click", async () => {
-  try {
-    await post("admin-key", { clear: true });
-    closeKeyForm(["admin-key"]);
-    await refreshStatus();
-    showStatus("costs", "Admin key removed.");
-  } catch (error) { showStatus("costs", error.message); }
-});
+// Both keys use one form shape: NAME-change opens NAME-form, which saves, cancels or clears.
+function keyForm(name, section, label, checking = "") {
+  el(name + "-change").addEventListener("click", () => {
+    el(name + "-form").hidden = false;
+    el(name).focus();
+  });
+  el(name + "-cancel").addEventListener("click", () => {
+    closeKeyForm([name]);
+    el(name + "-change").focus();
+  });
+  el(name + "-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = event.submitter;
+    const input = el(name);
+    const key = input.value;
+    input.value = "";
+    if (button) button.disabled = true;
+    if (checking) showStatus(section, checking);
+    try {
+      await post(name, { key });
+      closeKeyForm([name]);
+      await refreshStatus();
+      showStatus(section, label + " saved on this Home Assistant installation.");
+    } catch (error) {
+      showStatus(section, error.message);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  });
+  el(name + "-clear").addEventListener("click", async () => {
+    try {
+      await post(name, { clear: true });
+      closeKeyForm([name]);
+      await refreshStatus();
+      showStatus(section, label + " removed.");
+    } catch (error) { showStatus(section, error.message); }
+  });
+}
+keyForm("key", "secrets", "Key");
+// OpenAI checks the Admin key before it is saved: it must read the organization's charges.
+keyForm("admin-key", "costs", "Admin key", "Checking the key with OpenAI…");
 
 refreshStatus().catch((error) => showStatus("chat", error.message));

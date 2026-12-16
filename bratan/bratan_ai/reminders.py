@@ -26,10 +26,10 @@ import struct
 from contextlib import suppress
 from datetime import UTC, date, datetime, time, timedelta
 from functools import cache
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from websockets.exceptions import WebSocketException
 
+from .context import time_zone
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .settings import PARTS_OF_DAY, URGENCIES
@@ -283,11 +283,7 @@ def choose_speaker(room, caller: str | None, speakers: list[dict]):
 
 
 def zone_of(home):
-    name = home.clock_context()["timezone"]
-    try:
-        return ZoneInfo(name)
-    except (ZoneInfoNotFoundError, ValueError):
-        return UTC
+    return time_zone(home.clock_context()["timezone"])[0]
 
 
 def due_of(reminder) -> datetime:

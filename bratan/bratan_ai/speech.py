@@ -95,28 +95,34 @@ def transcription_usage(usage) -> dict | None:
     return {"audio_input": audio, "text_input": input_tokens - audio, "text_output": output_tokens}
 
 
-async def check_voice(key: str, voice: str, *, model: str = DEFAULT_MODELS["tts_model"]) -> str | None:
-    """OpenAI's reason the reply model cannot use this voice, or None when it can.
+async def check_session(url: str, key: str, session: dict, subject: str) -> str | None:
+    """OpenAI's reason a Realtime session refuses this configuration, or None when it takes it.
 
-    Setting the voice on a fresh session generates no audio and costs nothing."""
+    Configuring a fresh session sends and generates no audio, and costs nothing."""
     try:
         async with asyncio.timeout(10), connect(
-            speech_socket(model), additional_headers={"Authorization": f"Bearer {key}"},
+            url, additional_headers={"Authorization": f"Bearer {key}"},
             proxy=None, open_timeout=5, close_timeout=0.15,
         ) as socket:
             await socket.recv()  # session.created
-            await socket.send(json.dumps({"type": "session.update", "session": {
-                "type": "realtime", "audio": {"output": {"voice": voice}}}}))
+            await socket.send(json.dumps({"type": "session.update", "session": session}))
             async for raw in socket:
                 event = json.loads(raw)
                 if event.get("type") == "session.updated":
                     return None
                 if event.get("type") == "error":
                     error = event.get("error") or {}
-                    return str(error.get("message") or error.get("code") or "Unknown voice.")
+                    return str(error.get("message") or error.get("code")
+                               or f"OpenAI refused the {subject}.")
     except (OSError, TimeoutError, ValueError, WebSocketException) as error:
-        raise AppError("OpenAI could not be reached to check the reply voice.", 502) from error
-    raise AppError("OpenAI closed the connection while checking the reply voice.", 502)
+        raise AppError(f"OpenAI could not be reached to check the {subject}.", 502) from error
+    raise AppError(f"OpenAI closed the connection while checking the {subject}.", 502)
+
+
+async def check_voice(key: str, voice: str, *, model: str = DEFAULT_MODELS["tts_model"]) -> str | None:
+    """OpenAI's reason the reply model cannot use this voice, or None when it can."""
+    return await check_session(speech_socket(model), key, {
+        "type": "realtime", "audio": {"output": {"voice": voice}}}, "reply voice")
 
 
 async def stream_reply(store, key: str, reply: str, emit, voice: str = SPEECH_VOICE,
@@ -132,9 +138,26 @@ async def stream_reply(store, key: str, reply: str, emit, voice: str = SPEECH_VO
         await speech.close()
 
 
+# Sentence punctuation, with any closing quotes or brackets, followed by whitespace; or a line
+# break. Decimals such as 25.6 stay whole.
+SENTENCE_END = re.compile(r"[.!?…][\"'»”)\]]*\s+|\n+")
+
+
+def sentences(text: str):
+    start = 0
+    for match in SENTENCE_END.finditer(text):
+        if sentence := text[start:match.end()].strip():
+            yield sentence
+        start = match.end()
+    if rest := text[start:].strip():
+        yield rest
+
+
 def speech_parts(reply):
+    """A finished reply in parts of at most SPEECH_PART_LIMIT characters, each whole sentences
+    where they fit."""
     part = ""
-    for sentence in re.split(r"(?<=[.!?…])\s+|\n+", reply.strip()):
+    for sentence in sentences(reply):
         for line in wrap(sentence, width=SPEECH_PART_LIMIT, break_on_hyphens=False):
             if part and len(part) + len(line) + 1 > SPEECH_PART_LIMIT:
                 yield part
