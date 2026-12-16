@@ -11,9 +11,9 @@ from . import prompts
 from .consent import ConsentEvaluator, entity_scope, proposal_plan
 from .context import catalog_context, entity_handle, entity_summary, local_reading
 from .controls import PERCENT, SIMPLE, action_label, capabilities, control_domain, desired_value
+from .entities import Entity
 from .errors import AppError
 from .history import HistoryAnalysis
-from .home import Entity
 from .journal import utcnow
 from .provider import DebugFrame
 from .setup import SETUP_WRITES, HomeSetup

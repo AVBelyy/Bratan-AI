@@ -20,7 +20,8 @@ import pytest
 from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.consent import ConsentEvaluator
 from bratan_ai.discovery import DiscoveryProfile
-from bratan_ai.home import Entity, HomeBase
+from bratan_ai.entities import Entity
+from bratan_ai.home import HomeBase
 from bratan_ai.journal import Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import OpenAIProvider

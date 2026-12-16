@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 from bratan_ai import schema
 from bratan_ai.assistant import Proposal
-from bratan_ai.home import Entity
+from bratan_ai.entities import Entity
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.provider import ModelResult
 from bratan_ai.store import SpendingTab, Store, charged_to

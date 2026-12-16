@@ -242,7 +242,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_review_interrupted_during_dispatch_cannot_replay(self):
         from bratan_ai.assistant import Proposal
-        from bratan_ai.home import Entity
+        from bratan_ai.entities import Entity
 
         journal = Journal(self.store)
         entity = Entity("light.example_lamp", "fixture", "Fixture", "off")

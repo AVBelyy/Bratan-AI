@@ -9,8 +9,9 @@ import pytest
 from bratan_ai.assistant import HomeTools, entity_handle, reply
 from bratan_ai.context import catalog_context
 from bratan_ai.discovery import DiscoveryProfile
+from bratan_ai.entities import Entity
 from bratan_ai.errors import AppError
-from bratan_ai.home import Entity, HomeBase
+from bratan_ai.home import HomeBase
 from bratan_ai.journal import Journal
 from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store

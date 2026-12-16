@@ -1,177 +1,51 @@
 import asyncio
 import json
 import logging
-import math
-import re
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
-from dataclasses import dataclass, replace
+from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from datetime import UTC, datetime
+from functools import cached_property
+from time import monotonic
 
 import requests
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from .context import time_zone
-from .controls import service_plan, state_matches
+from .entities import (
+    ENTITY_ID,
+    Entity,
+    entity_area,
+    entity_from_state,
+    reading_attributes,
+    slug,
+)
 from .errors import AppError
+from .home_control import DeviceControl
+from .home_recorder import Recorder
 from .mcp import HomeContextMCP, HomeSetupMCP
 
 CORE = "http://supervisor/core"
 CORE_SOCKET = "ws://supervisor/core/websocket"
-ENTITY_ID = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+\Z")
-UNAVAILABLE = {"unknown", "unavailable"}
 INVENTORY_FIELDS = ("friendly_name", "device_class", "unit_of_measurement")
-READ_ATTRIBUTES = ("brightness", "current_position", "percentage", "current_temperature",
-                   "temperature", "current_humidity", "humidity", "hvac_action", "preset_mode",
-                   "fan_mode", "color_temp_kelvin")
 LOGGER = logging.getLogger(__name__)
 
 
-def slug(text: str) -> str:
-    """A device name as Home Assistant spells it in a service name, for ASCII names."""
-    return re.sub(r"[^a-z0-9]+", "_", re.sub(r"['’]", "", text.casefold())).strip("_")
+class RecorderGate:
+    """Home Assistant's recorder serves one history analysis at a time. After a read that timed
+    out or failed on HA's side it rests: cancelling a request may not stop HA's query."""
 
+    REST_SECONDS = 30
 
-def reading_attributes(attributes):
-    values = {key: value for key in READ_ATTRIBUTES if (value := attributes.get(key)) is not None
-              and (type(value) in {int, bool} or type(value) is float and math.isfinite(value)
-                   or isinstance(value, str) and len(value) <= 100)}
-    brightness = values.get("brightness")
-    if type(brightness) in {int, float} and math.isfinite(brightness):
-        values["brightness_pct"] = round(brightness * 100 / 255, 1)
-    return tuple(values.items())
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.rest_until = 0.0
 
+    def busy(self) -> bool:
+        return self.lock.locked() or self.rest_until > monotonic()
 
-@dataclass(frozen=True)
-class Entity:
-    id: str
-    identity: str
-    name: str
-    state: str
-    unit: str | None = None
-    changed: str | None = None
-    area: str = ""
-    device: str = ""
-    model: str = ""
-    integration: str = ""
-    device_class: str = ""
-    updated: str | None = None
-    observed_at: str | None = None
-    note: str = ""
-    aliases: tuple[str, ...] = ()
-    dashboard: tuple[str, ...] = ()
-    options: tuple[str, ...] = ()
-    members: tuple[str, ...] = ()
-    area_id: str = ""
-    area_aliases: tuple[str, ...] = ()
-    actions: tuple[tuple[str, str], ...] = ()
-    device_id: str = ""
-    values: tuple = ()
-    members_truncated: bool = False
-    camera_power: str = ""
-
-    @property
-    def domain(self) -> str:
-        return self.id.split(".", 1)[0]
-
-    @property
-    def writable(self) -> bool:
-        return bool(self.actions) and not self.identity.startswith("unregistered:")
-
-    def reading(self) -> dict:
-        return {
-            "name": self.name,
-            "state": self.state if self.state not in UNAVAILABLE else None,
-            "availability": self.state not in UNAVAILABLE,
-            "unit": self.unit,
-            "last_changed": self.changed,
-            "ha_updated_at": self.updated,
-            "observed_at": self.observed_at,
-            "attributes": dict(self.values),
-        }
-
-
-def entity_area(registry: dict | None, devices=None, areas=None) -> tuple[str, dict]:
-    """The entity's own room, else its device's room, as (area_id, area registry row)."""
-    registry = registry or {}
-    device = (devices or {}).get(registry.get("device_id"), {})
-    area_id = registry.get("area_id") or device.get("area_id") or ""
-    area = (areas or {}).get(area_id, {})
-    return area_id, {"name": area} if isinstance(area, str) else area
-
-
-def entity_from_state(state: dict, registry: dict | None, devices=None, areas=None, services=None) -> Entity | None:
-    entity_id = state.get("entity_id", "")
-    if not ENTITY_ID.fullmatch(entity_id):
-        return None
-    attributes = state.get("attributes", {})
-    if registry and (registry.get("hidden_by") or registry.get("disabled_by")):
-        return None
-    value = str(state.get("state", "unknown"))
-    registry = registry or {}
-    device = (devices or {}).get(registry.get("device_id"), {})
-    area_id, area = entity_area(registry, devices, areas)
-    domain = entity_id.split(".", 1)[0]
-    available = (services or {}).get(domain, {})
-    features = attributes.get("supported_features", 0)
-    features = features if type(features) is int else 0
-    actions = []
-    if {"turn_on", "turn_off"} <= available.keys():
-        actions.extend((("on", "turn_on"), ("off", "turn_off")))
-    if {f"open_{domain}", f"close_{domain}"} <= available.keys():
-        if domain != "cover" or features & 1:
-            actions.append(("open", f"open_{domain}"))
-        if domain != "cover" or features & 2:
-            actions.append(("closed", f"close_{domain}"))
-    # Service existence alone is not an entity capability: inspect HA feature metadata.
-    modes = attributes.get("supported_color_modes") or []
-    if (domain == "light" and "turn_on" in available
-            and any(mode not in {"onoff", "unknown"} for mode in modes)):
-        actions.append(("brightness", "turn_on"))
-    if domain == "cover" and "set_cover_position" in available and features & 4:
-        actions.append(("position", "set_cover_position"))
-    if domain == "fan" and "set_percentage" in available and features & 1:
-        actions.append(("speed", "set_percentage"))
-    options = tuple(value for value in (attributes.get("options") or []) if isinstance(value, str))[:40]
-    if "select_option" in available:
-        actions.extend((option, "select_option") for option in options)
-    # Keep model context bounded even when an integration exposes arbitrary state strings.
-    return Entity(
-        id=entity_id,
-        identity=registry.get("id") or f"unregistered:{entity_id}",
-        name=str(attributes.get("friendly_name") or entity_id)[:120],
-        state=value[:160],
-        unit=(str(attributes["unit_of_measurement"])[:24]
-              if attributes.get("unit_of_measurement") is not None else None),
-        changed=state.get("last_changed"),
-        area=area.get("name", ""),
-        device=device.get("name_by_user") or device.get("name") or "",
-        model=device.get("model") or "",
-        integration=registry.get("platform") or "",
-        device_class=attributes.get("device_class") or registry.get("device_class") or "",
-        updated=state.get("last_updated"),
-        observed_at=next((attributes[k] for k in ("measurement_timestamp", "measured_at")
-                          if isinstance(attributes.get(k), str)), None),
-        aliases=tuple(str(value)[:100] for value in (registry.get("aliases") or [])[:20]),
-        options=options,
-        members=tuple(value for value in (attributes.get("entity_id") or []) if isinstance(value, str))[:100],
-        area_id=area_id,
-        area_aliases=tuple(value for value in (area.get("aliases") or []) if isinstance(value, str))[:20],
-        actions=tuple(actions) if not registry.get("entity_category") else (),
-        device_id=registry.get("device_id") or "",
-        values=reading_attributes(attributes),
-        members_truncated=len(attributes.get("entity_id") or []) > 100,
-    )
-
-
-def change_outcome(row: dict, desired, service: str) -> str | None:
-    """verified, moving for a cover on its way, or None while the change is not visible."""
-    if state_matches(row, desired, service):
-        return "verified"
-    if ((desired in ("open", "closed") or isinstance(desired, dict) and desired["action"] == "position")
-            and row["state"] in {"opening", "closing"}):
-        return "moving"
-    return None
+    def rest(self) -> None:
+        self.rest_until = monotonic() + self.REST_SECONDS
 
 
 class HomeBase:
@@ -182,6 +56,10 @@ class HomeBase:
     mcp = None  # Exposed-entity summaries through Home Assistant's MCP server.
     setup_mcp = None  # Registry setup through Home Assistant's MCP server.
     analysis_statistics = analysis_segments = None  # History analysis over the recorder.
+
+    @cached_property
+    def recorder_gate(self) -> RecorderGate:
+        return RecorderGate()
 
     async def catalog(self) -> list[Entity]:
         raise NotImplementedError
@@ -201,9 +79,8 @@ class HomeBase:
         return {"now": now.isoformat(), "weekday": f"{now:%A}", "timezone": "UTC"}
 
 
-class HomeAssistant(HomeBase):
+class HomeAssistant(DeviceControl, Recorder, HomeBase):
     SETTLE_SECONDS = 1
-    REPORT_SECONDS = 1.5
     ADMIN_SECONDS = 30
 
     def __init__(self, token: str, inventory=None):
@@ -237,7 +114,6 @@ class HomeAssistant(HomeBase):
         self._watching = False
         self._snapshot_lock = asyncio.Lock()
         self._inventory_write: asyncio.TimerHandle | None = None
-        self.analysis_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def socket(self, timeout: int = 10, maximum: int = 16 * 1024 * 1024):
@@ -676,69 +552,6 @@ class HomeAssistant(HomeBase):
         except requests.RequestException as error:
             raise AppError("Home Assistant could not provide this reading.", 503) from error
 
-    async def analysis_statistics(self, entities, start, end, metrics, *, resolution=None):
-        """Only the analysis planner calls this, after admitting a bounded plan."""
-        rows, metadata = [], []
-        async with self.socket(timeout=8, maximum=2_000_000) as ws:
-            metas = await self.call(ws, 1, "recorder/get_statistics_metadata",
-                                    statistic_ids=[e.id for e in entities])
-            if not isinstance(metas, list):
-                raise AppError("Invalid Home Assistant statistics metadata.", 502)
-            for number, entity in enumerate(entities, 2):
-                meta = next((m for m in metas if m.get("statistic_id") == entity.id), None)
-                if not meta:
-                    raise AppError("Statistics are unavailable for " + entity.name
-                                   + ". Raw history may still exist.", 404)
-                if (set(metrics) & {"min", "max", "mean"}
-                        and meta.get("mean_type", 1 if meta.get("has_mean") else 0) != 1):
-                    raise AppError("This statistic does not preserve numeric extrema or arithmetic means.", 422)
-                if "change" in metrics and not meta.get("has_sum"):
-                    raise AppError("Use change only for a statistic with an accumulated sum.", 422)
-                unit = meta.get("display_unit_of_measurement", entity.unit)
-                metadata.append({"entity_id": entity.id, "unit": unit})
-                fields = {"types": list(metrics)}
-                if meta.get("unit_class") and unit is not None:
-                    fields["units"] = {meta["unit_class"]: unit}
-                if resolution:
-                    fields.update(statistic_ids=[entity.id], start_time=start, end_time=end,
-                                  period=resolution)
-                    result = await self.call(ws, number, "recorder/statistics_during_period", **fields)
-                    points = result.get(entity.id, []) if isinstance(result, dict) else None
-                    if not isinstance(points, list):
-                        raise AppError("Invalid Home Assistant statistics series.", 502)
-                    rows.extend({**point, "entity_id": entity.id} for point in points)
-                else:
-                    fields["statistic_id"] = entity.id
-                    fields["fixed_period"] = {"end_time": end}
-                    if start is not None:
-                        fields["fixed_period"]["start_time"] = start
-                    result = await self.call(ws, number, "recorder/statistic_during_period", **fields)
-                    if not isinstance(result, dict):
-                        raise AppError("Invalid Home Assistant statistic.", 502)
-                    rows.append({**result, "entity_id": entity.id})
-        return {"rows": rows, "metadata": metadata}
-
-    async def analysis_segments(self, entities, start, end):
-        """The HA action applies SQL LIMIT 1001 per entity and rejects truncation."""
-        if self._services and "get_history" not in self._services.get("recorder", {}):
-            raise AppError("This Home Assistant version lacks bounded recorder.get_history.", 422)
-        try:
-            async with self.socket(timeout=8, maximum=2_000_000) as ws:
-                result = await self.call(ws, 1, "call_service", domain="recorder", service="get_history",
-                    service_data={"entity_id": [e.id for e in entities], "start_time": start,
-                                  "end_time": end, "allow_truncation": False}, return_response=True)
-        except AppError as error:
-            if getattr(error, "code", None) == "service_validation_error":
-                raise AppError("The bounded raw-history request exceeded HA's record limit or was invalid. "
-                               "Narrow the period; no partial history was used.", 413) from error
-            raise
-        body = result.get("response") if isinstance(result, dict) else None
-        if not isinstance(body, dict) or not isinstance(body.get("history"), dict) or body.get("truncated"):
-            raise AppError("Home Assistant returned invalid or truncated raw history.", 502)
-        if any(not isinstance(points, list) or len(points) > 1001 for points in body["history"].values()):
-            raise AppError("Home Assistant raw history exceeded the analysis limit.", 413)
-        return body["history"]
-
     async def snapshot(self, identity: str) -> tuple[bytes, str]:
         await self.refresh(force=True)
         matches = [key for key, row in self._registry.items() if key.startswith("camera.")
@@ -753,91 +566,3 @@ class HomeAssistant(HomeBase):
         if mime not in signatures or not frame.startswith(signatures[mime]):
             raise AppError("Home Assistant did not return a JPEG or PNG frame.", 502)
         return frame, mime
-
-    async def change(self, entity: Entity, desired, is_allowed) -> dict:
-        current = await self.read(entity)
-        if not current or current.identity != entity.identity:
-            raise AppError("The device changed. Start a new request.", 409)
-        if ((current.area_id or current.area) != (entity.area_id or entity.area)
-                or set(current.members) != set(entity.members)):
-            raise AppError("The device scope changed. Ask for the action again.", 409)
-        entity = current
-        service, data = service_plan(entity, desired)
-        # A live watcher already holds every state and reports the change as an event.
-        watched = self._watching
-        with self._updates(entity.id) if watched else nullcontext() as updates:
-            async with self.socket() as ws:
-                entry = await self.call(ws, 1, "config/entity_registry/get", entity_id=entity.id)
-                if entry["id"] != entity.identity or entry.get("hidden_by") or entry.get("disabled_by"):
-                    raise AppError("The device changed. Start a new request.", 409)
-                if watched:
-                    existing = self._states.get(entity.id)
-                else:
-                    states = await self.call(ws, 2, "get_states")
-                    existing = next((row for row in states if row["entity_id"] == entity.id), None)
-                if (not existing or existing["state"] in UNAVAILABLE or (service == "select_option"
-                        and desired not in existing.get("attributes", {}).get("options", []))):
-                    raise AppError("The device is unavailable. No command was sent.", 409)
-                # Re-admit capabilities from the latest state, including numeric feature flags.
-                latest = entity_from_state(existing, entry, self._devices, self._areas, self._services)
-                if latest is None or service_plan(latest, desired) != (service, data):
-                    raise AppError("The device capabilities changed. Ask again.", 409)
-                if not is_allowed():
-                    raise AppError("Write access to this device was revoked.", 403)
-                if state_matches(existing, desired, service):
-                    return {"outcome": "already_set", "state": existing["state"]}
-                try:
-                    await asyncio.wait_for(
-                        self.call(ws, 3, "call_service", domain=entity.domain, service=service,
-                                  target={"entity_id": entity.id},
-                                  **({"service_data": data} if data else {})), timeout=4,
-                    )
-                except (AppError, OSError, TimeoutError, WebSocketException, ValueError):
-                    # A missing reply does not establish whether Core dispatched the command.
-                    pass
-            if watched and (result := await self._reported(entity, desired, service, updates)):
-                return result
-        # Without a report, read the state from Home Assistant itself.
-        try:
-            async with self.socket() as ws:
-                for attempt in range(1 if watched else 4):
-                    if attempt:
-                        await asyncio.sleep(0.35)
-                    rows = await self.call(ws, attempt + 1, "get_states")
-                    row = next((row for row in rows if row["entity_id"] == entity.id), None)
-                    if row and (outcome := change_outcome(row, desired, service)):
-                        entry = await self.call(ws, 5, "config/entity_registry/get", entity_id=entity.id)
-                        if entry["id"] == entity.identity:
-                            return {"outcome": outcome, "state": row["state"]}
-                        break
-        except AppError:
-            pass
-        return {"outcome": "unknown", "state": None}
-
-    @contextmanager
-    def _updates(self, entity_id: str):
-        """Collect the state events of one entity while a change is under way."""
-        queue = asyncio.Queue()
-        self._waiters.setdefault(entity_id, set()).add(queue)
-        try:
-            yield queue
-        finally:
-            waiters = self._waiters[entity_id]
-            waiters.discard(queue)
-            if not waiters:
-                del self._waiters[entity_id]
-
-    async def _reported(self, entity: Entity, desired, service: str, updates) -> dict | None:
-        """The outcome once a state event shows it, or None if none does in time."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.REPORT_SECONDS
-        row = self._states.get(entity.id)
-        while True:
-            if (row and self._registry.get(entity.id, {}).get("id") == entity.identity
-                    and (outcome := change_outcome(row, desired, service))):
-                return {"outcome": outcome, "state": row["state"]}
-            try:
-                async with asyncio.timeout(deadline - loop.time()):
-                    row = await updates.get()
-            except TimeoutError:
-                return None

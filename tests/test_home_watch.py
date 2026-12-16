@@ -3,8 +3,9 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
 from bratan_ai.assistant import change_batch
+from bratan_ai.entities import entity_from_state
 from bratan_ai.errors import AppError
-from bratan_ai.home import HomeAssistant, HomeBase, entity_from_state
+from bratan_ai.home import HomeAssistant, HomeBase
 from bratan_ai.inventory import Inventory
 from bratan_ai.store import Store
 

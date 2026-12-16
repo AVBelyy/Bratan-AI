@@ -3,8 +3,9 @@
 import json
 from dataclasses import replace
 
+from .entities import Entity
 from .errors import AppError
-from .home import Entity, HomeBase
+from .home import HomeBase
 from .provider import DebugFrame, ModelResult
 
 

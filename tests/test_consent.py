@@ -11,8 +11,9 @@ from bratan_ai.assistant import HomeTools, Proposal, capture_camera_frame
 from bratan_ai.consent import ConsentEvaluator, ConsentGrant, plan_hash
 from bratan_ai.context import entity_handle
 from bratan_ai.discovery import DiscoveryProfile
+from bratan_ai.entities import Entity
 from bratan_ai.errors import AppError
-from bratan_ai.home import Entity, HomeBase
+from bratan_ai.home import HomeBase
 from bratan_ai.inventory import Inventory
 from bratan_ai.journal import Journal
 from bratan_ai.provider import ModelResult

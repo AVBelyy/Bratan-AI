@@ -211,6 +211,63 @@ def validate_object(value, choices):
             raise AnalysisError("unsupported", "History argument is outside the allowed range.")
 
 
+def validate_request(request: dict, arguments: dict) -> None:
+    """Check a history request completed from a previous one; raises AnalysisError."""
+    if (
+        not isinstance(request["targets"], list)
+        or not 1 <= len(request["targets"]) <= MAX_TARGETS
+        or any(not isinstance(t, str) for t in request["targets"])
+        or len(set(request["targets"])) != len(request["targets"])
+    ):
+        raise AnalysisError(
+            "unsupported", "Choose one to four distinct discovered entity handles."
+        )
+    if (
+        type(request["allow_approximation"]) is not bool
+        or type(arguments.get("refresh", False)) is not bool
+    ):
+        raise AnalysisError("unsupported", "Use boolean accuracy and refresh flags.")
+    validate_object(request["period"], PERIODS)
+    validate_object(request["analysis"], ANALYSES)
+    analysis = request["analysis"]
+    if "metrics" in analysis and (
+        not analysis["metrics"]
+        or len(analysis["metrics"]) > 6
+        or any(m not in METRICS for m in analysis["metrics"])
+    ):
+        raise AnalysisError("unsupported", "Choose supported numeric metrics.")
+    if set(analysis.get("metrics", [])) & {"last", "time_mean"} and set(
+        analysis["metrics"]
+    ) & {"mean", "change"}:
+        raise AnalysisError(
+            "unsupported", "Analyze raw-state metrics separately from compiled mean/change."
+        )
+    if analysis["type"] == "duration":
+        validate_object(analysis["predicate"], [PREDICATE])
+        if isinstance(analysis["predicate"]["value"], str) and analysis["predicate"][
+            "op"
+        ] not in {"eq", "ne"}:
+            raise AnalysisError("unsupported", "State strings support eq and ne only.")
+    if not isinstance(request["transforms"], list) or len(request["transforms"]) > 8:
+        raise AnalysisError("unsupported", "Use at most eight history transformations.")
+    for operation in request["transforms"]:
+        validate_object(operation, TRANSFORMS)
+    if len(json.dumps(request).encode()) > 6000:
+        raise AnalysisError("unsupported", "The history request is too large.")
+
+
+def saved_source(data: dict) -> dict:
+    """The part of a saved result that a follow-up computes from again."""
+    return {key: data[key]
+            for key in ("kind", "records", "metrics", "resolution", "estimated_source_rows")}
+
+
+def keep_units(targets: list[dict], saved: dict) -> None:
+    """Saved rows keep the units they were read in."""
+    for target in targets:
+        target["unit"] = saved[target["handle"]]["unit"]
+
+
 def resolve_period(period, home_timezone, now=None):
     now = now or datetime.now(UTC)
     timezone = period.get("timezone") or home_timezone
@@ -514,14 +571,12 @@ class HistoryAnalysis:
             )
         self.remaining -= estimate
         self.fetches += len(entities) + 3
-        lock = getattr(self.home, "analysis_lock", None)
-        if lock is None:
-            lock = self.home.analysis_lock = asyncio.Lock()
-        if lock.locked() or getattr(self.home, "analysis_cooldown", 0) > time.monotonic():
+        gate = self.home.recorder_gate
+        if gate.busy():
             raise AnalysisError(
                 "needs_narrowing", "Another history read is active. Retry after it finishes."
             )
-        async with lock, asyncio.timeout(10):
+        async with gate.lock, asyncio.timeout(10):
             if raw:
                 records = self.segments(
                     await self.home.analysis_segments(entities, period["start"], period["end"])
@@ -681,6 +736,45 @@ class HistoryAnalysis:
                 records.append({"entity_id": entity_id, "start": begin, "end": end, "state": state})
         return records
 
+    @staticmethod
+    def resolve_targets(request: dict, catalog: dict) -> tuple[list, list[dict]]:
+        """The entities a request names, by handle or entity_id, and their target records."""
+        entities, targets = [], []
+        for handle in request["targets"]:
+            entity = catalog.get(handle)
+            if entity is None:
+                entity = next((e for e in catalog.values() if e.id == handle), None)
+            if entity is None:
+                raise AnalysisError(
+                    "unsupported",
+                    "The target identifier does not match the supplied catalog. Use "
+                    "find_entities and "
+                    "copy its handle or exact entity_id. This argument error does not "
+                    "establish "
+                    "that the sensor or its history is unavailable.",
+                )
+            handle = next(
+                key
+                for key, candidate in catalog.items()
+                if candidate.identity == entity.identity
+            )
+            entities.append(entity)
+            targets.append(
+                {
+                    "handle": handle,
+                    "identity": entity.identity,
+                    "entity_id": entity.id,
+                    "name": entity.name,
+                    "unit": entity.unit,
+                }
+            )
+        request["targets"] = [target["handle"] for target in targets]
+        if len(set(request["targets"])) != len(request["targets"]):
+            raise AnalysisError(
+                "unsupported", "The target list contains two identifiers for the same entity."
+            )
+        return entities, targets
+
     async def analyze(self, arguments, catalog):
         started = time.monotonic()
         previous = (
@@ -697,82 +791,10 @@ class HistoryAnalysis:
         )
         meta = None
         try:
-            if (
-                not isinstance(request["targets"], list)
-                or not 1 <= len(request["targets"]) <= MAX_TARGETS
-                or any(not isinstance(t, str) for t in request["targets"])
-                or len(set(request["targets"])) != len(request["targets"])
-            ):
-                raise AnalysisError(
-                    "unsupported", "Choose one to four distinct discovered entity handles."
-                )
-            if (
-                type(request["allow_approximation"]) is not bool
-                or type(arguments.get("refresh", False)) is not bool
-            ):
-                raise AnalysisError("unsupported", "Use boolean accuracy and refresh flags.")
-            validate_object(request["period"], PERIODS)
-            validate_object(request["analysis"], ANALYSES)
+            validate_request(request, arguments)
             analysis = request["analysis"]
-            if "metrics" in analysis and (
-                not analysis["metrics"]
-                or len(analysis["metrics"]) > 6
-                or any(m not in METRICS for m in analysis["metrics"])
-            ):
-                raise AnalysisError("unsupported", "Choose supported numeric metrics.")
-            if set(analysis.get("metrics", [])) & {"last", "time_mean"} and set(
-                analysis["metrics"]
-            ) & {"mean", "change"}:
-                raise AnalysisError(
-                    "unsupported", "Analyze raw-state metrics separately from compiled mean/change."
-                )
-            if analysis["type"] == "duration":
-                validate_object(analysis["predicate"], [PREDICATE])
-                if isinstance(analysis["predicate"]["value"], str) and analysis["predicate"][
-                    "op"
-                ] not in {"eq", "ne"}:
-                    raise AnalysisError("unsupported", "State strings support eq and ne only.")
-            if not isinstance(request["transforms"], list) or len(request["transforms"]) > 8:
-                raise AnalysisError("unsupported", "Use at most eight history transformations.")
-            for operation in request["transforms"]:
-                validate_object(operation, TRANSFORMS)
-            if len(json.dumps(request).encode()) > 6000:
-                raise AnalysisError("unsupported", "The history request is too large.")
-            entities, targets = [], []
+            entities, targets = self.resolve_targets(request, catalog)
             saved_targets = {t["handle"]: t for t in previous[0]["targets"]} if previous else {}
-            for handle in request["targets"]:
-                entity = catalog.get(handle)
-                if entity is None:
-                    entity = next((e for e in catalog.values() if e.id == handle), None)
-                if entity is None:
-                    raise AnalysisError(
-                        "unsupported",
-                        "The target identifier does not match the supplied catalog. Use "
-                        "find_entities and "
-                        "copy its handle or exact entity_id. This argument error does not "
-                        "establish "
-                        "that the sensor or its history is unavailable.",
-                    )
-                handle = next(
-                    key
-                    for key, candidate in catalog.items()
-                    if candidate.identity == entity.identity
-                )
-                entities.append(entity)
-                targets.append(
-                    {
-                        "handle": handle,
-                        "identity": entity.identity,
-                        "entity_id": entity.id,
-                        "name": entity.name,
-                        "unit": entity.unit,
-                    }
-                )
-            request["targets"] = [target["handle"] for target in targets]
-            if len(set(request["targets"])) != len(request["targets"]):
-                raise AnalysisError(
-                    "unsupported", "The target list contains two identifiers for the same entity."
-                )
             timezone = self.home.clock_context()["timezone"]
             period = (
                 previous[0]["period"]
@@ -800,8 +822,7 @@ class HistoryAnalysis:
                 and not request["allow_approximation"]
             )
             if unchanged:
-                for target in targets:
-                    target["unit"] = saved_targets[target["handle"]]["unit"]
+                keep_units(targets, saved_targets)
                 self.check_predicate(analysis, targets)
                 data = previous[1]
                 computed = await self.worker(
@@ -815,10 +836,7 @@ class HistoryAnalysis:
                         "approximate": previous[0]["accuracy"]["approximation_used"],
                     }
                 )
-                source = {
-                    key: data[key]
-                    for key in ("kind", "records", "metrics", "resolution", "estimated_source_rows")
-                }
+                source = saved_source(data)
                 meta["limitations"] = list(previous[0]["limitations"])
                 meta["execution"]["cache_hit"] = True
             else:
@@ -852,18 +870,8 @@ class HistoryAnalysis:
                             "Compiled extrema unavailable; using bounded retained raw states."
                         )
                 else:
-                    source = {
-                        key: source[key]
-                        for key in (
-                            "kind",
-                            "records",
-                            "metrics",
-                            "resolution",
-                            "estimated_source_rows",
-                        )
-                    }
-                    for target in targets:
-                        target["unit"] = saved_targets[target["handle"]]["unit"]
+                    source = saved_source(source)
+                    keep_units(targets, saved_targets)
                     self.check_predicate(analysis, targets)
                     meta["execution"]["cache_hit"] = True
                 if (
@@ -933,8 +941,7 @@ class HistoryAnalysis:
                 or isinstance(error, AppError)
                 and error.status == 503
             ):
-                # Client cancellation cannot guarantee that HA's database work stopped.
-                self.home.analysis_cooldown = time.monotonic() + 30
+                self.home.recorder_gate.rest()
             if isinstance(error, AppError) and error.status == 403:
                 raise
             status = (

@@ -7,8 +7,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 from bratan_ai.controls import state_matches
+from bratan_ai.entities import entity_from_state
 from bratan_ai.errors import AppError
-from bratan_ai.home import HomeAssistant, entity_from_state
+from bratan_ai.home import HomeAssistant
 
 
 @pytest.mark.parametrize(

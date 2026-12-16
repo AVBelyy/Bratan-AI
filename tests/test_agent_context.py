@@ -5,8 +5,9 @@ from unittest.mock import AsyncMock
 import pytest
 from bratan_ai.assistant import HomeTools, entity_handle, reply
 from bratan_ai.controls import capabilities
+from bratan_ai.entities import Entity
 from bratan_ai.errors import AppError
-from bratan_ai.home import Entity, HomeAssistant, HomeBase
+from bratan_ai.home import HomeAssistant, HomeBase
 from bratan_ai.journal import Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.mcp import HomeContextMCP
