@@ -265,7 +265,7 @@ def test_the_admin_key_is_saved_only_once_it_reads_openai_charges(tmp_path, monk
             def fetch(key, start):
                 return [("2026-12-14", DAY[0])]
 
-            with patch("bratan_ai.web.check_key", check), \
+            with patch("bratan_ai.web_settings.check_key", check), \
                     patch("bratan_ai.costs.fetch_costs", fetch):
                 status, raw = await client.post("/api/admin-key", {"key": "sk-proj-" + "x" * 40})
                 assert status == 400 and json.loads(raw)["error"] == "Enter an OpenAI Admin key."

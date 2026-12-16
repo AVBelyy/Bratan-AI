@@ -1,0 +1,91 @@
+"""Demo mode: a synthetic home and a deterministic model behind the same agent loop."""
+
+import json
+from dataclasses import replace
+
+from .errors import AppError
+from .home import Entity, HomeBase
+from .provider import DebugFrame, ModelResult
+
+
+class DemoHome(HomeBase):
+    def __init__(self):
+        self.temperature = Entity("sensor.example_temperature", "demo-1",
+                                  "Example temperature", "22.5", "°C")
+        self.lamp = Entity("light.example_lamp", "demo-2", "Example lamp", "off",
+                           actions=(("on", "turn_on"), ("off", "turn_off")))
+
+    async def catalog(self):
+        return [self.temperature, self.lamp]
+
+    async def change(self, entity, desired, is_allowed):
+        if not is_allowed():
+            raise AppError("Write access to this device was revoked.", 403)
+        if self.lamp.state == desired:
+            return {"outcome": "already_set", "state": desired}
+        self.lamp = replace(self.lamp, state=desired)
+        return {"outcome": "verified", "state": desired}
+
+
+
+class DemoProvider:
+    """A deterministic demo using the same tool loop with synthetic devices."""
+
+    async def stream(self, items: list[dict], allowed=None, *, definitions, debug=False):
+        del allowed, definitions
+        if debug:
+            yield DebugFrame("Demo request", {"input": items})
+        prompt = next(item["content"] for item in reversed(items) if item.get("role") == "user")
+        prompt = prompt.casefold()
+        last = items[-1]
+        if last.get("type") != "function_call_output":
+            if "temperature" in prompt:
+                yield self.call("find_entities", {"query": "Example temperature"})
+                return
+            if any(word in prompt for word in ("lamp", "light")):
+                yield self.call("find_entities", {"query": "Example lamp"})
+                return
+            text = "Demo mode. Ask for the temperature or ask to turn on the lamp."
+        else:
+            data = json.loads(last["output"])
+            if matches := data.get("matches"):
+                handle = matches[0]["handle"]
+                if any(word in prompt for word in ("turn on", "turn off")):
+                    state = "off" if "off" in prompt else "on"
+                    yield self.call(
+                        "control_home",
+                        {
+                            "changes": [
+                                {"targets": [handle], "action": "turn_" + state, "value": None}
+                            ]
+                        },
+                    )
+                else:
+                    yield self.call("read_home", {"targets": [handle]})
+                return
+            if data.get("status") == "waiting_for_user_confirmation":
+                text = "Confirm the change below."
+            elif error := data.get("error"):
+                text = error
+            elif (reading := (data.get("readings") or [{}])[0]).get("state") is not None:
+                unit = reading.get("unit") or ""
+                text = f"{reading['name']}: {reading['state']} {unit}".strip()
+            else:
+                text = "This device is unavailable."
+        midpoint = len(text) // 2
+        yield text[:midpoint]
+        yield text[midpoint:]
+        yield ModelResult([])
+
+    @staticmethod
+    def call(name: str, arguments: dict) -> ModelResult:
+        return ModelResult(
+            [
+                {
+                    "type": "function_call",
+                    "name": name,
+                    "call_id": f"demo_{name}",
+                    "arguments": json.dumps(arguments),
+                }
+            ]
+        )

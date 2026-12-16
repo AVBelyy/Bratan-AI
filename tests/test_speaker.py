@@ -680,7 +680,8 @@ def test_local_stop_during_a_reply_keeps_the_answer_and_resumes_listening(tmp_pa
 
 def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
     from bratan_ai.home import HomeAssistant
-    from bratan_ai.web import SUPERVISOR_PEER, VOICE_PROTOCOL
+    from bratan_ai.runtime import SUPERVISOR_PEER
+    from bratan_ai.web_voice import VOICE_PROTOCOL
     from test_app import HTTP
 
     async def scenario():

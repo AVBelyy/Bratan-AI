@@ -46,7 +46,7 @@ def source_errors(path: str, source: bytes) -> set[str]:
         contents = source.decode("utf-8")
     except UnicodeDecodeError:
         return {"binary file requires review"}
-    if path == "bratan/bratan_ai/web.py":
+    if path == "bratan/bratan_ai/runtime.py":
         # The published, fixed HA Supervisor ingress peer is the same for every install.
         ingress_peer = ".".join(("172", "30", "32", "2"))
         contents = contents.replace(f'SUPERVISOR_PEER = "{ingress_peer}"', "")

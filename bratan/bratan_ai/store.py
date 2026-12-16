@@ -206,6 +206,10 @@ class Store:
         """The saved OpenAI key, else OPENAI_API_KEY. Decrypted once, until it changes."""
         return self._cached("api_key", lambda: self.read_key() or os.getenv("OPENAI_API_KEY", ""))
 
+    def has_key(self) -> bool:
+        """Whether an OpenAI key is saved or set, without decrypting it."""
+        return self.vault.exists() or bool(os.getenv("OPENAI_API_KEY"))
+
     def require_key(self) -> str:
         if key := self.api_key():
             return key
@@ -221,6 +225,9 @@ class Store:
 
     def read_admin_key(self) -> str:
         return self.admin_vault.read()
+
+    def has_admin_key(self) -> bool:
+        return self.admin_vault.exists() or bool(os.getenv("OPENAI_ADMIN_KEY"))
 
     def admin_key(self) -> str:
         """The saved Admin key, else OPENAI_ADMIN_KEY. Decrypted once, until it changes."""

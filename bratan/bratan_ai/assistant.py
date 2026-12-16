@@ -15,7 +15,7 @@ from .errors import AppError
 from .history import HistoryAnalysis
 from .home import Entity
 from .journal import utcnow
-from .provider import DebugFrame, ModelResult
+from .provider import DebugFrame
 from .setup import SETUP_WRITES, HomeSetup
 from .store import Store
 from .tools import REGISTRY, TOOLS, WRITE_TOOLS
@@ -794,10 +794,9 @@ def cache_breakpoint(message):
     }]}
 
 
-async def reply(
-    provider, tools: HomeTools, messages: list[dict], *, debug=False
-) -> AsyncIterator:
-    # Stable instructions and catalog precede changing conversation/time for prompt caching.
+async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list[dict]:
+    """The model's input for a turn: rules, catalog and memories first, as the cached prefix,
+    then what changes from turn to turn. Also prepares the turn's consent reviewer."""
     speaker_room = None
     if tools.journal and tools.thread_id:
         tools.pending_review = tools.journal.pending_review(tools.thread_id, tools.user)
@@ -873,6 +872,65 @@ async def reply(
                 ),
             }
         )
+    return context
+
+
+async def run_calls(tools: HomeTools, calls: list[dict]) -> dict[str, dict]:
+    """Run one round's tool calls, at most eight. Reads run three at a time; each write waits
+    for the reads before it and runs alone, in the order the model gave."""
+    slots = asyncio.Semaphore(3)
+
+    async def run(call):
+        try:
+            arguments = json.loads(call.get("arguments", "{}"))
+            async with slots:
+                return await tools.run(call["name"], arguments if isinstance(arguments, dict) else {})
+        except json.JSONDecodeError:
+            return {"error": "Invalid tool arguments."}
+        except AppError as error:
+            return {"error": str(error)}
+
+    outputs, reads = {}, []
+
+    async def run_reads():
+        results = await asyncio.gather(*(run(call) for call in reads))
+        outputs.update(zip((call["call_id"] for call in reads), results, strict=True))
+        reads.clear()
+
+    for call in calls[:8]:
+        if call["name"] not in WRITE_TOOLS:
+            reads.append(call)
+            continue
+        await run_reads()
+        outputs[call["call_id"]] = await run(call)
+    await run_reads()
+    return outputs
+
+
+def with_attachments(context: list[dict], tools: HomeTools) -> list[dict]:
+    """Show the model the images a tool returned, in place of any earlier ones."""
+    context = [
+        {**item, "content": [part for part in item["content"]
+                             if part.get("type") != "input_image"]}
+        if isinstance(item.get("content"), list) else item
+        for item in context
+    ]
+    context.append({"role": "user", "content": [
+        {"type": "input_text", "text": tools.attachment_note or (
+            "Retrieved saved observation attachment. "
+            "This is the earlier frame, not a new camera capture."
+        )},
+        *tools.attachments,
+    ]})
+    tools.attachments.clear()
+    tools.attachment_note = None
+    return context
+
+
+async def reply(
+    provider, tools: HomeTools, messages: list[dict], *, debug=False
+) -> AsyncIterator:
+    context = await turn_context(provider, tools, messages)
     if debug:
         yield (
             "debug",
@@ -904,44 +962,7 @@ async def reply(
         if not calls:
             return
         context.extend(result.output)
-        outputs = {}
-        read_slots = asyncio.Semaphore(3)
-
-        async def run_call(call, read_slots=read_slots):
-            try:
-                arguments = json.loads(call.get("arguments", "{}"))
-                async with read_slots:
-                    return await tools.run(
-                        call["name"], arguments if isinstance(arguments, dict) else {}
-                    )
-            except json.JSONDecodeError:
-                return {"error": "Invalid tool arguments."}
-            except AppError as error:
-                return {"error": str(error)}
-
-        reads = []
-        for call in calls[:8]:
-            if call["name"] not in WRITE_TOOLS:
-                reads.append(call)
-            else:
-                if reads:
-                    outputs.update(
-                        zip(
-                            (item["call_id"] for item in reads),
-                            await asyncio.gather(*(run_call(item) for item in reads)),
-                            strict=True,
-                        )
-                    )
-                    reads.clear()
-                outputs[call["call_id"]] = await run_call(call)
-        if reads:
-            outputs.update(
-                zip(
-                    (item["call_id"] for item in reads),
-                    await asyncio.gather(*(run_call(item) for item in reads)),
-                    strict=True,
-                )
-            )
+        outputs = await run_calls(tools, calls)
         returned = [
             {
                 "type": "function_call_output",
@@ -955,101 +976,10 @@ async def reply(
         ]
         context.extend(returned)
         if tools.attachments:
-            context = [
-                {
-                    **item,
-                    "content": [
-                        part for part in item["content"] if part.get("type") != "input_image"
-                    ],
-                }
-                if isinstance(item.get("content"), list)
-                else item
-                for item in context
-            ]
-            context.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_text",
-                            "text": tools.attachment_note
-                            or (
-                                "Retrieved saved observation attachment. "
-                                "This is the earlier frame, not a new camera capture."
-                            ),
-                        },
-                        *tools.attachments,
-                    ],
-                }
-            )
-            tools.attachments.clear()
-            tools.attachment_note = None
+            context = with_attachments(context, tools)
         if debug:
             for frame in tools.debug_frames:
                 yield "debug", frame
             yield "debug", DebugFrame("Home Assistant tool results", returned).view()
         tools.debug_frames.clear()
     raise AppError("The assistant reached its tool-call limit.", 502)
-
-
-class DemoProvider:
-    """A deterministic demo using the same tool loop with synthetic devices."""
-
-    async def stream(self, items: list[dict], allowed=None, *, definitions, debug=False):
-        del allowed, definitions
-        if debug:
-            yield DebugFrame("Demo request", {"input": items})
-        prompt = next(item["content"] for item in reversed(items) if item.get("role") == "user")
-        prompt = prompt.casefold()
-        last = items[-1]
-        if last.get("type") != "function_call_output":
-            if "temperature" in prompt:
-                yield self.call("find_entities", {"query": "Example temperature"})
-                return
-            if any(word in prompt for word in ("lamp", "light")):
-                yield self.call("find_entities", {"query": "Example lamp"})
-                return
-            text = "Demo mode. Ask for the temperature or ask to turn on the lamp."
-        else:
-            data = json.loads(last["output"])
-            if matches := data.get("matches"):
-                handle = matches[0]["handle"]
-                if any(word in prompt for word in ("turn on", "turn off")):
-                    state = "off" if "off" in prompt else "on"
-                    yield self.call(
-                        "control_home",
-                        {
-                            "changes": [
-                                {"targets": [handle], "action": "turn_" + state, "value": None}
-                            ]
-                        },
-                    )
-                else:
-                    yield self.call("read_home", {"targets": [handle]})
-                return
-            if data.get("status") == "waiting_for_user_confirmation":
-                text = "Confirm the change below."
-            elif error := data.get("error"):
-                text = error
-            elif (reading := (data.get("readings") or [{}])[0]).get("state") is not None:
-                unit = reading.get("unit") or ""
-                text = f"{reading['name']}: {reading['state']} {unit}".strip()
-            else:
-                text = "This device is unavailable."
-        midpoint = len(text) // 2
-        yield text[:midpoint]
-        yield text[midpoint:]
-        yield ModelResult([])
-
-    @staticmethod
-    def call(name: str, arguments: dict) -> ModelResult:
-        return ModelResult(
-            [
-                {
-                    "type": "function_call",
-                    "name": name,
-                    "call_id": f"demo_{name}",
-                    "arguments": json.dumps(arguments),
-                }
-            ]
-        )

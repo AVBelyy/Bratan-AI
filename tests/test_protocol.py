@@ -8,9 +8,9 @@ from unittest.mock import patch
 
 from bratan_ai.errors import AppError
 from bratan_ai.provider import CacheOptionsRejected, OpenAIProvider
+from bratan_ai.runtime import VoiceTickets
 from bratan_ai.store import DEFAULT_MODELS, Store
 from bratan_ai.tools import TOOLS
-from bratan_ai.web import VoiceTickets
 from openai_prices import price
 
 

@@ -1,0 +1,147 @@
+"""The routes behind Settings and Usage: settings, OpenAI keys, prices and spending."""
+
+import asyncio
+import re
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+
+from .costs import CostsError, check_key
+from .errors import AppError
+from .runtime import Runtime, json_body, runtime
+from .settings import CHECKED, EFFORTS, SETTINGS, bounds
+from .speech import check_voice
+from .store import NO_KEY
+from .streaming import check_languages
+
+LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*")
+
+
+async def overview(request: Request) -> Response:
+    app = runtime(request)
+    current = app.store.settings()
+    return JSONResponse({
+        "demo": app.demo, "model": current["model"],
+        "efforts": EFFORTS, "settings": current, "limits": bounds(),
+        "has_key": app.store.has_key(),
+        "usage": app.store.usage(),
+        "costs": costs_view(app),
+    })
+
+
+def costs_view(app: Runtime) -> dict:
+    """Where prices come from: whether an Admin key reads them, when, and the prices."""
+    return {"admin_key": app.store.has_admin_key(), **app.store.prices()}
+
+
+async def spending_history(request: Request) -> Response:
+    app = runtime(request)
+    return JSONResponse({**app.store.spending_history(), "costs": costs_view(app)})
+
+
+def language_codes(value) -> list[str]:
+    """The household's languages from the Voice settings: lowercase codes, in the given order."""
+    message = SETTINGS["languages"].message
+    if not isinstance(value, str) or len(value) > 200:
+        raise AppError(message)
+    codes = list(dict.fromkeys(code.lower() for code in re.split(r"[\s,;]+", value) if code))
+    if len(codes) > 10 or not all(LANGUAGE_CODE.fullmatch(code) for code in codes):
+        raise AppError(message)
+    return codes
+
+
+def stop_word_list(value) -> list[str]:
+    """Stop words from the Voice settings, without repeats; each may have several words."""
+    message = SETTINGS["stop_words"].message
+    if not isinstance(value, str) or len(value) > 500:
+        raise AppError(message)
+    words = {}
+    for item in value.split(","):
+        word = " ".join(item.split())
+        if word:
+            words.setdefault(word.casefold(), word)
+    if len(words) > 10 or any(len(word) > 40 or not re.search(r"\w", word)
+                              for word in words.values()):
+        raise AppError(message)
+    return list(words.values())
+
+
+async def settings(request: Request) -> Response:
+    app = runtime(request)
+    body = await json_body(request, maximum=64_000)
+    prior = app.store.settings()
+    changed = {name: SETTINGS[name].check(body[name]) for name in CHECKED & body.keys()}
+
+    if "languages" in body:
+        languages = language_codes(body["languages"])
+        if languages and languages != prior["languages"] and not app.demo:
+            # An unsupported code would make every transcription fail, so OpenAI checks them.
+            if reason := await check_languages(app.store.require_key(), languages):
+                raise AppError(f"OpenAI speech recognition cannot use these languages: {reason}")
+        changed["languages"] = ",".join(languages)
+    if "stop_words" in body:
+        changed["stop_words"] = ",".join(stop_word_list(body["stop_words"]))
+
+    if "text_prompt" in body:
+        prompt = body["text_prompt"]
+        if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 6000:
+            raise AppError(SETTINGS["text_prompt"].message)
+        changed["text_prompt"] = prompt
+
+    if "reply_voice" in body or "tts_model" in changed:
+        reply_voice = body.get("reply_voice", prior["reply_voice"])
+        if not isinstance(reply_voice, str) or not re.fullmatch(r"[\w.-]{1,64}", reply_voice.strip()):
+            raise AppError(SETTINGS["reply_voice"].message)
+        reply_voice = reply_voice.strip().lower()
+        tts_model = changed.get("tts_model", prior["tts_model"])
+        if (reply_voice, tts_model) != (prior["reply_voice"], prior["tts_model"]) and not app.demo:
+            if key := app.store.api_key():
+                if reason := await check_voice(key, reply_voice, model=tts_model):
+                    raise AppError(f"OpenAI cannot speak replies with {tts_model} and voice “{reply_voice}”: {reason}")
+            elif reply_voice != prior["reply_voice"]:
+                raise AppError(NO_KEY)
+            changed.update(reply_voice=reply_voice, tts_model=tts_model)
+        else:
+            if "reply_voice" in body:
+                changed["reply_voice"] = reply_voice
+    app.store.save_settings(**changed)
+    return await overview(request)
+
+
+async def api_key(request: Request) -> Response:
+    app = runtime(request)
+    if app.demo:
+        raise AppError("The demo uses a fixture model and does not accept credentials.", 403)
+    body = await json_body(request)
+    if body.get("clear") is True:
+        app.store.clear_key()
+    elif isinstance(key := body.get("key"), str):
+        app.store.replace_key(key.strip())
+    else:
+        raise AppError("Enter an OpenAI API key.")
+    return JSONResponse({"has_key": bool(app.store.api_key())})
+
+
+async def admin_key(request: Request) -> Response:
+    """Save or remove the Admin key that reads OpenAI's prices. A key is saved only once it has
+    read the organization's charges."""
+    app = runtime(request)
+    if app.demo:
+        raise AppError("The demo uses a fixture model and does not accept credentials.", 403)
+    body = await json_body(request)
+    if body.get("clear") is True:
+        app.store.clear_admin_key()
+    elif isinstance(key := body.get("key"), str):
+        key = key.strip()
+        app.store.admin_vault.check(key)
+        try:
+            await asyncio.to_thread(check_key, key)
+        except CostsError as error:
+            raise AppError(str(error), 400) from error
+        except (OSError, ValueError) as error:
+            raise AppError("OpenAI's Costs API could not be reached. Try again.", 502) from error
+        app.store.replace_admin_key(key)
+        await app.costs.refresh()
+    else:
+        raise AppError("Enter an OpenAI Admin key.")
+    return JSONResponse(costs_view(app))

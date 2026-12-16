@@ -1,16 +1,12 @@
 import asyncio
 import base64
 import hashlib
-import json
 import logging
-import os
 import re
-import secrets
 import sqlite3
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict
 from pathlib import Path
-from time import monotonic
 from urllib.parse import parse_qs
 
 from starlette.applications import Starlette
@@ -19,112 +15,44 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
-from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 from .assistant import (
-    DemoProvider,
     HomeTools,
     capture_camera_frame,
     change_batch,
     proposal_from_receipt,
     reply,
 )
-from .costs import Costs, CostsError, check_key
+from .costs import Costs
+from .demo import DemoHome, DemoProvider
 from .discovery import control_domain
 from .errors import AppError
-from .home import Entity, HomeAssistant, HomeBase
+from .home import HomeAssistant
 from .inventory import Inventory
 from .journal import HOUSEHOLD, Journal, utcnow
 from .knowledge import Knowledge
 from .options import Options
 from .provider import OpenAIProvider
 from .reminders import Courier, Reminders
+from .runtime import (
+    SUPERVISOR_PEER,
+    Runtime,
+    VoiceTickets,
+    json_body,
+    packet,
+    runtime,
+)
 from .satellite import Satellites, satellite_listener
-from .settings import CHECKED, EFFORTS, SETTINGS, bounds
-from .speech import check_voice
-from .store import NO_KEY, SpendingTab, Store, charged_to
-from .streaming import check_languages
+from .store import SpendingTab, Store, charged_to
 from .tools import REGISTRY, tool_definitions
-from .voice_session import VoiceSession
+from .web_settings import admin_key, api_key, overview, settings, spending_history
+from .web_voice import satellites_view, voice_audio, voice_ticket
 
 STATIC = Path(__file__).with_name("static")
-SUPERVISOR_PEER = "172.30.32.2"
 LOGGER = logging.getLogger(__name__)
 # Only children of uvicorn.error reach the app log at INFO.
 RETENTION_LOGGER = logging.getLogger("uvicorn.error").getChild("retention")
 MAX_MESSAGES = 9
-VOICE_PROTOCOL = "bratan-voice"
-LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*")
-
-
-@dataclass(frozen=True)
-class VoiceTicket:
-    user: str
-    thread_id: str
-    debug: bool
-    expires: float
-
-
-class VoiceTickets:
-    def __init__(self):
-        self.pending: dict[str, VoiceTicket] = {}
-
-    def issue(self, user, thread_id, *, debug=False):
-        now = monotonic()
-        self.pending = {key: ticket for key, ticket in self.pending.items() if ticket.expires > now}
-        if len(self.pending) >= 20:
-            raise AppError("Too many voice sessions are waiting to connect.", 429)
-        key = secrets.token_urlsafe(24)
-        self.pending[key] = VoiceTicket(user, thread_id, debug, now + 25)
-        return key
-
-    def consume(self, key, user):
-        ticket = self.pending.get(key)
-        if ticket is None or ticket.user != user:
-            return None
-        self.pending.pop(key)
-        return ticket if ticket.expires > monotonic() else None
-
-
-@dataclass
-class Runtime:
-    store: Store
-    home: HomeAssistant
-    provider: OpenAIProvider
-    journal: Journal
-    knowledge: Knowledge
-    inventory: Inventory
-    tickets: VoiceTickets
-    demo: bool
-    text_slots: asyncio.Semaphore
-    voice_slot: asyncio.Lock
-    satellites: Satellites
-    reminders: Reminders | None = None
-    costs: Costs | None = None
-    options: Options = Options()
-
-
-class DemoHome(HomeBase):
-    def __init__(self):
-        self.temperature = Entity("sensor.example_temperature", "demo-1",
-                                  "Example temperature", "22.5", "°C")
-        self.lamp = Entity("light.example_lamp", "demo-2", "Example lamp", "off",
-                           actions=(("on", "turn_on"), ("off", "turn_off")))
-
-    async def catalog(self):
-        return [self.temperature, self.lamp]
-
-    async def change(self, entity, desired, is_allowed):
-        if not is_allowed():
-            raise AppError("Write access to this device was revoked.", 403)
-        if self.lamp.state == desired:
-            return {"outcome": "already_set", "state": desired}
-        self.lamp = replace(self.lamp, state=desired)
-        return {"outcome": "verified", "state": desired}
-
-
-def runtime(request: Request) -> Runtime:
-    return request.app.state.runtime
 
 
 class IngressGuard:
@@ -197,27 +125,6 @@ class IngressGuard:
             await response(scope, receive, send_headers)
 
 
-async def request_body(request: Request, maximum: int) -> bytes:
-    body = bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > maximum:
-            raise AppError("The request is too large.", 413)
-    return bytes(body)
-
-
-async def json_body(request: Request, maximum: int = 16_000) -> dict:
-    if request.headers.get("content-type", "").partition(";")[0] != "application/json":
-        raise AppError("Expected a JSON request.", 415)
-    try:
-        value = json.loads(await request_body(request, maximum))
-    except (json.JSONDecodeError, UnicodeDecodeError) as error:
-        raise AppError("The request contains invalid JSON.") from error
-    if not isinstance(value, dict):
-        raise AppError("Expected a JSON object.")
-    return value
-
-
 def parse_messages(raw) -> list[dict]:
     if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_MESSAGES:
         raise AppError("Enter a message or start a new chat.")
@@ -238,11 +145,6 @@ def parse_messages(raw) -> list[dict]:
     return items
 
 
-def packet(kind: str, value, **metadata) -> bytes:
-    event = {"type": kind, "value": value, **metadata}
-    return (json.dumps(event, ensure_ascii=False) + "\n").encode()
-
-
 def versioned_page(static: Path) -> tuple[bytes, dict[str, str]]:
     """index.html with a content version on each asset it loads, and every asset's version."""
     versions = {
@@ -259,137 +161,6 @@ def versioned_page(static: Path) -> tuple[bytes, dict[str, str]]:
 
 async def index(request: Request) -> Response:
     return Response(request.app.state.page, media_type="text/html")
-
-
-async def overview(request: Request) -> Response:
-    app = runtime(request)
-    current = app.store.settings()
-    return JSONResponse({
-        "demo": app.demo, "model": current["model"],
-        "efforts": EFFORTS, "settings": current, "limits": bounds(),
-        "has_key": bool(app.store.vault.exists() or os.getenv("OPENAI_API_KEY")),
-        "usage": app.store.usage(),
-        "costs": costs_view(app),
-    })
-
-
-def costs_view(app: Runtime) -> dict:
-    """Where prices come from: whether an Admin key reads them, when, and the prices."""
-    return {"admin_key": bool(app.store.admin_vault.exists() or os.getenv("OPENAI_ADMIN_KEY")),
-            **app.store.prices()}
-
-
-async def spending_history(request: Request) -> Response:
-    app = runtime(request)
-    return JSONResponse({**app.store.spending_history(), "costs": costs_view(app)})
-
-
-def language_codes(value) -> list[str]:
-    """The household's languages from the Voice settings: lowercase codes, in the given order."""
-    message = SETTINGS["languages"].message
-    if not isinstance(value, str) or len(value) > 200:
-        raise AppError(message)
-    codes = list(dict.fromkeys(code.lower() for code in re.split(r"[\s,;]+", value) if code))
-    if len(codes) > 10 or not all(LANGUAGE_CODE.fullmatch(code) for code in codes):
-        raise AppError(message)
-    return codes
-
-
-def stop_word_list(value) -> list[str]:
-    """Stop words from the Voice settings, without repeats; each may have several words."""
-    message = SETTINGS["stop_words"].message
-    if not isinstance(value, str) or len(value) > 500:
-        raise AppError(message)
-    words = {}
-    for item in value.split(","):
-        word = " ".join(item.split())
-        if word:
-            words.setdefault(word.casefold(), word)
-    if len(words) > 10 or any(len(word) > 40 or not re.search(r"\w", word)
-                              for word in words.values()):
-        raise AppError(message)
-    return list(words.values())
-
-
-async def settings(request: Request) -> Response:
-    app = runtime(request)
-    body = await json_body(request, maximum=64_000)
-    prior = app.store.settings()
-    changed = {name: SETTINGS[name].check(body[name]) for name in CHECKED & body.keys()}
-
-    if "languages" in body:
-        languages = language_codes(body["languages"])
-        if languages and languages != prior["languages"] and not app.demo:
-            # An unsupported code would make every transcription fail, so OpenAI checks them.
-            if reason := await check_languages(app.store.require_key(), languages):
-                raise AppError(f"OpenAI speech recognition cannot use these languages: {reason}")
-        changed["languages"] = ",".join(languages)
-    if "stop_words" in body:
-        changed["stop_words"] = ",".join(stop_word_list(body["stop_words"]))
-
-    if "text_prompt" in body:
-        prompt = body["text_prompt"]
-        if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 6000:
-            raise AppError(SETTINGS["text_prompt"].message)
-        changed["text_prompt"] = prompt
-
-    if "reply_voice" in body or "tts_model" in changed:
-        reply_voice = body.get("reply_voice", prior["reply_voice"])
-        if not isinstance(reply_voice, str) or not re.fullmatch(r"[\w.-]{1,64}", reply_voice.strip()):
-            raise AppError(SETTINGS["reply_voice"].message)
-        reply_voice = reply_voice.strip().lower()
-        tts_model = changed.get("tts_model", prior["tts_model"])
-        if (reply_voice, tts_model) != (prior["reply_voice"], prior["tts_model"]) and not app.demo:
-            if key := app.store.api_key():
-                if reason := await check_voice(key, reply_voice, model=tts_model):
-                    raise AppError(f"OpenAI cannot speak replies with {tts_model} and voice “{reply_voice}”: {reason}")
-            elif reply_voice != prior["reply_voice"]:
-                raise AppError(NO_KEY)
-            changed.update(reply_voice=reply_voice, tts_model=tts_model)
-        else:
-            if "reply_voice" in body:
-                changed["reply_voice"] = reply_voice
-    app.store.save_settings(**changed)
-    return await overview(request)
-
-
-async def api_key(request: Request) -> Response:
-    app = runtime(request)
-    if app.demo:
-        raise AppError("The demo uses a fixture model and does not accept credentials.", 403)
-    body = await json_body(request)
-    if body.get("clear") is True:
-        app.store.clear_key()
-    elif isinstance(key := body.get("key"), str):
-        app.store.replace_key(key.strip())
-    else:
-        raise AppError("Enter an OpenAI API key.")
-    return JSONResponse({"has_key": bool(app.store.api_key())})
-
-
-async def admin_key(request: Request) -> Response:
-    """Save or remove the Admin key that reads OpenAI's prices. A key is saved only once it has
-    read the organization's charges."""
-    app = runtime(request)
-    if app.demo:
-        raise AppError("The demo uses a fixture model and does not accept credentials.", 403)
-    body = await json_body(request)
-    if body.get("clear") is True:
-        app.store.clear_admin_key()
-    elif isinstance(key := body.get("key"), str):
-        key = key.strip()
-        app.store.admin_vault.check(key)
-        try:
-            await asyncio.to_thread(check_key, key)
-        except CostsError as error:
-            raise AppError(str(error), 400) from error
-        except (OSError, ValueError) as error:
-            raise AppError("OpenAI's Costs API could not be reached. Try again.", 502) from error
-        app.store.replace_admin_key(key)
-        await app.costs.refresh()
-    else:
-        raise AppError("Enter an OpenAI Admin key.")
-    return JSONResponse(costs_view(app))
 
 
 async def home_view(request: Request) -> Response:
@@ -681,87 +452,6 @@ async def describe_frame(app, frame, question, *, debug=False, turn_id=None, cam
             if debug:
                 trace.append(event)
     return {"text": "".join(answer), **({"debug": trace} if debug else {})}
-
-
-async def voice_ticket(request: Request) -> Response:
-    app = runtime(request)
-    if app.demo:
-        raise AppError("The demo uses a local voice fixture.")
-    app.store.require_key()
-    body = await json_body(request)
-    thread_id = body.get("thread_id")
-    if not isinstance(thread_id, str):
-        raise AppError("Choose a conversation first.")
-    with app.store.connect() as db:
-        app.journal.access(db, thread_id, request.state.user, active=True)
-    ticket = app.tickets.issue(
-        request.state.user, thread_id, debug=body.get("debug") is True,
-    )
-    return JSONResponse({"ticket": ticket})
-
-
-async def voice_audio(socket: WebSocket) -> None:
-    app = socket.app.state.runtime
-    protocols = socket.scope.get("subprotocols", [])
-    user = socket.headers.get("x-remote-user-id", "")
-    if (app.demo or not socket.client or socket.client.host != SUPERVISOR_PEER or not user
-            or len(protocols) != 2 or protocols[0] != VOICE_PROTOCOL
-            or socket.headers.get("sec-fetch-site") == "cross-site"):
-        await socket.close(code=1008)
-        return
-    ticket = app.tickets.consume(protocols[1], user)
-    if ticket is None:
-        await socket.close(code=1008)
-        return
-    try:
-        verified = await app.home.is_admin(user)
-        if verified:
-            with app.store.connect() as db:
-                app.journal.access(db, ticket.thread_id, user, active=True)
-    except AppError:
-        verified = False
-    if not verified:
-        await socket.close(code=1008)
-        return
-
-    await socket.accept(subprotocol=VOICE_PROTOCOL)
-    session = VoiceSession(
-        socket, app, user, thread_id=ticket.thread_id, debug=ticket.debug,
-    )
-    try:
-        if app.voice_slot.locked():
-            await session.send("error", "Another voice conversation is active.")
-        else:
-            async with app.voice_slot:
-                await session.run()
-    finally:
-        if socket.application_state == socket.client_state == WebSocketState.CONNECTED:
-            with suppress(OSError, WebSocketDisconnect):
-                await socket.close()
-
-
-async def satellites_view(request: Request) -> Response:
-    app = runtime(request)
-    satellites = app.satellites
-    if request.method == "POST":
-        body = await json_body(request)
-        if "revoke" in body:
-            await satellites.revoke(body["revoke"])
-            return Response(status_code=204)
-        entity_id = body.get("speaker_entity")
-        if entity_id is None:
-            return JSONResponse(satellites.pair(body.get("label")), status_code=201)
-        if not satellites.enabled:
-            raise AppError("Enable the satellite listener in the Home Assistant app options.")
-        speaker = next((item for item in await app.home.voice_speakers()
-                        if item["entity_id"] == entity_id), None)
-        if speaker is None:
-            raise AppError("Choose a discovered Home Assistant voice speaker.", 404)
-        return JSONResponse(satellites.pair(speaker["name"][:80], speaker_entity=entity_id),
-                            status_code=201)
-    speakers = await app.home.voice_speakers() if satellites.enabled else []
-    return JSONResponse({"enabled": satellites.enabled, "paired": satellites.paired(),
-                         "speakers": speakers})
 
 
 async def reminders_view(request: Request) -> Response:

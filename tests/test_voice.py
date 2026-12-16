@@ -298,8 +298,8 @@ def test_reply_voice_is_checked_with_openai_when_it_changes(tmp_path):
                 return None
 
             with (
-                patch("bratan_ai.web.check_voice", check_voice),
-                patch("bratan_ai.web.os.getenv", return_value="fixture"),
+                patch("bratan_ai.web_settings.check_voice", check_voice),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 status, content = await http.post("/api/settings", {"reply_voice": "onyx"})
                 assert status == 400
@@ -331,8 +331,8 @@ def test_languages_are_checked_with_openai_and_stop_words_are_kept_as_written(tm
                 return f"Invalid value: '{unknown[0]}'." if unknown else None
 
             with (
-                patch("bratan_ai.web.check_languages", check_languages),
-                patch("bratan_ai.web.os.getenv", return_value="fixture"),
+                patch("bratan_ai.web_settings.check_languages", check_languages),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 _, content = await http.request("/api/status")
                 saved = json.loads(content)["settings"]
