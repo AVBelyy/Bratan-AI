@@ -10,6 +10,7 @@ import pytest
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.provider import ModelResult
+from bratan_ai.speech import Notice
 from bratan_ai.voice_session import MAX_REQUEST_BLOCKS, MIC_BLOCK, TurnDetector, VoiceSession
 from bratan_ai.web import create_app
 from starlette.websockets import WebSocketState
@@ -576,6 +577,54 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
         asyncio.run(scenario())
     expected = "tts_failed_midstream" if midstream else "tts_fallback"
     assert any(f"event={expected}" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("speech_fails", [False, True])
+def test_a_failed_turn_speaks_its_notice_in_the_language_of_the_request(tmp_path, speech_fails):
+    class Provider:
+        async def stream(self, items, allowed, **kwargs):
+            raise AppError("The model is unavailable.", 502)
+            yield
+
+    async def fail(emit):
+        raise AppError("The speech service did not finish the reply.", 502)
+
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            runtime.provider = Provider()
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, spoken = services(
+                ["Какая завтра погода?"], speak_error=fail if speech_fails else None)
+            fallback = []
+
+            async def full_reply(_store, _key, text, emit, _voice=None, *, model, max_seconds):
+                fallback.append(text)
+                await emit(b"cd" * len(text))
+
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.stream_reply", full_reply),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                assert await socket.event("reply") == "The model is unavailable."
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+        assert spoken == ["The model is unavailable."]
+        assert fallback == (spoken if speech_fails else [])
+        for notice in spoken + fallback:
+            assert isinstance(notice, Notice) and notice.sample == "Какая завтра погода?"
+
+    asyncio.run(scenario())
 
 
 def test_a_wake_without_a_request_closes_with_no_outcome(tmp_path, caplog):

@@ -28,7 +28,7 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 from .errors import AppError
 from .options import Options
 from .provider import DebugFrame
-from .speech import SPEECH_RATE, SpeechStream, stream_reply, transcribe
+from .speech import SPEECH_RATE, Notice, SpeechStream, stream_reply, transcribe
 from .store import NO_KEY, charged_to
 from .streaming import LiveTranscriber, SentenceChunker
 from .voice import VoiceConversation, VoiceTurn
@@ -326,18 +326,21 @@ class Speculation:
                 LOGGER.exception("voice call=%s agent crashed", self.session.call_id)
                 self.mark("agent_crashed", error=type(error).__name__)
                 self.turn.result = "The backend request failed. Check its debug trace."
+                self.turn.notice = True
             turn = self.turn
             self.mark("agent_finished", source=turn.work.answer_source, complete=turn.complete,
                       chars=len(turn.result), ms=round((monotonic() - first) * 1000))
             streamed = "".join(fed)
+            # The app's own messages are said in the language the listener spoke.
+            result = Notice(turn.result, turn.text) if turn.notice else turn.result
             if not streamed:
-                segments.put_nowait(turn.result)
+                segments.put_nowait(result)
             else:
                 for segment in chunker.flush():
                     segments.put_nowait(segment)
                 if turn.result != streamed:
                     # An error replaced a partially streamed answer; say what happened.
-                    segments.put_nowait(turn.result)
+                    segments.put_nowait(result)
         finally:
             segments.put_nowait(None)  # The speaker always ends, so the client always gets an end.
         await self.speaker_task
@@ -357,8 +360,11 @@ class Speculation:
             rest = self.spoken_text[-1:] if self.spoken_text else []
             while (segment := await segments.get()) is not None:
                 rest.append(segment)
+            script = " ".join(rest)
+            if rest and all(isinstance(part, Notice) for part in rest):
+                script = Notice(script, rest[0].sample)
             try:
-                await stream_reply(self.session.app.store, self.key, " ".join(rest), self.emit,
+                await stream_reply(self.session.app.store, self.key, script, self.emit,
                                    self.session.reply_voice, model=self.session.tts_model,
                                    max_seconds=self.session.options.reply_speech_seconds)
             except SPEECH_ERRORS as fallback:

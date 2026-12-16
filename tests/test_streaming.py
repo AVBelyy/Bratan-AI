@@ -13,7 +13,13 @@ from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.errors import AppError
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import OpenAIProvider
-from bratan_ai.speech import SpeechStream
+from bratan_ai.speech import (
+    NOTICE_INSTRUCTIONS,
+    SPEECH_INSTRUCTIONS,
+    Notice,
+    SpeechStream,
+    stream_reply,
+)
 from bratan_ai.store import Store
 from bratan_ai.streaming import LiveTranscriber, Resampler, SentenceChunker
 from bratan_ai.tools import TOOLS
@@ -278,6 +284,41 @@ def test_speech_stream_forwards_pcm_as_generated_and_settles_reported_usage(tmp_
     asyncio.run(scenario())
     assert marks.count("tts_first_audio") == 1  # logged for the first segment of a reply
     assert marks.count("tts_segment_finished") == 2
+
+
+def test_a_notice_is_spoken_in_the_language_the_listener_spoke(tmp_path):
+    sockets = []
+
+    def respond(event):
+        yield {"type": "response.output_audio.delta",
+               "delta": base64.b64encode(b"\x01\x00" * 4).decode()}
+        yield {"type": "response.done", "response": {
+            "status": "completed",
+            "usage": {"input_tokens": 10, "output_tokens": 5,
+                      "output_token_details": {"audio_tokens": 5}}}}
+
+    async def connect(*args, **kwargs):
+        sockets.append(Socket(respond))
+        return sockets[-1]
+
+    async def emit(pcm):
+        pass
+
+    async def scenario():
+        store = Store(tmp_path)
+        price(store)
+        with patch("bratan_ai.speech.connect", connect):
+            await stream_reply(store, "fixture", "Готово.", emit)
+            await stream_reply(store, "fixture", Notice("The request timed out.", "Включи свет"),
+                               emit)
+
+    asyncio.run(scenario())
+    plain, notice = (socket.sent[0]["response"] for socket in sockets)
+    assert plain["instructions"] == SPEECH_INSTRUCTIONS
+    assert plain["input"][0]["content"] == [{"type": "input_text", "text": "Готово."}]
+    # The listener's request is the user message; the notice is part of the instructions.
+    assert notice["instructions"] == NOTICE_INSTRUCTIONS.format(notice='"The request timed out."')
+    assert notice["input"][0]["content"] == [{"type": "input_text", "text": "Включи свет"}]
 
 
 def test_speech_stream_raises_when_the_service_rejects_a_segment(tmp_path):

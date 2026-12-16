@@ -61,6 +61,7 @@ class SpokenTurn:
         self.turn_id = None
         self.committed = False
         self.result = ""
+        self.notice = False  # The result is the app's own message, not the model's words.
         self.complete = False
         self.clarification = None
         self.failure = None
@@ -167,7 +168,7 @@ class VoiceConversation:
     async def answer(self, turn: SpokenTurn, on_delta=None) -> None:
         """Produce the answer text. Before commit() write tools wait and nothing is saved."""
         if turn.failure is not None:
-            turn.result = turn.failure
+            turn.result, turn.notice = turn.failure, True
             return
         try:
             async with (asyncio.timeout(self.app.options.answer_timeout_seconds),
@@ -188,14 +189,18 @@ class VoiceConversation:
             if turn.tools.clarification:
                 turn.clarification = (self.user, turn.tools.clarification)
             turn.complete = True
-            turn.result = turn.result or "No answer was returned. Please try again."
+            if not turn.result:
+                turn.result, turn.notice = "No answer was returned. Please try again.", True
         except (AppError, TimeoutError) as error:
             turn.result = str(error) if isinstance(error, AppError) else "The request timed out."
+            turn.notice = True
         except asyncio.CancelledError:
             turn.result = "The request was interrupted. Check saved action results before retrying."
+            turn.notice = True
             raise
         except Exception:
             turn.result = "The backend request failed. Check its debug trace before retrying."
+            turn.notice = True
             frame = DebugFrame("Voice backend error", {"type": "backend_failed"})
             await self.capture(turn, frame.view())
 
