@@ -29,6 +29,8 @@ ENTITY_ID = re.compile(
     r"\b(?:sensor|binary_sensor|light|switch|camera|lock|input_boolean|media_player)\.[a-z0-9_]+\b"
 )
 FIXTURE_ENTITY = re.compile(r"[a-z_]+\.example(?:_[a-z0-9_]+)?\Z")
+# The files that have held the ingress peer constant: --history checks the older commits too.
+INGRESS_PEER_FILES = {"bratan/bratan_ai/runtime.py", "bratan/bratan_ai/web.py"}
 
 
 def git(*args: str) -> bytes:
@@ -48,7 +50,7 @@ def source_errors(path: str, source: bytes) -> set[str]:
         contents = source.decode("utf-8")
     except UnicodeDecodeError:
         return {"binary file requires review"}
-    if path == "bratan/bratan_ai/runtime.py":
+    if path in INGRESS_PEER_FILES:
         # The published, fixed HA Supervisor ingress peer is the same for every install.
         ingress_peer = ".".join(("172", "30", "32", "2"))
         contents = contents.replace(f'SUPERVISOR_PEER = "{ingress_peer}"', "")
