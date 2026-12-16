@@ -46,7 +46,9 @@ The compact catalog uses rows with named columns rather than repeating object
 keys. It carries no live states. Names, device/model/integration metadata, classes,
 units, aliases, notes, select options, dashboard paths and declared members help
 the model distinguish measurements and controls without a house-specific lexicon.
-Stable metadata precedes changing time and conversation content for prompt caching.
+The tool-use rules (`prompts.py`, not editable in Settings), the catalog and approved
+memories form a stable prefix that each request caches explicitly; the clock, upcoming
+reminders, the speaker room and the conversation follow it.
 
 Fresh readings render aware timestamps in HA's timezone, with the offset and zone
 explicitly included. The backend performs DST conversion; the model does not need

@@ -12,6 +12,7 @@ so a single failure is a reason to look, not proof of a regression.
 import asyncio
 import os
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -49,8 +50,30 @@ class SyntheticHome(HomeBase):
             Entity("sensor.example_nozzle", "nozzle", "Printer nozzle temperature", "210",
                    unit="°C", area="Study", device="Example printer",
                    device_class="temperature"),
+            Entity("sensor.example_water", "water", "Water used today", "37", unit="L",
+                   area="Kitchen", device_class="water"),
         ]
         self.changes, self.reads = [], []
+
+    async def analysis_statistics(self, entities, start, end, metrics, *, resolution=None):
+        """Hourly temperatures whose daily range differs from day to day."""
+        last = datetime.fromisoformat(end)
+        first = datetime.fromisoformat(start) if start else last - timedelta(days=30)
+        step = timedelta(minutes=5) if resolution == "5minute" else timedelta(hours=1)
+        rows, moment = [], first
+        while resolution and moment < last:
+            day = moment.toordinal()
+            for entity in entities:
+                rows.append({"entity_id": entity.id, "start": moment.timestamp() * 1000,
+                             "end": (moment + step).timestamp() * 1000, "min": 19 - day % 3,
+                             "max": 22 + day * 7 % 5, "mean": 21, "change": 1})
+            moment += step
+        if not resolution:
+            rows = [{"entity_id": e.id, **dict.fromkeys(metrics, 21)} for e in entities]
+        return {"rows": rows, "metadata": [{"entity_id": e.id, "unit": e.unit} for e in entities]}
+
+    async def analysis_segments(self, entities, start, end):
+        return {entity.id: [{"start": start, "end": end, "state": "412"}] for entity in entities}
 
     async def catalog(self):
         return self.entities
@@ -159,3 +182,25 @@ def test_the_consent_reviewer_approves_only_a_clear_grant(tmp_path, text, plan, 
     evaluator = ConsentEvaluator(OpenAIProvider(LiveStore(tmp_path)), "synthetic-reader", text)
     grant, decision = asyncio.run(evaluator.evaluate(plan, pending))
     assert (grant is not None) == approved, decision
+
+
+def first_analysis(tools):
+    return next(item["data"]["arguments"] for item in tools.observations
+                if item["source"] == "analyze_history")
+
+
+def test_a_past_counter_is_read_at_the_end_of_its_period(tmp_path):
+    household = Household(tmp_path)
+    tools, answer = household.ask("Сколько воды мы израсходовали вчера?")
+    analysis = first_analysis(tools)["analysis"]
+    assert analysis["type"] == "aggregate" and "last" in analysis["metrics"], answer
+
+
+def test_a_ranking_is_computed_with_transforms(tmp_path):
+    household = Household(tmp_path)
+    tools, answer = household.ask(
+        "В какие три дня за последние две недели был самый большой перепад температуры "
+        "воздуха в кабинете?")
+    arguments = first_analysis(tools)
+    steps = {step["op"]: step for step in arguments["transforms"] or []}
+    assert steps.keys() >= {"subtract", "top_k"} and steps["top_k"]["k"] == 3, answer

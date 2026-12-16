@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from bratan_ai import prompts
 from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.errors import AppError
 from bratan_ai.knowledge import Knowledge
@@ -326,6 +327,9 @@ def test_agent_requests_cache_the_stable_prefix_explicitly(tmp_path):
     position = captured["input"].index(marked[0])
     later = json.dumps(captured["input"][position + 1:], ensure_ascii=False)
     assert "Привет" in later  # the conversation follows the cached prefix
+    # Every static rule, history analysis included, is in the cached prefix.
+    assert captured["input"][1] == {"role": "developer", "content": prompts.AGENT_RULES}
+    assert "analyze_history" not in later
     # Requests without a breakpoint keep the default caching behavior.
     plain = {}
 
