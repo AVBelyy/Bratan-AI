@@ -401,6 +401,62 @@ class Speculation:
             await asyncio.gather(self.speaker_task, return_exceptions=True)
 
 
+class Utterance:
+    """One request as it is heard: its speech detector, what it has streamed to live
+    transcription, and the speculative answer begun at its latest tentative endpoint."""
+
+    def __init__(self, session, wake_sound_ms: int = 0):
+        self.session = session
+        self.detector = TurnDetector(session.pause_ms, session.options.tentative_pause_ms,
+                                     session.levels, wake_sound_ms=wake_sound_ms,
+                                     endpointing=session.endpointing)
+        self.speculation: Speculation | None = None
+        self.generation = 0  # Tentative endpoints so far; each begins a speculation.
+        self.live = False  # Live transcription has begun for this request.
+        self.streamed = 0  # Bytes of its audio sent to live transcription.
+        self.resumed = False  # Speech went on after a tentative endpoint.
+
+    async def stream(self, events):
+        """Send new speech to live transcription, up to the first tentative endpoint."""
+        session, detector, stt = self.session, self.detector, self.session.stt
+        if (detector.speaking and not self.live and not self.generation
+                and stt is not None and stt.available):
+            # Speech that began while the session was connecting is sent as a catch-up.
+            await stt.begin()
+            self.live, self.streamed = True, 0
+            if "onset" not in events:
+                session.mark("stt_late_start", audio_ms=len(detector.audio) * 500 // MIC_RATE)
+        # The tentative endpoint commits what was said. Later audio has no use there:
+        # a confirmed turn keeps that transcript, a resumed one is uploaded whole.
+        if self.live and not self.resumed and not self.generation and stt.available:
+            await stt.append(bytes(detector.audio[self.streamed:]))
+            self.streamed = len(detector.audio)
+
+    def tentative(self, key: str):
+        """Begin answering what has been said so far."""
+        session = self.session
+        self.generation += 1
+        live = self.live and not self.resumed and session.stt.available
+        session.mark("tentative_endpoint", gen=self.generation, stt="live" if live else "upload")
+        session.turn_stats["speech_rms"] = round(self.detector.speech_level)
+        self.speculation = Speculation(
+            session, key, self.generation, self.detector.trimmed(), live=live,
+        )
+
+    async def resume(self):
+        """The request goes on: the next speculation transcribes it whole."""
+        self.resumed = True
+        detector = self.detector
+        self.session.mark("speech_resumed", gen=self.generation, rms=round(detector.resume_level),
+                          speech_rms=round(detector.speech_level), floor=round(detector.noise))
+        await self.cancel("speech_resumed")
+
+    async def cancel(self, reason: str):
+        if self.speculation is not None:
+            await self.speculation.cancel(reason)
+            self.speculation = None
+
+
 class VoiceSession(VoiceConversation):
     def __init__(
         self, socket, app, user, *, thread_id=None, household=False, debug=False,
@@ -479,75 +535,25 @@ class VoiceSession(VoiceConversation):
     async def capture_turn(self, key):
         """Listen until a confirmed end of speech with words; returns its speculation."""
         await self.ensure_transcriber(key)
-        detector = TurnDetector(self.pause_ms, self.options.tentative_pause_ms, self.levels,
-                                wake_sound_ms=self.wake_sound_ms, endpointing=self.endpointing)
+        utterance = Utterance(self, self.wake_sound_ms)
         self.wake_sound_ms = 0
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.idle_seconds
-        speculation, generation, resumed, streamed, live_turn = None, 0, False, 0, False
+        deadline = asyncio.get_running_loop().time() + self.idle_seconds
         try:
             while True:
-                remaining = 4 if detector.speaking else max(0, deadline - loop.time())
-                try:
-                    async with asyncio.timeout(remaining):
-                        message = await self.browser.receive()
-                except TimeoutError as error:
-                    if detector.speaking:
-                        raise AppError(
-                            "Microphone audio stopped mid-request. Please try again.",
-                        ) from error
-                    raise
-                data = message.get("bytes")
-                if data is None:
-                    raise EndCall("stopped")
-                if not 2 <= len(data) <= 8192 or len(data) % 2:
-                    raise AppError("Invalid microphone audio frame.")
-                events = detector.feed(data)
+                data = await self.microphone(utterance.detector.speaking, deadline)
+                events = utterance.detector.feed(data)
                 if "onset" in events:
-                    self.turn_number += 1
-                    self.timeline, self.counts = {}, Counter()
-                    self.turn_stats = new_turn_stats()
-                    self.mark("speech_started", rms=round(detector.onset_level),
-                              floor=round(detector.noise))
-                    if self.first_onset_ms is None and self.ready_at is not None:
-                        self.first_onset_ms = round(self.timeline["speech_started"] - self.ready_at)
-                    await self.send("speech_started")
-                    if warm := getattr(self.app.provider, "warm", None):
-                        warm()  # The agent's connection is ready when the request is.
-                if (detector.speaking and not live_turn and not generation
-                        and self.stt is not None and self.stt.available):
-                    # Speech that began while the session was connecting is sent as a catch-up.
-                    await self.stt.begin()
-                    live_turn, streamed = True, 0
-                    if "onset" not in events:
-                        self.mark("stt_late_start", audio_ms=len(detector.audio) * 500 // MIC_RATE)
-                # The tentative endpoint commits what was said. Later audio has no use there:
-                # a confirmed turn keeps that transcript, a resumed one is uploaded whole.
-                if live_turn and not resumed and not generation and self.stt.available:
-                    await self.stt.append(bytes(detector.audio[streamed:]))
-                    streamed = len(detector.audio)
+                    await self.speech_started(utterance.detector)
+                await utterance.stream(events)
                 for event in events:
                     if event == "tentative":
-                        generation += 1
-                        live = live_turn and not resumed and self.stt.available
-                        self.mark("tentative_endpoint", gen=generation,
-                                  stt="live" if live else "upload")
-                        self.turn_stats["speech_rms"] = round(detector.speech_level)
-                        speculation = Speculation(
-                            self, key, generation, detector.trimmed(), live=live,
-                        )
-                    elif event == "resumed" and speculation is not None:
-                        # The turn continues; the next speculation transcribes it whole.
-                        resumed = True
-                        self.mark("speech_resumed", gen=generation,
-                                  rms=round(detector.resume_level),
-                                  speech_rms=round(detector.speech_level),
-                                  floor=round(detector.noise))
-                        await speculation.cancel("speech_resumed")
-                        speculation = None
+                        utterance.tentative(key)
+                    elif event == "resumed" and utterance.speculation is not None:
+                        await utterance.resume()
                     elif event == "confirmed":
-                        self.mark("confirmed", gen=generation, pause_ms=self.pause_ms)
+                        self.mark("confirmed", gen=utterance.generation, pause_ms=self.pause_ms)
                         self.timeline["speech_end"] = self.timeline["confirmed"] - self.pause_ms
+                        speculation = utterance.speculation
                         # "processing" closes a speaker's microphone, so it waits for a usable
                         # transcript. Sound without words keeps listening on the same stream.
                         await speculation.transcribed.wait()
@@ -555,26 +561,54 @@ class VoiceSession(VoiceConversation):
                             # Re-raise the transcription error from the speculation.
                             await asyncio.gather(speculation.task)
                         if not speculation.transcript:
-                            heard, speculation = speculation, None
-                            await heard.cancel("no_speech")
-                            self.end_turn("no_speech", **heard.stats)
-                            detector = TurnDetector(self.pause_ms,
-                                                    self.options.tentative_pause_ms, self.levels,
-                                                    endpointing=self.endpointing)
-                            generation, resumed, streamed, live_turn = 0, False, 0, False
+                            utterance.speculation = None
+                            await speculation.cancel("no_speech")
+                            self.end_turn("no_speech", **speculation.stats)
+                            utterance = Utterance(self)
                             continue
                         self.phase = "processing"
                         await self.send("processing")
                         await speculation.prepared.wait()
                         if speculation.turn is None:
                             await asyncio.gather(speculation.task)  # Raises the failure.
-                        confirmed, speculation = speculation, None
-                        return confirmed
+                        utterance.speculation = None
+                        return speculation
         finally:
-            if speculation is not None:
-                await speculation.cancel("call_ended")
+            await utterance.cancel("call_ended")
             if self.stt is not None:
                 self.stt.settle()
+
+    async def microphone(self, speaking: bool, deadline: float) -> bytes:
+        """The next microphone frame. Listening ends at the idle deadline, and a request fails
+        if its audio stops for four seconds."""
+        remaining = 4 if speaking else max(0, deadline - asyncio.get_running_loop().time())
+        try:
+            async with asyncio.timeout(remaining):
+                message = await self.browser.receive()
+        except TimeoutError as error:
+            if speaking:
+                raise AppError(
+                    "Microphone audio stopped mid-request. Please try again.",
+                ) from error
+            raise
+        data = message.get("bytes")
+        if data is None:
+            raise EndCall("stopped")
+        if not 2 <= len(data) <= 8192 or len(data) % 2:
+            raise AppError("Invalid microphone audio frame.")
+        return data
+
+    async def speech_started(self, detector):
+        """Speech begins a new turn."""
+        self.turn_number += 1
+        self.timeline, self.counts = {}, Counter()
+        self.turn_stats = new_turn_stats()
+        self.mark("speech_started", rms=round(detector.onset_level), floor=round(detector.noise))
+        if self.first_onset_ms is None and self.ready_at is not None:
+            self.first_onset_ms = round(self.timeline["speech_started"] - self.ready_at)
+        await self.send("speech_started")
+        if warm := getattr(self.app.provider, "warm", None):
+            warm()  # The agent's connection is ready when the request is.
 
     async def deliver(self, speculation):
         """Stream the reply PCM to the client as it is synthesized."""
