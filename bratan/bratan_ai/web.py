@@ -9,8 +9,6 @@ import secrets
 import sqlite3
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
-from datetime import timedelta
-from decimal import Decimal
 from pathlib import Path
 from time import monotonic
 from urllib.parse import parse_qs
@@ -36,20 +34,15 @@ from .discovery import control_domain
 from .errors import AppError
 from .home import Entity, HomeAssistant, HomeBase
 from .inventory import Inventory
-from .journal import (
-    CONVERSATION_RETENTION,
-    HOUSEHOLD,
-    TRACE_RETENTION,
-    Journal,
-    retention_period,
-    utcnow,
-)
+from .journal import HOUSEHOLD, Journal, utcnow
 from .knowledge import Knowledge
-from .provider import EFFORTS, OpenAIProvider, tool_definitions
-from .reminders import AFTER_SPEAKER, PARTS_OF_DAY, URGENCIES, Courier, Reminders
+from .options import Options
+from .provider import OpenAIProvider, tool_definitions
+from .reminders import Courier, Reminders
 from .satellite import Satellites, satellite_listener
+from .settings import CHECKED, EFFORTS, SETTINGS, bounds
 from .speech import check_voice
-from .store import NO_KEY, USAGE_RETENTION, SpendingTab, Store, charged_to
+from .store import NO_KEY, SpendingTab, Store, charged_to
 from .streaming import check_languages
 from .voice_session import VoiceSession
 
@@ -107,6 +100,7 @@ class Runtime:
     satellites: Satellites
     reminders: Reminders | None = None
     costs: Costs | None = None
+    options: Options = Options()
 
 
 class DemoHome(HomeBase):
@@ -243,15 +237,6 @@ def parse_messages(raw) -> list[dict]:
     return items
 
 
-def to_micro_dollars(value: object) -> int:
-    if not isinstance(value, str) or not re.fullmatch(r"(?:[0-9]{1,4}|10000)(?:\.[0-9]{1,2})?", value):
-        raise AppError("Enter a USD amount between 0 and 10,000 with up to two decimals.")
-    amount = Decimal(value)
-    if amount > 10_000:
-        raise AppError("The spending caps are at most $10,000.")
-    return int(amount * 1_000_000)
-
-
 def packet(kind: str, value, **metadata) -> bytes:
     event = {"type": kind, "value": value, **metadata}
     return (json.dumps(event, ensure_ascii=False) + "\n").encode()
@@ -280,7 +265,7 @@ async def overview(request: Request) -> Response:
     current = app.store.settings()
     return JSONResponse({
         "demo": app.demo, "model": current["model"],
-        "efforts": EFFORTS, "settings": current,
+        "efforts": EFFORTS, "settings": current, "limits": bounds(),
         "has_key": bool(app.store.vault.exists() or os.getenv("OPENAI_API_KEY")),
         "usage": app.store.usage(),
         "costs": costs_view(app),
@@ -300,7 +285,7 @@ async def spending_history(request: Request) -> Response:
 
 def language_codes(value) -> list[str]:
     """The household's languages from the Voice settings: lowercase codes, in the given order."""
-    message = "List languages as codes such as en, es or zh, separated by commas."
+    message = SETTINGS["languages"].message
     if not isinstance(value, str) or len(value) > 200:
         raise AppError(message)
     codes = list(dict.fromkeys(code.lower() for code in re.split(r"[\s,;]+", value) if code))
@@ -311,7 +296,7 @@ def language_codes(value) -> list[str]:
 
 def stop_word_list(value) -> list[str]:
     """Stop words from the Voice settings, without repeats; each may have several words."""
-    message = "List up to 10 stop words of at most 40 characters, separated by commas."
+    message = SETTINGS["stop_words"].message
     if not isinstance(value, str) or len(value) > 500:
         raise AppError(message)
     words = {}
@@ -329,61 +314,7 @@ async def settings(request: Request) -> Response:
     app = runtime(request)
     body = await json_body(request, maximum=64_000)
     prior = app.store.settings()
-    changed = {}
-    model_labels = {
-        "model": "text",
-        "live_stt_model": "live transcription",
-        "upload_stt_model": "fallback transcription",
-        "tts_model": "reply speech",
-    }
-    for name, label in model_labels.items():
-        if name in body:
-            model = body[name]
-            if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}", model.strip()):
-                raise AppError(f"Enter a valid {label} model ID.")
-            changed[name] = model.strip()
-
-    if "effort" in body:
-        effort = body["effort"]
-        if effort not in EFFORTS:
-            raise AppError("Choose a supported reasoning effort.")
-        changed["effort"] = effort
-
-    for name, message in (
-        ("save_household_voice", "Choose whether to save home speaker conversations."),
-        ("parallel_tools", "Choose whether to enable parallel read tools."),
-    ):
-        if name in body:
-            if type(body[name]) is not bool:
-                raise AppError(message)
-            changed[name] = int(body[name])
-
-    for name, minimum, maximum, step, message in (
-        ("live_pause_ms", 500, 15000, 1, "Choose a voice speech pause from 0.5 to 15 seconds."),
-        ("live_idle_seconds", 5, 300, 1, "Choose a voice inactivity timeout from 5 to 300 seconds."),
-        ("live_max_seconds", 60, 1800, 60, "Choose a voice call limit from 1 to 30 whole minutes."),
-    ):
-        if name in body:
-            value = body[name]
-            if type(value) is not int or not minimum <= value <= maximum or value % step:
-                raise AppError(message)
-            changed[name] = value
-
-    for part in PARTS_OF_DAY:
-        name = f"reminder_{part}"
-        if name in body:
-            value = body[name]
-            if not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
-                raise AppError("Choose reminder times as HH:MM.")
-            changed[name] = value
-    for name, choices, message in (
-        ("reminder_urgency_limit", URGENCIES, "Choose quiet, normal or urgent."),
-        ("reminder_after_speaker", AFTER_SPEAKER, "Choose quiet, normal or no push."),
-    ):
-        if name in body:
-            if body[name] not in choices:
-                raise AppError(message)
-            changed[name] = body[name]
+    changed = {name: SETTINGS[name].check(body[name]) for name in CHECKED & body.keys()}
 
     if "languages" in body:
         languages = language_codes(body["languages"])
@@ -398,17 +329,13 @@ async def settings(request: Request) -> Response:
     if "text_prompt" in body:
         prompt = body["text_prompt"]
         if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 6000:
-            raise AppError("The system prompt must contain 1–6,000 characters.")
+            raise AppError(SETTINGS["text_prompt"].message)
         changed["text_prompt"] = prompt
-
-    for period in ("daily", "monthly"):
-        if period in body:
-            changed[period] = to_micro_dollars(body[period])
 
     if "reply_voice" in body or "tts_model" in changed:
         reply_voice = body.get("reply_voice", prior["reply_voice"])
         if not isinstance(reply_voice, str) or not re.fullmatch(r"[\w.-]{1,64}", reply_voice.strip()):
-            raise AppError("Enter the name of an OpenAI voice for spoken replies.")
+            raise AppError(SETTINGS["reply_voice"].message)
         reply_voice = reply_voice.strip().lower()
         tts_model = changed.get("tts_model", prior["tts_model"])
         if (reply_voice, tts_model) != (prior["reply_voice"], prior["tts_model"]) and not app.demo:
@@ -861,16 +788,17 @@ async def unexpected_error(_: Request, error: Exception) -> Response:
     return JSONResponse({"error": "The app could not complete the request."}, 500)
 
 
-async def expire(runtime: Runtime, trace_retention: timedelta) -> None:
+async def expire(runtime: Runtime) -> None:
     """Delete what has outlived its retention, now and every few hours."""
+    options = runtime.options
     while True:
         try:
-            expired = runtime.journal.prune_conversations(CONVERSATION_RETENTION)
+            expired = runtime.journal.prune_conversations(options.conversation_ttl)
             if runtime.reminders:
-                expired["finished_reminders"] = runtime.reminders.prune(CONVERSATION_RETENTION)
-            expired["spending_receipts"] = runtime.store.prune_usage(USAGE_RETENTION)
+                expired["finished_reminders"] = runtime.reminders.prune(options.conversation_ttl)
+            expired["spending_receipts"] = runtime.store.prune_usage(options.usage_ttl)
             expired["debug_frames"], expired["trace_parts"] = runtime.journal.prune_traces(
-                trace_retention)
+                options.trace_ttl)
             if any(expired.values()):
                 RETENTION_LOGGER.info("Expired %s", " ".join(
                     f"{name}={count}" for name, count in expired.items() if count))
@@ -881,13 +809,8 @@ async def expire(runtime: Runtime, trace_retention: timedelta) -> None:
 
 def create_app(directory: Path, token: str = "", *, demo: bool = False,
                satellite_tls: tuple[Path, Path] | None = None,
-               trace_ttl: str = TRACE_RETENTION) -> Starlette:
-    try:
-        retention = retention_period(trace_ttl)
-    except ValueError:
-        LOGGER.warning("trace_ttl %r is not like 30d or 12h; keeping traces %s",
-                       trace_ttl, TRACE_RETENTION)
-        retention = retention_period(TRACE_RETENTION)
+               options: Options | None = None) -> Starlette:
+    options = options or Options()
 
     @asynccontextmanager
     async def lifespan(app: Starlette):
@@ -909,6 +832,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             tickets=VoiceTickets(), demo=demo, text_slots=asyncio.Semaphore(2),
             voice_slot=asyncio.Lock(),
             satellites=Satellites(store, enabled=satellite_tls is not None and not demo),
+            options=options,
         )
         watcher = None if demo else asyncio.create_task(home.watch())
         app.state.runtime.costs = Costs(store)
@@ -920,7 +844,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             courier = Courier(runtime_state)
             runtime_state.reminders.on_change = courier.poke
             courier_task = asyncio.create_task(courier.run())
-        pruner = asyncio.create_task(expire(app.state.runtime, retention))
+        pruner = asyncio.create_task(expire(app.state.runtime))
         try:
             async with satellite_listener(app.state.runtime, *(satellite_tls or (None, None))):
                 yield

@@ -11,6 +11,7 @@ from pathlib import Path
 from .errors import AppError
 from .prompts import TEXT_PROMPT
 from .schema import migrate
+from .settings import DEFAULT_MODELS, SETTINGS
 from .vault import Vault
 
 NO_KEY = "Add an OpenAI API key in Settings → OpenAI first."
@@ -20,16 +21,6 @@ NO_KEY = "Add an OpenAI API key in Settings → OpenAI first."
 # once the call is priced, its cost replaces the hold.
 CALL_HOLD = 10_000
 IMAGE_CALL_HOLD = 100_000
-DEFAULT_DAILY = 1_000_000
-DEFAULT_MONTHLY = 10_000_000
-# How long spending receipts are kept. The caps and Usage need the current month at most.
-USAGE_RETENTION = timedelta(days=365)
-DEFAULT_MODELS = {
-    "model": "gpt-6-luna",
-    "live_stt_model": "gpt-live-transcribe",
-    "upload_stt_model": "gpt-transcribe",
-    "tts_model": "gpt-realtime-2.1-mini",
-}
 
 
 # The category of a receipt, from how it was billed. Usage and each conversation's cost both
@@ -106,11 +97,6 @@ async def charged_to(tab: SpendingTab | None):
             SPENDING.reset(token)
 
 
-def listed(value: str) -> list[str]:
-    """A comma-separated setting as a list, without blanks."""
-    return [item.strip() for item in value.split(",") if item.strip()]
-
-
 def default_prompt(text: str) -> bool:
     """Whether a prompt is the default, which is never stored, so that it updates with Bratan."""
     return text.strip() == TEXT_PROMPT.strip()
@@ -131,7 +117,6 @@ class Store:
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             migrate(db)
-            db.execute("INSERT OR IGNORE INTO setting VALUES ('parallel_tools', '1')")
         self.path.chmod(0o600)
         # SQLite checkpoints and deletes the WAL whenever its last connection closes. One idle
         # connection keeps it open, so each short-lived connection below costs no file I/O.
@@ -172,28 +157,7 @@ class Store:
 
     def settings(self) -> dict:
         values = self._values()
-        return {
-            **{name: values.get(name, default) for name, default in DEFAULT_MODELS.items()},
-            "effort": values.get("effort", "low"),
-            "save_household_voice": values.get("save_household_voice", "0") == "1",
-            "live_idle_seconds": int(values.get("live_idle_seconds", "15")),
-            "live_max_seconds": int(values.get("live_max_seconds", "600")),
-            "live_pause_ms": int(values.get("live_pause_ms", "3000")),
-            "reply_voice": values.get("reply_voice", "cedar"),
-            # The household's languages (codes) and stop words. Nothing is assumed by default.
-            "languages": listed(values.get("languages", "")),
-            "stop_words": listed(values.get("stop_words", "")),
-            "reminder_morning": values.get("reminder_morning", "09:00"),
-            "reminder_afternoon": values.get("reminder_afternoon", "13:00"),
-            "reminder_evening": values.get("reminder_evening", "19:00"),
-            "reminder_night": values.get("reminder_night", "22:00"),
-            "reminder_urgency_limit": values.get("reminder_urgency_limit", "urgent"),
-            "reminder_after_speaker": values.get("reminder_after_speaker", "quiet"),
-            "text_prompt": values.get("text_prompt", TEXT_PROMPT),
-            "parallel_tools": values["parallel_tools"] == "1",
-            "daily": int(values.get("daily", DEFAULT_DAILY)),
-            "monthly": int(values.get("monthly", DEFAULT_MONTHLY)),
-        }
+        return {name: setting.load(values.get(name)) for name, setting in SETTINGS.items()}
 
     def save_settings(self, **changes) -> None:
         prompt = changes.pop("text_prompt", None)
@@ -439,11 +403,11 @@ class Store:
             "monthly_breakdown": {category: monthly for category, _, monthly in breakdown},
             "daily": {
                 "start": day.isoformat(), "end": next_day.isoformat(),
-                "limit": int(caps.get("daily", DEFAULT_DAILY)),
+                "limit": SETTINGS["daily"].load(caps.get("daily")),
             },
             "monthly": {
                 "start": month.isoformat(), "end": next_month.isoformat(),
-                "limit": int(caps.get("monthly", DEFAULT_MONTHLY)),
+                "limit": SETTINGS["monthly"].load(caps.get("monthly")),
             },
             "receipts": receipts,
         }
@@ -456,12 +420,8 @@ class Store:
         # The tab's lock outlasts the commit, so assign() updates only receipts that exist.
         with tab.lock if tab else nullcontext(), self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            periods = (
-                ("daily", self._day(now), DEFAULT_DAILY),
-                ("monthly", self._month(now), DEFAULT_MONTHLY),
-            )
-            for name, (start, end), default in periods:
-                if self._total(db, start, end) + amount > int(caps.get(name, default)):
+            for name, (start, end) in (("daily", self._day(now)), ("monthly", self._month(now))):
+                if self._total(db, start, end) + amount > SETTINGS[name].load(caps.get(name)):
                     raise AppError(f"The {name} OpenAI spending cap was reached.", 429)
             receipt = db.execute(
                 "INSERT INTO usage (created, micro_usd, billing, thread_id, turn_id) "

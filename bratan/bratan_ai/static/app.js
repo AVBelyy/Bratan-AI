@@ -76,8 +76,27 @@ function syncComposer() {
   }
 }
 
+// Inputs whose range comes from the app's settings table, and how many of a setting's units
+// make one of the unit the input shows.
+const settingInputs = {
+  "live-pause": ["live_pause_ms", 1000],
+  "live-idle": ["live_idle_seconds", 1],
+  "live-max": ["live_max_seconds", 60],
+  "max-output-tokens": ["max_output_tokens", 1],
+  "limit-amount": ["daily", 1e6],
+};
+
+function applySettingLimits(limits) {
+  for (const [id, [name, scale]] of Object.entries(settingInputs)) {
+    const range = limits[name];
+    el(id).min = range.min / scale;
+    el(id).max = range.max / scale;
+  }
+}
+
 async function refreshStatus() {
   configuration = await (await api("status")).json();
+  applySettingLimits(configuration.limits);
   const { demo, has_key: hasKey } = configuration;
   el("connection").textContent = demo ? "Demo mode" : "Add a key in Settings → OpenAI";
   el("connection").hidden = !demo && hasKey;
@@ -161,6 +180,7 @@ async function loadSettings() {
   el("effort").replaceChildren(...configuration.efforts.map((effort) =>
     option(effort, effort === "default" ? "Provider default" : effort)));
   el("effort").value = settings.effort;
+  el("max-output-tokens").value = settings.max_output_tokens;
   el("save-household").checked = settings.save_household_voice;
   el("live-idle").value = settings.live_idle_seconds;
   el("live-pause").value = settings.live_pause_ms / 1000;
@@ -635,6 +655,7 @@ saveSettingsForm("voice", () => ({
 saveSettingsForm("model", () => ({
   ...Object.fromEntries(Object.entries(modelFields).map(([name, id]) => [name, el(id).value.trim()])),
   effort: el("effort").value,
+  max_output_tokens: Number(el("max-output-tokens").value),
   reply_voice: el("reply-voice").value.trim(),
 }));
 saveSettingsForm("advanced", () => ({

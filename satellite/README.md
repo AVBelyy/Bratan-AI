@@ -72,6 +72,8 @@ Home Assistant starts queuing microphone packets as soon as it receives them aft
 
 Voice PE starts streaming 300 ms into its 0.95-second wake sound, so the sound is in the first ~0.65 s of the stream despite echo cancellation. Set `wake_sound_ms: 700` for such a speaker: in the first turn Bratan neither starts the turn nor learns the room's background level from that audio, but keeps it, so a question begun over the wake sound is transcribed whole. Leave it at 0 if the wake sound is turned off.
 
+Bratan hears speech by its loudness against the room's background level, in 20 ms blocks of the microphone stream. Speech starts above `onset_ratio` times the background (4 by default) and at least `onset_floor` RMS (120), and pauses below `quiet_ratio` times it (3) and `quiet_floor` RMS (90). The defaults suit Voice PE. For a microphone that is quieter or noisier, set any of them in an optional `vad` mapping of that speaker's entry, for example `vad: {onset_floor: 100, quiet_floor: 80}`; the others keep their defaults. The `bratan_voice.reload` action applies a change.
+
 ThirdReality firmware v1.2.6 starts its native stream after the wake chime and the player's drain interval. Home Assistant receives microphone audio from that point forward. The Bratan integration works with the stock firmware.
 
 ### Voice PE firmware with a Bratan wake word
@@ -97,7 +99,7 @@ ESPHOME_VERSION=2026.12.0 VOICE_PE_TAG=26.11.0 satellite/voice_pe/build.sh path/
 | Step | Wire format |
 | --- | --- |
 | Connect | `wss://<host>:8102/audio`, subprotocol `bratan-satellite.v2`, header `Authorization: Bearer <pairing token>` |
-| Nominate | One JSON text frame `{"type":"wake","confidence":720}`. Confidence is an integer 0–1000. For a Home Assistant speaker, include `speaker_entity` set to the `assist_satellite` entity tied to its token. |
+| Nominate | One JSON text frame `{"type":"wake","confidence":720}`. Confidence is an integer 0–1000. For a Home Assistant speaker, include `speaker_entity` set to the `assist_satellite` entity tied to its token. Optional: `wake_sound_ms` (0–3000) and `vad`, an object with any of `onset_ratio`, `quiet_ratio`, `onset_floor` and `quiet_floor`; a value that is missing or out of range keeps Bratan's default. |
 | Announce | Instead of nominating, a Home Assistant speaker that Bratan asked to say a reminder sends `{"type":"announce","announcement":"<id>","speaker_entity":"<entity>"}`. After `ready`, a `reply` with its audio follows at once. Send `playback_started` when the device starts playing it and `playback_failed` if it cannot; then the call continues as after any reply. |
 | Wait | `skip` means close silently. `ready` means begin sending audio. Keep a short post-wake buffer on device and flush it only after `ready`. |
 | Listen | Send mono 16 kHz signed PCM16 little-endian. Prefer 20–40 ms per frame. On `processing`, stop sending microphone audio. |

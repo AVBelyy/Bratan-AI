@@ -79,7 +79,7 @@ class BridgeCall:
     reminder (announcement), which the device plays unprompted and then continues as a call."""
 
     def __init__(self, client, url, token, tls, speaker, *, speaker_entity, wake_sound_ms=0,
-                 wake_audio=None, wake_detection=None, announcement=None):
+                 wake_audio=None, wake_detection=None, announcement=None, vad=None):
         self.client = client
         self.url = url
         self.token = token
@@ -87,6 +87,7 @@ class BridgeCall:
         self.speaker = speaker
         self.speaker_entity = speaker_entity
         self.wake_sound_ms = wake_sound_ms
+        self.vad = vad or {}  # This speaker's speech detection; empty keeps Bratan's defaults.
         self.started = monotonic()
         self.call_id = uuid4().hex[:16]
         self.turn = 0
@@ -364,12 +365,13 @@ class BridgeCall:
                 await socket.send_json({
                     "type": "announce", "announcement": self.announcement,
                     "call_id": self.call_id, "speaker_entity": self.speaker_entity,
+                    "vad": self.vad,
                 })
             else:
                 await socket.send_json({
                     "type": "wake", "confidence": 500, "call_id": self.call_id,
                     "speaker_entity": self.speaker_entity,
-                    "wake_sound_ms": self.wake_sound_ms,
+                    "wake_sound_ms": self.wake_sound_ms, "vad": self.vad,
                 })
             self.mark("nominated")
             event = await socket.receive_json(timeout=READY_TIMEOUT)

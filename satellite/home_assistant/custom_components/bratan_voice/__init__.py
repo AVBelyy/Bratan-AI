@@ -94,6 +94,13 @@ CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({
         vol.Optional("prime_ms", default=PRIME_MS): vol.All(cv.positive_int, vol.Range(max=10_000)),
         # How long the device's wake sound plays over the start of the microphone stream.
         vol.Optional("wake_sound_ms", default=0): vol.All(cv.positive_int, vol.Range(max=3000)),
+        # Speech detection for this speaker's microphone; Bratan's defaults suit Voice PE.
+        vol.Optional("vad", default={}): vol.Schema({
+            vol.Optional("onset_ratio"): vol.All(vol.Coerce(float), vol.Range(min=1.5, max=20)),
+            vol.Optional("quiet_ratio"): vol.All(vol.Coerce(float), vol.Range(min=1.2, max=20)),
+            vol.Optional("onset_floor"): vol.All(cv.positive_int, vol.Range(max=10_000)),
+            vol.Optional("quiet_floor"): vol.All(cv.positive_int, vol.Range(max=10_000)),
+        }),
     })]),
 })}, extra=vol.ALLOW_EXTRA)
 
@@ -441,7 +448,7 @@ class Binding:
             return None
         client, url, tls = self.speakers.endpoint
         self.call = BridgeCall(client, url, self.options["token"], tls, speaker,
-                               speaker_entity=self.options["satellite"],
+                               speaker_entity=self.options["satellite"], vad=self.options["vad"],
                                wake_sound_ms=self.options["wake_sound_ms"], wake_audio=wake_audio,
                                wake_detection=heard_wake_word(heard, phrase))
         speaker.start(buffered_wake=wake_audio is not None)
@@ -460,7 +467,7 @@ class Binding:
             return False
         client, url, tls = self.speakers.endpoint
         self.call = BridgeCall(client, url, self.options["token"], tls, speaker,
-                               speaker_entity=self.options["satellite"],
+                               speaker_entity=self.options["satellite"], vad=self.options["vad"],
                                announcement=announcement)
         self.task = self.hass.async_create_task(self.run(self.call), "Bratan Live reminder")
         return True

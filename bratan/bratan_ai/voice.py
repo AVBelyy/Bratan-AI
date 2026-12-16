@@ -21,7 +21,6 @@ from .journal import HOUSEHOLD, utcnow
 from .provider import DebugFrame
 from .store import SPENDING, SpendingTab
 
-VOICE_REQUEST_SECONDS = 25
 SPOKEN_REPLY = {"role": "developer",
                 "content": "Delivery channel: voice. The reply will be spoken aloud."}
 # An unsaved call keeps its recent exchanges in memory, up to this many bytes of text.
@@ -171,7 +170,8 @@ class VoiceConversation:
             turn.result = turn.failure
             return
         try:
-            async with asyncio.timeout(VOICE_REQUEST_SECONDS), self.app.text_slots:
+            async with (asyncio.timeout(self.app.options.answer_timeout_seconds),
+                        self.app.text_slots):
                 turn.work.answer_source = "model"
                 async for kind, value in reply(
                     self.app.provider,

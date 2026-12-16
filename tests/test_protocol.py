@@ -153,6 +153,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(captured["model"], DEFAULT_MODELS["model"])
             self.assertFalse(captured["store"])
             self.assertEqual(captured["reasoning"], {"effort": "low"})
+            self.assertEqual(captured["max_output_tokens"], 800)  # The reply limit setting.
             self.assertEqual(db.usage()["input"], 200)
 
     async def test_custom_text_model_uses_provider_default_and_standard_input(self):

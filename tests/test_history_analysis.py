@@ -15,6 +15,7 @@ from bratan_ai.history_compute import AnalysisError, compute
 from bratan_ai.home import Entity, HomeAssistant, HomeBase
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.knowledge import Knowledge
+from bratan_ai.options import Options
 from bratan_ai.provider import ModelResult, tool_definitions
 from bratan_ai.store import Store
 from bratan_ai.voice import VoiceConversation
@@ -875,6 +876,7 @@ def test_unrecorded_live_delegations_replay_query_evidence_before_the_followup(t
             knowledge=Knowledge(journal.store),
             provider=Model(),
             text_slots=asyncio.Semaphore(1),
+            options=Options(),
         )
         session = VoiceConversation(None, app, "reader")
         await spoken_turn(session, "Show two historical days.")

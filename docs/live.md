@@ -13,7 +13,7 @@ closed while a reply plays.
    at the room's level, so steady noise or a microphone's automatic gain does not hold a turn
    open. A speaker's own wake sound at the start of the first turn (`wake_sound_ms`) is kept in
    the recording but neither starts the turn nor counts as background.
-2. After 0.6 seconds of quiet, Bratan commits the audio and receives the final transcript about
+2. After 0.6 seconds of quiet (the app option `tentative_pause_ms`), Bratan commits the audio and receives the final transcript about
    half a second later. The shared text agent then starts on it speculatively, with the
    conversation's tools and permissions, and the selected speech model (default `gpt-realtime-2.1-mini`) begins rendering the answer
    sentence by sentence in the reply voice setting (`reply_voice`, Cedar by default; a new

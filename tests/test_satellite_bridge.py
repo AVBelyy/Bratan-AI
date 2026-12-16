@@ -437,8 +437,9 @@ def test_the_announcement_call_asks_bratan_for_its_reminder(bridge, monkeypatch)
     socket, client = Socket(), Client()
     call = bridge.BridgeCall(client, "wss://example/audio", "t" * 43, None, Speaker(),
                              speaker_entity="assist_satellite.example",
-                             announcement="0123456789abcdef")
+                             announcement="0123456789abcdef", vad={"onset_ratio": 5.0})
     asyncio.run(scenario())
     assert socket.sent == [{"type": "announce", "announcement": "0123456789abcdef",
-                            "call_id": call.call_id, "speaker_entity": "assist_satellite.example"}]
+                            "call_id": call.call_id, "speaker_entity": "assist_satellite.example",
+                            "vad": {"onset_ratio": 5.0}}]
     assert client.options["headers"] == {"Authorization": "Bearer " + "t" * 43}

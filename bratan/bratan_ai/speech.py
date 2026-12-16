@@ -17,13 +17,13 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from .errors import AppError
+from .options import Options
 from .provider import post_openai
 from .store import CALL_HOLD, DEFAULT_MODELS
 
 SPEECH_RATE = 24_000
 SPEECH_VOICE = "cedar"
 SPEECH_PART_LIMIT = 380
-MAX_SPEECH_BYTES = SPEECH_RATE * 2 * 100
 SEGMENT_TIMEOUT = 30
 # Realtime speech carries about 20 audio tokens a second: the count for a segment whose usage
 # OpenAI did not report.
@@ -120,9 +120,10 @@ async def check_voice(key: str, voice: str, *, model: str = DEFAULT_MODELS["tts_
 
 
 async def stream_reply(store, key: str, reply: str, emit, voice: str = SPEECH_VOICE,
-                       *, model: str = DEFAULT_MODELS["tts_model"]):
+                       *, model: str = DEFAULT_MODELS["tts_model"],
+                       max_seconds: int = Options.reply_speech_seconds):
     """Speak a finished reply on one connection, part by part, forwarding PCM as it arrives."""
-    speech = SpeechStream(store, key, voice=voice, model=model)
+    speech = SpeechStream(store, key, voice=voice, model=model, max_seconds=max_seconds)
     try:
         await speech.open()
         for script in speech_parts(reply):
@@ -148,8 +149,10 @@ class SpeechStream:
     forwarded as soon as it is generated. A voice call opens it before the reply text exists."""
 
     def __init__(self, store, key: str, mark=None, voice: str = SPEECH_VOICE,
-                 *, model: str = DEFAULT_MODELS["tts_model"]):
+                 *, model: str = DEFAULT_MODELS["tts_model"],
+                 max_seconds: int = Options.reply_speech_seconds):
         self.store, self.key, self.voice, self.model = store, key, voice, model
+        self.max_bytes = SPEECH_RATE * 2 * max_seconds
         self.mark = mark or (lambda *_, **__: None)
         self.socket = None
         self.segments = 0
@@ -193,7 +196,7 @@ class SpeechStream:
                         audio = base64.b64decode(event["delta"], validate=True)
                         if not audio or len(audio) % 2:
                             raise AppError("The speech service sent an invalid audio frame.", 502)
-                        if self.total + len(audio) > MAX_SPEECH_BYTES:
+                        if self.total + len(audio) > self.max_bytes:
                             raise AppError("The speech service sent too much audio.", 502)
                         if not pcm:
                             first_ms = round((monotonic() - started) * 1000)

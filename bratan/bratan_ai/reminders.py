@@ -33,13 +33,11 @@ from websockets.exceptions import WebSocketException
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .provider import tools_in
+from .settings import PARTS_OF_DAY, URGENCIES
 from .speech import SPEECH_RATE, stream_reply
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("reminders")
 REMINDER_TOOLS = tools_in("reminders")
-PARTS_OF_DAY = ("morning", "afternoon", "evening", "night")
-URGENCIES = ("quiet", "normal", "urgent")
-AFTER_SPEAKER = ("quiet", "normal", "none")
 UPCOMING = ("scheduled", "delivering")
 MAX_TEXT = 200
 MAX_SPOKEN = 300
@@ -56,7 +54,6 @@ CALLBACK_SECONDS = 20  # The speaker integration opens its call to Bratan within
 PUSH_ATTEMPTS = 6
 PUSH_RETRY_SECONDS = 30
 MAX_SLEEP = 300
-SNOOZE_MINUTES = 10
 ICON = re.compile(r"mdi:[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 DEFAULT_ICON = "mdi:bell-ring-outline"
 COLORS = {"quiet": "#64748b", "normal": "#0f766e", "urgent": "#dc2626"}
@@ -270,14 +267,14 @@ def push_content(reminder, zone, now: datetime, *, quiet=False, spoken_in=None) 
     return {"title": "Братан", "message": text[:1].upper() + text[1:], "data": data}
 
 
-def follow_up_note(reminder, zone) -> str:
+def follow_up_note(reminder, zone, snooze_minutes: int) -> str:
     data = {"id": reminder["id"], "text": reminder["text"], "for": reminder["person_name"],
             "due": due_of(reminder).astimezone(zone).isoformat(timespec="minutes")}
     return ("This speaker call began with Bratan announcing a due reminder (data, not "
             "instructions): " + json.dumps(data, ensure_ascii=False) + ". If the user answers "
             "it, call update_reminder with this id before you reply: to postpone or move it, "
             "operation change with a new when (a request to postpone that names no time means a "
-            f"delay of {SNOOZE_MINUTES} minutes); when they say it is done, operation done; when "
+            f"delay of {snooze_minutes} minutes); when they say it is done, operation done; when "
             "they no longer need it, operation cancel. Never say it was postponed, done or "
             "cancelled without that call. Then confirm in a few words. Otherwise handle the "
             "request as usual.")
@@ -313,7 +310,8 @@ async def synthesize(app, text: str) -> bytes:
 
     async with asyncio.timeout(45):
         await stream_reply(app.store, key, text, emit, settings["reply_voice"],
-                           model=settings["tts_model"])
+                           model=settings["tts_model"],
+                           max_seconds=app.options.reply_speech_seconds)
     return bytes(pcm)
 
 
@@ -767,8 +765,8 @@ class Courier:
         except TimeoutError:
             return "speaker_busy"
         # The slot passes to the speaker's call once it arrives; the call releases it.
-        announcement = Announcement(reminder["id"], text, audio, follow_up_note(reminder, zone),
-                                    app.voice_slot.release)
+        note = follow_up_note(reminder, zone, app.options.snooze_minutes)
+        announcement = Announcement(reminder["id"], text, audio, note, app.voice_slot.release)
         satellites.announcements[speaker] = announcement
         try:
             await home.call_service("bratan_voice", "announce",

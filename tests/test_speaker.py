@@ -134,7 +134,7 @@ def services(transcripts, spoken=None, *, commit_error=None, speak_error=None):
             pass
 
     class Speech:
-        def __init__(self, store, key, mark, voice="cedar", *, model):
+        def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds):
             self.mark = mark
             self.voice = voice
 
@@ -550,7 +550,7 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, _ = services(["Привет"], speak_error=fail)
 
-            async def full_reply(_store, _key, text, emit, _voice=None, *, model):
+            async def full_reply(_store, _key, text, emit, _voice=None, *, model, max_seconds):
                 await emit(b"cd" * len(text))
 
             with (
@@ -859,6 +859,20 @@ def test_the_wake_sound_neither_starts_a_turn_nor_sets_the_background():
     assert detector.noise < 120  # the chime is not taken for the room's level
     # Without the window the same chime starts a turn at once.
     assert TurnDetector(2000, 600).feed(chime)[0] == "onset"
+
+
+def test_a_speaker_can_tune_its_speech_detection():
+    from bratan_ai.voice_session import Endpointing
+
+    quiet_voice = background(110, 5)  # Below the default floor of 120 RMS.
+    assert TurnDetector(2000, 600).feed(quiet_voice) == []
+    tuned = Endpointing.from_payload({"onset_floor": 100, "quiet_floor": 80})
+    assert TurnDetector(2000, 600, endpointing=tuned).feed(quiet_voice) == ["onset"]
+    # Values that are missing, of the wrong type or out of range keep the defaults.
+    assert Endpointing.from_payload({"onset_ratio": 0.5, "quiet_ratio": "3",
+                                     "quiet_floor": True}) == Endpointing()
+    assert Endpointing.from_payload(None) == Endpointing()
+    assert Endpointing.from_payload({"onset_ratio": 6}).onset_ratio == 6.0
 
 
 def test_speech_over_the_wake_sound_stays_in_the_recording():

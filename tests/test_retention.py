@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 from bratan_ai import web
 from bratan_ai.errors import AppError
-from bratan_ai.journal import CONVERSATION_RETENTION, Journal, retention_period
-from bratan_ai.store import USAGE_RETENTION, Store
+from bratan_ai.journal import Journal
+from bratan_ai.options import Options
+from bratan_ai.store import Store
 from test_reminders import book, created_id
 
 
@@ -62,7 +63,7 @@ def test_turns_expire_with_their_evidence_and_idle_conversations_with_them(tmp_p
         db.execute("INSERT INTO receipt VALUES('loose',NULL,'person','{}','{}',?,'expired',NULL)",
                    (days_ago(40),))
 
-    assert journal.prune_conversations(CONVERSATION_RETENTION) == {
+    assert journal.prune_conversations(Options.conversation_ttl) == {
         "turns": 2, "threads": 2, "history_results": 1, "loose_reviews": 1}
 
     # The ongoing and the unused conversations stay; the idle one and the one in Trash are gone.
@@ -84,7 +85,7 @@ def test_turns_expire_with_their_evidence_and_idle_conversations_with_them(tmp_p
     assert count(store, "SELECT COUNT(*) FROM usage WHERE thread_id=?", ongoing) == 2
     assert count(store, "SELECT COUNT(*) FROM usage WHERE turn_id=?", old) == 0
 
-    assert set(journal.prune_conversations(CONVERSATION_RETENTION).values()) == {0}
+    assert set(journal.prune_conversations(Options.conversation_ttl).values()) == {0}
 
 
 def test_finished_reminders_expire_and_upcoming_ones_stay(tmp_path):
@@ -102,7 +103,7 @@ def test_finished_reminders_expire_and_upcoming_ones_stay(tmp_path):
             db.execute("UPDATE reminder SET status=?, updated=? WHERE id=?",
                        (status, updated, identifier))
 
-    assert reminders.prune(CONVERSATION_RETENTION) == 3
+    assert reminders.prune(Options.conversation_ttl) == 3
     with store.connect() as db:
         kept = {row[0] for row in db.execute("SELECT id FROM reminder")}
     assert kept == {ids["scheduled"], ids["delivering"], ids["just_done"]}
@@ -114,7 +115,7 @@ def test_spending_receipts_are_kept_for_a_year(tmp_path):
     with store.connect() as db:
         db.execute("UPDATE usage SET created=? WHERE id=?", (days_ago(366), year_old))
         db.execute("UPDATE usage SET created=? WHERE id=?", (days_ago(364), recent))
-    assert store.prune_usage(USAGE_RETENTION) == 1
+    assert store.prune_usage(Options.usage_ttl) == 1
     assert count(store, "SELECT group_concat(id) FROM usage") == str(recent)
 
 
@@ -123,7 +124,7 @@ def test_the_app_expires_old_data_on_start_and_logs_what_went(tmp_path, monkeypa
     journal = Journal(store)
     thread = journal.create("person")["id"]
     saved_turn(journal, store, thread, "old", days_ago(40))
-    runtime = SimpleNamespace(journal=journal, store=store, reminders=None)
+    runtime = SimpleNamespace(journal=journal, store=store, reminders=None, options=Options())
 
     class Stop(Exception):
         pass
@@ -134,6 +135,6 @@ def test_the_app_expires_old_data_on_start_and_logs_what_went(tmp_path, monkeypa
     monkeypatch.setattr(web.asyncio, "sleep", stop)
     caplog.set_level(logging.INFO, logger="uvicorn.error.retention")
     with pytest.raises(Stop):
-        asyncio.run(web.expire(runtime, retention_period("30d")))
+        asyncio.run(web.expire(runtime))
     assert count(store, "SELECT COUNT(*) FROM thread") == 0
     assert "Expired turns=1 threads=1\n" in caplog.text

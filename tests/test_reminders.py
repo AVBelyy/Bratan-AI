@@ -16,6 +16,7 @@ from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant, HomeBase
 from bratan_ai.journal import HOUSEHOLD
+from bratan_ai.options import Options
 from bratan_ai.provider import ModelResult, tool_definitions
 from bratan_ai.reminders import (
     REMINDER_TOOLS,
@@ -492,7 +493,8 @@ def test_due_reminders_reach_the_phone_at_their_urgency(tmp_path, caplog):
     async def scenario():
         reminders, store, home = book(tmp_path)
         app = SimpleNamespace(store=store, home=home, reminders=reminders,
-                              satellites=reminders.satellites, voice_slot=asyncio.Lock())
+                              satellites=reminders.satellites, voice_slot=asyncio.Lock(),
+                              options=Options())
         courier = Courier(app)
         reminders.on_change = courier.poke
         ids = {}
@@ -533,7 +535,8 @@ def test_a_push_falls_back_to_the_plain_notify_entity_and_reports_failures(tmp_p
         monkeypatch.setattr("bratan_ai.reminders.PUSH_RETRY_SECONDS", 0)
         reminders, store, home = book(tmp_path)
         app = SimpleNamespace(store=store, home=home, reminders=reminders,
-                              satellites=reminders.satellites, voice_slot=asyncio.Lock())
+                              satellites=reminders.satellites, voice_slot=asyncio.Lock(),
+                              options=Options())
         courier = Courier(app)
         identifier = await created_id(reminders)
         home.failing = {("notify", "mobile_app_alex_phone")}
@@ -584,7 +587,8 @@ def test_a_speaker_that_cannot_say_a_reminder_hands_it_to_the_phone_with_sound(
         if change.get("announce_fails"):
             home.failing = {("bratan_voice", "announce")}
         app = SimpleNamespace(store=store, home=home, reminders=reminders,
-                              satellites=reminders.satellites, voice_slot=asyncio.Lock())
+                              satellites=reminders.satellites, voice_slot=asyncio.Lock(),
+                              options=Options())
         if change.get("busy"):
             await app.voice_slot.acquire()
         courier = Courier(app)
@@ -667,7 +671,7 @@ def voice_fixtures(transcript, spoken):
             pass
 
     class Speech:
-        def __init__(self, store, key, mark, voice="cedar", *, model):
+        def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds):
             pass
 
         async def open(self):
@@ -734,7 +738,7 @@ def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplo
 
             home.on_announce = call_back
 
-            async def synthesized(store, key, text, emit, voice, *, model):
+            async def synthesized(store, key, text, emit, voice, *, model, max_seconds):
                 phrases.append(text)
                 await emit(b"\1\0" * 200)
 

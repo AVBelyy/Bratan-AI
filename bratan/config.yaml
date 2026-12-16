@@ -23,6 +23,18 @@ map:
 options:
   satellite_listener: false
   trace_ttl: 30d
+  conversation_ttl: 30d
+  usage_ttl: 365d
+  reply_speech_seconds: 100
+  tentative_pause_ms: 600
+  answer_timeout_seconds: 25
+  snooze_minutes: 10
 schema:
   satellite_listener: bool
   trace_ttl: match(^[1-9][0-9]{0,4}[dhDH]$)
+  conversation_ttl: match(^[1-9][0-9]{0,4}[dhDH]$)
+  usage_ttl: match(^[1-9][0-9]{0,4}[dD]$)
+  reply_speech_seconds: int(10,600)
+  tentative_pause_ms: int(200,3000)
+  answer_timeout_seconds: int(5,120)
+  snooze_minutes: int(1,240)

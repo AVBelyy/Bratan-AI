@@ -160,6 +160,16 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(content)["settings"]["daily"], 0)
+        # Caps up to $10,000 are accepted, and the dashboard is told so.
+        status, content = await self.http.post("/api/settings", {"monthly": "10000"})
+        self.assertEqual(json.loads(content)["settings"]["monthly"], 10_000_000_000)
+        self.assertEqual(json.loads(content)["limits"]["daily"]["max"], 10_000_000_000)
+        self.assertEqual((await self.http.post("/api/settings", {"monthly": "10000.01"}))[0], 400)
+        for value in (99, 16_001, "800", True):
+            status, _ = await self.http.post("/api/settings", {"max_output_tokens": value})
+            self.assertEqual(status, 400)
+        _, content = await self.http.post("/api/settings", {"max_output_tokens": 1200})
+        self.assertEqual(json.loads(content)["settings"]["max_output_tokens"], 1200)
         self.assertEqual((await self.http.post("/api/key", {"clear": True}))[0], 403)
         self.assertEqual((await self.http.post("/api/voice-ticket", {}))[0], 400)
 

@@ -19,21 +19,6 @@ def utcnow() -> str:
     return datetime.now(UTC).isoformat()
 
 
-TRACE_RETENTION = "30d"
-# How long a turn is kept, with everything saved for it, a conversation after its last turn, and
-# a reminder after it finished.
-CONVERSATION_RETENTION = timedelta(days=30)
-
-
-def retention_period(text: str) -> timedelta:
-    """A retention such as "30d" or "12h" (the app's trace_ttl option) as a period."""
-    value = str(text).strip().lower()
-    if len(value) >= 2 and value[:-1].isdigit() and int(value[:-1]) > 0 and value[-1] in "dh":
-        amount = int(value[:-1])
-        return timedelta(days=amount) if value[-1] == "d" else timedelta(hours=amount)
-    raise ValueError(f"Use a number of days or hours, such as {TRACE_RETENTION} or 12h.")
-
-
 def review_details(payload):
     from .controls import action_label
 

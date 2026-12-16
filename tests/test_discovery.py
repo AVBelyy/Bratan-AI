@@ -117,7 +117,8 @@ def test_repeated_parts_of_debug_frames_are_stored_once_and_expire(tmp_path):
     import sqlite3
     from datetime import UTC, datetime, timedelta
 
-    from bratan_ai.journal import Journal, retention_period
+    from bratan_ai.journal import Journal
+    from bratan_ai.options import period as retention_period
 
     store = Store(tmp_path)
     journal = Journal(store)

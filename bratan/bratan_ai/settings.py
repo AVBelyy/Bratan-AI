@@ -1,0 +1,125 @@
+"""Every user setting: its default, how it is stored, and which values it accepts.
+
+One table serves the Store (defaults and stored text), the settings API (validation) and the
+dashboard (input bounds, sent with the status). The languages, stop words, system prompt and
+reply voice are checked by the settings API itself, which may also ask OpenAI about them.
+"""
+
+import re
+from dataclasses import dataclass
+from decimal import Decimal
+
+from .errors import AppError
+from .prompts import TEXT_PROMPT
+
+EFFORTS = ("low", "medium", "high", "default")
+PARTS_OF_DAY = ("morning", "afternoon", "evening", "night")
+URGENCIES = ("quiet", "normal", "urgent")
+AFTER_SPEAKER = ("quiet", "normal", "none")
+DEFAULT_MODELS = {
+    "model": "gpt-6-luna",
+    "live_stt_model": "gpt-live-transcribe",
+    "upload_stt_model": "gpt-transcribe",
+    "tts_model": "gpt-realtime-2.1-mini",
+}
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}")
+CLOCK = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
+USD = re.compile(r"[0-9]{1,5}(?:\.[0-9]{1,2})?")
+
+
+@dataclass(frozen=True)
+class Setting:
+    """kind is one of: model, choice, flag, number, clock, usd (stored in micro-USD), list
+    (stored comma-separated) or text. Numbers and amounts have bounds; choices have choices."""
+
+    kind: str
+    default: object
+    message: str  # Why a value was rejected, and what to choose instead.
+    minimum: int | None = None
+    maximum: int | None = None
+    step: int = 1
+    choices: tuple = ()
+
+    def load(self, stored: str | None):
+        """The setting's value from its stored text, or its default when none is stored."""
+        if stored is None:
+            return self.default
+        if self.kind == "flag":
+            return stored == "1"
+        if self.kind in ("number", "usd"):
+            return int(stored)
+        if self.kind == "list":
+            return [item.strip() for item in stored.split(",") if item.strip()]
+        return stored
+
+    def check(self, value):
+        """A value from the settings form as it is stored; AppError if it is not allowed."""
+        match self.kind:
+            case "model" if isinstance(value, str) and MODEL_ID.fullmatch(value.strip()):
+                return value.strip()
+            case "choice" if value in self.choices:
+                return value
+            case "flag" if type(value) is bool:
+                return int(value)
+            case "number" if (type(value) is int and self.minimum <= value <= self.maximum
+                              and value % self.step == 0):
+                return value
+            case "clock" if isinstance(value, str) and CLOCK.fullmatch(value):
+                return value
+            case "usd" if isinstance(value, str) and USD.fullmatch(value):
+                amount = int(Decimal(value) * 1_000_000)
+                if self.minimum <= amount <= self.maximum:
+                    return amount
+        raise AppError(self.message)
+
+
+MODEL_LABELS = {
+    "model": "text",
+    "live_stt_model": "live transcription",
+    "upload_stt_model": "fallback transcription",
+    "tts_model": "reply speech",
+}
+SPENDING_CAP = "Enter a USD amount between 0 and 10,000 with up to two decimals."
+
+SETTINGS = {
+    **{name: Setting("model", DEFAULT_MODELS[name], f"Enter a valid {label} model ID.")
+       for name, label in MODEL_LABELS.items()},
+    "effort": Setting("choice", "low", "Choose a supported reasoning effort.", choices=EFFORTS),
+    # The most tokens one model call may produce, reasoning included.
+    "max_output_tokens": Setting("number", 800, "Choose a reply limit from 100 to 16,000 tokens.",
+                                 100, 16_000),
+    "parallel_tools": Setting("flag", True, "Choose whether to enable parallel read tools."),
+    "text_prompt": Setting("text", TEXT_PROMPT, "The system prompt must contain 1–6,000 characters."),
+    "save_household_voice": Setting("flag", False,
+                                    "Choose whether to save home speaker conversations."),
+    "live_pause_ms": Setting("number", 3000, "Choose a voice speech pause from 0.5 to 15 seconds.",
+                             500, 15_000),
+    "live_idle_seconds": Setting("number", 15,
+                                 "Choose a voice inactivity timeout from 5 to 300 seconds.", 5, 300),
+    "live_max_seconds": Setting("number", 600,
+                                "Choose a voice call limit from 1 to 30 whole minutes.", 60, 1800, 60),
+    "reply_voice": Setting("text", "cedar",
+                           "Enter the name of an OpenAI voice for spoken replies."),
+    # The household's languages (codes) and stop words. Nothing is assumed by default.
+    "languages": Setting("list", [], "List languages as codes such as en, es or zh, "
+                                     "separated by commas."),
+    "stop_words": Setting("list", [], "List up to 10 stop words of at most 40 characters, "
+                                      "separated by commas."),
+    **{f"reminder_{part}": Setting("clock", time, "Choose reminder times as HH:MM.")
+       for part, time in zip(PARTS_OF_DAY, ("09:00", "13:00", "19:00", "22:00"), strict=True)},
+    "reminder_urgency_limit": Setting("choice", "urgent", "Choose quiet, normal or urgent.",
+                                      choices=URGENCIES),
+    "reminder_after_speaker": Setting("choice", "quiet", "Choose quiet, normal or no push.",
+                                      choices=AFTER_SPEAKER),
+    "daily": Setting("usd", 1_000_000, SPENDING_CAP, 0, 10_000_000_000),
+    "monthly": Setting("usd", 10_000_000, SPENDING_CAP, 0, 10_000_000_000),
+}
+# Settings whose own checks are all there is to it; the others are checked by the settings API.
+CHECKED = frozenset(name for name, setting in SETTINGS.items()
+                    if setting.kind not in ("list", "text"))
+
+
+def bounds() -> dict:
+    """The range of each number and amount, for the dashboard's inputs."""
+    return {name: {"min": setting.minimum, "max": setting.maximum, "step": setting.step}
+            for name, setting in SETTINGS.items() if setting.kind in ("number", "usd")}

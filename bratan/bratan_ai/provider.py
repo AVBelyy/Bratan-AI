@@ -20,7 +20,6 @@ HTTP.trust_env = False
 IDLE_SECONDS = 50
 WARM_SECONDS = 20
 pool_used = pool_warmed = 0.0
-EFFORTS = ("low", "medium", "high", "default")
 
 
 def function(name, description, properties, *, required=None):
@@ -543,7 +542,8 @@ class OpenAIProvider:
             "tools": tools,
             "tool_choice": tool_choice(tools, allowed),
             "parallel_tool_calls": settings["parallel_tools"],
-            "max_output_tokens": 800 if allowed and "analyze_history" in allowed else 400,
+            # Reasoning counts toward it too (Settings → Models → Reply limit).
+            "max_output_tokens": settings["max_output_tokens"],
             "service_tier": "default",
             "prompt_cache_key": "bratan-ai-v2",
             "store": False,
@@ -616,7 +616,8 @@ class OpenAIProvider:
                     yield ModelResult(response["output"])
                     return
                 if kind == "response.incomplete":
-                    raise AppError("The response hit its output limit. Try a shorter request.", 502)
+                    raise AppError("The response hit its output limit: raise the reply limit in "
+                                   "Settings → Models, or ask for less.", 502)
                 raise AppError("OpenAI could not complete the response.", 502)
             raise AppError("OpenAI ended the connection before completing the response.", 502)
         except (asyncio.CancelledError, GeneratorExit):

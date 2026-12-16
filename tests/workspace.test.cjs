@@ -63,7 +63,11 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   };
   const requests = [];
   const responses = {
-    "api/status": { demo: false, has_key: true, settings: { model: "fixture" }, costs: {
+    "api/status": { demo: false, has_key: true, settings: { model: "fixture" }, limits: {
+      live_pause_ms: { min: 500, max: 15_000, step: 1 }, live_idle_seconds: { min: 5, max: 300, step: 1 },
+      live_max_seconds: { min: 60, max: 1800, step: 60 }, max_output_tokens: { min: 100, max: 16_000, step: 1 },
+      daily: { min: 0, max: 10_000_000_000, step: 1 }, monthly: { min: 0, max: 10_000_000_000, step: 1 },
+    }, costs: {
       admin_key: true, synced: "2026-12-14T19:00:00+00:00", error: null, unpriced: 1, models: [
         { setting: "model", model: "gpt-6-luna", billed_as: "gpt-6-luna", prices: [
           { kind: "output", micro_usd: 0.5, line_item: "gpt-6-luna, output" },
@@ -127,6 +131,9 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   assert.equal(get("admin-key-status").textContent,
     "Prices read from OpenAI 14 Dec, 19:00 UTC. 1 call waits for its price.");
   assert.deepEqual([get("admin-key-clear").hidden, get("admin-key-panel").hidden], [false, false]);
+  // Input ranges follow the app's settings table: caps up to $10,000, the pause in seconds.
+  assert.deepEqual([get("limit-amount").min, get("limit-amount").max], [0, 10_000]);
+  assert.deepEqual([get("live-pause").min, get("live-pause").max, get("live-max").max], [0.5, 15, 30]);
 
   assert.equal(get("thread-list").children[0].children[0].textContent, latest.title);
   // The source and the cost share the line under the title, as in the header.

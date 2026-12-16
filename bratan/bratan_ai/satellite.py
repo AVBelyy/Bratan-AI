@@ -19,7 +19,7 @@ from websockets.exceptions import ConnectionClosed
 
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
-from .voice_session import VoiceSession
+from .voice_session import Endpointing, VoiceSession
 
 AUTH_PREFIX = "Bearer "
 LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
@@ -220,6 +220,7 @@ class Satellites:
                     await VoiceSession(
                         AudioSocket(socket), app, HOUSEHOLD, household=True, call_id=call_id,
                         speaker_entity=speaker_entity, wake_sound_ms=wake_sound_ms,
+                        endpointing=Endpointing.from_payload(payload.get("vad")),
                     ).run()
             finally:
                 self.active_id = self.active_socket = None
@@ -253,6 +254,7 @@ class Satellites:
             await VoiceSession(
                 AudioSocket(socket), app, HOUSEHOLD, household=True, call_id=call_id,
                 speaker_entity=speaker_entity, announcement=announcement,
+                endpointing=Endpointing.from_payload(payload.get("vad")),
             ).run()
         finally:
             self.active_id = self.active_socket = None

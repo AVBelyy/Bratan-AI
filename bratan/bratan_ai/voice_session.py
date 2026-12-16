@@ -17,6 +17,7 @@ import logging
 import re
 import struct
 from collections import Counter, deque
+from dataclasses import dataclass
 from math import sqrt
 from time import monotonic
 from uuid import uuid4
@@ -25,11 +26,12 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .errors import AppError
+from .options import Options
 from .provider import DebugFrame
-from .speech import MAX_SPEECH_BYTES, SPEECH_RATE, SpeechStream, stream_reply, transcribe
+from .speech import SPEECH_RATE, SpeechStream, stream_reply, transcribe
 from .store import NO_KEY, charged_to
 from .streaming import LiveTranscriber, SentenceChunker
-from .voice import VOICE_REQUEST_SECONDS, VoiceConversation, VoiceTurn
+from .voice import VoiceConversation, VoiceTurn
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 MIC_RATE = 16_000
@@ -43,17 +45,43 @@ MAX_REQUEST_BLOCKS = 25 * 50
 # it at the room's level while the user speaks, so a steady background is not taken for speech.
 FLOOR_BLOCKS = 150
 FLOOR_MIN_BLOCKS = 10
-# Speech starts above 4x the background and ends below 3x. Voice PE's enhanced channel idles
-# at ~90 RMS with block-to-block swings past 1.5x, against speech at 1000-2400 RMS.
-ONSET_RATIO = 4
-QUIET_RATIO = 3
-# A tentative end of speech starts speculative work; the configured pause confirms the turn.
-TENTATIVE_MS = 600
 REPLY_CHUNK = 48_000
 SYNTHESIS_TIMEOUT = 45
-PLAYBACK_TIMEOUT = SYNTHESIS_TIMEOUT + MAX_SPEECH_BYTES // (SPEECH_RATE * 2) + 10
 FOLLOW_UP_TIMEOUT = 7
 SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
+
+
+@dataclass(frozen=True)
+class Endpointing:
+    """How loud speech is against the room's background level, as RMS of 20 ms blocks.
+
+    Speech starts above onset_ratio times the background and at least onset_floor, and ends below
+    quiet_ratio times it and quiet_floor. The defaults suit Voice PE's enhanced channel, which
+    idles at ~90 RMS with block-to-block swings past 1.5x, against speech at 1000-2400 RMS. A
+    speaker can send its own values (the `vad` option of its bratan_voice entry)."""
+
+    onset_ratio: float = 4.0
+    quiet_ratio: float = 3.0
+    onset_floor: int = 120
+    quiet_floor: int = 90
+
+    @classmethod
+    def from_payload(cls, values) -> Endpointing:
+        """A speaker's values; any that are missing or out of range keep their default."""
+        if not isinstance(values, dict):
+            return cls()
+        chosen = {}
+        for name, (low, high) in ENDPOINTING_RANGES.items():
+            value = values.get(name)
+            if type(value) in (int, float) and low <= value <= high:
+                chosen[name] = type(getattr(cls, name))(value)
+        return cls(**chosen)
+
+
+ENDPOINTING_RANGES = {
+    "onset_ratio": (1.5, 20), "quiet_ratio": (1.2, 20),
+    "onset_floor": (0, 10_000), "quiet_floor": (0, 10_000),
+}
 
 
 def new_turn_stats() -> dict:
@@ -82,8 +110,9 @@ class TurnDetector:
     sensitive than the onset threshold so quiet endings stay in the recording. Both thresholds
     follow the background level, which `levels` can carry over from the previous turn."""
 
-    def __init__(self, pause_ms: int, tentative_ms: int = TENTATIVE_MS, levels=None,
-                 wake_sound_ms: int = 0):
+    def __init__(self, pause_ms: int, tentative_ms: int = Options.tentative_pause_ms, levels=None,
+                 wake_sound_ms: int = 0, endpointing: Endpointing | None = None):
+        self.endpointing = endpointing or Endpointing()
         self.pause_blocks = max(1, (pause_ms + 19) // 20)
         self.tentative_blocks = min(max(1, (tentative_ms + 19) // 20), self.pause_blocks)
         # The speaker's wake sound plays over the start of the stream: it neither starts a turn
@@ -141,7 +170,8 @@ class TurnDetector:
             self.levels.append(rms)
             if not self.audio:
                 self.lead_in.append(block)
-                loud = rms > max(120, self.noise * ONSET_RATIO)
+                loud = rms > max(self.endpointing.onset_floor,
+                                 self.noise * self.endpointing.onset_ratio)
                 if loud:
                     self.onset_levels.append(rms)
                 self.onset = self.onset + 1 if loud else max(0, self.onset - 1)
@@ -152,7 +182,7 @@ class TurnDetector:
                     events.append("onset")
                 continue
             self.audio.extend(block)
-            if rms > max(90, self.noise * QUIET_RATIO):
+            if rms > max(self.endpointing.quiet_floor, self.noise * self.endpointing.quiet_ratio):
                 self.loud_run += 1
                 self.run_levels.append(rms)
                 if not self.paused:
@@ -201,7 +231,8 @@ class Speculation:
         self.speaker_task = None
         self.answering = asyncio.Event()
         self.speech = SpeechStream(session.app.store, key, self.mark, session.reply_voice,
-                                   model=session.tts_model)
+                                   model=session.tts_model,
+                                   max_seconds=session.options.reply_speech_seconds)
         self.opening = asyncio.create_task(self.open_speech())
         self.task = asyncio.create_task(self.run())
 
@@ -328,7 +359,8 @@ class Speculation:
                 rest.append(segment)
             try:
                 await stream_reply(self.session.app.store, self.key, " ".join(rest), self.emit,
-                                   self.session.reply_voice, model=self.session.tts_model)
+                                   self.session.reply_voice, model=self.session.tts_model,
+                                   max_seconds=self.session.options.reply_speech_seconds)
             except SPEECH_ERRORS as fallback:
                 self.speech_failure = (
                     str(fallback) if isinstance(fallback, AppError)
@@ -340,7 +372,7 @@ class Speculation:
             self.pcm.put_nowait(None)
 
     async def emit(self, pcm: bytes):
-        if self.pcm_bytes + len(pcm) > MAX_SPEECH_BYTES:
+        if self.pcm_bytes + len(pcm) > SPEECH_RATE * 2 * self.session.options.reply_speech_seconds:
             raise AppError("The reply is too long to play. Ask for a shorter answer.", 502)
         self.pcm_bytes += len(pcm)
         self.pcm.put_nowait(pcm)
@@ -373,6 +405,7 @@ class VoiceSession(VoiceConversation):
     def __init__(
         self, socket, app, user, *, thread_id=None, household=False, debug=False,
         call_id=None, speaker_entity=None, wake_sound_ms=0, announcement=None,
+        endpointing: Endpointing | None = None,
     ):
         super().__init__(socket, app, user, thread_id=thread_id, household=household, debug=debug,
                          speaker_entity=speaker_entity)
@@ -381,12 +414,14 @@ class VoiceSession(VoiceConversation):
         if announcement is not None:
             self.notes.append({"role": "developer", "content": announcement.note})
         settings = app.store.settings()
+        self.options = app.options
         self.pause_ms = settings["live_pause_ms"]
         self.reply_voice = settings["reply_voice"]
         self.live_stt_model = settings["live_stt_model"]
         self.upload_stt_model = settings["upload_stt_model"]
         self.tts_model = settings["tts_model"]
         self.wake_sound_ms = wake_sound_ms  # Applies to the first turn of the call only.
+        self.endpointing = endpointing or Endpointing()
         self.idle_seconds = settings["live_idle_seconds"]
         self.max_seconds = settings["live_max_seconds"]
         self.stop_command = stop_command(settings["stop_words"])
@@ -444,8 +479,8 @@ class VoiceSession(VoiceConversation):
     async def capture_turn(self, key):
         """Listen until a confirmed end of speech with words; returns its speculation."""
         await self.ensure_transcriber(key)
-        detector = TurnDetector(self.pause_ms, TENTATIVE_MS, self.levels,
-                                wake_sound_ms=self.wake_sound_ms)
+        detector = TurnDetector(self.pause_ms, self.options.tentative_pause_ms, self.levels,
+                                wake_sound_ms=self.wake_sound_ms, endpointing=self.endpointing)
         self.wake_sound_ms = 0
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.idle_seconds
@@ -523,7 +558,9 @@ class VoiceSession(VoiceConversation):
                             heard, speculation = speculation, None
                             await heard.cancel("no_speech")
                             self.end_turn("no_speech", **heard.stats)
-                            detector = TurnDetector(self.pause_ms, TENTATIVE_MS, self.levels)
+                            detector = TurnDetector(self.pause_ms,
+                                                    self.options.tentative_pause_ms, self.levels,
+                                                    endpointing=self.endpointing)
                             generation, resumed, streamed, live_turn = 0, False, 0, False
                             continue
                         self.phase = "processing"
@@ -585,7 +622,9 @@ class VoiceSession(VoiceConversation):
         player = asyncio.create_task(self.expect("playback_finished", "listen"))
         delivered, event = False, None
         try:
-            async with asyncio.timeout(PLAYBACK_TIMEOUT):
+            # Synthesis, then playback of the longest reply allowed.
+            async with asyncio.timeout(
+                    SYNTHESIS_TIMEOUT + self.options.reply_speech_seconds + 10):
                 done, _ = await asyncio.wait((render, player), return_when=asyncio.FIRST_COMPLETED)
                 if render in done:
                     delivered = render.result()
@@ -624,7 +663,7 @@ class VoiceSession(VoiceConversation):
         agent = speculation.agent_task
         if agent is not None:
             try:
-                async with asyncio.timeout(VOICE_REQUEST_SECONDS + 5):
+                async with asyncio.timeout(self.options.answer_timeout_seconds + 5):
                     await asyncio.gather(asyncio.shield(agent), return_exceptions=True)
             except TimeoutError:
                 agent.cancel()
