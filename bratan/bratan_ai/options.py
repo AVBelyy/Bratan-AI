@@ -37,6 +37,16 @@ class Options:
     answer_timeout_seconds: int = 25
     # How long a reminder is postponed when the user asks to postpone it without naming a time.
     snooze_minutes: int = 10
+    # Second opinions on each wake word (wake_check.py): off, shadow (only logged) or enforce
+    # (a rejection declines the wake word), and the score each one accepts from.
+    wake_check_peak: str = "shadow"
+    wake_check_peak_threshold: float = 0.6
+    wake_check_oww: str = "shadow"
+    wake_check_oww_threshold: float = 0.5
+    wake_check_speech: str = "shadow"
+    wake_check_speech_threshold: float = 0.5
+    # How long wake word clips are kept when the save_wake_clips setting keeps them.
+    wake_clip_ttl: timedelta = timedelta(days=30)
 
     @classmethod
     def load(cls, values: dict) -> Options:
@@ -47,9 +57,12 @@ class Options:
             raw, default = values[item.name], getattr(defaults, item.name)
             try:
                 value = period(raw) if isinstance(default, timedelta) else raw
+                if type(default) is float and type(value) is int:
+                    value = float(value)
                 low, high = RANGES.get(item.name, (None, None))
                 if (type(value) is not type(default) or low is not None and value < low
-                        or high is not None and value > high):
+                        or high is not None and value > high
+                        or item.name in CHOICES and value not in CHOICES[item.name]):
                     raise ValueError
             except ValueError:
                 LOGGER.warning("Option %s=%r is invalid; using %s", item.name, raw, default)
@@ -64,4 +77,7 @@ RANGES = {
     "tentative_pause_ms": (200, 3000),
     "answer_timeout_seconds": (5, 120),
     "snooze_minutes": (1, 240),
+    **{f"wake_check_{judge}_threshold": (0.0, 1.0) for judge in ("peak", "oww", "speech")},
 }
+CHOICES = {f"wake_check_{judge}": ("off", "shadow", "enforce")
+           for judge in ("peak", "oww", "speech")}

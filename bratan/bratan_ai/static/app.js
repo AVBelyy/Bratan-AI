@@ -180,6 +180,11 @@ async function loadSettings() {
   el("effort").value = settings.effort;
   el("max-output-tokens").value = settings.max_output_tokens;
   el("save-household").checked = settings.save_household_voice;
+  el("save-wake-clips").checked = settings.save_wake_clips;
+  el("wake-clips-link").textContent = configuration.wake_clips
+    ? `Download ${configuration.wake_clips} clip${configuration.wake_clips === 1 ? "" : "s"}`
+    : "No clips yet";
+  el("wake-clips-link").hidden = !configuration.wake_clips;
   el("live-idle").value = settings.live_idle_seconds;
   el("live-pause").value = settings.live_pause_ms / 1000;
   el("reply-voice").value = settings.reply_voice;
@@ -649,6 +654,7 @@ saveSettingsForm("voice", () => ({
   languages: el("languages").value,
   stop_words: el("stop-words").value,
   save_household_voice: el("save-household").checked,
+  save_wake_clips: el("save-wake-clips").checked,
 }));
 saveSettingsForm("model", () => ({
   ...Object.fromEntries(Object.entries(modelFields).map(([name, id]) => [name, el(id).value.trim()])),

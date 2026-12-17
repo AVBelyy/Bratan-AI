@@ -26,6 +26,7 @@ async def overview(request: Request) -> Response:
         "has_key": app.store.has_key(),
         "usage": app.store.usage(),
         "costs": costs_view(app),
+        "wake_clips": app.satellites.clips.count() if app.satellites.clips else 0,
     })
 
 

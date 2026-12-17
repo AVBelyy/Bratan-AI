@@ -5,11 +5,14 @@
 #   satellite/voice_pe/build.sh MODEL.json [--upload ESPHOME_NODE_NAME]
 #
 # MODEL.json is a microWakeWord manifest next to its .tflite. VOICE_PE_TAG selects the
-# release (default 26.9.0); its build workflow names the ESPHome version. ESPHOME_VERSION
-# builds with another ESPHome release instead, such as a stable release after the beta a
-# Voice PE release was built with. The components the release takes from an ESPHome commit
-# then come from that release. Needs uv, curl and python3. The toolchain and build cache
-# live in BRATAN_VOICE_PE_CACHE.
+# release (default 26.11.0, the first with wake word audio); its build workflow names the
+# ESPHome version. ESPHOME_VERSION builds with another ESPHome release instead, such as a
+# stable release after the beta a Voice PE release was built with. The components the release
+# takes from an ESPHome commit then come from that release. ESP_IDF_VERSION pins the ESP-IDF
+# framework, such as the one the release was built with, instead of the one that ESPHome
+# version recommends. Needs uv, curl and python3. ESPHome and the build cache live in
+# BRATAN_VOICE_PE_CACHE; ESPHome 2026.12 and newer keep ESP-IDF in their machine-wide cache,
+# which ESPHOME_ESP_IDF_PREFIX moves.
 set -eu
 
 usage() { echo "usage: $0 MODEL.json [--upload ESPHOME_NODE_NAME]" >&2; exit 2; }
@@ -27,7 +30,7 @@ if [ $# -eq 3 ]; then
   esac
   device=${node}.local
 fi
-tag=${VOICE_PE_TAG:-26.9.0}
+tag=${VOICE_PE_TAG:-26.11.0}
 esphome_override=${ESPHOME_VERSION:-}
 case "$esphome_override" in
   '') ;;
@@ -36,6 +39,12 @@ case "$esphome_override" in
     exit 2
     ;;
 esac
+idf_version=${ESP_IDF_VERSION:-}
+if [ -n "$idf_version" ] &&
+    ! printf '%s\n' "$idf_version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?'; then
+  echo 'ESP_IDF_VERSION must name an ESP-IDF release, such as 5.5.6.' >&2
+  exit 2
+fi
 cache=${BRATAN_VOICE_PE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/bratan-voice-pe}
 work=$cache/build-$tag
 release=https://raw.githubusercontent.com/esphome/home-assistant-voice-pe/$tag
@@ -119,6 +128,20 @@ manifest["model"] = "bratan.tflite"
 print(f"Wake word {manifest['wake_word']!r}, cutoff {manifest['micro']['probability_cutoff']}")
 EOF
 cp "$here/bratan-voice-pe.yaml" "$work/"
+config=bratan-voice-pe.yaml
+rm -f "$work/bratan-voice-pe-idf.yaml"
+if [ -n "$idf_version" ]; then
+  config=bratan-voice-pe-idf.yaml
+  cat > "$work/$config" <<EOF
+# The Bratan build with ESP-IDF $idf_version instead of the version ESPHome recommends.
+packages:
+  bratan: !include bratan-voice-pe.yaml
+esp32:
+  framework:
+    version: $idf_version
+EOF
+  echo "ESP-IDF $idf_version instead of the version ESPHome $esphome_version recommends."
+fi
 
 venv=$cache/esphome-$esphome_version
 if [ ! -x "$venv/bin/esphome" ]; then
@@ -127,9 +150,12 @@ if [ ! -x "$venv/bin/esphome" ]; then
 fi
 export ESPHOME_DATA_DIR="$cache/data" PLATFORMIO_CORE_DIR="$cache/platformio"
 cd "$work"
-"$venv/bin/esphome" -s firmware_version "$tag+bratan" compile bratan-voice-pe.yaml
+"$venv/bin/esphome" -s firmware_version "$tag+bratan" compile "$config"
 if [ -n "$device" ]; then
-  "$venv/bin/esphome" -s firmware_version "$tag+bratan" upload bratan-voice-pe.yaml \
-    --device "$device"
+  "$venv/bin/esphome" -s firmware_version "$tag+bratan" upload "$config" --device "$device"
 fi
-echo "Firmware: $ESPHOME_DATA_DIR/build/home-assistant-voice/.pioenvs/home-assistant-voice/firmware.ota.bin"
+# ESPHome 2026.12 builds with ESP-IDF directly; earlier releases build with PlatformIO.
+build=$ESPHOME_DATA_DIR/build/home-assistant-voice
+image=$(ls -t "$build/build/firmware.ota.bin" \
+  "$build/.pioenvs/home-assistant-voice/firmware.ota.bin" 2>/dev/null | head -n 1) || true
+echo "Firmware: ${image:-not found under $build}"

@@ -1,4 +1,11 @@
-"""Optional authenticated, TLS-only audio endpoint for wake-word satellites."""
+"""Optional authenticated, TLS-only audio endpoint for wake-word satellites.
+
+Every speaker that hears the wake word calls in. The calls of the first 0.22 s form an election:
+the speaker that heard the word most clearly gets the conversation, and the others are skipped.
+A speaker that sends its wake word audio is ranked by the clarity of the word on its unprocessed
+microphone channel; the election waits up to 0.8 s for every clip. Each wake word also gets the
+judges' second opinion (wake_check.py), which can decline it.
+"""
 
 import asyncio
 import hashlib
@@ -7,8 +14,9 @@ import logging
 import re
 import secrets
 import ssl
+from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from sqlite3 import IntegrityError, Row
 from uuid import uuid4
@@ -20,15 +28,27 @@ from websockets.exceptions import ConnectionClosed
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .voice_session import Endpointing, VoiceSession
+from .wake_check import WakeWord
 
 AUTH_PREFIX = "Bearer "
 LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 SUBPROTOCOL = "bratan-satellite.v2"
 SPEAKER_ENTITY = re.compile(r"assist_satellite\.[a-z0-9_]{1,238}\Z")
 ELECTION_SECONDS = .22
+CLIP_SECONDS = .8  # How long after the first call the election waits for wake word clips,
+VERDICT_SECONDS = 1.2  # and for the judges' verdicts while one of them is enforced.
+# Speakers that heard the word this close to the clearest one tie; the device model's
+# probability, then the first call, breaks the tie.
+CLARITY_MARGIN_DB = 1.5
 SATELLITE_PORT = 8102
 CALL_ID = re.compile("[a-f0-9]{16}")
-SKIP = '{"type":"skip","value":null}'  # Another speaker or conversation has this call.
+# Why a speaker's call is skipped, as the skip message tells it.
+SKIP_REASONS = {"lost": "election", "rejected": "wake_check"}
+
+
+def skip(reason: str) -> str:
+    """Another speaker, a conversation or a judge has this call."""
+    return json.dumps({"type": "skip", "value": None, "reason": reason})
 
 
 def call_id_of(payload: dict) -> str:
@@ -44,12 +64,52 @@ class WakeCandidate:
     speaker_entity: str | None
     received_at: float
     result: asyncio.Future
+    wake: WakeWord | None = None
+    check: asyncio.Task | None = None  # The judges' verdicts on the wake word
+    report: dict = field(default_factory=dict)  # How the election went for this call
+
+    @property
+    def rejected_by(self) -> list[str]:
+        """The enforced judges that rejected this call's wake word."""
+        check = self.check
+        if check is None or not check.done() or check.cancelled() or check.exception():
+            return []
+        return check.result().rejected_by
+
+
+def rank(candidates: dict, eligible: list) -> tuple:
+    """The winner among the eligible candidates, in arrival order, and why it won."""
+    if not eligible:
+        return None, "no_eligible_candidate"
+    if len(eligible) == 1:
+        return eligible[0], "only_candidate"
+    clarity = {key: candidates[key].wake.clarity if candidates[key].wake else None
+               for key in eligible}
+    if None not in clarity.values():
+        best = max(clarity.values())
+        near = [key for key in eligible if clarity[key] >= best - CLARITY_MARGIN_DB]
+        if len(near) == 1:
+            return near[0], "clarity"
+        averages = {key: candidates[key].wake.average for key in near}
+        if None not in averages.values():
+            top = max(averages.values())
+            near = [key for key in near if averages[key] == top]
+            if len(near) == 1:
+                return near[0], "probability"
+        return near[0], "first_arrival"
+    # Without a clip from every speaker: the speakers' own confidence, then the first call.
+    top = max(candidates[key].confidence for key in eligible)
+    leaders = [key for key in eligible if candidates[key].confidence == top]
+    return leaders[0], "highest_confidence" if len(leaders) == 1 else "first_arrival"
 
 
 class Satellites:
-    def __init__(self, store, *, enabled: bool):
+    def __init__(self, store, *, enabled: bool, checker=None, clips=None):
         self.store = store
         self.enabled = enabled
+        self.checker = checker  # The judges of each wake word (wake_check.WakeChecker)
+        self.clips = clips  # and the clips kept for evaluation (wake_check.WakeClips).
+        self.keeping = set()  # Wake words whose record is being completed
         self.candidates = {}
         self.election_task = None
         self.active_id = None
@@ -115,8 +175,22 @@ class Satellites:
                 "SELECT id,speaker_entity FROM satellite WHERE token_hash=?", (self.digest(token),),
             ).fetchone()
 
+    async def settle(self, ready, deadline: float) -> None:
+        """Wait until every candidate still in the election is ready, or the deadline."""
+        loop = asyncio.get_running_loop()
+        while loop.time() < deadline and not all(
+                ready(entry) for entry in self.candidates.values() if not entry.result.done()):
+            await asyncio.sleep(0.01)
+
     async def choose_winner(self):
         await asyncio.sleep(ELECTION_SECONDS)
+        if self.candidates:
+            first = next(iter(self.candidates.values())).received_at
+            await self.settle(lambda entry: entry.wake is None or not entry.wake.clip_expected
+                              or entry.wake.clip_done.is_set(), first + CLIP_SECONDS)
+            if self.checker is not None and self.checker.enforced:
+                await self.settle(lambda entry: entry.check is None or entry.check.done(),
+                                  first + VERDICT_SECONDS)
         candidates, self.candidates = self.candidates, {}
         self.election_task = None
         if not candidates:
@@ -125,15 +199,12 @@ class Satellites:
             valid = {row[0] for row in db.execute("SELECT id FROM satellite")}
         eligible = [key for key, entry in candidates.items()
                     if key in valid and not entry.result.done()]
-        # Dict order is arrival order. Equal scores therefore favor the first nomination.
-        winner = max(eligible, key=lambda key: candidates[key].confidence, default=None)
+        # A word an enforced judge rejected cannot win; another speaker's may.
+        rejected = [key for key in eligible if candidates[key].rejected_by]
+        eligible = [key for key in eligible if key not in rejected]
+        # Dict order is arrival order, so ties favor the first nomination.
+        winner, reason = rank(candidates, eligible)
         leader = candidates[winner] if winner is not None else None
-        reason = "no_eligible_candidate"
-        if len(eligible) == 1:
-            reason = "only_candidate"
-        elif leader is not None:
-            tied = sum(candidates[key].confidence == leader.confidence for key in eligible) > 1
-            reason = "first_arrival" if tied else "highest_confidence"
         first = next(iter(candidates.values())).received_at
         decided_ms = round((asyncio.get_running_loop().time() - first) * 1000)
         summary = [
@@ -142,27 +213,39 @@ class Satellites:
                 "confidence": entry.confidence,
                 "arrival_ms": round((entry.received_at - first) * 1000),
                 "eligible": key in eligible,
+                **(entry.wake.summary() if entry.wake is not None else {}),
+                **({"rejected_by": entry.rejected_by} if key in rejected else {}),
             }
             for key, entry in candidates.items()
         ]
         LOGGER.info("speaker election winner=%s reason=%s decided_ms=%d candidates=%s",
-                    leader.call_id if leader else None, reason, decided_ms, json.dumps(summary))
+                    leader.call_id if leader else None, reason, decided_ms,
+                    json.dumps(summary, ensure_ascii=False))
         self.active_id = winner
         self.active_since = asyncio.get_running_loop().time()
         for identifier, entry in candidates.items():
             if not entry.result.done():
+                entry.report.update(
+                    result="won" if identifier == winner
+                    else "rejected" if identifier in rejected else "lost",
+                    reason=reason, winner=leader.call_id if leader else None,
+                    candidates=len(candidates), decided_ms=decided_ms)
                 entry.result.set_result(identifier == winner)
 
-    async def elect(self, identifier, confidence, *, call_id=None, speaker_entity=None) -> bool:
+    async def elect(self, identifier, confidence, *, call_id=None, speaker_entity=None,
+                    wake=None, check=None, report=None) -> bool:
         if self.active_id or identifier in self.candidates:
+            reason = "voice_active" if self.active_id else "same_pairing"
             LOGGER.info("speaker skipped call=%s speaker=%s reason=%s active_ms=%s",
-                        call_id, speaker_entity or identifier[:8],
-                        "voice_active" if self.active_id else "same_pairing", self.active_ms())
+                        call_id, speaker_entity or identifier[:8], reason, self.active_ms())
+            if report is not None:
+                report.update(result="skipped", reason=reason)
             return False
         loop = asyncio.get_running_loop()
         result = loop.create_future()
         candidate = self.candidates[identifier] = WakeCandidate(
-            confidence, call_id or identifier, speaker_entity, loop.time(), result,
+            confidence, call_id or identifier, speaker_entity, loop.time(), result, wake, check,
+            report if report is not None else {},
         )
         if self.election_task is None:
             self.election_task = asyncio.create_task(self.choose_winner())
@@ -196,37 +279,98 @@ class Satellites:
                 await socket.close(code=1003)
                 return
             call_id = call_id_of(payload)
-            # A speaker that plays a wake sound while its microphone streams says for how long.
-            wake_sound_ms = payload.get("wake_sound_ms", 0)
-            if type(wake_sound_ms) is not int or not 0 <= wake_sound_ms <= 3000:
-                wake_sound_ms = 0
             speaker_entity = payload.get("speaker_entity")
             if speaker_entity != pairing["speaker_entity"]:
                 await self.reject_speaker(socket, call_id, pairing)
                 return
+            await self.wake(socket, app, identifier, payload, confidence, call_id,
+                            speaker_entity)
+        except (ConnectionClosed, ValueError, TimeoutError):
+            return
+
+    async def wake(self, socket, app, identifier, payload, confidence, call_id, speaker_entity):
+        """A speaker heard its wake word: the speaker that heard it best gets the conversation.
+        A speaker that sends its wake word clip streams it, then the command, from the start."""
+        # A speaker that plays a wake sound while its microphone streams says for how long.
+        wake_sound_ms = payload.get("wake_sound_ms", 0)
+        if type(wake_sound_ms) is not int or not 0 <= wake_sound_ms <= 3000:
+            wake_sound_ms = 0
+        speaker = speaker_entity or identifier[:8]
+        wake = WakeWord.from_payload(payload.get("wake"))
+        audio = AudioSocket(socket, wake)
+        audio.read_ahead()
+        check = None
+        if wake is not None and self.checker is not None and self.checker.active:
+            check = asyncio.create_task(self.checker.check(wake, call_id=call_id,
+                                                           speaker=speaker))
+        report, session = {}, None
+        try:
             if app.voice_slot.locked():
                 LOGGER.info("speaker skipped call=%s speaker=%s reason=voice_active active_ms=%s",
-                            call_id, speaker_entity or identifier[:8], self.active_ms())
-                await socket.send(SKIP)
+                            call_id, speaker, self.active_ms())
+                report.update(result="skipped", reason="voice_active")
+                await socket.send(skip("voice_active"))
                 return
             if not await self.elect(identifier, confidence, call_id=call_id,
-                                    speaker_entity=speaker_entity):
-                await socket.send(SKIP)
+                                    speaker_entity=speaker_entity, wake=wake, check=check,
+                                    report=report):
+                await socket.send(skip(SKIP_REASONS.get(report.get("result"))
+                                       or report.get("reason") or "election"))
                 return
             self.active_socket = socket
             try:
                 if app.voice_slot.locked():
                     LOGGER.info("speaker skipped call=%s speaker=%s reason=voice_active",
-                                call_id, speaker_entity or identifier[:8])
-                    await socket.send(SKIP)
+                                call_id, speaker)
+                    report.update(result="skipped", reason="voice_active")
+                    await socket.send(skip("voice_active"))
                     return
                 async with app.voice_slot:
-                    await self.session(socket, app, payload, call_id, speaker_entity,
-                                       wake_sound_ms=wake_sound_ms).run()
+                    session = self.session(audio, app, payload, call_id, speaker_entity,
+                                           wake_sound_ms=wake_sound_ms)
+                    await session.run()
             finally:
                 self.active_id = self.active_socket = None
-        except (ConnectionClosed, ValueError, TimeoutError):
+        finally:
+            if wake is not None:
+                task = asyncio.create_task(self.keep(app, wake, check, call_id, speaker_entity,
+                                                     report, session))
+                self.keeping.add(task)
+                task.add_done_callback(self.keeping.discard)
+
+    async def keep(self, app, wake, check, call_id, speaker_entity, report, session):
+        """Complete a wake word's record once its call is over, and keep it with its clip."""
+        result = None
+        if check is not None:
+            try:
+                async with asyncio.timeout(30):
+                    result = await check
+            except Exception:  # A failed check leaves the record without verdicts.
+                LOGGER.warning("wake check call=%s failed", call_id, exc_info=True)
+        if self.clips is None or wake.clip is None:
             return
+        try:
+            if not app.store.settings()["save_wake_clips"]:
+                return
+        except (AttributeError, KeyError, OSError):
+            return
+        await _wait_set(wake.tail_done, 2)
+        record = {
+            "version": 1, "call": call_id, "speaker": speaker_entity, "word": wake.word,
+            "device": {"average": wake.average, "peak": wake.peak, "cutoff": wake.cutoff},
+            "levels": {f"ch{channel}": {"wake_db": round(levels[0], 2),
+                                        "background_db": round(levels[1], 2)}
+                       for channel, levels in enumerate(wake.levels) if levels is not None},
+            "clip_arrived_ms": wake.clip_ms,
+            "election": report,
+            "checks": result.record() if result is not None else None,
+            "verify_ms": result.verify_ms if result is not None else None,
+            "outcome": outcome_of(session),
+        }
+        try:
+            await asyncio.to_thread(self.clips.save, record, wake)
+        except OSError as error:
+            LOGGER.warning("wake clip call=%s not saved (%s)", call_id, type(error).__name__)
 
     @staticmethod
     async def reject_speaker(socket, call_id, pairing):
@@ -235,10 +379,10 @@ class Satellites:
         await socket.close(code=1008, reason="Use a token paired to this HA speaker")
 
     @staticmethod
-    def session(socket, app, payload, call_id, speaker_entity, **options) -> VoiceSession:
+    def session(audio, app, payload, call_id, speaker_entity, **options) -> VoiceSession:
         """The household conversation a speaker's call carries."""
         return VoiceSession(
-            AudioSocket(socket), app, HOUSEHOLD, household=True, call_id=call_id,
+            audio, app, HOUSEHOLD, household=True, call_id=call_id,
             speaker_entity=speaker_entity,
             endpointing=Endpointing.from_payload(payload.get("vad")), **options,
         )
@@ -257,13 +401,13 @@ class Satellites:
                 or announcement.id != payload.get("announcement")):
             LOGGER.info("speaker skipped call=%s speaker=%s reason=unknown_announcement",
                         call_id, speaker_entity)
-            await socket.send(SKIP)
+            await socket.send(skip("unknown_announcement"))
             return
         announcement.claimed.set()
         self.active_id, self.active_socket = pairing["id"], socket
         self.active_since = asyncio.get_running_loop().time()
         try:
-            await self.session(socket, app, payload, call_id, speaker_entity,
+            await self.session(AudioSocket(socket), app, payload, call_id, speaker_entity,
                                announcement=announcement).run()
         finally:
             self.active_id = self.active_socket = None
@@ -271,21 +415,89 @@ class Satellites:
             announcement.release()
 
 
+def outcome_of(session) -> dict | None:
+    """How a speaker's call went, for its wake word's record."""
+    outcomes = getattr(session, "outcomes", None)
+    reason = getattr(session, "closed_reason", None)
+    if not isinstance(outcomes, list) or not isinstance(reason, str):
+        return None
+    onset = getattr(session, "first_onset_ms", None)
+    return {"reason": reason, "outcomes": [item for item in outcomes if isinstance(item, str)],
+            "first_onset_ms": onset if type(onset) is int else None}
+
+
+async def _wait_set(event: asyncio.Event, seconds: float) -> None:
+    try:
+        async with asyncio.timeout(seconds):
+            await event.wait()
+    except TimeoutError:
+        pass
+
+
 class AudioSocket:
-    """Translate one satellite connection to the same audio stream used by the browser."""
+    """Translate one satellite connection to the same audio stream used by the browser.
+
+    A call that starts with its wake word clip is read ahead while Bratan chooses a speaker:
+    the clip goes to its WakeWord, the start of the command to the session later."""
 
     client_state = WebSocketState.CONNECTED
 
-    def __init__(self, socket):
+    def __init__(self, socket, wake: WakeWord | None = None):
         self.socket = socket
+        self.wake = wake if wake is not None and wake.clip_expected else None
+        self.pending = deque()
+        self.reader = None
 
-    async def receive(self):
+    def read_ahead(self) -> None:
+        if self.wake is not None:
+            self.reader = asyncio.create_task(self._read_ahead())
+
+    async def _read_ahead(self):
+        """Read the clip and the audio after it; stop at a text message or the end."""
+        while not self.wake.tail_done.is_set():
+            message = await self._next()
+            if message is None:
+                continue
+            self.pending.append(message)
+            if "bytes" not in message:
+                break
+
+    async def _next(self) -> dict | None:
+        """The socket's next message for the session; None for the clip's own messages."""
         try:
             message = await self.socket.recv()
         except ConnectionClosed:
+            if self.wake is not None:
+                self.wake.end()
             return {"type": "websocket.disconnect"}
+        wake = self.wake
+        if wake is not None and not wake.tail_done.is_set():
+            if isinstance(message, bytes):
+                if wake.receiving_clip:
+                    message = wake.take(message)
+                    if not message:
+                        return None
+                if wake.clip_done.is_set():
+                    wake.add_tail(message)
+                else:
+                    wake.end()  # Audio without the clip announced first: there is no clip.
+            elif wake.sizes is None and not wake.clip_done.is_set() and wake.header(message):
+                return None
+            else:
+                wake.end()
         return {"type": "websocket.receive",
                 "bytes" if isinstance(message, bytes) else "text": message}
+
+    async def receive(self):
+        if self.reader is not None:
+            reader, self.reader = self.reader, None
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+        if self.pending:
+            return self.pending.popleft()
+        while (message := await self._next()) is None:
+            pass
+        return message
 
     async def send_json(self, value):
         await self._send(json.dumps(value, ensure_ascii=False))

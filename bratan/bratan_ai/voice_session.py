@@ -500,6 +500,7 @@ class VoiceSession(VoiceConversation):
         self.counts = Counter()
         # For the whole call: each turn's outcome in order, and when speech first began.
         self.outcomes = []
+        self.closed_reason = None
         self.ready_at = None
         self.first_onset_ms = None
         self.turn_stats = new_turn_stats()
@@ -737,6 +738,7 @@ class VoiceSession(VoiceConversation):
 
     def mark_closed(self, reason):
         """The call's last line: how it ended and what each of its turns came to."""
+        self.closed_reason = reason
         fields = {"phase": self.phase, "reason": reason,
                   "outcomes": ",".join(self.outcomes) or "none",
                   "first_onset_ms": "none" if self.first_onset_ms is None else self.first_onset_ms}

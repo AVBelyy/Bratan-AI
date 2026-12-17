@@ -1,7 +1,7 @@
 # Home Assistant Voice PE firmware with a Bratan microWakeWord model: the official release
 # build (home-assistant-voice.factory.yaml) plus one compiled-in model. build.sh fetches the
 # release into stock/, pins its moving `dev` references to the release tag and copies the
-# model to wake_words/bratan.json.
+# model to wake_words/bratan.json. It needs a release with wake word audio (26.11.0 or newer).
 
 substitutions:
   firmware_version: bratan
@@ -72,6 +72,10 @@ script:
       - lambda: id(stop_on_while_listening) = false;
 
 voice_assistant:
+  # When Bratan asks for the wake word audio, the device sends this much from before each
+  # detection. An openWakeWord check needs about two seconds of it; the stock buffer holds 1.5 s.
+  wake_word_audio:
+    buffer_duration: 2000ms
   on_listening:
     - script.execute: listen_for_stop
   # A reply hands "stop" to the stock reply script, which turns it on a second into the reply.

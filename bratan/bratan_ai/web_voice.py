@@ -1,9 +1,15 @@
-"""Voice routes: the dashboard's voice socket and its tickets, and speaker pairing."""
+"""Voice routes: the dashboard's voice socket and its tickets, speaker pairing and the wake word
+clips kept for evaluation."""
 
+import asyncio
+import os
+import tempfile
 from contextlib import suppress
+from pathlib import Path
 
+from starlette.background import BackgroundTask
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 from .errors import AppError
@@ -92,3 +98,20 @@ async def satellites_view(request: Request) -> Response:
     speakers = await app.home.voice_speakers() if satellites.enabled else []
     return JSONResponse({"enabled": satellites.enabled, "paired": satellites.paired(),
                          "speakers": speakers})
+
+
+async def wake_clips(request: Request) -> Response:
+    """Every kept wake word clip with its record, as one zip file (see scripts/wake_eval.py)."""
+    clips = runtime(request).satellites.clips
+    if clips is None:
+        raise AppError("This app keeps no wake word clips.", 404)
+    handle, name = tempfile.mkstemp(prefix="wake-clips-", suffix=".zip")
+    path = Path(name)
+    try:
+        with os.fdopen(handle, "wb") as target:
+            await asyncio.to_thread(clips.archive, target)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return FileResponse(path, media_type="application/zip", filename="wake-clips.zip",
+                        background=BackgroundTask(path.unlink, missing_ok=True))

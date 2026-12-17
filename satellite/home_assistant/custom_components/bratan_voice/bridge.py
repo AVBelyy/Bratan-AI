@@ -43,6 +43,20 @@ ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 VAD_BLOCKED_LOG_SECONDS = 1
 # A device logs its wake word this long or less before it starts the call.
 WAKE_DETECTION_SECONDS = 2
+# A device that sends its wake word audio waits for a verdict on the word: Voice PE for 2 s, then
+# it shows an error. Without Bratan's verdict by this time the bridge accepts the word itself.
+VERDICT_SECONDS = 1.6
+# Microphone audio goes to Bratan in messages of at most this many bytes.
+AUDIO_MESSAGE_BYTES = 7680
+REASON = re.compile(r"[a-z_]{1,40}")
+
+
+def probability(text):
+    """A probability the device logged, such as "0.87", as a number; None if there is none."""
+    try:
+        return float(text)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,10 +98,15 @@ def heard_wake_word(heard, phrase):
 
 class BridgeCall:
     """One call between a speaker and Bratan: opened by the wake word, or by Bratan to say a due
-    reminder (announcement), which the device plays unprompted and then continues as a call."""
+    reminder (announcement), which the device plays unprompted and then continues as a call.
+
+    A wake word call streams to Bratan from the start, while Bratan chooses the speaker that
+    heard the word best. A device that sent its wake word audio waits for a verdict on the word:
+    Bratan's ready accepts it, a skip rejects it, and without either the bridge accepts it."""
 
     def __init__(self, client, url, token, tls, speaker, *, speaker_entity, wake_sound_ms=0,
-                 wake_audio=None, wake_detection=None, announcement=None, vad=None):
+                 wake_word="", wake_audio=None, wake_detection=None, announcement=None,
+                 vad=None):
         self.client = client
         self.url = url
         self.token = token
@@ -117,17 +136,27 @@ class BridgeCall:
         self.follow_up_timer = None
         self.meters = (LevelMeter(), LevelMeter())
         self.catching_up = True
-        # A device that buffers its wake word (Voice PE 26.11+, when Home Assistant asks for it)
-        # starts the stream with that audio on each channel: it is measured, not forwarded.
+        # A device that buffers its wake word (Voice PE 26.11+, when the bridge asks for it)
+        # starts the stream with that audio on each channel. It goes to Bratan ahead of the
+        # command, as the wake word clip, and the device waits for a verdict on the word.
         self.wake_clip = None
+        self.verdict = None  # "pending" until the device is told whether its wake word stands
+        self.verdict_timer = None
+        # What the nomination tells Bratan about the wake word.
+        self.wake = {"word": wake_word}
         if announcement is not None:
             self.mark("announcement_received", speaker=speaker_entity)
             return
         wake = {"speaker": speaker_entity}
         if wake_detection is not None:
             wake.update(wake_detection.fields())
+            self.wake.update(average=probability(wake_detection.average),
+                             peak=probability(wake_detection.peak))
         if wake_audio is not None:
             self.wake_clip = WakeClip(wake_audio.audio_bytes, wake_audio.audio_bytes2)
+            self.verdict = "pending"
+            self.wake.update(average=round(wake_audio.probability, 3),
+                             cutoff=round(wake_audio.probability_cutoff, 3), clip=True)
             wake.update(
                 wake_audio_ms=f"{wake_audio.audio_bytes // CAPTURE_BYTES_PER_MS}/"
                               f"{wake_audio.audio_bytes2 // CAPTURE_BYTES_PER_MS}",
@@ -151,13 +180,15 @@ class BridgeCall:
 
     def feed(self, pcm, other=None):
         """Forward the enhanced microphone channel; also meter the second one if present.
-        Voice PE's second channel carries speech at only ~10 RMS, too quiet to transcribe."""
+        Voice PE's second channel is too quiet to transcribe; the wake word clip has both."""
         if self.wake_clip is not None:
             pcm = self.wake_clip.take(0, pcm)
             if other is not None:
                 other = self.wake_clip.take(1, other)
             if self.wake_clip.complete:
-                self.report_wake_clip()
+                clip = self.report_wake_clip()
+                if self.phase == "listening" and not self.stopped.is_set():
+                    self.audio.control(clip)  # Bratan hears the wake word ahead of the command.
         if self.phase != "listening" or self.stopped.is_set() or not pcm:
             return
         if not self.first_packet:
@@ -190,6 +221,26 @@ class BridgeCall:
                 fields[f"ch{channel}_background_db"] = f"{background:.1f}"
                 fields[f"ch{channel}_clarity_db"] = f"{wake - background:.1f}"
         self.mark("wake_clip", **fields)
+        return clip
+
+    def wake_verdict(self, accepted, reason):
+        """Tell a device that sent its wake word audio whether the word stands, once."""
+        if self.verdict != "pending":
+            return
+        self.verdict = "accepted" if accepted else "rejected"
+        if self.verdict_timer is not None:
+            self.verdict_timer.cancel()
+            self.verdict_timer = None
+        self.mark("wake_word_accepted" if accepted else "wake_word_rejected", reason=reason)
+        if accepted:
+            self.speaker.accept_wake_word()
+        else:
+            self.speaker.reject_wake_word()
+
+    def verdict_timeout(self):
+        self.verdict_timer = None
+        if not self.stopped.is_set():
+            self.wake_verdict(True, "no_verdict")
 
     def resume(self):
         if self.phase != "follow_up" or self.stopped.is_set():
@@ -199,7 +250,7 @@ class BridgeCall:
         self.first_packet = False
         self.mark("microphone_reopened")
         self.audio.control("listen")
-        self.speaker.start(buffered_wake=False)
+        self.speaker.start()
         return True
 
     def cancel_follow_up(self):
@@ -306,11 +357,19 @@ class BridgeCall:
             packet = await self.audio.read()
             if isinstance(packet, str):
                 await socket.send_str(packet)
+            elif isinstance(packet, WakeClip):
+                # The wake word clip: its size on each channel, then the first channel's audio
+                # and the second's.
+                await socket.send_str(json.dumps(
+                    {"type": "wake_clip", "bytes": [len(audio) for audio in packet.audio]}))
+                for audio in packet.audio:
+                    for start in range(0, len(audio), AUDIO_MESSAGE_BYTES):
+                        await socket.send_bytes(bytes(audio[start:start + AUDIO_MESSAGE_BYTES]))
             elif self.phase == "listening":
-                for start in range(0, len(packet), 7680):
+                for start in range(0, len(packet), AUDIO_MESSAGE_BYTES):
                     if self.phase != "listening":
                         break
-                    await socket.send_bytes(packet[start:start + 7680])
+                    await socket.send_bytes(packet[start:start + AUDIO_MESSAGE_BYTES])
                 sent += len(packet)
                 if self.catching_up and not self.audio.queued_bytes:
                     # Audio queued while Bratan connected and chose a speaker has been sent: from
@@ -372,6 +431,7 @@ class BridgeCall:
                 protocols=(PROTOCOL,), ssl=self.tls, heartbeat=15, max_msg_size=512 * 1024,
                 timeout=aiohttp.ClientWSTimeout(ws_close=1),
             )
+        capture = None
         try:
             if self.announcement is not None:
                 await socket.send_json({
@@ -383,17 +443,27 @@ class BridgeCall:
                 await socket.send_json({
                     "type": "wake", "confidence": 500, "call_id": self.call_id,
                     "speaker_entity": self.speaker_entity,
-                    "wake_sound_ms": self.wake_sound_ms, "vad": self.vad,
+                    "wake_sound_ms": self.wake_sound_ms, "vad": self.vad, "wake": self.wake,
                 })
+                if self.wake.get("clip"):
+                    # Bratan reads the wake word clip and the start of the command while it
+                    # chooses a speaker.
+                    capture = asyncio.create_task(self.capture(socket))
             self.mark("nominated")
             event = await socket.receive_json(timeout=READY_TIMEOUT)
             if event.get("type") == "skip":
-                self.mark("skipped")
+                # Another speaker heard the word better, Bratan is busy, or it declined the word.
+                reason = event.get("reason")
+                reason = (reason if isinstance(reason, str) and REASON.fullmatch(reason)
+                          else "skip")
+                self.mark("skipped", reason=reason)
+                self.wake_verdict(False, reason)
                 return
             if event.get("type") != "ready" or socket.protocol != PROTOCOL:
                 raise ConnectionError("Bratan did not accept the turn-based speaker call")
             self.mark("app_ready", queued_mic_ms=self.audio.duration_ms)
-            capture = asyncio.create_task(self.capture(socket))
+            self.wake_verdict(True, "bratan")
+            capture = capture or asyncio.create_task(self.capture(socket))
             receive = asyncio.create_task(self.receive(socket))
             try:
                 done, _ = await asyncio.wait(
@@ -405,14 +475,21 @@ class BridgeCall:
                 for task in (capture, receive):
                     task.cancel()
                 await asyncio.gather(capture, receive, return_exceptions=True)
+                capture = None
                 with suppress(aiohttp.ClientError, OSError, TimeoutError):
                     async with asyncio.timeout(1):
                         await socket.send_str("stop")
         finally:
+            if capture is not None:
+                capture.cancel()
+                await asyncio.gather(capture, return_exceptions=True)
             with suppress(aiohttp.ClientError, OSError, TimeoutError):
                 await socket.close()
 
     async def run(self):
+        if self.verdict == "pending":
+            self.verdict_timer = asyncio.get_running_loop().call_later(
+                max(0.0, VERDICT_SECONDS - (monotonic() - self.started)), self.verdict_timeout)
         exchange = asyncio.create_task(self.exchange())
         stop = asyncio.create_task(self.stopped.wait())
         try:
@@ -427,6 +504,9 @@ class BridgeCall:
         finally:
             self.stopped.set()
             self.cancel_follow_up()
+            if self.verdict_timer is not None:
+                self.verdict_timer.cancel()
+                self.verdict_timer = None
             for task in (exchange, stop):
                 task.cancel()
             await asyncio.gather(exchange, stop, return_exceptions=True)

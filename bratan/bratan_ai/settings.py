@@ -93,6 +93,8 @@ SETTINGS = {
                            "The system prompt must contain 1–6,000 characters."),
     "save_household_voice": Setting("flag", False,
                                     "Choose whether to save home speaker conversations."),
+    # Each wake word's audio and how its call went, for checking wake word detection.
+    "save_wake_clips": Setting("flag", True, "Choose whether to keep wake word clips."),
     "live_pause_ms": Setting("number", 3000, "Choose a voice speech pause from 0.5 to 15 seconds.",
                              500, 15_000),
     "live_idle_seconds": Setting(

@@ -45,8 +45,9 @@ from .runtime import (
 from .satellite import Satellites, satellite_listener
 from .store import SpendingTab, Store, charged_to
 from .tools import REGISTRY, tool_definitions
+from .wake_check import WakeChecker, WakeClips
 from .web_settings import admin_key, api_key, overview, settings, spending_history
-from .web_voice import satellites_view, voice_audio, voice_ticket
+from .web_voice import satellites_view, voice_audio, voice_ticket, wake_clips
 
 STATIC = Path(__file__).with_name("static")
 LOGGER = logging.getLogger(__name__)
@@ -498,10 +499,13 @@ async def expire(runtime: Runtime) -> None:
             expired["spending_receipts"] = runtime.store.prune_usage(options.usage_ttl)
             expired["debug_frames"], expired["trace_parts"] = runtime.journal.prune_traces(
                 options.trace_ttl)
+            if runtime.satellites.clips is not None:
+                expired["wake_clips"] = await asyncio.to_thread(
+                    runtime.satellites.clips.prune, options.wake_clip_ttl)
             if any(expired.values()):
                 RETENTION_LOGGER.info("Expired %s", " ".join(
                     f"{name}={count}" for name, count in expired.items() if count))
-        except sqlite3.Error as error:
+        except (sqlite3.Error, OSError) as error:
             RETENTION_LOGGER.warning("Could not expire old data (%s)", type(error).__name__)
         await asyncio.sleep(6 * 3600)
 
@@ -530,7 +534,9 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             journal=Journal(store), knowledge=Knowledge(store), inventory=inventory,
             tickets=VoiceTickets(), demo=demo, text_slots=asyncio.Semaphore(2),
             voice_slot=asyncio.Lock(),
-            satellites=Satellites(store, enabled=satellite_tls is not None and not demo),
+            satellites=Satellites(store, enabled=satellite_tls is not None and not demo,
+                                  checker=WakeChecker(options),
+                                  clips=WakeClips(Path(directory) / "wake_clips")),
             options=options,
         )
         watcher = None if demo else asyncio.create_task(home.watch())
@@ -566,6 +572,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
                 with suppress(asyncio.CancelledError):
                     await watcher
             await app.state.runtime.history_worker.close()
+            app.state.runtime.satellites.checker.close()
 
     routes = [
         Route("/", index),
@@ -588,6 +595,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/voice-ticket", voice_ticket, methods=["POST"]),
         WebSocketRoute("/api/voice-audio", voice_audio),
         Route("/api/satellites", satellites_view, methods=["GET", "POST"]),
+        Route("/api/wake-clips", wake_clips),
         Route("/api/reminders", reminders_view, methods=["GET", "POST"]),
         Mount("/static", StaticFiles(directory=STATIC), name="static"),
     ]

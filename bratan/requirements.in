@@ -1,4 +1,7 @@
 cryptography==51.0.1
+numpy==2.5.5
+pyopen-wakeword==1.1.0
+pysilero-vad==3.4.1
 requests==2.34.2
 starlette==1.6.0
 uvicorn==0.52.4

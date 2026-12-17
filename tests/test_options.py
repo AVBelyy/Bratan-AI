@@ -22,7 +22,9 @@ def test_config_yaml_offers_every_option_with_the_app_default():
     assert options.keys() == schema.keys() == set(Options.__dataclass_fields__)
     assert Options.load({**options, "satellite_listener": options["satellite_listener"] == "true",
                          **{name: int(value) for name, value in options.items()
-                            if value.isdigit()}}) == defaults
+                            if value.isdigit()},
+                         **{name: float(value) for name, value in options.items()
+                            if re.fullmatch(r"[0-9]+\.[0-9]+", value)}}) == defaults
 
 
 def test_valid_options_apply_and_invalid_ones_keep_their_default(caplog):
@@ -37,3 +39,16 @@ def test_valid_options_apply_and_invalid_ones_keep_their_default(caplog):
     assert kept == Options()
     assert caplog.text.count("is invalid") == 5
 
+
+
+def test_each_wake_word_judge_has_a_mode_and_a_threshold(caplog):
+    chosen = Options.load({"wake_check_oww": "enforce", "wake_check_oww_threshold": 0.7,
+                           "wake_check_peak_threshold": 1, "wake_clip_ttl": "7d"})
+    assert (chosen.wake_check_oww, chosen.wake_check_oww_threshold) == ("enforce", 0.7)
+    assert chosen.wake_check_peak_threshold == 1.0 and chosen.wake_clip_ttl == timedelta(days=7)
+    assert (chosen.wake_check_peak, chosen.wake_check_speech) == ("shadow", "shadow")
+    with caplog.at_level(logging.WARNING):
+        kept = Options.load({"wake_check_speech": "on", "wake_check_speech_threshold": 1.5,
+                             "wake_check_peak_threshold": True, "wake_clip_ttl": "0d"})
+    assert kept == Options()
+    assert caplog.text.count("is invalid") == 4

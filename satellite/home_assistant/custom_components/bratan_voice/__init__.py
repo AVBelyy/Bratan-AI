@@ -94,6 +94,10 @@ CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({
         vol.Optional("prime_ms", default=PRIME_MS): vol.All(cv.positive_int, vol.Range(max=10_000)),
         # How long the device's wake sound plays over the start of the microphone stream.
         vol.Optional("wake_sound_ms", default=0): vol.All(cv.positive_int, vol.Range(max=3000)),
+        # Ask a device that can (ESPHome 2026.12) for the audio of each wake word, so Bratan can
+        # choose the speaker that heard it best and check the word. The device then plays no
+        # wake sound and waits for a verdict on the word.
+        vol.Optional("wake_audio", default=True): cv.boolean,
         # Speech detection for this speaker's microphone; Bratan's defaults suit Voice PE.
         vol.Optional("vad", default={}): vol.Schema({
             vol.Optional("onset_ratio"): vol.All(vol.Coerce(float), vol.Range(min=1.5, max=20)),
@@ -227,6 +231,7 @@ class Speaker:
         self.key = None
         self.errored = False
         self.replaced = False
+        self.rejected = False
         self.follow_up = None
         self.announcing = None
 
@@ -237,12 +242,20 @@ class Speaker:
             return False
         return True
 
-    def start(self, buffered_wake):
+    def start(self, verdict_pending=False):
+        """Start the device's run; one that sent its wake word audio waits for a verdict."""
         self.event(EVENT.VOICE_ASSISTANT_RUN_START)
-        if buffered_wake:
-            # ESPHome can already be streaming, with a short timeout for the verdict.
-            self.event(EVENT.VOICE_ASSISTANT_WAKE_WORD_END)
+        if not verdict_pending:
+            self.event(EVENT.VOICE_ASSISTANT_STT_START)
+
+    def accept_wake_word(self):
+        self.event(EVENT.VOICE_ASSISTANT_WAKE_WORD_END)
         self.event(EVENT.VOICE_ASSISTANT_STT_START)
+
+    def reject_wake_word(self):
+        """The device stops listening and returns to idle."""
+        self.rejected = True
+        self.event(EVENT.VOICE_ASSISTANT_WAKE_WORD_REJECTED)
 
     def command(self, **kwargs):
         internals.player_command(self.native, self.player, announcement=True, **kwargs)
@@ -367,6 +380,9 @@ class Speaker:
                 task.cancel()
         if self.replaced:
             return
+        if self.rejected:
+            self.event(EVENT.VOICE_ASSISTANT_RUN_END)
+            return
         # Withdraw the native continuation so a reply still playing does not reopen the mic.
         self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "0"})
         if playing:
@@ -397,6 +413,7 @@ class Binding:
         self.heard = None
         self.stock = internals.voice_handlers(native)
         self.handlers = (self.start, self.stop, self.capture, self.announcement_finished)
+        self.wake_audio = options["wake_audio"] and internals.wake_audio_supported(native)
         self.rewire(self.handlers)
         self.unsubscribe_player = async_track_state_change_event(
             hass, [options["player"]], self.player_state_changed,
@@ -410,7 +427,21 @@ class Binding:
             self.unsubscribe_logs = None
 
     def rewire(self, handlers):
-        internals.route_voice(self.native, handlers)
+        """Route the device's voice assistant to these handlers; the bridge's own ask for wake
+        word audio, the stock ones leave that to Home Assistant."""
+        internals.route_voice(self.native, handlers,
+                              wake_audio=self.wake_audio and handlers is self.handlers)
+
+    def decline(self, wake_audio, reason):
+        """Leave a wake word unanswered; a device waiting for a verdict on it is told no."""
+        if wake_audio is not None:
+            _LOGGER.debug("Bratan Live rejected a wake word on %s: %s",
+                          self.options["satellite"], reason)
+            with suppress(APIConnectionError):
+                self.native.cli.send_voice_assistant_event(
+                    EVENT.VOICE_ASSISTANT_WAKE_WORD_REJECTED, None)
+                self.native.cli.send_voice_assistant_event(EVENT.VOICE_ASSISTANT_RUN_END, None)
+        return 0
 
     async def start(self, conversation, flags, audio_settings, wake_word, wake_audio=None):
         phrase = wake_word or (wake_audio.wake_word_id if wake_audio is not None else "")
@@ -422,7 +453,7 @@ class Binding:
             if (not phrase or matched) and wake_audio is None and self.call.resume():
                 return 0
             if matched:
-                return 0
+                return self.decline(wake_audio, "call_active")
             if not phrase:
                 return None
             self.call.speaker.replaced = True
@@ -439,10 +470,12 @@ class Binding:
             )
         # An announcement or ordinary Assist run on the same device still owns the mic.
         if internals.pipeline_running(self.native):
-            return 0
+            return self.decline(wake_audio, "pipeline_running")
         opened = self.open_call(
-            "Bratan Live satellite", listening=True, buffered_wake=wake_audio is not None,
-            wake_sound_ms=self.options["wake_sound_ms"], wake_audio=wake_audio,
+            "Bratan Live satellite", listening=True, verdict_pending=wake_audio is not None,
+            # A device that sends its wake word audio plays no wake sound.
+            wake_sound_ms=0 if wake_audio is not None else self.options["wake_sound_ms"],
+            wake_word=phrase, wake_audio=wake_audio,
             wake_detection=heard_wake_word(heard, phrase),
         )
         return 0 if opened else None
@@ -453,7 +486,7 @@ class Binding:
             return False
         return self.open_call("Bratan Live reminder", announcement=announcement)
 
-    def open_call(self, name, *, listening=False, buffered_wake=False, **options):
+    def open_call(self, name, *, listening=False, verdict_pending=False, **options):
         """Call Bratan from this speaker; False without an internal URL to play replies from.
 
         A call after a wake word starts listening; a reminder's starts by speaking."""
@@ -468,7 +501,7 @@ class Binding:
                                speaker_entity=self.options["satellite"], vad=self.options["vad"],
                                **options)
         if listening:
-            speaker.start(buffered_wake=buffered_wake)
+            speaker.start(verdict_pending=verdict_pending)
         self.task = self.hass.async_create_task(self.run(self.call), name)
         return True
 
@@ -592,7 +625,8 @@ class Speakers:
             if not internals.same_device(native, player) or not internals.subscribed(native):
                 continue
             try:
-                self.bindings[name] = Binding(self.hass, native, player, self, options, self.view)
+                binding = self.bindings[name] = Binding(
+                    self.hass, native, player, self, options, self.view)
             except APIConnectionError:
                 continue
             formats = internals.player_formats(player)
@@ -602,10 +636,13 @@ class Speakers:
                 f"{getattr(item, 'num_channels', 0)}/{getattr(item, 'purpose', '?')}"
                 for item in formats or []
             ]
+            wake_audio = ("on" if binding.wake_audio
+                          else "off" if not options["wake_audio"] else "unsupported")
             _LOGGER.info("Bratan Live attached to %s: replies as %s %d Hz %d ch%s "
-                         "(declared formats: %s)", name, kind, rate, channels,
+                         "(declared formats: %s), wake word audio %s", name, kind, rate,
+                         channels,
                          f", streamed after {options['prime_ms']} ms" if kind == "flac" else "",
-                         ", ".join(declared) or "none")
+                         ", ".join(declared) or "none", wake_audio)
 
     def close(self):
         for binding in self.bindings.values():

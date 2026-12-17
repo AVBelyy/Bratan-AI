@@ -163,12 +163,23 @@ class Client:
 
     def __init__(self):
         self.commands = []
+        self.events = []
+        self.subscription = None  # The handlers and flags of the voice assistant subscription.
 
     def subscribe_logs(self, *args, **kwargs):
         return lambda: None
 
+    def subscribe_voice_assistant(self, **subscription):
+        # The subscription keeps the handlers it was given, as aioesphomeapi does.
+        self.subscription = subscription
+
+        def unsubscribe():
+            self.subscription = None
+
+        return unsubscribe
+
     def send_voice_assistant_event(self, event, data):
-        pass
+        self.events.append((event, data))
 
     def media_player_command(self, key, **options):
         self.commands.append((key, options))
@@ -179,20 +190,48 @@ class Satellite(EsphomeAssistSatellite):
 
     available = True
     _unsubscribe_voice_assistant = None
+    _device_can_send_wake_word_audio = False
+    _wake_word_audio_subscribed = False
 
-    def __init__(self, client):
+    def __init__(self, client, *, wake_audio=True):
         self.cli = client
         self._pipeline_task = None
+        self._device_can_send_wake_word_audio = wake_audio
         self.stock_start = self.handle_pipeline_start
+        self.subscriptions = 0
         self._async_subscribe_voice_assistant()
 
+    @property
+    def subscribed_start(self):
+        return self.cli.subscription["handle_start"]
+
+    @property
+    def wake_audio_subscribed(self):
+        return self.cli.subscription["wake_word_audio"]
+
     def _async_subscribe_voice_assistant(self):
-        # The subscription keeps the handler it was given, as aioesphomeapi does.
-        self.subscribed_start = self.handle_pipeline_start
-        self._unsubscribe_voice_assistant = lambda: None
+        # Home Assistant asks for wake word audio only when its Voice Support app verifies every
+        # active wake word, which it does for none of these.
+        self.subscriptions += 1
+        self._wake_word_audio_subscribed = False
+        self._unsubscribe_voice_assistant = self.cli.subscribe_voice_assistant(
+            handle_start=self.handle_pipeline_start, handle_stop=self.handle_pipeline_stop,
+            handle_audio=self.handle_audio,
+            handle_announcement_finished=self.handle_announcement_finished,
+            wake_word_audio=self._wake_word_audio_subscribed,
+        )
 
     def _async_unsubscribe_voice_assistant(self):
-        self._unsubscribe_voice_assistant = None
+        if self._unsubscribe_voice_assistant is not None:
+            self._unsubscribe_voice_assistant()
+            self._unsubscribe_voice_assistant = None
+
+    def _async_wake_word_audio_wanted_changed(self):
+        # Home Assistant subscribes again when its answer differs from the subscription's.
+        if self._unsubscribe_voice_assistant is None or not self._wake_word_audio_subscribed:
+            return
+        self._async_unsubscribe_voice_assistant()
+        self._async_subscribe_voice_assistant()
 
     async def handle_pipeline_start(self, *args):
         return None
@@ -243,9 +282,9 @@ class Hass:
         return asyncio.get_running_loop().create_task(coroutine)
 
 
-def device():
+def device(*, wake_audio=True):
     client = Client()
-    return Satellite(client), Player(client)
+    return Satellite(client, wake_audio=wake_audio), Player(client)
 
 
 def settings(**tokens):
@@ -253,7 +292,7 @@ def settings(**tokens):
     return {"url": "wss://127.0.0.1:8102/audio", "speakers": [
         {"satellite": f"assist_satellite.{room}", "player": f"media_player.{room}",
          "token": token, "wake_words": ["Example"], "stream": "auto", "prime_ms": 400,
-         "wake_sound_ms": 0}
+         "wake_sound_ms": 0, "wake_audio": True, "vad": {}}
         for room, token in tokens.items()
     ]}
 
@@ -362,5 +401,110 @@ def test_the_reload_action_applies_the_latest_configuration(integration):
         with pytest.raises(HomeAssistantError, match="no longer configured"):
             await reload(None)
         assert study[0].subscribed_start == before
+
+    asyncio.run(scenario())
+
+
+def attached(module, speaker, **options):
+    """The binding of one speaker, attached with these speaker options."""
+    async def attach():
+        speakers = module.Speakers(Hass({"example_study": speaker}), view=None)
+        config = settings(example_study=TOKENS[0])
+        config["speakers"][0].update(options)
+        await speakers.configure(config)
+        await speakers.reconcile()
+        return speakers
+
+    return attach()
+
+
+def test_the_bridge_asks_a_capable_device_for_its_wake_word_audio_and_hands_it_back(integration):
+    module, _ = integration
+
+    async def scenario():
+        satellite, player = study = device()
+        speakers = await attached(module, study)
+        binding = speakers.bindings[STUDY]
+        assert binding.wake_audio and satellite.wake_audio_subscribed
+        assert satellite.subscribed_start == binding.start
+        subscriptions = satellite.subscriptions
+        # A configuration update from the device: Home Assistant would drop the request.
+        satellite._async_wake_word_audio_wanted_changed()
+        assert satellite.wake_audio_subscribed and satellite.subscriptions == subscriptions
+        # Its Voice Support app's callback, bound before the bridge attached, subscribes again
+        # through the bridge's subscription.
+        Satellite._async_wake_word_audio_wanted_changed(satellite)
+        assert satellite.wake_audio_subscribed and satellite.subscribed_start == binding.start
+
+        await speakers.configure(settings())
+        assert not satellite.wake_audio_subscribed
+        assert satellite.subscribed_start == satellite.stock_start
+        assert "_async_subscribe_voice_assistant" not in vars(satellite)
+        assert "_async_wake_word_audio_wanted_changed" not in vars(satellite)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("capable, option", [(False, True), (True, False)])
+def test_without_wake_word_audio_the_device_is_subscribed_as_before(integration, capable, option):
+    module, _ = integration
+
+    async def scenario():
+        satellite, player = study = device(wake_audio=capable)
+        speakers = await attached(module, study, wake_audio=option)
+        binding = speakers.bindings[STUDY]
+        assert not binding.wake_audio and not satellite.wake_audio_subscribed
+        assert satellite.subscribed_start == binding.start
+
+    asyncio.run(scenario())
+
+
+def test_a_wake_word_the_bridge_does_not_take_is_rejected_on_a_waiting_device(integration):
+    module, _ = integration
+    events = module.EVENT
+    wake_audio = SimpleNamespace(wake_word_id="example", audio_bytes=64_000,
+                                 audio_bytes2=64_000, probability=0.9, probability_cutoff=0.32)
+
+    async def scenario():
+        satellite, player = study = device()
+        speakers = await attached(module, study)
+        binding = speakers.bindings[STUDY]
+        satellite._pipeline_task = asyncio.create_task(asyncio.sleep(1))  # Assist owns the mic
+        assert await binding.start("conversation", 0, None, "Example") == 0
+        assert satellite.cli.events == []
+        assert await binding.start("conversation", 0, None, "Example", wake_audio) == 0
+        assert satellite.cli.events == [(events.VOICE_ASSISTANT_WAKE_WORD_REJECTED, None),
+                                        (events.VOICE_ASSISTANT_RUN_END, None)]
+        assert binding.call is None
+        satellite._pipeline_task.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_a_device_that_sent_its_wake_word_audio_waits_for_the_verdict(integration):
+    module, _ = integration
+    events = module.EVENT
+    wake_audio = SimpleNamespace(wake_word_id="example", audio_bytes=64_000,
+                                 audio_bytes2=64_000, probability=0.9, probability_cutoff=0.32)
+
+    async def scenario():
+        satellite, player = study = device()
+        speakers = await attached(module, study, wake_sound_ms=300)
+        connecting = asyncio.Event()
+
+        class Bratan:
+            async def ws_connect(self, url, **options):
+                connecting.set()
+                await asyncio.Event().wait()
+
+        speakers.endpoint = (Bratan(), "wss://127.0.0.1:8102/audio", None)
+        binding = speakers.bindings[STUDY]
+        assert await binding.start("conversation", 0, None, "Example", wake_audio) == 0
+        # No speech-to-text start and no wake sound until Bratan or the bridge accepts the word.
+        assert satellite.cli.events == [(events.VOICE_ASSISTANT_RUN_START, None)]
+        assert binding.call.verdict == "pending" and binding.call.wake_sound_ms == 0
+        await connecting.wait()
+        binding.call.stopped.set()
+        await binding.task
 
     asyncio.run(scenario())

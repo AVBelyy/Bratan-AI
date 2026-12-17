@@ -105,8 +105,25 @@ call adds `speaker=<assist_satellite entity>`. A call without an `answered` or `
 to no request; counted per speaker, these are the candidates for false wakes.
 
 Each speaker election is one line: `speaker election winner=<call> reason=<reason>
-decided_ms=<since the first nomination> candidates=[...]`, with every candidate's speaker, score
-and arrival offset. A wake during a call logs `speaker skipped ... reason=voice_active`.
+decided_ms=<since the first nomination> candidates=[...]`, with every candidate's speaker, score,
+arrival offset and whether it could win. A candidate that sent its wake word audio adds the clip's
+length (`clip_ms`), when it had arrived (`clip_arrived_ms`) and the word's clarity on each channel
+(`ch0_clarity_db`, `ch1_clarity_db`), or `clip=missing` if the audio did not arrive in time; one
+with the device's probabilities adds `average` and `peak`, and one that an enforced judge
+declined, `rejected_by`. The reason is `clarity`, `probability` or `first_arrival` when every
+candidate sent its clip, `highest_confidence` or `first_arrival` otherwise, `only_candidate`, or
+`no_eligible_candidate` when none could win. A wake during a call logs `speaker skipped ...
+reason=voice_active`.
+
+Each wake word that a speaker described also logs one line from its judges (see [wake word
+checks](../satellite/README.md#wake-word-checks)): `wake check call=<id> speaker=<entity>
+word="<phrase>" peak=0.97/accept oww=0.98/accept speech=0.91/accept ... decision=shadow
+verify_ms=<n>`. Each judge gives its score and verdict at its threshold, or `none/<reason>` when it
+abstained (`not_logged`, `no_clip`, `no_model` or `failed`). Further fields give more scores, such as
+`oww_clip` (the clip without the audio after it) and `oww_ch1` and `speech_ch1` (the unprocessed
+channel). `decision` is `shadow` while no judge is enforced, otherwise `accept` or
+`reject:<judges>`. `verify_ms` is the time from the nomination to the verdict, waiting for the
+audio included.
 
 Enable the speaker milestones in Home Assistant's `configuration.yaml` by setting
 `custom_components.bratan_voice: info` under `logger.logs`.
@@ -143,14 +160,24 @@ A speaker call starts on the Home Assistant side with `wake_received speaker=<en
 with the election's result. `mic_backlog_drained sent_ms=<n>` marks when the audio queued
 meanwhile has been sent. Until then Bratan receives the microphone late, so `ttfu_ms` of a turn
 confirmed earlier understates the wait by the audio still queued. A device that sends the audio
-of its wake word adds `wake_audio_ms=<ch0>/<ch1> probability=… cutoff=…` to `wake_received` and
+of its wake word streams to Bratan from the nomination on, so its backlog waits at Bratan
+instead and is usually sent before `app_ready`. Such a device adds `wake_audio_ms=<ch0>/<ch1> probability=… cutoff=…` to `wake_received` and
 logs `wake_clip` once that audio has arrived. For each channel it gives the wake word's level
 (`chN_wake_db`, the 90th percentile of its 20 ms frames in dB of full scale), the background
 (`chN_background_db`, the 10th percentile) and their difference (`chN_clarity_db`), the measure
 Home Assistant's Voice Support app uses to pick the satellite that heard a wake word best. On Voice
-PE, channel 0 has passed automatic gain control and channel 1 has not. The announcement
-success flag comes from the device. The HTTP write and the player state alone do not confirm audible playback.
+PE, channel 0 has passed automatic gain control and channel 1 has not; from firmware 26.11 the
+device amplifies channel 1 sixteenfold, so its levels read 24 dB higher than before. Such a device
+waits for a verdict on its word: `wake_word_accepted reason=bratan` when Bratan accepted the call,
+`reason=no_verdict` when the bridge accepted it after 1.6 s without one, or `wake_word_rejected
+reason=<the skip's reason>`. Home Assistant logs whether each speaker sends its wake word audio
+when the bridge attaches to it: `wake word audio on`, `off` (the speaker's `wake_audio` option)
+or `unsupported` (the firmware, or Home Assistant until Core restarts after a firmware update,
+does not offer it). The announcement success flag comes from the device. The HTTP write and
+the player state alone do not confirm audible playback.
 
 These entries use the host journal's existing rotation and retention. The instrumentation logs
 voice milestones and the first three HTTP attempts for each clip. It stores no recordings,
-transcript text, credentials or playback URLs.
+transcript text, credentials or playback URLs. Bratan keeps the audio of wake words apart from
+the logs, only while **Settings → Voice → Keep wake word clips** is on (see [wake word
+checks](../satellite/README.md#wake-word-checks)).

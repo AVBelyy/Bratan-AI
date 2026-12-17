@@ -1,4 +1,5 @@
-"""Conversations, finished reminders and spending receipts are deleted once past their retention."""
+"""Conversations, finished reminders, spending receipts and wake word clips are deleted once past
+their retention."""
 
 import asyncio
 import logging
@@ -11,6 +12,7 @@ from bratan_ai.errors import AppError
 from bratan_ai.journal import Journal
 from bratan_ai.options import Options
 from bratan_ai.store import Store
+from bratan_ai.wake_check import WakeClips
 from test_reminders import book, created_id
 
 
@@ -124,7 +126,14 @@ def test_the_app_expires_old_data_on_start_and_logs_what_went(tmp_path, monkeypa
     journal = Journal(store)
     thread = journal.create("person")["id"]
     saved_turn(journal, store, thread, "old", days_ago(40))
-    runtime = SimpleNamespace(journal=journal, store=store, reminders=None, options=Options())
+    clips = WakeClips(tmp_path / "wake_clips")
+    clips.directory.mkdir()
+    recent = f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{'b' * 16}"
+    for name in ("20201216T101500-" + "a" * 16, recent):
+        for suffix in (".json", ".wav.xz"):
+            (clips.directory / (name + suffix)).write_bytes(b"{}")
+    runtime = SimpleNamespace(journal=journal, store=store, reminders=None, options=Options(),
+                              satellites=SimpleNamespace(clips=clips))
 
     class Stop(Exception):
         pass
@@ -137,4 +146,6 @@ def test_the_app_expires_old_data_on_start_and_logs_what_went(tmp_path, monkeypa
     with pytest.raises(Stop):
         asyncio.run(web.expire(runtime))
     assert count(store, "SELECT COUNT(*) FROM thread") == 0
-    assert "Expired turns=1 threads=1\n" in caplog.text
+    assert "Expired turns=1 threads=1 wake_clips=1\n" in caplog.text
+    assert sorted(path.name for path in clips.directory.iterdir()) == [
+        recent + ".json", recent + ".wav.xz"]

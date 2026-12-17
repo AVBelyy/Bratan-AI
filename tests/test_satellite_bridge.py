@@ -1,6 +1,7 @@
 """Home Assistant bridge: follow-up after playback, microphone levels and wake word measurements."""
 
 import asyncio
+import json
 import logging
 import sys
 import types
@@ -37,8 +38,21 @@ class Speaker:
     def __init__(self):
         self.follow_ups = 0
         self.handovers = []
+        self.verdicts = []
 
-    def start(self, buffered_wake):
+    def start(self, verdict_pending=False):
+        pass
+
+    def accept_wake_word(self):
+        self.verdicts.append("accepted")
+
+    def reject_wake_word(self):
+        self.verdicts.append("rejected")
+
+    def error(self):
+        self.verdicts.append("error")
+
+    def finish(self):
         pass
 
     def publish(self, mark):
@@ -267,7 +281,8 @@ class WakeAudio:
         self.audio_bytes2 = audio_bytes2
 
 
-def test_the_buffered_wake_word_is_measured_per_channel_and_not_forwarded(bridge, caplog):
+def test_the_buffered_wake_word_is_measured_per_channel_and_sent_ahead_of_the_command(
+        bridge, caplog):
     async def scenario():
         clip = frames(*[10] * 10, *[2000] * 30, *[10] * 10)  # 1 s on the enhanced channel
         quieter = frames(*[2] * 10, *[300] * 30, *[2] * 10)  # the same second before AGC
@@ -280,6 +295,8 @@ def test_the_buffered_wake_word_is_measured_per_channel_and_not_forwarded(bridge
         assert not marked(caplog, "wake_clip") and call.audio.packets.empty()
         call.feed(clip[20_000:] + command[:600], quieter[12_000:] + command[:200])
         call.feed(command[600:], command[200:])
+        wake_clip = call.audio.packets.get_nowait()
+        assert [bytes(audio) for audio in wake_clip.audio] == [clip, quieter]
         forwarded = b"".join(call.audio.packets.get_nowait() for _ in range(2))
         assert forwarded == command
 
@@ -443,6 +460,151 @@ def test_the_announcement_call_asks_bratan_for_its_reminder(bridge, monkeypatch)
                             "call_id": call.call_id, "speaker_entity": "assist_satellite.example",
                             "vad": {"onset_ratio": 5.0}}]
     assert client.options["headers"] == {"Authorization": "Bearer " + "t" * 43}
+
+
+class Bratan:
+    """Bratan's side of a wake word call: what the bridge sent, and Bratan's answer when given."""
+
+    def __init__(self, protocol):
+        self.protocol = protocol
+        self.sent = []
+        self.answers = asyncio.Queue()
+
+    async def send_json(self, payload):
+        self.sent.append(payload)
+
+    async def send_str(self, text):
+        self.sent.append(json.loads(text) if text.startswith("{") else text)
+
+    async def send_bytes(self, data):
+        self.sent.append(bytes(data))
+
+    async def receive_json(self, timeout):
+        async with asyncio.timeout(timeout):
+            return await self.answers.get()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await asyncio.Event().wait()  # Nothing else arrives in these calls.
+
+    async def close(self):
+        pass
+
+
+def wake_call(bridge, monkeypatch, clip, quieter):
+    """A call from a device that sent this wake word audio, and Bratan's side of it."""
+    monkeypatch.setattr(bridge.aiohttp, "ClientWSTimeout", lambda **_: None, raising=False)
+    monkeypatch.setattr(bridge.aiohttp, "ClientError", OSError, raising=False)
+    socket = Bratan(bridge.PROTOCOL)
+
+    class Client:
+        async def ws_connect(self, url, **options):
+            return socket
+
+    speaker = Speaker()
+    detection = bridge.device_detection(logged(
+        "Detected 'Example' with sliding average probability is 0.91 and max probability "
+        "is 0.97"))
+    call = bridge.BridgeCall(Client(), "wss://example/audio", "t" * 43, None, speaker,
+                             speaker_entity="assist_satellite.example", wake_word="Example",
+                             wake_audio=WakeAudio(len(clip), len(quieter)),
+                             wake_detection=detection)
+    return call, speaker, socket
+
+
+def test_bratan_hears_the_wake_word_and_the_command_before_it_accepts_the_word(
+        bridge, monkeypatch, caplog):
+    clip, quieter, command = frames(*[900] * 50), frames(*[90] * 50), b"\x10\x00" * 800
+
+    async def scenario():
+        call, speaker, socket = wake_call(bridge, monkeypatch, clip, quieter)
+        run = asyncio.create_task(call.run())
+        call.feed(clip + command, quieter + command)
+        await asyncio.sleep(0.05)
+        nomination, header, *audio = socket.sent
+        assert nomination["wake"] == {"word": "Example", "average": 0.913, "peak": 0.97,
+                                      "cutoff": 0.32, "clip": True}
+        assert header == {"type": "wake_clip", "bytes": [len(clip), len(quieter)]}
+        assert b"".join(audio) == clip + quieter + command
+        assert all(len(message) <= 7680 for message in audio)
+        assert speaker.verdicts == []  # The device waits while Bratan chooses a speaker.
+        await socket.answers.put({"type": "ready", "value": None})
+        await asyncio.sleep(0.05)
+        assert speaker.verdicts == ["accepted"]
+        call.stopped.set()
+        await run
+
+    with caplog.at_level(logging.INFO, logger="bratan_voice_under_test.bridge"):
+        asyncio.run(scenario())
+    [accepted] = marked(caplog, "wake_word_accepted")
+    assert accepted.endswith("reason=bratan")
+
+
+def test_a_skip_rejects_the_wake_word_with_bratans_reason(bridge, monkeypatch, caplog):
+    async def scenario():
+        call, speaker, socket = wake_call(bridge, monkeypatch, frames(*[900] * 20),
+                                          frames(*[90] * 20))
+        await socket.answers.put({"type": "skip", "value": None, "reason": "election"})
+        await call.run()
+        assert speaker.verdicts == ["rejected"]
+
+    with caplog.at_level(logging.INFO, logger="bratan_voice_under_test.bridge"):
+        asyncio.run(scenario())
+    [rejected] = marked(caplog, "wake_word_rejected")
+    assert rejected.endswith("reason=election")
+
+
+def test_without_a_verdict_in_time_the_bridge_accepts_the_wake_word_itself(
+        bridge, monkeypatch, caplog):
+    monkeypatch.setattr(bridge, "VERDICT_SECONDS", 0.05)
+
+    async def scenario():
+        call, speaker, socket = wake_call(bridge, monkeypatch, frames(*[900] * 20),
+                                          frames(*[90] * 20))
+        run = asyncio.create_task(call.run())
+        await asyncio.sleep(0.1)
+        assert speaker.verdicts == ["accepted"]
+        # Bratan's late skip ends the call; the device already heard the verdict.
+        await socket.answers.put({"type": "skip", "value": None, "reason": "election"})
+        await run
+        assert speaker.verdicts == ["accepted"]
+
+    with caplog.at_level(logging.INFO, logger="bratan_voice_under_test.bridge"):
+        asyncio.run(scenario())
+    [accepted] = marked(caplog, "wake_word_accepted")
+    assert accepted.endswith("reason=no_verdict")
+
+
+def test_without_wake_word_audio_the_microphone_waits_for_ready(bridge, monkeypatch):
+    monkeypatch.setattr(bridge.aiohttp, "ClientWSTimeout", lambda **_: None, raising=False)
+    monkeypatch.setattr(bridge.aiohttp, "ClientError", OSError, raising=False)
+    socket, command = Bratan(bridge.PROTOCOL), b"\x10\x00" * 800
+
+    class Client:
+        async def ws_connect(self, url, **options):
+            return socket
+
+    async def scenario():
+        speaker = Speaker()
+        call = bridge.BridgeCall(Client(), "wss://example/audio", "t" * 43, None, speaker,
+                                 speaker_entity="assist_satellite.example", wake_word="Example")
+        run = asyncio.create_task(call.run())
+        call.feed(command)
+        await asyncio.sleep(0.05)
+        assert socket.sent == [{"type": "wake", "confidence": 500, "call_id": call.call_id,
+                                "speaker_entity": "assist_satellite.example",
+                                "wake_sound_ms": 0, "vad": {},
+                                "wake": {"word": "Example"}}]
+        await socket.answers.put({"type": "ready", "value": None})
+        await asyncio.sleep(0.05)
+        assert socket.sent[1:] == [command]
+        assert speaker.verdicts == []  # A device without wake word audio waits for no verdict.
+        call.stopped.set()
+        await run
+
+    asyncio.run(scenario())
 
 
 def test_bratan_the_bridge_and_the_reference_client_speak_one_protocol(bridge):

@@ -142,3 +142,26 @@ def test_the_esphome_version_must_name_a_release(build, version):
     result, fixtures = build(ESPHOME_VERSION=version)
     assert result.returncode == 2 and "ESPHOME_VERSION" in result.stderr
     assert not (fixtures / "installs").exists()
+
+
+def test_an_esp_idf_version_is_pinned_in_a_package_override(build, tmp_path):
+    result, fixtures = build(ESPHOME_VERSION="2026.12.1", ESP_IDF_VERSION="5.5.6")
+    assert result.returncode == 0, result.stderr
+    assert "ESP-IDF 5.5.6 instead of the version ESPHome 2026.12.1 recommends." in result.stdout
+    assert read(fixtures, "esphome-calls") == (
+        "-s firmware_version 26.11.0+bratan compile bratan-voice-pe-idf.yaml\n")
+    override = (tmp_path / "cache/build-26.11.0/bratan-voice-pe-idf.yaml").read_text()
+    assert "  bratan: !include bratan-voice-pe.yaml\n" in override
+    assert override.endswith("esp32:\n  framework:\n    version: 5.5.6\n")
+    # Without the variable the next build uses ESPHome's own choice again.
+    result, fixtures = build(ESPHOME_VERSION="2026.12.1")
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "cache/build-26.11.0/bratan-voice-pe-idf.yaml").exists()
+    assert read(fixtures, "esphome-calls").splitlines()[-1].endswith(" bratan-voice-pe.yaml")
+
+
+@pytest.mark.parametrize("version", ["6.1", "v5.5.6", "5.5.6; true", "latest"])
+def test_the_esp_idf_version_must_name_a_release(build, version):
+    result, fixtures = build(ESP_IDF_VERSION=version)
+    assert result.returncode == 2 and "ESP_IDF_VERSION" in result.stderr
+    assert not (fixtures / "installs").exists()
