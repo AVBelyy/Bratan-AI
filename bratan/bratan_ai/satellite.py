@@ -326,8 +326,15 @@ class Satellites:
                     await socket.send(skip("voice_active"))
                     return
                 async with app.voice_slot:
+                    if wake is not None and wake.clip_expected:
+                        # Ready accepts the word, and the device's wake sound plays from then on.
+                        wake_sound_ms = wake.accepted_sound_ms()
                     session = self.session(audio, app, payload, call_id, speaker_entity,
                                            wake_sound_ms=wake_sound_ms)
+                    if wake is not None:
+                        # The clip holds the room before the word: the first turn starts with its
+                        # background level rather than learning it after the wake sound.
+                        session.levels.extend(wake.background())
                     await session.run()
             finally:
                 self.active_id = self.active_socket = None

@@ -510,7 +510,7 @@ def wake_call(bridge, monkeypatch, clip, quieter):
     call = bridge.BridgeCall(Client(), "wss://example/audio", "t" * 43, None, speaker,
                              speaker_entity="assist_satellite.example", wake_word="Example",
                              wake_audio=WakeAudio(len(clip), len(quieter)),
-                             wake_detection=detection)
+                             wake_detection=detection, accept_sound_ms=1000)
     return call, speaker, socket
 
 
@@ -525,7 +525,7 @@ def test_bratan_hears_the_wake_word_and_the_command_before_it_accepts_the_word(
         await asyncio.sleep(0.05)
         nomination, header, *audio = socket.sent
         assert nomination["wake"] == {"word": "Example", "average": 0.913, "peak": 0.97,
-                                      "cutoff": 0.32, "clip": True}
+                                      "cutoff": 0.32, "clip": True, "sound_ms": 1000}
         assert header == {"type": "wake_clip", "bytes": [len(clip), len(quieter)]}
         assert b"".join(audio) == clip + quieter + command
         assert all(len(message) <= 7680 for message in audio)

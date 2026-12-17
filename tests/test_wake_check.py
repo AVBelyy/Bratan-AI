@@ -71,11 +71,12 @@ class Speaker:
         self.closed.set()
 
 
-def nomination(entity, *, call_id, peak=0.97, average=0.9, clip=True):
+def nomination(entity, *, call_id, peak=0.97, average=0.9, clip=True, sound_ms=None):
+    wake = {"word": "Hey Example", "average": average, "peak": peak, "cutoff": 0.32, "clip": clip}
+    if sound_ms is not None:
+        wake["sound_ms"] = sound_ms
     return json.dumps({"type": "wake", "confidence": 500, "call_id": call_id,
-                       "speaker_entity": entity, "wake": {
-                           "word": "Hey Example", "average": average, "peak": peak,
-                           "cutoff": 0.32, "clip": clip}})
+                       "speaker_entity": entity, "wake": wake})
 
 
 def wake_call(pairing, entity, call_id, ch0, ch1, command=b"", **wake):
@@ -92,6 +93,7 @@ class Session:
         self.audio = audio
         self.options = options
         self.heard = b""
+        self.levels = []  # The room's background level, as a session carries it between turns.
         self.outcomes, self.closed_reason, self.first_onset_ms = [], None, None
 
     async def run(self):
@@ -196,6 +198,60 @@ def test_the_session_hears_the_command_from_its_first_moment(household):
     [session] = sessions
     assert len(session.heard) >= 16_000 and command.startswith(session.heard)
     assert session.options["wake_sound_ms"] == 0
+
+
+def test_the_first_turn_knows_the_room_and_leaves_out_the_sound_of_acceptance(household):
+    """The winner plays its wake sound once ready accepts its word: the first turn neither
+    starts on it nor learns the background from it, and takes the background from the clip."""
+    satellites, study, _, app = household()
+    near = wake_call(study, "assist_satellite.study", "a" * 16, clip(2000), clip(400),
+                     bytes(32_000), sound_ms=1000)
+    sessions = []
+
+    class Recording(Session):
+        def __init__(self, *args, **options):
+            super().__init__(*args, **options)
+            sessions.append(self)
+
+    async def scenario():
+        with patch("bratan_ai.satellite.VoiceSession", Recording):
+            await satellites.handle(near, app)
+        near.closed.set()
+        await asyncio.gather(*satellites.keeping)
+
+    asyncio.run(scenario())
+    [session] = sessions
+    # The election takes 0.22 s; the sound starts up to 0.2 s after ready and lasts 1 s.
+    assert 1420 <= session.options["wake_sound_ms"] <= 1700
+    assert session.levels == [20.0] * 70 + [2000.0] * 30
+
+
+@pytest.mark.parametrize("value, expected", [
+    ({"clip": True, "sound_ms": 1000}, 1000), ({"clip": True, "sound_ms": 5000}, 0),
+    ({"clip": True, "sound_ms": "1000"}, 0), ({"clip": False, "sound_ms": 1000}, 1000)])
+def test_the_sound_of_acceptance_is_kept_out_only_for_a_call_with_its_clip(value, expected):
+    wake = WakeWord.from_payload(value)
+    assert wake.sound_ms == expected
+    window = wake.accepted_sound_ms()
+    assert (window >= 1200) if expected and wake.clip_expected else window == 0
+
+
+def test_the_models_load_before_the_first_wake_word(tmp_path, caplog):
+    models = tmp_path / "oww"
+    models.mkdir()
+    builtin = Path(pyopen_wakeword.__file__).parent / "models" / "hey_jarvis.tflite"
+    shutil.copy(builtin, models / "hey_jarvis.tflite")
+    checker = WakeChecker(Options(), models=models)
+    try:
+        with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+            checker.worker.submit(checker.warm).result(timeout=60)
+    finally:
+        checker.close()
+    assert set(checker.phrase_models) == {models / "hey_jarvis.tflite"}
+    assert checker.features is not None and checker.vad is not None
+    [loaded] = [record.getMessage() for record in caplog.records
+                if "models loaded" in record.getMessage()]
+    assert loaded.endswith(": hey_jarvis, silero")
 
 
 def test_an_enforced_judge_declines_a_word_and_another_speaker_can_still_win(household, caplog):

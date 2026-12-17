@@ -292,7 +292,7 @@ def settings(**tokens):
     return {"url": "wss://127.0.0.1:8102/audio", "speakers": [
         {"satellite": f"assist_satellite.{room}", "player": f"media_player.{room}",
          "token": token, "wake_words": ["Example"], "stream": "auto", "prime_ms": 400,
-         "wake_sound_ms": 0, "wake_audio": True, "vad": {}}
+         "wake_sound_ms": 0, "wake_audio": True, "accept_sound_ms": 1000, "vad": {}}
         for room, token in tokens.items()
     ]}
 
@@ -489,7 +489,7 @@ def test_a_device_that_sent_its_wake_word_audio_waits_for_the_verdict(integratio
 
     async def scenario():
         satellite, player = study = device()
-        speakers = await attached(module, study, wake_sound_ms=300)
+        speakers = await attached(module, study, wake_sound_ms=300, accept_sound_ms=800)
         connecting = asyncio.Event()
 
         class Bratan:
@@ -503,6 +503,8 @@ def test_a_device_that_sent_its_wake_word_audio_waits_for_the_verdict(integratio
         # No speech-to-text start and no wake sound until Bratan or the bridge accepts the word.
         assert satellite.cli.events == [(events.VOICE_ASSISTANT_RUN_START, None)]
         assert binding.call.verdict == "pending" and binding.call.wake_sound_ms == 0
+        # Bratan learns how long the device's sound plays once it accepts the word.
+        assert binding.call.wake["sound_ms"] == 800
         await connecting.wait()
         binding.call.stopped.set()
         await binding.task

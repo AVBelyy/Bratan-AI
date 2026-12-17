@@ -123,7 +123,8 @@ abstained (`not_logged`, `no_clip`, `no_model` or `failed`). Further fields give
 `oww_clip` (the clip without the audio after it) and `oww_ch1` and `speech_ch1` (the unprocessed
 channel). `decision` is `shadow` while no judge is enforced, otherwise `accept` or
 `reject:<judges>`. `verify_ms` is the time from the nomination to the verdict, waiting for the
-audio included.
+audio included. When the app starts, `wake check models loaded in <n> ms: <models>` reports that the
+judges' models are ready.
 
 Enable the speaker milestones in Home Assistant's `configuration.yaml` by setting
 `custom_components.bratan_voice: info` under `logger.logs`.

@@ -49,6 +49,9 @@ AUTOFILL_SECONDS = 0.5
 OWW_CHUNK_BYTES = 2560  # 80 ms
 FRAME = MIC_RATE // 50  # 20 ms
 CLIP_NAME = re.compile(r"\d{8}T\d{6}-[a-f0-9]{16}\.(?:json|wav\.xz)")
+# From the nomination back to the detection, and from the verdict to the device's sound.
+SOUND_LAG_MS = 200
+MAX_SOUND_WINDOW_MS = 4000
 
 
 def samples(pcm: bytes) -> array:
@@ -103,6 +106,7 @@ class WakeWord:
     peak: float | None = None  # and its highest probability during the word.
     cutoff: float | None = None
     clip_expected: bool = False
+    sound_ms: int = 0  # How long the device's wake sound plays once its word is accepted.
     sizes: list[int] | None = None
     channels: list[bytearray] = field(default_factory=list)
     tail: bytearray = field(default_factory=bytearray)
@@ -117,11 +121,32 @@ class WakeWord:
         if not isinstance(value, dict):
             return None
         word = value.get("word")
+        sound_ms = value.get("sound_ms")
         return cls(word=word.strip()[:80] if isinstance(word, str) else "",
                    average=_probability(value.get("average")),
                    peak=_probability(value.get("peak")),
                    cutoff=_probability(value.get("cutoff")),
-                   clip_expected=value.get("clip") is True)
+                   clip_expected=value.get("clip") is True,
+                   sound_ms=sound_ms if type(sound_ms) is int and 0 <= sound_ms <= 3000 else 0)
+
+    def accepted_sound_ms(self) -> int:
+        """How much of the start of the command the device's wake sound may cover when the word
+        is accepted now: the sound starts once the device hears the verdict, and the command
+        started with the detection, a little before the nomination."""
+        if not self.clip_expected or not self.sound_ms:
+            return 0
+        elapsed = round((monotonic() - self.started) * 1000)
+        return min(elapsed + SOUND_LAG_MS + self.sound_ms, MAX_SOUND_WINDOW_MS)
+
+    def background(self) -> list[float]:
+        """The RMS of each 20 ms block of the clip on the channel the conversation hears: the
+        room before and during the wake word, for the first turn's background level."""
+        if self.clip is None:
+            return []
+        values = samples(self.clip[0])
+        return [sqrt(sumprod(block, block) / FRAME)
+                for block in (values[start:start + FRAME]
+                              for start in range(0, len(values) // FRAME * FRAME, FRAME))]
 
     def header(self, text: str) -> bool:
         """Read a wake_clip message: how many bytes of each channel follow."""
@@ -327,12 +352,29 @@ class WakeChecker:
                 scores[judge] = None, {}, "failed"
         return scores
 
-    def oww(self, word, clip, tail):
-        path = self.models / f"{phrase_file(word)}.tflite"
+    def warm(self) -> None:
+        """Load the models before the first wake word, on the worker thread, so the first check
+        takes no longer than the others and does not slow the call it judges."""
+        started = monotonic()
+        silence = bytes(MIC_RATE * 2)
+        loaded = []
         try:
-            modified = path.stat().st_mtime
-        except OSError:
-            return None, {}, "no_model"
+            if self.modes["oww"] != "off":
+                for path in sorted(self.models.glob("*.tflite")):
+                    self.scan(self.phrase_model(path), silence, b"")
+                    loaded.append(path.stem)
+            if self.modes["speech"] != "off":
+                self.speech([silence])
+                loaded.append("silero")
+        except Exception as error:  # The judges load again, and fail, on the first wake word.
+            LOGGER.warning("wake check models not loaded (%s)", type(error).__name__)
+            return
+        LOGGER.info("wake check models loaded in %d ms: %s",
+                    round((monotonic() - started) * 1000), ", ".join(loaded) or "none")
+
+    def phrase_model(self, path: Path):
+        """The openWakeWord model in this file, loaded again when the file changes."""
+        modified = path.stat().st_mtime
         if self.features is None:
             from pyopen_wakeword import OpenWakeWordFeatures
 
@@ -342,7 +384,13 @@ class WakeChecker:
             from pyopen_wakeword import OpenWakeWord
 
             self.phrase_models[path] = cached = modified, one_thread(OpenWakeWord.from_model(path))
-        model = cached[1]
+        return cached[1]
+
+    def oww(self, word, clip, tail):
+        try:
+            model = self.phrase_model(self.models / f"{phrase_file(word)}.tflite")
+        except OSError:
+            return None, {}, "no_model"
         clip_score, with_tail = self.scan(model, clip[0], tail)
         detail = {"clip": clip_score, "tail_ms": len(tail) // BYTES_PER_MS}
         if len(clip) > 1 and clip[1]:

@@ -76,6 +76,19 @@ voice_assistant:
   # detection. An openWakeWord check needs about two seconds of it; the stock buffer holds 1.5 s.
   wake_word_audio:
     buffer_duration: 2000ms
+  # With wake word audio the stock firmware plays no wake sound, because a word is not accepted
+  # yet when the device hears it. Here the speaker that Bratan chose plays it once its word is
+  # accepted, so the speakers that lost the election stay silent. Wake sound still turns it off.
+  # The stock actions for this trigger, which duck the media, run first.
+  on_wake_word_detected:
+    - if:
+        condition:
+          lambda: return id(va).is_wake_word_audio_active() && id(wake_sound).state;
+        then:
+          - script.execute:
+              id: play_sound
+              priority: true
+              sound_file: "wake_word_triggered_sound"
   on_listening:
     - script.execute: listen_for_stop
   # A reply hands "stop" to the stock reply script, which turns it on a second into the reply.

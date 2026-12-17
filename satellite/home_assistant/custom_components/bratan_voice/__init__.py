@@ -98,6 +98,10 @@ CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({
         # choose the speaker that heard it best and check the word. The device then plays no
         # wake sound and waits for a verdict on the word.
         vol.Optional("wake_audio", default=True): cv.boolean,
+        # How long such a device's wake sound plays once Bratan accepts its wake word: the Bratan
+        # Voice PE firmware plays its 0.95 s wake sound then. Bratan keeps it out of the request.
+        vol.Optional("accept_sound_ms", default=1000): vol.All(cv.positive_int,
+                                                               vol.Range(max=3000)),
         # Speech detection for this speaker's microphone; Bratan's defaults suit Voice PE.
         vol.Optional("vad", default={}): vol.Schema({
             vol.Optional("onset_ratio"): vol.All(vol.Coerce(float), vol.Range(min=1.5, max=20)),
@@ -473,10 +477,10 @@ class Binding:
             return self.decline(wake_audio, "pipeline_running")
         opened = self.open_call(
             "Bratan Live satellite", listening=True, verdict_pending=wake_audio is not None,
-            # A device that sends its wake word audio plays no wake sound.
+            # A device that sends its wake word audio plays its wake sound only once accepted.
             wake_sound_ms=0 if wake_audio is not None else self.options["wake_sound_ms"],
-            wake_word=phrase, wake_audio=wake_audio,
-            wake_detection=heard_wake_word(heard, phrase),
+            accept_sound_ms=self.options["accept_sound_ms"], wake_word=phrase,
+            wake_audio=wake_audio, wake_detection=heard_wake_word(heard, phrase),
         )
         return 0 if opened else None
 

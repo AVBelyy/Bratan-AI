@@ -549,6 +549,10 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             courier = Courier(runtime_state)
             runtime_state.reminders.on_change = courier.poke
             courier_task = asyncio.create_task(courier.run())
+        satellites = app.state.runtime.satellites
+        if satellites.enabled and satellites.checker.active:
+            # The judges' models load now rather than on the first wake word.
+            satellites.checker.worker.submit(satellites.checker.warm)
         pruner = asyncio.create_task(expire(app.state.runtime))
         try:
             async with satellite_listener(app.state.runtime, *(satellite_tls or (None, None))):

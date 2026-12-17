@@ -105,8 +105,8 @@ class BridgeCall:
     Bratan's ready accepts it, a skip rejects it, and without either the bridge accepts it."""
 
     def __init__(self, client, url, token, tls, speaker, *, speaker_entity, wake_sound_ms=0,
-                 wake_word="", wake_audio=None, wake_detection=None, announcement=None,
-                 vad=None):
+                 accept_sound_ms=0, wake_word="", wake_audio=None, wake_detection=None,
+                 announcement=None, vad=None):
         self.client = client
         self.url = url
         self.token = token
@@ -155,8 +155,10 @@ class BridgeCall:
         if wake_audio is not None:
             self.wake_clip = WakeClip(wake_audio.audio_bytes, wake_audio.audio_bytes2)
             self.verdict = "pending"
+            # The device plays its wake sound, if any, once the word is accepted.
             self.wake.update(average=round(wake_audio.probability, 3),
-                             cutoff=round(wake_audio.probability_cutoff, 3), clip=True)
+                             cutoff=round(wake_audio.probability_cutoff, 3), clip=True,
+                             sound_ms=accept_sound_ms)
             wake.update(
                 wake_audio_ms=f"{wake_audio.audio_bytes // CAPTURE_BYTES_PER_MS}/"
                               f"{wake_audio.audio_bytes2 // CAPTURE_BYTES_PER_MS}",
