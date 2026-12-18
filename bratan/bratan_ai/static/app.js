@@ -673,7 +673,7 @@ saveSettingsForm("advanced", () => ({
   parallel_tools: el("parallel-tools").checked,
 }));
 const searchLocationFields = Object.fromEntries(
-  ["location", "city", "region", "country", "landmark", "home_landmark"].map((field) =>
+  ["location", "city", "region", "country", "landmark", "home_landmark", "home_city", "home_region"].map((field) =>
     [`web_search_${field}`, `web-search-${field.replaceAll("_", "-")}`]),
 );
 function renderSearchLocation() {

@@ -393,6 +393,13 @@
               <p class="muted">Local searches can send the Home zone coordinates to OpenAI. Bratan uses a rounded location to look up the city and neighborhood.</p>
               <label for="web-search-home-landmark">Public landmark (optional)</label>
               <input id="web-search-home-landmark" maxlength="120" placeholder="Intersection or public place">
+              <details>
+                <summary>Fallback if the home area lookup is unavailable</summary>
+                <label for="web-search-home-city">Fallback city</label>
+                <input id="web-search-home-city" maxlength="120">
+                <label for="web-search-home-region">Fallback state or region</label>
+                <input id="web-search-home-region" maxlength="120">
+              </details>
             </div>
             <div id="web-search-manual-fields" hidden>
               <label for="web-search-city">City</label>

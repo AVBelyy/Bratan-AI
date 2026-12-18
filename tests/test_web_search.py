@@ -198,6 +198,8 @@ def test_location_modes_through_settings_and_chat(tmp_path, monkeypatch):
 
     def geocode(*position):
         geocodes.append(position)
+        if position != (44.98, -93.27):
+            return {}
         return {"city": "Minneapolis", "region": "Minnesota", "country": "US",
                 "neighborhood": "Downtown West", "landmark": "Nicollet Mall"}
 
@@ -281,10 +283,12 @@ def test_location_modes_through_settings_and_chat(tmp_path, monkeypatch):
             runtime.home.home_coordinates = lambda: (48.1234, 11.5678)
             status, _ = await client.post("/api/settings", {
                 "web_search_location": "home", "web_search_home_landmark": "Public square",
+                "web_search_home_city": "Munich", "web_search_home_region": "Bavaria",
             })
             assert status == 200 and geocodes[-1] == (48.123, 11.568)
             await ask("Any bakeries near me?")
             assert "Public square" in model.requests[-1]["instructions"]
+            assert model.requests[-1]["tools"][0]["user_location"]["city"] == "Munich"
             assert "Lyon" not in str(model.requests[-1])
 
     asyncio.run(scenario())

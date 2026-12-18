@@ -76,7 +76,8 @@ async def settings(request: Request) -> Response:
     changed = {name: SETTINGS[name].check(body[name]) for name in CHECKED & body.keys()}
 
     location_fields = {"web_search_location", "web_search_city", "web_search_region",
-                       "web_search_country", "web_search_landmark", "web_search_home_landmark"}
+                       "web_search_country", "web_search_landmark", "web_search_home_landmark",
+                       "web_search_home_city", "web_search_home_region"}
     update_location = bool(location_fields & changed.keys())
     if update_location:
         if "web_search_country" in changed:

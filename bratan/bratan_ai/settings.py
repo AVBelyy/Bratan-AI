@@ -103,6 +103,10 @@ SETTINGS = {
                                    maximum=120),
     "web_search_home_landmark": Setting(
         "label", "", "Enter a public landmark of up to 120 characters.", maximum=120),
+    "web_search_home_city": Setting("label", "", "Enter a city of up to 120 characters.",
+                                    maximum=120),
+    "web_search_home_region": Setting("label", "", "Enter a region of up to 120 characters.",
+                                      maximum=120),
     "text_prompt": Setting("text", TEXT_PROMPT,
                            "The system prompt must contain 1–6,000 characters."),
     "save_household_voice": Setting("flag", False,

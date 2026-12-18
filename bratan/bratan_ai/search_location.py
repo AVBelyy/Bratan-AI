@@ -1,6 +1,7 @@
 """Resolve the Home zone to public search labels and cache them across restarts."""
 
 import asyncio
+import logging
 from contextlib import suppress
 from dataclasses import dataclass
 from time import monotonic
@@ -10,6 +11,7 @@ import requests
 from .errors import AppError
 
 PHOTON = "https://photon.komoot.io/reverse"
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -29,9 +31,11 @@ def reverse_geocode(latitude: float, longitude: float) -> dict:
     try:
         response = requests.get(PHOTON, params={
             "lat": latitude, "lon": longitude, "layer": "street", "limit": 1, "lang": "en",
-        }, timeout=(2, 3), allow_redirects=False)
+        }, headers={"User-Agent": "Bratan-AI (Home Assistant add-on)"},
+            timeout=(2, 3), allow_redirects=False)
         with response:
             if response.status_code != 200:
+                LOGGER.info("Search geocoding returned HTTP %s", response.status_code)
                 return {}
             features = response.json()["features"]
             if not features:
@@ -43,7 +47,8 @@ def reverse_geocode(latitude: float, longitude: float) -> dict:
             return {key: value.strip() for key, field in fields.items()
                     if isinstance(value := properties.get(field), str)
                     and value.isprintable() and 0 < len(value.strip()) <= 120}
-    except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError):
+    except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError) as error:
+        LOGGER.info("Search geocoding unavailable (%s)", type(error).__name__)
         return {}
 
 
@@ -72,7 +77,10 @@ class HomeSearchLocation:
         if not position:
             return None
         place = store.search_geocode(self.approximate(position))
-        fields = {key: place[key] for key in location_fields if key in place}
+        fields = {key: value for key in ("city", "region")
+                  if (value := place.get(key) or settings[f"web_search_home_{key}"])}
+        if country := place.get("country"):
+            fields["country"] = country
         if country := self.home.home_country():
             fields.setdefault("country", country)
         if (timezone := self.home.clock_context()["timezone"]) != "UTC":
