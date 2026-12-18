@@ -1,129 +1,157 @@
 # Room speakers
 
-The app has a TLS WebSocket listener for satellites. It accepts wake metadata before audio, collects the speakers that call within 220 ms, then opens one turn-based conversation on the speaker that heard the wake word best. When every speaker sends its wake word audio, the clearest word on the unprocessed microphone channel wins; speakers within 1.5 dB of it are ranked by the probability their wake word model gave, then by arrival. The election waits up to 0.8 s from the first call for the audio. Otherwise the highest reported score wins, with first arrival breaking ties. The ESPHome bridge reports a fixed score, so ESPHome speakers without wake word audio are ordered by arrival. The app logs the candidates and the decision, and judges can decline a wake word (see [Wake word checks](#wake-word-checks)). A pairing token grants household voice access. Personal dashboard threads and provider credentials stay on the HA host.
+Bratan talks through ESPHome voice speakers such as Home Assistant Voice PE. The `bratan_voice` integration in Home Assistant routes the speaker's Bratan wake words to the app, and the app listens for speakers on a TLS port. A speaker's pairing token grants household voice access only: personal chats and the OpenAI keys stay with the app.
 
-## Try the bridge from Linux
+## How a speaker is chosen
 
-1. Give HA a TLS certificate trusted by the satellite. Place the certificate and key in the HA SSL share as `fullchain.pem` and `privkey.pem`. In the app configuration, enable `satellite_listener` and expose TCP port 8102 on the LAN.
-2. Start the app, add an OpenAI API key and create a token under **Devices → Speakers → Standalone clients**. Save it in a mode-0600 file on that device. Enable **Save conversations from home speakers** to see history in Chat.
-3. On Linux with ALSA tools installed and the repo’s Python dependencies available, start a test call.
+Every speaker that hears the wake word calls in. Bratan collects the calls of the first 0.22 seconds, gives the conversation to the speaker that heard the word best, and sends the others back to idle:
+
+- When every speaker sends the audio of its wake word (Voice PE from firmware 26.11), the clearest word on the unprocessed microphone channel wins. Speakers within 1.5 dB of it are ranked by their wake word model's probability, then by arrival. The election waits up to 0.8 seconds for the audio.
+- Otherwise the highest reported confidence wins, then the first to arrive. Home Assistant speakers all report the same confidence.
+
+[Wake word checks](#wake-word-checks) can also decline a wake word. A wake during a call is ignored.
+
+## Set up an ESPHome speaker
+
+The integration needs Home Assistant 2026.12 or newer.
+
+1. Pair the speaker with Home Assistant through ESPHome, and choose a Bratan wake word on its device page. Voice PE runs only the wake word models built into its firmware, so build it with yours first: see [Voice PE firmware](#voice-pe-firmware-with-a-bratan-wake-word). Home Assistant also lists models from `custom_wake_words/` for Voice PE, but its firmware can't run them, and choosing one leaves it without a wake word. If the device has a **Speech Processing** select, choose **Home Assistant**.
+2. Give the app a TLS certificate: `/ssl/bratan-satellite.pem` and `/ssl/bratan-satellite.key`, or else `/ssl/fullchain.pem` and `/ssl/privkey.pem`. For a self-signed certificate, include `IP:127.0.0.1` as a subject alternative name and copy the public certificate into Home Assistant's configuration directory; keep the private key in `/ssl`. Then turn on `satellite_listener` in the app's configuration, map host port 8102 to it, and restart the app.
+3. In **Bratan AI → Devices → Speakers**, find the speaker and choose **Create pairing token**. The token is shown once and works only for that speaker. Save it as its own entry in `secrets.yaml`, named after the device rather than the room, so that it still fits when the speaker moves.
+4. Copy `home_assistant/custom_components/bratan_voice` into the `custom_components` folder of your Home Assistant configuration, and add each speaker to `configuration.yaml` with its `assist_satellite` entity and the ESPHome media player of the same device:
+
+   ```yaml
+   bratan_voice:
+     url: wss://127.0.0.1:8102/audio
+     ca_file: /config/bratan-satellite-ca.crt
+     speakers:
+       - satellite: assist_satellite.example_voice_abcdef
+         player: media_player.example_voice_abcdef
+         token: !secret bratan_speaker_voice_pe_abcdef
+         wake_words: ["Братан"]
+         prime_ms: 400
+   ```
+
+   With a publicly trusted certificate, leave out `ca_file` and use the certificate's host name in `url`.
+5. Restart Home Assistant. Say the wake word, ask a question, and ask a follow-up when the listening light comes back. Say "stop" to end the conversation.
+
+The speaker must be able to reach Home Assistant's internal URL, because it fetches replies from there.
+
+Each speaker entry takes these options:
+
+| Option | Default | What it sets |
+| --- | --- | --- |
+| `satellite` | required | The speaker's `assist_satellite` entity, the one its token was made for |
+| `player` | required | The ESPHome media player of the same device |
+| `token` | required | The speaker's pairing token |
+| `wake_words` | required | The wake words that go to Bratan, as each model's manifest names them (`wake_word`), or the model's id for a device that reports only that. Other wake words keep their Assist pipelines. |
+| `wake_audio` | `true` | Ask a device that can send the audio of its wake word, such as Voice PE from firmware 26.11, to send it. Set `false` to keep the device's stock wake behavior. |
+| `accept_sound_ms` | `1000` | With wake word audio: how long the wake sound plays once Bratan accepts the word, as the Bratan Voice PE firmware does. `0` for a device that plays none. |
+| `wake_sound_ms` | `0` | Without wake word audio: how long the wake sound covers the start of the microphone stream. Use `700` for Voice PE with its wake sound on. |
+| `prime_ms` | `1600` | How much reply audio Home Assistant buffers before the player starts. Voice PE recovers from gaps, and `400` suits it. |
+| `stream` | `auto` | The reply format: `auto`, `flac` to always stream, or `wav` to send the finished reply |
+| `vad` | | Speech detection levels: see [Speech detection](#speech-detection) |
+
+Changes to `bratan_voice`, such as a new speaker, token or wake word, take effect with the `bratan_voice.reload` action, without a restart; a speaker whose settings changed reconnects, which ends its open call. Restart Home Assistant after updating the integration's files.
+
+Bratan answers "what's the temperature in here?" for the room of the speaker's `assist_satellite` entity, or else of its device: set the room in Home Assistant. Renaming the device or moving it to another room keeps its pairing. A new `assist_satellite` entity ID needs a new token.
+
+Other ESPHome speakers can work the same way if they send microphone audio over the ESPHome API, have a separate announcement media player, and report when an announcement has finished.
+
+The integration uses private parts of Home Assistant's ESPHome integration, all named in `internals.py`. If a Home Assistant update renames one, the integration logs which one and leaves the speaker on its stock Assist pipeline until the integration is updated.
+
+## During a conversation
+
+After each reply, the device reopens its microphone for a follow-up; if it hasn't within 1.5 seconds, the integration reopens it. The device's stop word ends the conversation, during a reply or while it listens (Voice PE needs the [Bratan firmware](#voice-pe-firmware-with-a-bratan-wake-word) to hear it while listening). A reply cut short by the button or a player error also ends it. See [voice conversations](../docs/live.md) for how turns work and how to read the logs.
+
+Home Assistant streams each reply as 24 kHz FLAC while Bratan is still synthesizing it, and starts the player once `prime_ms` of audio is buffered. Players that don't declare FLAC announcements get the finished reply as a WAV file instead.
+
+After the wake word, Home Assistant holds up to 24 seconds of microphone audio while the connection to Bratan opens, so nothing said right after the wake word is lost. With `wake_audio` on, the integration also asks the device for the audio of its wake word and sends it to Bratan first, for the election and the wake word checks. A Voice PE that sends it lights up at once; with the Bratan firmware, it plays its wake sound only once Bratan accepts the word, so only the chosen speaker sounds.
+
+## Speech detection
+
+Bratan hears speech by its loudness against the room's background level, in 20 ms blocks. Speech starts above `onset_ratio` times the background (4 by default) and at least `onset_floor` RMS (120), and pauses below `quiet_ratio` times it (3) and `quiet_floor` RMS (90). The defaults suit Voice PE. For a quieter or noisier microphone, set any of them in the speaker's `vad`, for example `vad: {onset_floor: 100, quiet_floor: 80}`; the others keep their defaults.
+
+## Wake word checks
+
+Voice PE from firmware 26.11 can send about two seconds of audio up to its wake word, on both microphone channels, and then waits up to two seconds for a verdict. Bratan uses that audio for the election and gives the word three checks:
+
+- `peak`: the highest probability the device's own wake word model gave during the word, from the device's debug log.
+- `oww`: an openWakeWord model for the phrase, from `/share/openwakeword/<phrase>.tflite` on the Home Assistant host, named in lower case with spaces as underscores (`hey_example.tflite` for "Hey Example").
+- `speech`: the highest speech probability that Silero VAD finds in the processed channel.
+
+The app options `wake_check_peak`, `wake_check_oww` and `wake_check_speech` set each check to `off`, `shadow` (the default: only logged) or `enforce`. A score below an enforced check's threshold (0.6, 0.5 and 0.5 by default) declines the word: the device goes back to idle, and another speaker that heard it can still win. A check without a score, such as `oww` without a model file, abstains. If Bratan hasn't answered within 1.6 seconds, the integration accepts the word itself.
+
+While it sends wake word audio, Voice PE skips its own voice activity check, so words that the stock firmware would drop reach Bratan; `wake_check_speech: enforce` puts a speech check in its place.
+
+**Settings → Voice → Keep wake word clips**, on by default, keeps each wake word's audio, with the device's probabilities, the election, the check scores and how the call went, for `wake_clip_ttl` (30 days), outside backups. **Download clips** gets them as a zip file, and `scripts/wake_eval.py` shows how many real and false wake words each check and threshold would keep. A wake word counts as real when its call heard words; `--wav` writes the clips as WAV files to listen to.
+
+```sh
+python3 scripts/wake_eval.py ~/Downloads/wake-clips.zip --wav wake-wavs
+```
+
+## Voice PE firmware with a Bratan wake word
+
+`voice_pe/build.sh` builds the official Voice PE firmware with your microWakeWord model added, and can flash it over the network. Pass the model's `.json` manifest, with its `.tflite` beside it. The script needs `uv`, `curl` and `python3`, and caches its tools in `~/.cache/bratan-voice-pe`.
+
+```sh
+satellite/voice_pe/build.sh path/to/model.json --upload home-assistant-voice-abcdef
+```
+
+`--upload` takes the device's exact ESPHome node name, without `.local`, and flashes only that device. Without it, the script only builds the image and prints where it is.
+
+The firmware keeps the device's name, Wi-Fi and encryption key, so the device stays paired. Compared with the stock firmware, it:
+
+- makes your model the active wake word on its first connection after flashing. Later choices in Home Assistant stick, and **Wake word sensitivity** applies to the stock models only.
+- hears "stop" while listening and while the answer is prepared, as well as from about two seconds into a reply.
+- keeps two seconds of wake word audio instead of 1.5, which the openWakeWord check needs.
+- plays the wake sound when Bratan accepts the word, unless **Wake sound** is off.
+- has no firmware update entity, because installing Nabu Casa's build would remove your wake word. Rebuild with a newer `VOICE_PE_TAG` instead.
+
+To return to the stock firmware, flash the release's `home-assistant-voice-esp32s3.ota.bin` with ESPHome OTA.
+
+Environment variables choose what to build:
+
+- `VOICE_PE_TAG`: the Voice PE release, `26.11.0` by default, the first that can send wake word audio.
+- `ESPHOME_VERSION`: another ESPHome release than the one the Voice PE release names. The build fails if it lacks a feature the firmware uses.
+- `ESP_IDF_VERSION`: an ESP-IDF version instead of the one ESPHome recommends, such as 5.5.6, which 26.11.0 was built with.
+- `ESPHOME_ESP_IDF_PREFIX`: where ESPHome 2026.12 and newer keep ESP-IDF, by default a cache shared by every ESPHome project on the machine.
+
+```sh
+ESPHOME_VERSION=2026.12.1 ESP_IDF_VERSION=5.5.6 satellite/voice_pe/build.sh path/to/model.json
+```
+
+## Reminders on a speaker
+
+To say a due reminder, Bratan has the integration play it on the idle speaker, through its `bratan_voice.announce` action, as an announcement that starts a conversation. So you can postpone the reminder, mark it done or cancel it. If that fails, Bratan sends a push instead. There is nothing to set up.
+
+## Test from a Linux computer
+
+`satellite/client.py` is a reference client that calls Bratan from a Linux computer with ALSA:
+
+1. Give the app a certificate and turn on the listener (step 2 above), with port 8102 open on your network. If the computer doesn't trust the certificate, pass its CA with `--ca-file`.
+2. Under **Devices → Speakers → Standalone clients**, create a token and save it in a file only you can read (mode 0600).
+3. With the repository's Python dependencies installed, start a call:
 
 ```sh
 .venv/bin/python satellite/client.py "wss://${HA_TLS_HOST}:8102/audio" \
   --token-file "$BRATAN_SATELLITE_TOKEN_FILE" --capture default --playback default
 ```
 
-The reference client starts a call when invoked and closes its ALSA capture during playback. Use the ESPHome integration for the device’s local stop word.
-
-## ESPHome speakers through Home Assistant
-
-The `bratan_voice` integration routes selected local wake words on ESPHome voice speakers, such as Home Assistant Voice Preview Edition, to Bratan's turn-based speaker mode. It uses native ESPHome voice events to close capture and play the response. The device’s local stop word ends the conversation, during a reply or while the device listens; Voice PE needs the [Bratan firmware](#voice-pe-firmware-with-a-bratan-wake-word) to hear it while listening, and hears it from about two seconds into a reply. Each reply asks the device to continue the conversation natively, so it reopens its microphone as soon as the reply has played, after any delay the device is configured to wait. If playback failed or the device has not reopened within 1.5 seconds, the bridge reopens it with a silent announcement. A reply that ends early because the device heard a word ends the conversation. One that ends early without a word, by the button or because the player gave up, ends it unless the device continues it within 1.5 seconds. The bridge learns which word the device heard from the device's debug log (see [Diagnostics](../docs/live.md#diagnostics)). Follow-ups within the open call stay in the same conversation. A new wake after the call ends starts a fresh conversation. Set the pause, idle and call limits in **Settings → Voice**. Other wake words use their configured Assist pipelines.
-
-Install on Home Assistant Core 2026.12 as follows.
-
-1. Pair each speaker with Home Assistant through ESPHome. Select a Bratan MicroWakeWord model on the device page. Voice PE runs only the models compiled into its firmware, so build it with the model as described in [Voice PE firmware](#voice-pe-firmware-with-a-bratan-wake-word). Home Assistant also offers models from `custom_wake_words/` in the Voice PE wake word list, but the stock firmware cannot run them, and selecting one leaves the device without a wake word. If a device offers a **Speech Processing** select, choose **Home Assistant** so it sends microphone audio to HA.
-2. Enable `satellite_listener` in the Bratan app, assign host port `8102`, and restart the app. The listener accepts `/ssl/bratan-satellite.pem` and `/ssl/bratan-satellite.key`, or the existing `/ssl/fullchain.pem` and `/ssl/privkey.pem`. For a local self-signed certificate, include `IP:127.0.0.1` as a subject alternative name on HAOS and copy the public certificate to the Core configuration directory. Keep the private key in `/ssl`.
-3. In **Bratan AI → Devices → Speakers**, select each speaker by its Home Assistant name and room and create its token. Each token is shown once and only works for the selected `assist_satellite` entity. Store each in a separate entry in `secrets.yaml`. Copy `home_assistant/custom_components/bratan_voice` into the `custom_components` directory under the HA configuration directory. Configure each speaker with its `assist_satellite` entity and native ESPHome media player from the same device. When upgrading an existing bridge, update the app first, then issue the new speaker tokens before restarting Core with the updated bridge.
-
-```yaml
-bratan_voice:
-  url: wss://127.0.0.1:8102/audio
-  ca_file: /config/bratan-satellite-ca.crt
-  speakers:
-    - satellite: assist_satellite.example_living_room_voice
-      player: media_player.example_living_room_voice
-      token: !secret bratan_living_room_token
-      wake_words: ["Братан"]
-      prime_ms: 400
-      wake_sound_ms: 700
-    - satellite: assist_satellite.example_office_voice
-      player: media_player.example_office_voice
-      token: !secret bratan_office_token
-      wake_words: ["Братан"]
-      prime_ms: 400
-      wake_sound_ms: 700
-```
-
-`wake_words` is required. It lists the wake phrases that go to Bratan, as the `wake_word` in each model's manifest names them, or the model's id for a device that reports only that. `wake_audio` (on by default) asks a device that can send the audio of its wake word, such as Voice PE from firmware 26.11, to send it, for the election and the [wake word checks](#wake-word-checks); set it to `false` to keep such a device's stock wake behavior. `accept_sound_ms` (1000 by default) is how long such a device's wake sound plays once Bratan accepts its word, as the Bratan Voice PE firmware plays it then; set 0 for a device that plays none.
-
-4. Restart Core. Say «Братан», ask a question, and ask a follow-up after the listening indicator returns. Say `stop` to end the conversation. With a publicly trusted certificate, omit `ca_file` and use the certificate's hostname in `url`. The speaker must be able to reach the internal Home Assistant URL for the audio announcement.
-
-Later changes to the `bratan_voice` configuration, such as a new speaker, a new token or other wake words, take effect with the `bratan_voice.reload` action (Developer tools → Actions) instead of a Core restart. A speaker whose settings changed reconnects at once, which ends a call it has open; calls on the other speakers go on. Restart Core after updating the integration's files.
-
-The integration uses private parts of Home Assistant's ESPHome entities, all named in `internals.py`. If a Home Assistant update renames one, the integration logs which one and leaves the speaker with its stock Assist pipeline until the integration is updated.
-
-Assign the speaker's room in Home Assistant to use requests such as “what's the temperature in here?” Bratan uses the `assist_satellite` entity's assigned room, falling back to the device room. Household thread selection remains shared across speakers. Renaming the device or changing its room keeps its pairing. If you change the `assist_satellite` entity ID, issue a token for the new ID and update the bridge configuration.
-
-The integration uses the native ESPHome Assist subscription in Home Assistant Core 2026.12. Check it after a Core or device firmware update. Other ESPHome speakers can use the same path if they expose native TCP microphone audio and a separate announcement player, and report native voice announcement completion. Add each speaker as another entry under `speakers` with its own pairing token.
-
-Home Assistant streams each reply to the player as FLAC while Bratan is still synthesizing it. It hands the URL to the player once `prime_ms` of audio (1.6 seconds by default) is buffered, or when a shorter reply is complete; that much buffered carries a player through a 1.5-second transport stall. Voice PE 26.9.0 started playing 0.4–0.85 seconds after receiving the URL. After an underrun it waited for more audio and finished the reply, and with `prime_ms: 400` it played a reply arriving at real-time speed in full. Players that declare FLAC announcements, such as Voice PE, receive the reply's own 24 kHz mono FLAC and resample it themselves; upsampling it to Voice PE's declared 48 kHz in Home Assistant dulled the speech. Players that declare nothing, and players that only declare other formats, receive the complete reply as a finite WAV file, as does any speaker configured with `stream: wav`. `stream: flac` forces 24 kHz streamed FLAC; a player built on libmpv 0.35.1 with FFmpeg 4.4.4 ended it with an error after the first buffered second and also failed the next announcement, so check a player that declares nothing before forcing it. The device can fetch the URL again while the announcement is active. Home Assistant removes the URL when playback ends or is stopped. The integration logs each speaker's chosen format when it attaches.
-
-Speech is transcribed live while the user talks, and the shared text agent starts speculatively after a short pause. Bratan saves the turn, allows home changes and releases the reply only after the configured speech pause; see the [voice lifecycle](../docs/live.md). The Usage view shows the estimated transcription cost and the reply synthesis charge alongside text. The dashboard uses the same voice session.
-
-[Voice PE firmware](https://github.com/esphome/home-assistant-voice-pe) · [ESPHome voice assistant](https://esphome.io/components/voice_assistant/)
-
-### Reminders on a speaker
-
-To say a due reminder, Bratan calls the integration's `bratan_voice.announce` action with the speaker's `assist_satellite` entity and a one-time announcement id. The integration opens a call to Bratan with that speaker's token and asks for the announcement. The idle device plays it as a native voice announcement that starts a conversation, so the device reopens its microphone afterwards and the reminder can be postponed, marked done or cancelled. A failed announcement hands the reminder back to Bratan, which sends a push instead. Nothing else needs to be configured: update the integration and restart Core. Until then, Bratan sends speaker reminders to the phone.
-
-### Audio at wake-up
-
-Home Assistant starts queuing microphone packets as soon as it receives them after the wake request. It holds up to 24 seconds in memory while the local connection starts, then forwards the oldest queued audio first without imposing a playback-speed delay. A device that sends buffered wake audio starts each channel's stream with the audio up to the detection. The bridge separates that clip from the audio after it, logs how far the wake word stood above the background on each channel (`wake_clip`, see [Diagnostics](../docs/live.md#diagnostics)) and sends the clip to Bratan ahead of the command (see [Wake word checks](#wake-word-checks)). Home Assistant itself asks a device for that audio only when every active wake word can be verified on the server, which does not apply to Bratan's; for a speaker with `wake_audio` on, the bridge asks for it instead. Enable info logging for `custom_components.bratan_voice` to see connection time, queued audio duration and when the queue was sent.
-
-Voice PE starts streaming 300 ms into its 0.95-second wake sound, so the sound is in the first ~0.65 s of the stream despite echo cancellation. Set `wake_sound_ms: 700` for such a speaker: in the first turn Bratan neither starts the turn nor learns the room's background level from that audio, but keeps it, so a question begun over the wake sound is transcribed whole. Leave it at 0 if the wake sound is turned off. A Voice PE that sends its wake word audio lights up at once and, with the Bratan firmware, plays its wake sound only when Bratan accepts its word, about 0.3 s after the word, so only the elected speaker sounds. The bridge then ignores `wake_sound_ms`: Bratan keeps the start of the command up to the end of that sound (`accept_sound_ms`) out of the first turn's speech detection, keeps the audio, and takes the room's background level from the wake word clip.
-
-Bratan hears speech by its loudness against the room's background level, in 20 ms blocks of the microphone stream. Speech starts above `onset_ratio` times the background (4 by default) and at least `onset_floor` RMS (120), and pauses below `quiet_ratio` times it (3) and `quiet_floor` RMS (90). The defaults suit Voice PE. For a microphone that is quieter or noisier, set any of them in an optional `vad` mapping of that speaker's entry, for example `vad: {onset_floor: 100, quiet_floor: 80}`; the others keep their defaults. The `bratan_voice.reload` action applies a change.
-
-### Wake word checks
-
-Voice PE from firmware 26.11 can send the audio of its wake word with the wake request: about two seconds up to the detection on each microphone channel. It then waits up to two seconds for a verdict on the word and shows an error if none comes. For a speaker with `wake_audio` on, the bridge asks for that audio, sends it to Bratan with the nomination and streams the command after it at once. Bratan elects the speaker by it, then judges the word:
-
-- `peak`: the highest probability the device's wake word model gave during the word, from the device's debug log;
-- `oww`: an openWakeWord model for the phrase, from `/share/openwakeword/<phrase>.tflite` on the Home Assistant host, named after the phrase in lower case with its spaces as underscores (`hey_example.tflite` for “Hey Example”). It scores the processed channel with the 300 ms after the word;
-- `speech`: the highest speech probability that Silero VAD gives the processed channel of the clip.
-
-The app options `wake_check_peak`, `wake_check_oww` and `wake_check_speech` turn each judge `off`, to `shadow` (the default: its verdict is only logged) or to `enforce`. A score below an enforced judge's threshold (`wake_check_peak_threshold` 0.6, `wake_check_oww_threshold` 0.5, `wake_check_speech_threshold` 0.5) declines the word: the device returns to idle, and another speaker that heard the same word can still win. While a judge is enforced, the election waits up to 1.2 s from the first call for the verdicts. A judge without a score, such as `oww` without a model file, abstains. If Bratan has not answered within 1.6 s, the bridge accepts the word itself before the device shows its error.
-
-While it sends its wake word audio, Voice PE turns off its own voice activity check on detections, so words that the stock behavior would veto reach Bratan. `wake_check_speech: enforce` puts a speech check in its place. The models load when the app starts, so the first check is as quick as the others.
-
-**Settings → Voice → Keep wake word clips**, on by default, keeps each wake word for `wake_clip_ttl` (30 days) in the app's data, excluded from backups. Each takes about 70–100 KB: an xz-compressed stereo WAV, with the processed channel and the 300 ms after the word on the left and the unprocessed channel on the right, and a JSON record of the device's probabilities, the levels, the election, the judges' scores and how the call went. The link under the setting downloads them as a zip. `scripts/wake_eval.py` reads it and prints, for each judge and threshold, how many real wake words the judge would keep and how many false ones it would reject. A wake word counts as real when its call heard words and as false when it heard none; a CSV of labels overrides that. `--wav` writes the clips as WAV files to listen to.
-
-```sh
-python3 scripts/wake_eval.py ~/Downloads/wake-clips.zip --wav wake-wavs
-```
-
-### Voice PE firmware with a Bratan wake word
-
-`voice_pe/build.sh` builds the official Voice PE release with one extra microWakeWord model and can flash it over the network. Pass the model's `.json` manifest with its `.tflite` next to it. The script needs `uv`, `curl` and `python3`, and caches the toolchain in `~/.cache/bratan-voice-pe`.
-
-```sh
-satellite/voice_pe/build.sh path/to/model.json --upload home-assistant-voice-abcdef
-```
-
-Use the exact ESPHome node name of the Voice PE, with its device-specific suffix and without `.local`. The script uploads only to that node's `.local` hostname. To update another Voice PE on the same Home Assistant instance, use its own node name. Omit `--upload` to build an image for later use.
-
-`VOICE_PE_TAG` selects the release (default `26.11.0`, the first that can send its wake word audio), and the release's build workflow names the ESPHome version. The script pins the release's `dev` references to that tag. The firmware keeps the device name, Wi-Fi and the encryption key that Home Assistant set, so the device stays paired. On the first connection after flashing it makes the Bratan model the active wake word. The stock firmware hears `stop` only while it speaks, from about two seconds into a reply. This build also hears it while listening and while the answer is prepared, from a second after listening starts, and hands it back to the stock timing when a reply starts: left on from listening, the English `stop` model stopped replies within their first second. After that, changes made in Home Assistant persist. The model keeps its manifest cutoff, and **Wake word sensitivity** applies to the stock models only. The build removes the stock firmware update entity, because installing Nabu Casa's build would remove the Bratan wake word. Rebuild with a newer `VOICE_PE_TAG` instead. To return to stock firmware, flash the release's `home-assistant-voice-esp32s3.ota.bin` with ESPHome OTA.
-
-`ESPHOME_VERSION` builds the release with another ESPHome version than its workflow names. A Voice PE prerelease can be built on an ESPHome beta and take some components from an ESPHome commit until a release includes them: 26.11.0 takes `api`, `micro_wake_word` and `voice_assistant` from the commit of the wake word audio change. With `ESPHOME_VERSION` the script drops such sources, so those components come from the chosen release. If that release lacks a feature the configuration uses, the build fails validation. `ESP_IDF_VERSION` pins the ESP-IDF framework instead of the version the chosen ESPHome release recommends, such as 5.5.6, which 26.11.0 was built with. ESPHome 2026.12 and newer keep ESP-IDF in a cache shared by every project on the machine; `ESPHOME_ESP_IDF_PREFIX` moves it. The script prints where the image is.
-
-```sh
-ESPHOME_VERSION=2026.12.1 ESP_IDF_VERSION=5.5.6 satellite/voice_pe/build.sh path/to/model.json
-```
-
-The Bratan build keeps two seconds of wake word audio instead of the stock 1.5 s, which an openWakeWord check needs. With wake word audio, the stock firmware plays no wake sound; the Bratan build plays it when Bratan accepts the word, unless **Wake sound** is off.
+The client calls in when it starts and closes its microphone while a reply plays. It has no stop word. Turn on **Save conversations from home speakers** to see its calls in Chat.
 
 ## Satellite audio protocol
+
+The app and the integration speak the same protocol version; update them together.
 
 | Step | Wire format |
 | --- | --- |
 | Connect | `wss://<host>:8102/audio`, subprotocol `bratan-satellite.v2`, header `Authorization: Bearer <pairing token>` |
-| Nominate | One JSON text frame `{"type":"wake","confidence":720}`. Confidence is an integer 0–1000. For a Home Assistant speaker, include `speaker_entity` set to the `assist_satellite` entity tied to its token. Optional: `wake_sound_ms` (0–3000); `vad`, an object with any of `onset_ratio`, `quiet_ratio`, `onset_floor` and `quiet_floor`, where a value that is missing or out of range keeps Bratan's default; and `wake`, what the speaker knows of its wake word: `word` (the phrase), `average` and `peak` (its model's sliding-average and highest probability, 0–1), `cutoff` (the model's threshold), `clip` (`true` when the wake word clip follows) and `sound_ms` (how long the device's wake sound plays once its word is accepted, 0–3000). |
-| Wake clip | A speaker that nominated with `clip: true` starts sending without waiting for `ready`: one text frame `{"type":"wake_clip","bytes":[<channel 0>,<channel 1>]}` with the clip's size on each channel (even, at most 5 s; 0 without a second channel), then binary frames of at most 8 KiB with channel 0's clip, channel 1's clip and the command as in Listen. A frame may hold the end of one part and the start of the next. Bratan reads them while it chooses a speaker. |
-| Announce | Instead of nominating, a Home Assistant speaker that Bratan asked to say a reminder sends `{"type":"announce","announcement":"<id>","speaker_entity":"<entity>"}`. After `ready`, a `reply` with its audio follows at once. Send `playback_started` when the device starts playing it and `playback_failed` if it cannot; then the call continues as after any reply. |
-| Wait | `skip` means close silently; its `reason` says why: `election` (another speaker heard the word better), `wake_check` (an enforced judge declined the word), `voice_active` (a conversation is under way) or another reason. `ready` means begin sending audio. Keep a short post-wake buffer on device and flush it only after `ready`, unless the wake word clip is being sent. |
-| Listen | Send mono 16 kHz signed PCM16 little-endian. Prefer 20–40 ms per frame. On `processing`, stop sending microphone audio. |
-| Reply | After `reply`, mono 24 kHz signed PCM16 little-endian frames arrive while the reply is synthesized. Playback may start before `audio_end`, which marks the end of the reply. |
-| Resume | Send `playback_finished` when the device reports completion or local stop, then `listen` when capture actually reopens. |
-| Close | `error` and `closed` end the call; an `error` may carry a `code` such as `spending_cap`. A `stop` text frame closes the conversation. |
-
-The app and Home Assistant bridge use the same protocol version and should be upgraded together.
+| Nominate | One JSON text frame `{"type":"wake","confidence":720}`, with an integer confidence from 0 to 1000. A Home Assistant speaker adds `speaker_entity`, the `assist_satellite` entity of its token. Optional: `wake_sound_ms` (0–3000); `vad`, with any of `onset_ratio`, `quiet_ratio`, `onset_floor` and `quiet_floor` (a missing or out-of-range value keeps Bratan's default); and `wake`, what the speaker knows of its wake word: `word` (the phrase), `average` and `peak` (its model's sliding-average and highest probability, 0–1), `cutoff` (the model's threshold), `clip` (`true` when the wake word audio follows) and `sound_ms` (how long the wake sound plays once the word is accepted, 0–3000). |
+| Wake clip | A speaker that nominated with `clip: true` sends at once, without waiting for `ready`: a text frame `{"type":"wake_clip","bytes":[<channel 0>,<channel 1>]}` with the size of each channel's clip (even, at most 5 seconds; 0 without a second channel), then binary frames of at most 8 KiB: channel 0's clip, channel 1's clip, then the command as in Listen. A frame may hold the end of one part and the start of the next. |
+| Announce | Instead of nominating, a Home Assistant speaker that Bratan asked to say a reminder sends `{"type":"announce","announcement":"<id>","speaker_entity":"<entity>"}`. After `ready`, a `reply` with its audio follows at once. Send `playback_started` when the device starts playing it, or `playback_failed` if it can't; the call then goes on as after any reply. |
+| Wait | `skip` means close quietly. Its `reason` says why: `election` (another speaker heard the word better), `wake_check` (an enforced check declined the word), `voice_active` (a conversation is under way) or another reason. `ready` means start sending audio. Keep a short buffer of what follows the wake word on the device, and send it only after `ready`, unless the wake word audio is being sent. |
+| Listen | Send mono 16 kHz signed 16-bit little-endian PCM, preferably 20–40 ms per frame. On `processing`, stop sending microphone audio. |
+| Reply | After `reply`, mono 24 kHz signed 16-bit little-endian PCM frames arrive while the reply is synthesized. Playback may start before `audio_end`, which marks the end of the reply. |
+| Resume | Send `playback_finished` when the device reports that playback finished or was stopped, then `listen` when the microphone has actually reopened. |
+| Close | `error` and `closed` end the call; an `error` may carry a `code` such as `spending_cap`. Send a `stop` text frame to end the conversation. |

@@ -27,8 +27,8 @@ household speaks: type in the dashboard, or talk to speakers around the home.
   are out of its reach.
 - **Remembers and reminds.** Teach it nicknames, preferences and routines. Reminders arrive on
   your phone, or a speaker says them in the room you named.
-- **Honest about cost.** The Usage page shows what OpenAI actually charged, down to each turn, and
-  local caps ($1 a day and $10 a month by default) stop runaway spending.
+- **Honest about cost.** Bratan shows what OpenAI actually charged, down to each conversation,
+  and local caps ($1 a day and $10 a month by default) stop runaway spending.
 
 ## Things to ask
 

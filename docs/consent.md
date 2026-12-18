@@ -1,45 +1,44 @@
 # Explicit consent
 
-Text chat and voice transcripts use the same home-agent permission checks. With household
-recording off, a pending review and the latest approved frame remain scoped to the current
-voice session. See the [voice lifecycle](live.md) for turn boundaries and timeouts.
+Some actions run only when the message that asks for them clearly consents:
 
-`Accept explicit consent` runs a separate bounded model call with only the current user message,
-the exact validated action plan and, when applicable, one recent pending plan's original user
-request. It receives no memories, tool outputs or conversation prefix. Labels in the plan
-are data. A direct request may authorize an action; a hypothetical, quotation or partial approval
-does not authorize the entire plan. Ambiguity, malformed output, missing verbatim evidence,
-provider errors and timeouts leave a review card. The checker adds one model call and uses the
-same API budget and accounting as other requests.
+- changes to a type of device set to **Accept explicit consent in chat or voice** in **Devices →
+  Permissions**;
+- a new camera frame, by default, and switching a camera on;
+- Home Assistant setup changes;
+- a web search that would share private details from your home.
 
-The backend verifies the returned plan hash and exact quotes from the current message. It issues
-a grant bound to that actor, request and full plan, valid for 90 seconds and usable once. Before
-dispatch it claims a durable receipt and rechecks current entity identity, room, group membership,
-camera binding, capabilities and permissions. Results and consent evidence are saved with the
-conversation. A failed or uncertain execution cannot reuse the grant or receipt.
+## How the check works
 
-Short replies such as “yes, I approve” can refer only to the single unexpired pending review from
-the preceding turn of that thread and actor. An intervening turn, changed plan, expired review or
-archived conversation prevents that reuse. A new review supersedes previous pending reviews in
-the same thread. Older user requests alone never provide new consent. Consent classification is
-model-based; exact quote/hash validation does not prove that its semantic interpretation is correct.
+A separate model call checks your current message against the exact plan, for text and voice
+alike. When you answer a waiting confirmation card, it also sees that card's plan and request, and
+for "here" it gets the speaker's room. It sees no memories, tool results or earlier conversation.
+A direct request counts as consent; a question, a hypothetical, a quotation, a refusal or a
+partial approval doesn't.
 
-`Always ask with a button` keeps manual confirmation mandatory and existing `confirm` rules retain
-that behavior. `Disabled` blocks execution. Ordinary controls still default to `Run immediately`;
-cameras default to `Accept explicit consent`. Camera capture and power-on are separate actions:
-asking to describe a new frame authorizes one frame to OpenAI, while switching on the camera also
-needs permission. A switch already on contributes no power change to the plan.
+The check must quote your message word for word. Bratan verifies the quotes and the plan's hash,
+then issues a single-use grant for you and this exact plan, valid for 90 seconds. Just before the
+plan runs, Bratan checks again that its devices and permissions haven't changed. The consent
+evidence is saved with the conversation.
 
-## Camera power controls
+If the check is unsure, fails or takes more than 12 seconds, a device or camera change gets a
+confirmation card instead, and a setup change or private search isn't made. The check is one more
+model call, counted in the spending caps. It is a model's judgment: the quotes and the hash prove
+what it approved, not that it understood you.
 
-In **Devices → Inventory**, expand a camera and select **Camera power control**, then save. The binding stores
-the switch's stable registry identity in the installation's SQLite data and private TOML export.
-It supports template switches and switches from another HA integration without code changes.
-Execution still requires a registered, enabled individual switch with a supported turn-on action.
-Unavailable or changed bindings fail closed. Without a binding, only a switch on the same HA
-device is accepted. A device relationship alone never supplies user permission.
+## Short replies
 
-`tests/test_live_model.py` checks the reviewer on the real model with synthetic plans only:
-Russian and English grants, partial permission, pending replies, negation, quotations and
-reviewer-injection attempts, with zero physical device calls. It runs only when
-`BRATAN_LIVE_KEY_FILE` names a file that holds an OpenAI API key.
+"Yes, go ahead" can approve only the single confirmation card from your previous turn in the same
+chat, within its 90 seconds. Earlier requests never count as new consent.
+
+## Cameras
+
+Looking through a camera and switching it on are separate actions, each with its own permission.
+A clear request for a new frame allows sending one frame to OpenAI.
+
+To choose a camera's power switch, expand the camera in **Devices → Inventory** and set **Camera
+power control**. Any single switch that can turn on works, including a template switch. Without
+one, Bratan only uses a switch on the camera's own device. If the switch becomes unavailable or
+changes, the capture fails safely.
+
+`tests/test_live_model.py` tests the check on the real model, with synthetic plans only.

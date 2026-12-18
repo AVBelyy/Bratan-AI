@@ -1,98 +1,93 @@
-# Historical analysis
+# History analysis
 
-`analyze_history` operates on discovered entity handles or exact discovered entity IDs, normalized to stable handles. It uses HA recorder statistics or bounded recorded-state intervals, never SQL against HA's database. The new bounded raw-history action requires Home Assistant 2026.12 or later.
+Bratan answers questions about the past from Home Assistant's recorder, such as "how much
+electricity did we use this week compared to last week?" or "how long was the heater on
+yesterday?". It reads the recorder's statistics and recorded states through Home Assistant's own
+API, never its database. Recorded states need Home Assistant 2026.12 or newer, which added the
+bounded `recorder.get_history` action.
 
 ## Queries
 
-Supply `targets`, `period` and `analysis` for a new request. Unused `previous_result`, `transforms` and `allow_approximation` may be null; `refresh` is false by default. Tool schemas enumerate each operation and its fields.
+The model calls `analyze_history` with up to four targets (entities from the catalog), a period,
+an analysis and optional transforms. Every period includes its start and excludes its end.
 
-Periods are explicit:
+| Period | Meaning |
+| --- | --- |
+| `all_available` | Everything the recorder kept; single values only |
+| `interval` | A time-zone-aware start, and an end that defaults to now |
+| `rolling` | The last so many hours |
+| `calendar` | This or an earlier hour, day, week, month or year, in Home Assistant's time zone or another one. A current period ends now. Weeks start on Monday, and days and months follow daylight saving time. |
 
-- `all_available`: scalar statistics over all retained time, with no invented lower bound.
-- `interval`: timezone-aware `start` and optional `end` (now when null).
-- `rolling`: elapsed `hours`, ending now.
-- `calendar`: `unit` (hour/day/week/month/year), `offset` (0 current, -1 previous), and optional IANA `timezone` (null or `home` uses HA time). Current calendar periods end at now. Weeks start Monday. Calendar days and months respect daylight saving time.
+| Analysis | Result |
+| --- | --- |
+| `aggregate` | Metrics over the period: `min`, `max`, `mean`, `time_mean`, `change`, `last` |
+| `series` | The same metrics per `5minute`, `hour`, `day`, `week` or `month` |
+| `duration` | How many seconds a condition held, such as "on" or "above 25" |
+| `transitions` | How many times the state changed, optionally from and to given states |
 
-Every resolved interval is half-open: start is included and end is excluded.
+- `min` and `max` come from every recorded value, not from sampled graph points.
+- `mean` is Home Assistant's statistics mean, weighted by the time each value covers.
+- `time_mean` integrates the recorded states over time, so it needs recorded states.
+- `change` comes from the recorder's running sums, which handle meter resets. It is not the sum
+  of the readings.
+- `last` is the last numeric state before each period ends, or null when it is unknown or the
+  recorded states don't reach that point. It needs a bounded period. For a counter that resets
+  daily, use it rather than `max`: a late reset can leave the previous day's value in the maximum.
 
-| Analysis | Parameters and meaning |
-|---|---|
-| `aggregate` | `metrics`: min, max, mean, time_mean, change, last |
-| `series` | The same metrics, grouped into `bucket`: 5minute/hour/day/week/month |
-| `duration` | `predicate`: op eq/ne/lt/lte/gt/gte, value and unit; returns matching seconds |
-| `transitions` | Optional from_state/to_state; counts observed changes, excluding the initial state |
+A `duration` condition uses the entity's current unit. Unknown, unavailable and non-numeric
+states never count as zero or as time in the condition. If the statistics have no minimum or
+maximum, a bounded request can use recorded states instead, and the result says so.
 
-`min` and `max` retain interval extrema, rather than extrema of sampled graph points. `mean` uses HA statistics: represented interval means weighted by their represented lengths. `time_mean` integrates available raw numeric state durations and requires raw history. `change` uses HA's accumulated sums, including recorder's reset handling; it is not the sum of meter readings. Exact change series require aligned, completed statistics intervals.
-
-`last` reads the numeric raw state immediately before each requested interval ends.
-It returns null if the final state is unknown or the raw coverage does not reach
-that boundary. For a daily/resetting counter, a maximum can include the previous
-day's value before a delayed reset; the final value and reset behavior must be
-checked instead. `last` needs an explicit bounded period. Analyze raw-state metrics
-separately from compiled `mean`/`change` to preserve their semantics.
-
-If compiled min/max are unavailable, a bounded request can fall back to retained
-raw state intervals under the same source admission limits. The result labels the
-source resolution and limitation. It never turns missing statistics into a claim
-that raw history is absent, or silently replaces compiled means or accumulated sums.
-
-Numeric duration predicates must use the target's current display unit. Unknown, unavailable and nonnumeric states never become zero or observed threshold time. The bounded raw action omits historical unit attributes, so the result reports that unit consistency across historical changes cannot be verified from this source.
-
-Supported transforms run in order after the base calculation:
-
-- `subtract`: left/right columns, with a new `as` column.
-- `compare`: left/right target handles and a column; aligns buckets, checks units and preserves missing values.
-- `difference`: adjacent values of a column within each target.
-- `rolling_mean`: a column and a window in consecutive buckets, within each target.
-- `filter`: a column, op_compare and value.
-- `sort` and `top_k`: by column, ascending/descending order, and k for top_k.
-
-Missing buckets remain explicit nulls. Rolling calculations require full windows and do not bridge gaps. Numeric ranking and comparisons reject incompatible units. Derived columns cannot overwrite existing columns.
+Transforms run in order after the calculation: `subtract` (one column from another),
+`compare` (two targets, with matching buckets and units), `difference` (between neighboring
+values), `rolling_mean`, `filter`, `sort` and `top_k`. Missing buckets stay empty, a rolling mean
+needs full windows, numbers in different units are never compared, and a new column can't
+replace an existing one.
 
 ## Follow-ups
 
-Each valid query, including a budget refusal or insufficient-data response, receives a `result_ref`. The saved record contains the canonical request, resolved dates, target identities/units, source records, full base rows, transformed rows, coverage and accuracy.
+Every query, even a refused one, returns a `result_ref`. The saved result holds the request, its
+resolved dates, the targets and units, the source data, all rows, and its coverage and accuracy.
+A follow-up passes it as `previous_result`:
 
-For a correction, call `analyze_history` with `previous_result` set to that reference:
+- Fields left null keep their earlier values. A new analysis or list of transforms replaces the
+  old one, and transforms run over all rows, not only the ones shown. So asking for the top 7
+  after the top 2 still sees every row.
+- The dates stay fixed. A new period resolves another interval, and `refresh=true` resolves the
+  original period again with fresh data.
+- Source data that fits the new request is reused without asking Home Assistant again. Finer data
+  is fetched when needed: hourly records can't give five-minute results.
 
-- Null targets/period/analysis/transforms inherit their previous values.
-- A supplied analysis replaces the complete analysis specification.
-- A supplied transforms array replaces the entire pipeline over **full base rows**, not the displayed page or a previous top-k subset. An empty array clears it.
-- Dates remain frozen. Replacing period resolves another interval; `refresh=true` resolves the original relative period again and reads fresh data.
-- Compatible source records can support a changed bucket or calculation without another HA read. Finer data is fetched when needed; hourly records cannot fabricate five-minute results.
-
-For example, replace a top two with a top seven by reusing the reference and supplying the subtract/top_k pipeline again with k=7. Earlier days are still available even though the first response showed only two rows.
-
-`read_history_result(result_ref, offset)` reads pages without contacting HA. `next_offset` indexes the complete computed result. Recent references and query metadata enter conversation context through ordinary saved observations; `recall_context` retrieves older observations. This works independently of Debug mode and after app restarts. Private and household references obey the same thread access checks as their conversations, including soft deletion and restoration.
-
-When household voice recording is disabled, voice results and their query evidence stay in bounded session memory and disappear when the session ends. They are not written to conversation storage.
+`read_history_result` pages through the full result without asking Home Assistant. Saved results
+follow their chat's access rules, including Trash, and survive restarts. In a speaker call that
+isn't saved, results stay in memory and disappear when the call ends.
 
 ## Accuracy and coverage
 
-Responses distinguish:
+Each result states its `status` (`ok`, `needs_narrowing`, `insufficient_data`, `unsupported`, or
+`expired` once the saved data was evicted), the requested and covered periods, the coverage for
+each target, and its accuracy: the source's resolution, whether it was approximated, and how
+precise event times are. Statistics don't keep the exact time of an event. Partial statistics at
+the edges of a period are filled from recorded states when available; approximating them needs
+the model to ask for it. Coverage shows what was recorded, which doesn't prove the device was
+observed without gaps. A result never presents incomplete input as finished, and says when the
+answer shows only some of its rows.
 
-- status: ok, needs_narrowing, insufficient_data, unsupported; expired when cached rows have been evicted.
-- requested_period: the exact resolved query bounds and timezone.
-- effective_period: first/last represented source intervals when known; null for scalar statistics that do not expose them.
-- coverage: retained interval coverage per target, including partial and unknown. This does not prove uninterrupted physical observation.
-- accuracy: source resolution, approximation flag, mean semantics and occurrence-time precision.
-- input_truncated: false; incomplete budget-limited input is never presented as a finished calculation.
-- output_truncated: whether the displayed page omits computed rows.
+## Limits
 
-Statistics do not preserve exact occurrence times. Source precision is never silently changed. Partial statistics boundaries use bounded raw edge intervals when available; approximation requires explicit opt-in. Missing raw edges are reflected in coverage. All-time scalar statistics cannot report first-record dates or gaps; fresh states supplement min/max while mean/change cover compiled statistics.
+Bratan sets these limits; the model can't raise them.
 
-## Resource limits
+- At most 4 targets, 8 transforms, 8,192 records per calculation and an estimated 16,384 source
+  records per turn.
+- Recorded states are read with `recorder.get_history` without truncation. There is no fallback
+  to unbounded history requests.
+- One history read runs at a time, with a 10-second deadline. After a read fails or times out,
+  reads pause for 30 seconds, because Home Assistant may still be running the query.
+- Calculations run in a separate worker process, each with 2 seconds of time and CPU, 256 MiB of
+  memory on Linux, and 2 MB of input and output.
+- An answer holds at most 40 rows and 10 KB; the rest stay available by reference.
+- Saved results take at most 48 MB on disk, or 12 MB per unsaved speaker call. An evicted result
+  keeps its request, so a follow-up can run it again.
 
-The server owns the limits; model arguments cannot raise them:
-
-- At most four targets, eight transforms, 8,192 prepared records per calculation and 16,384 estimated source records per turn.
-- Series admission accounts for hourly/five-minute source work and bounded raw edge reads, not just returned day/month buckets.
-- Raw reads use recorder.get_history with allow_truncation=false and its SQL-backed 1,000-record-per-entity limit. No fallback to an unbounded REST history fetch occurs.
-- One heavy history read at a time, with source-call limits per turn and a 10-second client deadline. A failed/timed-out HA read enters a cooldown because cancelling the client cannot guarantee cancellation of HA's database executor.
-- Computation runs in a separate worker process that the app keeps between calculations and uses for one at a time. Each calculation has a two-second wall deadline and a two-second CPU budget; Linux additionally limits the worker's address space to 256 MiB. A calculation that overruns, fails or is cancelled ends the worker, and the next calculation starts a new one. Worker input/output is capped at 2 MB each.
-- Responses contain at most 40 rows and 10 KB. Full rows remain available by reference.
-- Cached datasets are capped at 48 MB on disk or 12 MB per unrecorded speaker session. Eviction preserves the canonical request so a follow-up can rerun the original period, subject to current data availability.
-
-All-time native scalar queries avoid transferring the source series; HA does not expose their scan size or a server-side execution deadline. The tool reports an unknown source-row estimate for this path rather than inventing one. These limits are admission controls, not a guarantee that every HA database query completes within a particular latency.
-
-Oversized requests return needs_narrowing before expensive source loading. No unrestricted background jobs are launched. A smaller period or fewer targets requires an explicit revised query; the tool never changes them silently.
+A request over these limits returns `needs_narrowing` before any expensive read. Bratan never
+narrows a request on its own: a smaller period or fewer targets takes a new query.

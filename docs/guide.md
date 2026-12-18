@@ -1,242 +1,191 @@
 # Bratan AI guide
 
-How to install, set up and run Bratan on Home Assistant OS. The [README](../README.md) gives the
-overview. These documents go deeper: [voice conversations](live.md), [room
+How to install, set up and use Bratan on Home Assistant OS. The [README](../README.md) gives the
+overview. These docs go deeper: [voice conversations](live.md), [room
 speakers](../satellite/README.md), [explicit consent](consent.md), [history analysis](history.md)
 and [agent context](agent-context.md).
 
 ## Install
 
-Add this repository to Home Assistant with the **Add app repository** button in the README,
-then install **Bratan AI**. Each published GitHub release carries the same **Install Bratan AI**
-button. To run your own changes, see [Install a local build](#install-a-local-build).
+Add this repository to Home Assistant with the **Add app repository** button in the README, then
+install **Bratan AI**. Each GitHub release has the same button. To run your own changes, see
+[Install a local build](#install-a-local-build).
 
 Some features need Home Assistant 2026.12 or newer: setup changes and automation diagnostics
-through [MCP](#home-assistant-mcp), the bounded raw history behind [history
-analysis](history.md), and the [speaker integration](../satellite/README.md).
+through [MCP](#home-assistant-mcp), raw history in [history analysis](history.md), and the
+[speaker integration](../satellite/README.md).
 
 ## First start
 
-1. Start the app and open **Web UI** as a Home Assistant administrator. **Devices → Inventory**
-   fills automatically, even before you add an OpenAI key.
-2. Open **Settings → OpenAI** to save your API key, enter model IDs, and set reasoning effort
-   and the reply limit (the most tokens one model call may write, reasoning included). The text
-   model defaults to `gpt-6-luna`. Choose models compatible with Responses for text, Realtime for
-   streamed audio, and Audio Transcriptions for fallback recognition. Edit the local spending
-   limits in **Usage**.
-3. Add an OpenAI Admin key under **Settings → OpenAI** as well, so that **Usage** shows what
-   OpenAI charged. An organization owner creates it on the OpenAI platform under **Settings →
-   Organization → Admin keys**: choose **Restricted** permissions, set **Usage API** to
-   **Read**, and leave every other permission at **None**. Bratan checks the key with OpenAI
-   before it saves it.
-4. Open **Chat** and use **Start voice** over HTTPS to start a voice conversation in the
-   selected thread. See the [voice lifecycle](live.md).
+1. Start the app and open its **Web UI** (administrators only). **Devices → Inventory** fills in
+   by itself, even before you add an OpenAI key.
+2. In **Settings → OpenAI**, save your OpenAI API key. The same page picks the models, reasoning
+   effort and reply limit.
+3. Add an OpenAI Admin key there too, so that **Usage** shows what OpenAI charged. An
+   organization owner creates it on the OpenAI platform under **Settings → Organization → Admin
+   keys**, with **Restricted** permissions: **Read** for **Usage API**, **None** for the rest.
+4. Open **Chat** and ask away. Over HTTPS, **Start voice** starts a voice conversation.
 5. To talk to Bratan from speakers around the house, set up [room
    speakers](../satellite/README.md).
 
 ## Permissions and cameras
 
-**Devices → Permissions** lists the device types discovered from Home Assistant's service and
-entity registries. Ordinary explicit commands run immediately by default. Each type can instead
-use one of these rules:
+**Devices → Permissions** sets what Bratan may change, for each type of device:
 
-- **Accept explicit consent in chat or voice** independently checks the user's message against
-  the exact plan.
-- **Require a button in Chat** requires a click.
-- **Block** prevents changes.
+- **Run immediately** (the default).
+- **Accept explicit consent in chat or voice**: the change runs only if your message clearly asks
+  for it; otherwise a confirmation card appears. See [explicit consent](consent.md).
+- **Require a button in Chat**: every change waits for a click on its card.
+- **Block**: Bratan can't change it.
 
-Existing **Ask first** rules keep requiring a button. **Room exceptions** give a device type a
-different rule in one room. **Default devices or groups** sets the target for commands that
-name a device type without a room.
+**Room exceptions** give a type a different rule in one room, and a device without a room follows
+its type's strictest rule. **Default devices or groups** picks what "turn on the lamp" means when
+you name no room. Cards for requests made on a speaker appear in Chat for 90 seconds.
 
-Cameras default to accepting explicit consent for one frame sent to OpenAI; switching a camera
-on also needs permission. Expand a camera in **Inventory** to bind its **Camera power
-control**, including a template switch. See [explicit consent and camera
-binding](consent.md).
+Cameras can't be set to **Run immediately**. By default, a clear request sends one frame to
+OpenAI, and a less clear one brings a card. Switching a camera on is a separate change with its
+own permission; choose the switch under **Camera power control** in **Devices → Inventory**.
 
 Bratan never operates locks, alarm panels, sirens, buttons, updates, scripts, scenes,
-automations, or covers that are garage doors, doors or gates.
+automations, or garage doors, doors and gates.
 
 ## The home catalog
 
-The app creates `/data/bratan.sqlite3` and `/data/inventory.toml` on startup. No setup script
-is needed. Home Assistant registry events refresh the inventory after devices are added, moved,
-renamed or removed. **Devices → Inventory** shows the current catalog, downloads the private
-TOML, and lets you change labels, areas and notes. Edits follow a registered entity through
-renames. Removed entities disappear from results, and their edits remain available to clear.
+Bratan reads Home Assistant's registries, services and dashboards when it starts, and again
+whenever entities, devices, rooms or dashboards change. Nothing needs to be exposed to Assist.
+Each turn, the model gets a compact catalog of the home without states, and reads states with
+tools. See [agent context](agent-context.md).
 
-Bratan gives the model a compact catalog from Home Assistant's services, areas, entity
-metadata, device links and dashboard cards. Custom dashboard measurements are included,
-including counters without a standard device class. The model resolves language and selects
-exact targets. Entity search covers identifiers, labels, devices, integrations and dashboard
-paths, with optional room, type, class and device filters. Period-specific counters use their
-current readings. `control_home` validates exact device plans, permissions and capabilities
-before execution. See [agent context and tools](agent-context.md).
+**Devices → Inventory** shows the catalog. There you can give an entity your own label, room and
+note for Bratan without changing Home Assistant, and your edits follow it through renames.
+**Download TOML** exports the catalog with your edits; keep that file private.
 
 ## Conversations
 
-Text and voice share one agent. Threads retain timestamped tool results and approved camera
-frames separately from debug traces. Recent evidence is included automatically;
-`recall_context` retrieves older or larger observations from the same conversation. Read
-references survive turns and refresh the entity's current state. Follow-ups can inspect a saved
-image; `request_camera` checks consent when a new frame is needed. Short spoken or typed
-approvals can confirm a recent pending plan in the same conversation. Deleted threads can be
-restored from **Trash**. How long all of this is kept is under [Data and
-privacy](#data-and-privacy).
+Chat and voice use the same agent. A chat keeps its turns, tool results and camera frames, so
+follow-ups can build on them. Deleted chats go to **Trash**, where you can restore them until
+they expire.
 
-`analyze_history` answers questions about the past with aggregates, calendar series, state
-durations, transition counts and bounded transformations. It accepts timezone-aware calendar
-ranges, and its minimum and maximum come from all recorded states rather than sampled graph
-points. It estimates source work before reading Home Assistant, preserves coverage and
-precision, and saves the full base result with its query. Follow-ups reuse `previous_result` to
-correct an analysis, change periods or replace top-k without losing omitted rows. Saved threads
-survive restarts; unrecorded speaker sessions keep their results in session memory only. See
-[history analysis](history.md).
+Memories hold nicknames, preferences and routines, shared by Chat and voice. Ask Bratan to
+remember something, or edit memories in **Settings → Memories**. **Settings → Prompt and tools**
+edits the system prompt and turns tools on or off.
 
-## Memories, instructions and tools
+## Web search
 
-Approved memories are shared across chat, dashboard voice and home speakers, and included
-without keyword filtering. Save nicknames, preferences and routines in **Settings → Memories**;
-extra memory pages load on demand.
+When its home tools can't answer, Bratan can search the web through OpenAI, once per turn. The
+query uses only words from your message, unless you explicitly ask to share details from your
+home. After a search, the turn can't change anything.
 
-**Settings → Prompt and tools** edits the shared agent instructions and the parallel tool
-setting. Parallel reads are bounded. **Tools and schemas** on the same page shows each tool's
-input and output schemas and controls its availability.
-
-## Web search location
-
-**Settings → Location** sets the place for local web searches that name none, such as the
-weather or places nearby: **Off** (Bratan asks where to search), the **Home Assistant home
-zone**, or a **Manual location** with a city and a public landmark. A search that names a place
-uses that place. [Data and privacy](#data-and-privacy) lists what a search sends.
+**Settings → Location** sets where local searches look, as for the weather: **Off** (the default:
+Bratan asks), the **Home Assistant home zone**, or a **manual location**. A search that names a
+place uses that place.
 
 ## Voice
 
-A speaker keeps its context while the call stays open. Once the call ends, the next wake starts
-a new conversation. **Settings → Voice** controls the listening timeout and whether to save
-speaker conversations in Chat. It also lists the languages spoken at home, as codes such as
-`en`, `es` or `zh`, which speech recognition favors when the audio is unclear, and the stop
-words: a turn that says only one of them ends the conversation. Both lists start empty; OpenAI
-checks the language codes when you save them. See the [voice lifecycle](live.md) and [room
-speakers](../satellite/README.md).
+A voice conversation keeps its context until the call ends. **Settings → Voice** sets the pause
+that ends your turn, how long Bratan listens after a reply and the longest call (see [voice
+conversations](live.md)), and:
 
-## Replies and debug traces
-
-Assistant replies support Markdown in streaming chat, saved threads, voice captions and camera
-descriptions. The parser is bundled locally; raw HTML is displayed as text, image URLs do not
-load automatically, and links open in a separate tab. User messages and debug traces remain
-literal text.
-
-Chat records model requests and responses and tool calls and results in SQLite for every saved
-turn. Parts that repeat from turn to turn, such as the instructions, tools and home catalog,
-are stored once. The app option `trace_ttl` sets how long these traces are kept. **Chat →
-Conversation options → Show debug traces** shows a timeline of model rounds, tool calls and
-results for new and saved turns. Conversation context and tool definitions stay collapsed;
-repeated input prefixes are grouped separately. Expand individual system, developer and
-conversation messages, browse structured results, filter events, or open syntax-highlighted
-full JSON and copy a message or the complete trace. Saved action failures include their reason.
-
-## Home Assistant MCP
-
-Optional Home Assistant MCP supplies exposed-entity summaries through `read_home`; exact
-readings and device execution retain their registry-backed paths. Enable Home Assistant's MCP
-integration with **Device control** and **Read-only**. Bratan uses its existing app access and
-falls back to registry reads if MCP is unavailable. See the [MCP
-backend](agent-context.md#mcp-backend).
-
-With the native MCP integration on Home Assistant 2026.12 or newer, administrators in Chat and
-dashboard voice can move or rename devices, add existing labels, and create, rename or add
-aliases to rooms. Setup changes require an explicit request and update the shared catalog.
-Automation diagnostics read configuration and retained traces. These operations use a limited
-selection of tools from Home Assistant's administrative MCP endpoint. Home-speaker sessions
-have their existing household tools.
+- **Languages spoken at home**: codes such as `en`, `es` or `zh` that speech recognition favors
+  when the audio is unclear.
+- **Stop words**: a turn that says only one of them ends the conversation.
+- **Save conversations from home speakers** in Chat, off by default.
+- **Keep wake word clips**, on by default (see [wake word
+  checks](../satellite/README.md#wake-word-checks)).
 
 ## Reminders
 
-Ask in Chat or on a speaker, for example “remind me tomorrow evening to go to the store”.
-Bratan schedules the reminder in Home Assistant's time zone and sends it as a push to the
-recipient's phones through the Home Assistant Companion app. In Chat, “me” is the person linked
-to your Home Assistant user. A speaker cannot tell who is talking, so its reminders go to the
-only person with a phone, or Bratan asks whom to remind. Bratan finds a person's phones through
-their device trackers and uses each phone's `notify.mobile_app_*` service, or its notify entity,
-which carries only the title and text.
+Ask in Chat or on a speaker, for example "remind me tomorrow evening to go to the store".
+Reminders fire once; there are no repeating ones.
 
-A reminder plays on a speaker only when you name the room to say it in (“remind me in the
-study …”) or ask for the speaker (“… on the speaker”); on a speaker, that means the speaker you
-are talking to. If the room has no paired speaker, Bratan asks for another room and creates
-nothing. For a speaker reminder the agent also writes the sentence to say, in the language of
-the conversation. When the reminder is due, the speaker plays a chime and that sentence in its
-reply voice, then listens, so you can postpone the reminder, say it is done or cancel it. The
-phone also gets a quiet push as a record. A reminder that is an hour late, a speaker that is
-offline or busy for two minutes, a recipient who is away from home, or failed speech synthesis
-sends a push with sound instead.
+A reminder arrives as a push on the recipient's phones, through the Home Assistant Companion app.
+In Chat, "me" is the person linked to your Home Assistant user. A speaker can't tell who is
+talking, so its reminders go to the only person with a phone, or Bratan asks whom to remind.
 
-The agent marks a push quiet, normal or urgent (time-sensitive on iOS) and can pick an MDI
-icon. A push adds no words of its own: a late one shows ⏰ and the time it was due, and the one
-after a speaker reminder shows 🔊 and the room. **Reminders** lists upcoming reminders and how
-recent ones were delivered, and cancels them. It also sets the times for “morning”,
-“afternoon”, “evening” and “night”, the most urgent push the agent may send, and the push that
-follows a speaker reminder. Speaker reminders need the current `bratan_voice` integration; see
-[reminders on a speaker](../satellite/README.md#reminders-on-a-speaker).
+A speaker says the reminder instead when you name its room ("remind me in the study…") or ask
+for "the speaker". When it's due, the speaker chimes, says it and listens, so you can postpone it
+(by 10 minutes unless you name a time), mark it done or cancel it; the phone gets a quiet push as
+a record. If the reminder is over an hour late, the speaker is offline or busy for two minutes,
+the recipient is away, or speech fails, the phone gets a push with sound instead.
+
+The **Reminders** page lists upcoming reminders, which you can cancel, and the last 7 days'
+deliveries. Its **Delivery** settings set the times for "morning", "afternoon", "evening" and
+"night", the most urgent push the agent may send, and the push after a speaker reminder.
+
+## Home Assistant MCP
+
+Home Assistant's MCP server (the **Model Context Protocol** integration) is optional. Bratan
+reaches it with its own app access and needs no extra key.
+
+- With the integration's main URL set to **Device control** and **Read-only**, Bratan can ask it
+  for a summary of the exposed entities in a room or of a type. Exact readings and all device
+  changes go through Bratan's own path.
+- On Home Assistant 2026.12 or newer, Chat can also move or rename devices, add existing labels to
+  them, and create, rename or add aliases to rooms, when you ask explicitly. It can read an
+  automation's configuration and recent runs to explain why it did or didn't run. Speakers can
+  do neither.
+
+See [agent context](agent-context.md#home-assistant-mcp) for the tools Bratan uses.
+
+## Debug traces
+
+Each saved turn keeps a debug trace: the model's input and output, and every tool call and
+result. To see them, turn on **Show debug traces** under **Conversation options** (⋯) in Chat.
 
 ## Data and privacy
 
-The installation stores the encrypted API and Admin keys and their separate master key in the
-Home Assistant app data directory. Treat full backups as sensitive. Audio passes through memory
-during requests. Confirmed camera frames and tool observations remain in the thread's SQLite
-data, including after a recoverable deletion.
+The app keeps its data in its Home Assistant data directory: chats with their tool results and
+camera frames, debug traces, memories, reminders, spending receipts, the inventory, and the
+encrypted API keys with their master key. Full backups hold all of it except wake word clips, so
+treat them as sensitive. Bratan doesn't store the audio of your requests. While **Keep wake word
+clips** is on, it keeps about two seconds of audio for each wake word.
 
-OpenAI receives microphone audio for transcription from detected speech onset (with half a
-second of lead-in) until the end of each utterance, including speech that is later discarded;
-confirmed frames during camera analysis and visual follow-ups; and selected conversation context
-and tool results for model calls. A local web search also sends OpenAI the configured search
-location: the manual city and landmark, or the Home zone coordinates with the area found for
-them. To find that area, Bratan sends the Home zone, rounded to about 100 m, to the public
-Photon geocoder (photon.komoot.io) and keeps the result until the Home zone moves.
+What leaves your home:
 
-A turn is kept for 30 days together with everything saved for it: observations, camera frames,
-action reviews and debug traces. A thread, including one in **Trash**, is deleted 30 days after
-its last turn. Finished reminders are kept for 30 days and spending receipts for 365 days. The
-app options `conversation_ttl` (turns, threads and finished reminders), `usage_ttl` (spending
-receipts) and `trace_ttl` (debug traces, at most as long as their turn) change these periods.
+- **OpenAI** gets your speech, from half a second before you start to the end of each request;
+  with every model call, the system prompt, home catalog, memories, conversation and tool
+  results; the camera frames you allow; and web searches with their location, including the
+  Home zone's exact coordinates when searches use it.
+- **Photon** (photon.komoot.io), a public geocoder, gets the Home zone rounded to about 100 m
+  when searches use the home zone.
+
+Turns, chats, finished reminders, debug traces and wake word clips are kept for 30 days, and
+spending receipts for 365 days. The [app options](#app-options) change that.
 
 ## Spending
 
-The **Usage** page shows daily and monthly spending, including transcription and reply audio.
-Bratan has no prices of its own. Every hour it reads the organization's charges from OpenAI's
-Costs API with the Admin key, and it divides each charge by the quantity OpenAI billed. It
-keeps only the resulting prices per model and kind of usage. Each call is priced from the
-usage that OpenAI reported for it, and later price changes leave that cost unchanged. Its
-receipt keeps the model, those quantities, and the conversation and turn it served, so each
-turn's tokens and cost can be totalled. A call to a model that OpenAI has not billed yet waits
-for its price.
+**Usage** shows spending per UTC day and month, by kind of usage, and each chat shows its own
+cost under its title. Bratan has no price list: every hour it reads your organization's charges
+from OpenAI's Costs API with the Admin key, and prices each call from them. A call keeps its price
+when prices change later.
 
-Local caps default to $1 per UTC day and $10 per UTC month. Unsettled provider calls, and calls
-still waiting for a price, count at their reserved amount.
+Local caps stop requests at $1 per UTC day and $10 per UTC month by default. Change them with
+**Edit limit** on the Usage page; $0 pauses all requests. Until Bratan can price a call, it counts
+toward the caps at a fixed hold: 1¢, or 10¢ with a camera frame. Without an Admin key, every call
+counts at its hold.
 
 ## App options
 
-The app's **Configuration** tab in Home Assistant holds rarely changed options, each with a
-default. A value out of range keeps its default and is logged.
+The app's **Configuration** tab in Home Assistant holds options you rarely need to change.
 
 | Option | Default | What it sets |
 | --- | --- | --- |
 | `satellite_listener` | `false` | The TLS listener for [room speakers](../satellite/README.md) |
-| `trace_ttl` | `30d` | How long debug traces are kept, in days or hours such as `12h`; at most as long as their turn |
-| `conversation_ttl` | `30d` | How long turns, threads and finished reminders are kept |
+| `trace_ttl` | `30d` | How long debug traces are kept, in days or hours such as `12h` |
+| `conversation_ttl` | `30d` | How long turns, chats and finished reminders are kept, in days or hours |
 | `usage_ttl` | `365d` | How long spending receipts are kept, in days; at least `32d` |
 | `reply_speech_seconds` | `100` | The longest spoken reply, in seconds |
-| `tentative_pause_ms` | `600` | The pause after which a voice answer is prepared, before the pause in **Settings → Voice** confirms it |
+| `tentative_pause_ms` | `600` | The pause after which Bratan starts preparing a voice answer |
 | `answer_timeout_seconds` | `25` | How long a spoken answer may take |
 | `snooze_minutes` | `10` | How long a reminder is postponed when no time is named |
-| `wake_check_peak`, `wake_check_oww`, `wake_check_speech` | `shadow` | The speaker [wake word checks](../satellite/README.md#wake-word-checks): `off`, `shadow` or `enforce` |
-| `wake_check_peak_threshold`, `wake_check_oww_threshold`, `wake_check_speech_threshold` | `0.6`, `0.5`, `0.5` | The score each wake word check accepts from |
-| `wake_clip_ttl` | `30d` | How long wake word clips are kept |
+| `wake_check_peak`, `wake_check_oww`, `wake_check_speech` | `shadow` | The [wake word checks](../satellite/README.md#wake-word-checks): `off`, `shadow` or `enforce` |
+| `wake_check_peak_threshold`, `wake_check_oww_threshold`, `wake_check_speech_threshold` | `0.6`, `0.5`, `0.5` | The lowest score each check accepts |
+| `wake_clip_ttl` | `30d` | How long wake word clips are kept, in days or hours |
 
 ## Development
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then set up, lint and
-test from the repository root:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then set up and run the
+checks from the repository root:
 
 ```sh
 uv venv --python 3.15
@@ -244,26 +193,22 @@ uv pip install -r requirements-dev.in
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check .
 node --test tests/*.test.cjs
+.venv/bin/python scripts/check_public.py --history
 ```
 
-The Node tests include the Markdown renderer's formatting and security checks. The
-[demo](../README.md#try-it-without-home-assistant) uses synthetic devices, replies and speech.
-It needs no OpenAI key and makes no paid calls.
+The last command checks the whole Git history for private data. GitHub Actions runs these checks
+on every push to `main` and builds the container. A tag `v<version>` that matches the version in
+`bratan/config.yaml` publishes images for `aarch64` and `amd64` and a GitHub release with the
+install button.
 
-`tests/test_live_model.py` checks the agent and the consent reviewer on the real model. It is
-skipped unless `BRATAN_LIVE_KEY_FILE` names a file that holds an OpenAI API key, and a run
-costs a few cents.
+The [demo](../README.md#try-it-without-home-assistant) runs a synthetic home with scripted
+replies, without voice or paid calls. `tests/test_live_model.py` checks the agent and the consent
+check on the real model with a synthetic home. It runs only when `BRATAN_LIVE_KEY_FILE` names a
+file that holds an OpenAI API key, and costs a few cents a run.
 
 ### Install a local build
 
-Copy `bratan/` into the Home Assistant host's `local_apps/bratan` directory and install it
-under **Settings → Apps → Install app → Local apps**. To update a local build, replace those
-sources and choose **Rebuild**. See Home Assistant's [local app
+Copy `bratan/` into the Home Assistant host's `local_apps/bratan` directory and install it under
+**Settings → Apps → Install app → Local apps**. To update it, replace those files and choose
+**Rebuild**. See Home Assistant's [local app
 instructions](https://contributors.home-assistant.io/apps/guides/testing/#a-real-device).
-
-### Checks and releases
-
-GitHub Actions checks the public history, lints and tests the code, and builds a
-multi-architecture image. A matching version tag publishes the image and includes a one-click
-installation link in the GitHub release. For a local Git check, run
-`.venv/bin/python scripts/check_public.py --history`.

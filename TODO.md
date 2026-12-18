@@ -1,3 +1,4 @@
 # TODO
 
-- Measure competing wake detections from speakers in different rooms. If first arrival regularly selects the worse microphone, compare a short buffered sample from each candidate for speech above its background and measure any added wake latency.
+- Walk-test the speaker election: does the nearest speaker win, and how fast (`decided_ms`)?
+- After a week of wake word clips, run `scripts/wake_eval.py` and decide which checks to enforce; first make them faster (`verify_ms` is about 2 s).

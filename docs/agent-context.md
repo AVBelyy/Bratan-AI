@@ -1,167 +1,123 @@
-# Agent context and Home Assistant tools
+# Agent context and tools
 
-Text and voice use the same backend agent. The model
-resolves language, aliases, names and ambiguity. There is no keyword-based
-preselection of entities or memories, and no local command parser that
-can expand a specific device into a room-wide action before the model runs.
+Chat, dashboard voice and speakers use the same agent. The model understands the language,
+aliases and names, and picks exact targets itself: there is no keyword matching of entities or
+memories, and no command parser that could turn a request for one device into a room-wide action.
 
 ```mermaid
 flowchart TD
-    Input["Text or voice delegation"] --> Context["Turn context"]
-    Catalog["Prompts and discovered catalog"] --> Context
-    Local["SQLite: threads and memories"] --> Context
-    Context --> Model["LLM"]
-    Model -->|Tool call| Gate["Dispatcher and validation"]
-    Gate --> Read["States and bounded history"]
-    Gate --> Act["Exact control or camera review"]
-    Gate --> Knowledge["Load knowledge or evidence"]
-    HA["HA Core, MCP and Recorder"] --> Read
-    Act -->|Verified exact commands| HA
-    Local --> Knowledge
-    Read --> Result["Tool results and observations"]
+    Request["Chat or voice request"] --> Context["Turn context"]
+    Catalog["Prompts and home catalog"] --> Context
+    Local["SQLite: chats, memories, reminders"] --> Context
+    Context --> Model["OpenAI model"]
+    Model -->|Tool call| Checks["Validation and permissions"]
+    Checks --> Read["Readings and history"]
+    Checks --> Act["Exact device changes and camera frames"]
+    Checks --> Other["Memories, reminders, web search"]
+    HA["Home Assistant: Core, MCP, recorder"] --> Read
+    Act -->|Verified commands| HA
+    Read --> Result["Tool results"]
     Act --> Result
-    Knowledge --> Result
+    Other --> Result
     Result --> Model
-    Result -->|Saved thread| Local
-    Model -->|Final answer| Input
+    Result -->|Saved chat| Local
+    Model -->|Answer| Request
 ```
 
-The language model runs through the configured OpenAI API. Catalog preparation,
-permissions, execution, historical computation and persistence run in the HA app.
-Camera capture always waits for its review; ordinary controls follow allow/confirm/block.
+The model runs on OpenAI. The catalog, permissions, device control, history calculations and
+storage all run in the app.
 
-## Context
+## What every turn includes
 
-| Included on every turn | Included when needed |
-|---|---|
-| Configured system prompt and tool-use rules | Fresh states from `read_home` |
-| Registry rooms and their registered aliases | More catalog rows through `find_entities` |
-| Compact entity metadata, stable handles and supported actions | More memories through `read_knowledge` |
-| Configured default targets | Historical analysis and result pages |
-| Approved shared memories within budget | Older observations or confirmed camera frames |
-| Bounded thread history, recent evidence and pending clarification | Action results and review cards |
-| HA clock/timezone | |
+The context starts with a part that stays the same from turn to turn, which each request caches
+explicitly:
 
-The compact catalog uses rows with named columns rather than repeating object
-keys. It carries no live states. Names, device/model/integration metadata, classes,
-units, aliases, notes, select options, dashboard paths and declared members help
-the model distinguish measurements and controls without a house-specific lexicon.
-The tool-use rules (`prompts.py`, not editable in Settings), the catalog and approved
-memories form a stable prefix that each request caches explicitly; the clock, upcoming
-reminders, the speaker room and the conversation follow it.
+- the system prompt from **Settings → Prompt and tools**;
+- the rules for using the tools, which can't be edited;
+- the home catalog: the rooms with their aliases, the configured default devices, and up to 96 KB
+  of entity rows;
+- your memories, up to 24 KB.
 
-Fresh readings render aware timestamps in HA's timezone, with the offset and zone
-explicitly included. The backend performs DST conversion; the model does not need
-to relabel UTC timestamps as local time.
+Then come the parts that change: a pending action that waits for a missing target, the clock and
+time zone, upcoming reminders, the speaker's room, the conversation with its recent results, and
+a confirmation card that is waiting for an answer.
 
-The initial entity-row budget is 96 KB. Small homes receive the complete catalog;
-larger catalogs explicitly report `complete=false`, included/total counts and a
-continuation instruction. `find_entities` browses all catalog entries with literal
-room/type/class/device/name filters and offset pagination. Filters do not infer
-translations, rank a keyword subset or authorize a write. The model can broaden
-or remove filters when needed. An exact ID/handle is revalidated against discovery.
+Each catalog row gives an entity's handle, name, type, room, device, device class, unit and what
+it can do, and, when they exist, its aliases, note, model, integration, dashboards, select options,
+group members and camera power switch. Rows carry no live states. In a large home, the catalog
+says that it is incomplete and how many entities it holds, and the model browses the rest with
+`find_entities`. Memories over the budget are read in pages with `read_knowledge`. Memories are
+data, not permission to act.
 
-Approved memories receive 24 KB on every turn. Partial context is labeled;
-`read_knowledge(reference=null, offset)` provides omitted items in pages of eight.
-A memory can also be read by its stable ID. Memories are data, not authority to
-perform unrequested actions.
+Readings carry timestamps in Home Assistant's time zone, with the offset, so the model doesn't
+have to convert times from UTC.
 
-All approved memories are shared across text chat, dashboard voice and paired home
-speakers, including entries saved under the older personal/household model.
-Unapproved memories still require approval. Conversation history and action
-receipts retain their thread/user access checks; sharing memory does not expose
-another user's conversations. Speaker history saving controls only whether those
-conversations appear in Chat, independently of access to shared memories.
+## Tools
 
-Old Bratan aliases migrate once to editable memories with stable entity bindings.
-Forgetting a migrated entry does not recreate it on restart. Aliases registered in
-Home Assistant remain catalog metadata. Skills are no longer imported, loaded or
-executed; legacy database tables are retained without being used.
+| Tool | What it does |
+| --- | --- |
+| `find_entities` | Browse the full catalog with literal filters (text, room, type, class, device), including entities not exposed to Assist |
+| `read_home` | Fresh, timestamped readings of exact entities, or a summary of exposed entities through [MCP](#home-assistant-mcp) |
+| `control_home` | Run one plan of up to 8 changes, on at most 32 devices after expanding groups |
+| `request_camera` | Ask for one new camera frame, through the [consent check](consent.md) or a confirmation card |
+| `recall_context` | Read this chat's saved results and camera frames |
+| `read_knowledge` | Read more memories |
+| `propose_memory` | Save a memory the user explicitly asked for |
+| `analyze_history`, `read_history_result` | Answer questions about the past: see [history analysis](history.md) |
+| `create_reminder`, `update_reminder`, `list_reminders` | Schedule, change and list reminders |
+| `web_search` | Search the public web, once per turn |
+| `find_home_setup`, `update_device_setup`, `update_room_setup`, `inspect_automation` | Find and change devices and rooms, and read automations, through [MCP](#home-assistant-mcp) |
 
-## Tool interface
+A tool is offered only when it can work. Saving memories needs a saved chat, `recall_context` a
+chat with earlier turns, and the setup tools Chat or dashboard voice. **Settings → Prompt and
+tools → Tools and schemas** can turn any tool off.
 
-| Tool | Purpose |
-|---|---|
-| `find_entities` | Browse registry metadata, including unexposed entities |
-| `read_home` | Exact timestamped readings, or exposed-context summary through MCP |
-| `control_home` | One validated plan with up to eight changes and 32 resolved devices |
-| `read_knowledge` | Read more approved shared memories |
-| `analyze_history` / `read_history_result` | Bounded analysis and durable follow-ups |
-| `recall_context` | Retrieve older evidence from this thread |
-| `request_camera` | Request one new frame through a confirmation card |
-| `propose_memory` | Save memory explicitly requested by the current user |
+## Device changes
 
-`control_home` accepts `changes`, each with exact `targets`, an `action` and `value`.
-Power and open/close actions take `null`; brightness, position and speed take an
-integer percentage; select takes one exact discovered option. Writable handles
-are enumerated in the model's schema. Dynamic capabilities come from HA service,
-entity and feature metadata, not words in device names.
+`control_home` takes a list of changes, each with exact targets, an action and a value. Power and
+open or close actions take no value; brightness, position and speed take a whole percentage; a
+select takes one of its options exactly. What a device can do comes from Home Assistant's
+services, entity metadata and supported features, never from words in its name. The schema lists
+the handles that can change, unless the home has more than 512 of them; either way, the backend
+checks every handle exactly.
 
-For installations with more than 512 writable entities, the schema uses string
-handles with the same exact backend validation, so a huge enum cannot exhaust the
-initial context before the model has a chance to browse.
+After a change, Bratan reads the device back and checks the exact value, such as the brightness,
+not just whether it is on. A moving cover is reported as moving.
 
-For example, switching on one selected lamp produces `turn_on` with no brightness
-parameter. Brightness 40% produces `turn_on(brightness_pct=40)` and verification
-checks the brightness attribute, not just whether the lamp is on. Position and
-speed likewise verify their own attributes. A moving cover is reported as moving.
+When the target is unclear, the model calls `control_home` without targets. Nothing runs: Bratan
+keeps the plan, the model asks which device, and a short answer in the next turn completes it.
+A new question or a cancellation doesn't run it. Only configured default devices count as
+defaults; a memory about using a lamp for reading doesn't make it the default lamp.
 
-When `targets=null`, the backend retains a structured pending plan and executes
-nothing. The model asks for the missing target. A short answer in the next turn
-can resolve that plan; a new question or cancellation does not automatically run
-it. Thread history and pending plans survive restart without an extra compaction
-system. The model also receives the explicitly configured defaults; a memory
-about using a lamp for reading is not a default for an unspecified lamp.
+Before anything runs, Bratan validates every target and value. Groups expand to their member
+devices, and missing members, truncated groups, overlapping targets and plans over 32 devices are
+refused. A confirmation card keeps that exact list of devices, so a later change to a group can't
+add devices to an approved request. Permissions apply to each device and are checked again just
+before it changes, along with its identity, availability and features. Changes to several devices
+are not atomic: each device reports its own result, and nothing is retried blindly.
 
-All targets and values are validated before dispatch. Known HA groups expand to
-exact leaf devices; missing members, truncated groups, overlapping targets and
-plans over 32 devices are rejected. Reviews save the exact leaf plan, so a later
-group edit cannot add devices to a confirmed request. Permissions apply to the
-resolved physical targets and are rechecked at dispatch. Registry identity,
-availability, feature support and postconditions are checked again by the exact
-HA executor. Multi-device execution is not atomic: failures after dispatch are
-reported per device and are not retried blindly.
+There is no tool for arbitrary service calls or code.
 
-Ordinary controls inherit the rules in **Devices → Permissions**. Security-oriented
-domains, scripts/automations and garage/door/gate covers are outside this facade.
-HA integrations and user-created automations can themselves have effects beyond
-the service target; the agent does not analyze their implementation.
+## Home Assistant MCP
 
-Camera capture always requires confirmation. An optional power switch must be
-registered to the same camera device and obey control permissions. Captured frames
-remain evidence for visual follow-ups. No administrative MCP tool is exposed to
-the model and no arbitrary service-call or code-execution tool is added.
+Turn on Home Assistant's MCP server integration with **Device control** and **Read-only** for its
+main URL. Bratan reaches it through the Supervisor with its own app access, so it needs no extra
+server or key.
 
-## MCP backend
+- On the main URL, Bratan calls only the read-only `GetLiveContext` tool. `read_home` with no
+  targets uses it for a summary of the exposed entities in a room or of a type, and says that the
+  summary covers exposed entities only. Exact readings use the registry and include entities that
+  aren't exposed. If MCP is off or failing, Bratan waits a minute before trying it again and reads
+  the registry instead.
+- The setup tools use a fixed list of Home Assistant's own configuration, automation and trace
+  tools on its administrative MCP endpoint, with fewer arguments than Home Assistant allows. Each
+  change needs an explicit request, a Home Assistant administrator and the [consent
+  check](consent.md).
 
-Enable HA's Model Context Protocol integration with **Device control**, **Require
-admin**, and **Read-only** for its main URL. Bratan uses its existing app permission
-and token through the internal Supervisor/Core proxy. No extra server or key is
-needed. Individual HA MCP URLs have separate catalogs; the production client only
-uses the configured main URL and the explicitly read-only `GetLiveContext` tool.
+Device control never goes through MCP: Home Assistant's own intents pick targets by name and
+room, and can't check an exact plan first.
 
-`read_home(targets=null, room, entity_type)` uses MCP for an exposed-entity summary.
-The result explicitly states that coverage. It does not claim to cover every
-registered sensor. Exact target requests use the registry-backed state path and
-include unexposed entities and observation timestamps. If MCP is disabled or
-unavailable, structured registry reads continue; broad requests may need narrowing.
-Discovery is cached and failures have a cooldown and bounded network deadlines.
+## Debug traces
 
-Control execution stays on exact entity IDs because native MCP intents choose
-targets by names/areas and do not offer the required exact-target preflight.
-`analyze_history`, stable result references and confirmed camera capture remain
-separate responsibilities.
-
-## Upgrade and debugging
-
-Existing saved observations remain readable. Readings use `read_home` and recorded
-history uses `analyze_history`. Existing opt-outs for old control tools or `read_state`
-migrate conservatively to the corresponding facade.
-Only an edited system prompt is stored; otherwise the shipped default applies, so it
-updates with Bratan. Saving the default text again removes the edit.
-Data, notes, default targets and household details remain installation-local.
-
-Debug traces include the actual model input, active tools, catalog count and
-context bytes. This makes the default and conditionally loaded context inspectable
-without another settings system. The existing bounded evidence replay and recall
-mechanism remains in place; there is no new summarization service or vector store.
+A turn's debug trace shows the model's actual input, the tools it had, the catalog's size and the
+results, so you can see what the model saw without another settings page.
