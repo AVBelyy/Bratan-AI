@@ -166,6 +166,37 @@ def test_finished_speech_keeps_inline_link_labels_and_skips_urls():
     assert " ".join("".join(parts).split()) == "Детали на (в архиве)."
 
 
+def test_bare_link_citations_after_a_reply_leave_nothing_to_say():
+    """A web search reply ended in bare URLs: their separator was spoken as a stray sound."""
+    from bratan_ai.speech import SpeechText, speech_parts
+    from bratan_ai.streaming import SentenceChunker
+
+    said = "Рядом есть **Cafe Uno** — 12 Main St и **Cafe Due** — 40 Main St."
+    reply = (f"{said} (https://example.org/places/cafe-uno?utm_source=openai; "
+             "https://example.net/2025/11/13/coffee-spots?utm_source=openai)")
+    assert list(speech_parts(reply)) == [said]
+    for size in (1, 7, 40):  # the voice call speaks the reply as the agent streams it
+        spoken, chunker, segments = SpeechText(), SentenceChunker(), []
+        for start in range(0, len(reply), size):
+            segments += chunker.feed(spoken.feed(reply[start:start + size]))
+        segments += chunker.feed(spoken.flush()) + chunker.flush()
+        assert segments == [said]
+
+
+@pytest.mark.parametrize("sources", [
+    " (https://example.org/a, https://example.org/b)",
+    " (<https://example.org/a>; <https://example.org/b>)",
+    " ([Example](https://example.org/a); https://example.org/b?x=1;y=2)",
+    " (https://en.wikipedia.org/wiki/Coffee_(drink))",
+    " (https://example.org/a — https://example.org/b)",  # no citation, but no word either
+])
+def test_sources_in_brackets_stay_out_of_speech(sources):
+    from bratan_ai.speech import speech_text
+
+    assert speech_text(f"Кафе открыто до восьми.{sources}") == "Кафе открыто до восьми."
+    assert speech_text(f"Кафе (у парка){sources} открыто.") == "Кафе (у парка) открыто."
+
+
 def test_long_speech_keeps_all_sentences_after_the_former_limit():
     from bratan_ai.speech import SPEECH_PART_LIMIT, speech_parts
 

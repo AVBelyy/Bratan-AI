@@ -180,18 +180,27 @@ def sentences(text: str):
         yield rest
 
 
-# Inline links can have a parenthesized part in the URL. A parenthesized list of links is
-# a citation, while a link in the middle of a sentence may carry meaningful words in its label.
+# Inline links can have a parenthesized part in the URL. A parenthesized list of links, Markdown
+# or bare, is a citation, while a link in the middle of a sentence may carry meaningful words in
+# its label.
 LINK_LABEL = r"\[([^\[\]\n]+)\]"
 LINK_DESTINATION = r"\((?:[^()\n]|\([^()\n]*\))*\)"
 MARKDOWN_LINK = re.compile(LINK_LABEL + LINK_DESTINATION)
 CITATION_LINK = r"\[[^\[\]\n]+\]" + LINK_DESTINATION
+# A bare URL keeps a balanced parenthesized part, and a comma or semicolon only when more of the
+# URL follows it: a closing bracket or a list separator after a URL belongs to the text.
+URL_PART = r"(?:[^\s<>()\[\];,]|[;,](?=[^\s)\]])|\([^\s<>()]*\))"
+BARE_LINK = rf"<https?://[^\s<>]+>|https?://{URL_PART}+"
+CITATION = rf"(?:{CITATION_LINK}|{BARE_LINK})"
+# The lookbehind keeps a Markdown link's destination from passing for a citation.
 LINK_CITATIONS = re.compile(
-    rf"[ \t\u00a0]*\(\s*{CITATION_LINK}(?:\s*[,;]\s*{CITATION_LINK})*\s*\)"
+    rf"[ \t\u00a0]*(?<!\])\(\s*{CITATION}(?:\s*[,;]\s*{CITATION})*\s*\)", re.I
 )
-BARE_URL = re.compile(r"<https?://[^\s<>]+>|https?://[^\s<>]+", re.I)
+BARE_URL = re.compile(BARE_LINK, re.I)
 UNFINISHED_LINK = re.compile(r"\[[^\[\]\n]+\]\(https?://[^\n]*\Z", re.I)
+BRACKETS = re.compile(r"[ \t\u00a0]*(?:\([^()\[\]\n]*\)|\[[^()\[\]\n]*\])")
 SPEECH_BOUNDARY = re.compile(r"[\[\]()]|\s+")
+SPOKEN = re.compile(r"[^\W_]")  # A letter or a digit, in any script.
 
 
 def speech_text(text: str) -> str:
@@ -199,7 +208,9 @@ def speech_text(text: str) -> str:
     text = LINK_CITATIONS.sub("", text)
     text = MARKDOWN_LINK.sub(r"\1", text)
     text = UNFINISHED_LINK.sub("", text)
-    return BARE_URL.sub(lambda match: match[0][len(match[0].rstrip(".,!?;:…")):], text)
+    text = BARE_URL.sub(lambda match: match[0][len(match[0].rstrip(".,!?;:…")):], text)
+    # Brackets without a word, such as what removed links leave, have nothing to say.
+    return BRACKETS.sub(lambda match: match[0] if SPOKEN.search(match[0]) else "", text)
 
 
 class SpeechText:
@@ -277,6 +288,12 @@ class SpeechStream:
 
     async def speak(self, script: str, emit) -> int:
         """Synthesize one segment, forwarding PCM through emit; returns the PCM byte count."""
+        if self.segments and not SPOKEN.search(script):
+            # Without a letter or a digit there is nothing to say: the speech model read such a
+            # leftover of a reply's links as a stray sound (Dec 17). A reply's first segment is
+            # still spoken, because a reply without audio reads as a speech failure.
+            self.mark("tts_segment_skipped", chars=len(script))
+            return 0
         self.segments += 1
         number = self.segments
         # Generous cap: the reply is billed by actual tokens, and a truncated segment cannot be

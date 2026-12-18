@@ -287,6 +287,48 @@ def test_speech_stream_forwards_pcm_as_generated_and_settles_reported_usage(tmp_
     assert marks.count("tts_segment_finished") == 2
 
 
+def test_speech_stream_skips_later_segments_without_a_letter_or_digit(tmp_path):
+    marks = []
+
+    def respond(event):
+        yield {"type": "response.output_audio.delta",
+               "delta": base64.b64encode(b"\x01\x00" * 4).decode()}
+        yield {"type": "response.done", "response": {
+            "status": "completed",
+            "usage": {"input_tokens": 10, "output_tokens": 5,
+                      "output_token_details": {"audio_tokens": 5}}}}
+
+    # Letters and digits of other scripts count: Chinese, Thai, Hindi, Arabic, Amharic, Burmese
+    # and Arabic-Indic digits.
+    words = ["你好。", "สวัสดี", "नमस्ते", "مرحبا", "ሰላም", "မင်္ဂလာပါ", "٣"]
+
+    async def scenario():
+        store = Store(tmp_path)
+        price(store)
+        socket = Socket(respond)
+
+        async def emit(pcm):
+            pass
+
+        with patch("bratan_ai.speech.connect", connected(socket)):
+            stream = SpeechStream(store, "fixture", lambda e, **f: marks.append(e))
+            await stream.open()
+            # A reply's first segment is spoken even without a word: no audio reads as a failure.
+            assert await stream.speak("👍", emit) == 8
+            assert await stream.speak("(;", emit) == 0
+            assert await stream.speak("— **…**", emit) == 0
+            for text in words:
+                assert await stream.speak(text, emit) == 8
+            await stream.close()
+        spoken = [event["response"]["input"][0]["content"][0]["text"] for event in socket.sent]
+        assert spoken == ["👍", *words]
+        assert store.usage()["unsettled"] == 0
+
+    asyncio.run(scenario())
+    assert marks.count("tts_segment_skipped") == 2
+    assert marks.count("tts_segment_finished") == 1 + len(words)
+
+
 def test_a_notice_is_spoken_in_the_language_the_listener_spoke(tmp_path):
     sockets = []
 
