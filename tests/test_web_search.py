@@ -3,8 +3,11 @@
 import asyncio
 import json
 import logging
+import re
+from datetime import datetime
 from threading import Event
 from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
 import pytest
 import requests
@@ -466,6 +469,21 @@ def test_landmark_without_an_area_stays_out_of_the_approximate_location(tmp_path
     assert request["tools"] == [{"type": "web_search"}]
     assert request["instructions"].endswith(
         'Default search location: {"landmark": "Place Bellecour"}')
+    # Without a Home zone time zone, the search is told the time in UTC.
+    assert re.search(r"The current time is \w+, \d{4}-\d\d-\d\dT\d\d:\d\d\+00:00\.",
+                     request["instructions"])
+
+
+def test_search_is_told_the_local_time_of_the_home_zone(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    model = SearchModel(Store(tmp_path))
+    location = SearchLocation({"city": "New York", "timezone": "America/New_York"},
+                              coordinates=(40.7, -74.0))
+    asyncio.run(model.search_web("Which cafés are open now?", location=location))
+    [request] = model.requests
+    now = datetime.now(ZoneInfo("America/New_York"))
+    assert f"The current time is {now:%A}, {now:%Y-%m-%d}T" in request["instructions"]
+    assert now.isoformat()[-6:] + "." in request["instructions"]
 
 
 def test_incomplete_search_logs_why(tmp_path, monkeypatch, caplog):
@@ -480,9 +498,35 @@ def test_incomplete_search_logs_why(tmp_path, monkeypatch, caplog):
 
     store = Store(tmp_path)
     price(store)
-    with (caplog.at_level(logging.INFO, logger="bratan_ai.provider"),
+    with (caplog.at_level(logging.INFO, logger="uvicorn.error.web_search"),
           pytest.raises(AppError, match="did not complete")):
         asyncio.run(Incomplete(store).search_web("Any bakeries near me?"))
     assert "Hosted web search response.incomplete (max_output_tokens)" in caplog.text
     # The tokens of an incomplete search are still charged.
     assert store.spending_history()["monthly_breakdown"]["text_reported"] > 0
+
+
+def test_query_may_reorder_the_users_words_but_add_none(tmp_path):
+    request = ("Какие сейчас еще открыты кофейни в пяти минутах ходьбы от меня? "
+               "Если не найдешь, то в десяти минутах от меня.")
+
+    async def scenario():
+        store = Store(tmp_path)
+        tools = HomeTools(DemoHome(), store, "household", request_text=request)
+        tools.search = AsyncMock(return_value={"answer": "Public answer"})
+        # A model reordered this request: its words are all the user's own.
+        reordered = ("Кофейни открыты сейчас в пяти минутах ходьбы от меня? Если не найдешь, "
+                     "то в десяти минутах от меня.")
+        added = "Кофейни открыты сейчас рядом с вокзалом"
+        result = await tools.run("web_search", {"query": added, "share_home_data": False,
+                                                "use_default_location": False})
+        assert result["status"] == "needs_public_query"
+        assert "location" not in result["reason"] and "call web_search again" in result["reason"]
+        assert "web_search" in tools.allowed()
+        for query in ("?!", reordered):
+            result = await tools.run("web_search", {"query": query, "share_home_data": False,
+                                                    "use_default_location": False})
+        assert result == {"answer": "Public answer"}
+        tools.search.assert_awaited_once_with(reordered, location=None)
+
+    asyncio.run(scenario())

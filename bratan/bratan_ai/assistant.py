@@ -19,6 +19,7 @@ from .provider import DebugFrame
 from .setup import SETUP_WRITES, HomeSetup
 from .store import Store
 from .tools import REGISTRY, TOOLS, WRITE_TOOLS
+from .web_search import uses_request_words
 
 
 @dataclass(frozen=True)
@@ -693,12 +694,13 @@ class HomeTools:
                 or type(share_home_data) is not bool or type(use_default_location) is not bool):
             raise AppError("Choose a short public search query.")
         query = raw_query.strip()
-        # Ordinary searches can copy a public excerpt, but cannot add values from the HA
-        # catalog, tool output, memories, or earlier turns to that excerpt.
-        if not share_home_data and query not in self.request_text:
+        # Ordinary searches use the current request's own words, and so cannot add values
+        # from the HA catalog, tool output, memories, or earlier turns. Models reorder words.
+        if not share_home_data and not uses_request_words(query, self.request_text):
             return {"status": "needs_public_query",
-                    "reason": "Copy the public part of the current request verbatim. "
-                              "Ask for the public topic or location if it is missing."}
+                    "reason": "Build the query only from words of the current user message, "
+                              "keeping their spelling, and call web_search again. Ask the user "
+                              "only if that message has no public topic."}
         self.search_attempted = True
         if share_home_data:
             if self.consent is None:

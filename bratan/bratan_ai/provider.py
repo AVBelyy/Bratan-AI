@@ -3,11 +3,13 @@ import json
 import logging
 import threading
 from dataclasses import dataclass
+from datetime import datetime
 from time import monotonic
 
 import requests
 from urllib3.exceptions import ProtocolError
 
+from .context import time_zone
 from .errors import AppError
 from .store import CALL_HOLD, IMAGE_CALL_HOLD, Store
 from .web_search import (
@@ -19,7 +21,7 @@ from .web_search import (
 )
 
 RESPONSES = "https://api.openai.com/v1/responses"
-LOGGER = logging.getLogger(__name__)
+LOGGER = logging.getLogger("uvicorn.error").getChild("web_search")
 # One keep-alive pool for all model requests: on HA Green a new TLS connection to OpenAI takes
 # about 0.2 s, and a voice answer usually needs two model rounds.
 HTTP = requests.Session()
@@ -202,9 +204,13 @@ class OpenAIProvider:
         key = self.store.require_key()
         # Build a fresh request. Nothing from the home session (including its system prompt or
         # cached prefix) is copied. The model can only search the public web in this request.
+        # It is told the time, for what is open now: local time at a Home zone, else UTC.
+        zone, _ = time_zone(location.user_location.get("timezone", "UTC") if location else "UTC")
+        now = datetime.now(zone)
         body = {
             "model": model,
-            "instructions": WEB_SEARCH_INSTRUCTIONS,
+            "instructions": f"{WEB_SEARCH_INSTRUCTIONS} The current time is {now:%A}, "
+                            f"{now.isoformat(timespec='minutes')}.",
             "input": query,
             "tools": [{"type": "web_search"}],
             "tool_choice": {"type": "web_search"},

@@ -11,7 +11,8 @@ import requests
 from .errors import AppError
 
 PHOTON = "https://photon.komoot.io/reverse"
-LOGGER = logging.getLogger(__name__)
+# The app log shows uvicorn.error and its children.
+LOGGER = logging.getLogger("uvicorn.error").getChild("web_search")
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,7 @@ class HomeSearchLocation:
                 ):
                     if place := await asyncio.to_thread(reverse_geocode, *rounded):
                         store.save_search_geocode(rounded, place)
+                        LOGGER.info("Search geocoding found %s", ", ".join(place))
                     else:
                         self.failed_key, self.retry_at = rounded, monotonic() + 300
         return self.cached(store)
