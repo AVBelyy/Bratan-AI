@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import threading
 from dataclasses import dataclass
 from time import monotonic
@@ -18,6 +19,7 @@ from .web_search import (
 )
 
 RESPONSES = "https://api.openai.com/v1/responses"
+LOGGER = logging.getLogger(__name__)
 # One keep-alive pool for all model requests: on HA Green a new TLS connection to OpenAI takes
 # about 0.2 s, and a voice answer usually needs two model rounds.
 HTTP = requests.Session()
@@ -195,7 +197,8 @@ class OpenAIProvider:
         return await asyncio.to_thread(self._search_web, query, location=location)
 
     def _search_web(self, query: str, *, location=None) -> dict:
-        model = self.store.settings()["model"]
+        settings = self.store.settings()
+        model = settings["model"]
         key = self.store.require_key()
         # Build a fresh request. Nothing from the home session (including its system prompt or
         # cached prefix) is copied. The model can only search the public web in this request.
@@ -212,6 +215,10 @@ class OpenAIProvider:
             "stream": True,
         }
         if location:
+            # Neighborhood searches need room for search planning and source checks.
+            body["max_output_tokens"] = 2_000
+            if settings["effort"] != "default":
+                body["reasoning"] = {"effort": settings["effort"]}
             if location.user_location:
                 body["tools"][0]["user_location"] = {
                     "type": "approximate", **location.user_location,
@@ -243,6 +250,9 @@ class OpenAIProvider:
                 elif kind in {"response.completed", "response.failed", "response.incomplete"}:
                     response = event["response"]
                     if kind != "response.completed":
+                        detail = response.get("incomplete_details") or response.get("error") or {}
+                        LOGGER.info("Hosted web search %s (%s)", kind,
+                                    detail.get("reason") or detail.get("code") or "unknown")
                         raise AppError("OpenAI did not complete the web search.", 502)
                     return public_result(response.get("output", []))
                 elif kind == "error":

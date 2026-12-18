@@ -251,6 +251,8 @@ def test_location_modes_through_settings_and_chat(tmp_path, monkeypatch):
                 "country": "US",
             }
             assert "Downtown West" in request["instructions"]
+            assert request["reasoning"] == {"effort": "low"}
+            assert request["max_output_tokens"] == 2_000
             assert all(str(value) in request["instructions"] for value in point)
             assert "Never infer walking times" in request["instructions"]
 
