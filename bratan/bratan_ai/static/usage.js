@@ -36,8 +36,10 @@ function spendingLines(summary = {}) {
     { label: "TTS", amount: sum("speech_reported", "speech_estimated") },
     { label: "STT", amount: sum("transcription_reported", "transcription_estimated") },
     { label: "Text LLM", amount: sum("text_reported", "text_estimated") },
+    { label: "Web search", amount: sum("web_search_reported") },
     { label: "Reserved", reserved: true,
-      amount: sum("live_reserved", "speech_reserved", "text_reserved", "transcription_reserved") },
+      amount: sum("live_reserved", "speech_reserved", "text_reserved", "transcription_reserved",
+        "web_search_reserved") },
     { label: "Awaiting OpenAI prices", reserved: true, pending: true, amount: sum("unpriced") },
   ].filter((line) => line.amount).sort((left, right) =>
     Boolean(left.reserved) - Boolean(right.reserved) || right.amount - left.amount);
@@ -66,6 +68,7 @@ function cumulativeUsage(receipts, from, now) {
 
 function usageSeriesStyle(id) {
   if (id === "Other") return { label: "Other", color: "#7b8794" };
+  if (id === "model:web_search") return { label: "Web search", color: "#417c48" };
   if (!usageModelColors.has(id)) usageModelColors.set(id, usageModelPalette[usageModelColors.size % usageModelPalette.length]);
   return { label: id.slice("model:".length), color: usageModelColors.get(id) };
 }
@@ -443,7 +446,7 @@ function renderUsage(period, { start, end, limit }, asOf, receipts) {
   const container = el(period + "-chart");
   if (!usageCharts.has(period)) usageCharts.set(period, createUsageChart(container));
   container.querySelector(".usage-plot").setAttribute("aria-label",
-    (period === "daily" ? "Daily" : "Monthly") + " cumulative costs by model, UTC. " +
+    (period === "daily" ? "Daily" : "Monthly") + " cumulative costs by model and tool, UTC. " +
     (limit ? formatUsagePercent(fraction) + " of the limit used." : "The limit is zero dollars."));
   usageCharts.get(period)({ from, until, now, limit, points });
 }

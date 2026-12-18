@@ -254,6 +254,8 @@ class HomeTools:
         # Speculative voice work sets an unset gate: reads run, while tools that change the
         # home, Home Assistant setup or memories wait until the user's turn is confirmed.
         self.write_gate = None
+        self.search = None
+        self.search_attempted = self.has_web_result = False
         self.on_write_wait = None
         self._definitions = None
 
@@ -268,6 +270,7 @@ class HomeTools:
              and home.analysis_segments is not None),
             ("reminders", self.reminders is not None),
             ("setup", self.setup is not None),
+            ("web_search", self.search is not None),
         ) if present}
 
     def available(self):
@@ -288,6 +291,10 @@ class HomeTools:
             names.difference_update({"control_home", "request_camera"} | SETUP_WRITES)
         elif self.setup_write_uncertain:
             names.difference_update(SETUP_WRITES)
+        if self.search_attempted:
+            names.discard("web_search")
+        if self.has_web_result:
+            names.difference_update(WRITE_TOOLS)
         return names
 
     def definitions(self):
@@ -540,7 +547,8 @@ class HomeTools:
         )
 
     async def run(self, name, arguments):
-        if name in WRITE_TOOLS and self.write_gate is not None and not self.write_gate.is_set():
+        waits_for_turn = name in WRITE_TOOLS or name == "web_search"
+        if waits_for_turn and self.write_gate is not None and not self.write_gate.is_set():
             if self.on_write_wait:
                 self.on_write_wait(name)
             await self.write_gate.wait()
@@ -551,7 +559,7 @@ class HomeTools:
             and result.get("status") == "waiting_for_user_confirmation"
         ):
             result = await self.approve_proposal(result)
-        if name != "recall_context":
+        if name not in {"recall_context", "web_search"}:
             self.observe(name, arguments, result)
         return result
 
@@ -676,6 +684,41 @@ class HomeTools:
         if name not in self.allowed():
             return {"error": "This tool is disabled for the current turn."}
         return await getattr(self, name)(arguments)
+
+    async def web_search(self, arguments):
+        raw_query = arguments.get("query")
+        share_home_data = arguments.get("share_home_data")
+        if (not isinstance(raw_query, str) or not 1 <= len(raw_query.strip()) <= 400
+                or type(share_home_data) is not bool):
+            raise AppError("Choose a short public search query.")
+        query = raw_query.strip()
+        # Ordinary searches can copy a public excerpt, but cannot add values from the HA
+        # catalog, tool output, memories, or earlier turns to that excerpt.
+        if not share_home_data and query not in self.request_text:
+            return {"status": "needs_public_query",
+                    "reason": "Copy the public part of the current request verbatim. "
+                              "Ask for the public topic or location if it is missing."}
+        self.search_attempted = True
+        if share_home_data:
+            if self.consent is None:
+                raise AppError("Web searches with private data require explicit consent.", 403)
+            plan = {"actions": [{"operation": "public_web_search", "query": query,
+                                 "destination": "external web search"}]}
+            grant, decision = await self.consent.evaluate(plan)
+            self.debug_frames.extend(self.consent.traces)
+            self.consent.traces.clear()
+            self.debug_frames.append(DebugFrame("Web query consent decision", decision).view())
+            if grant is None:
+                return {"status": "not_authorized",
+                        "reason": "The current request must explicitly authorize sharing the "
+                                  "specific data with an external search service."}
+            grant.consume(self.user, self.consent.request_id, plan)
+        if "web_search" not in self.available():
+            return {"error": "Web search is disabled."}
+        self.debug_frames.append(DebugFrame("Public web search input", {"query": query}).view())
+        result = await self.search(query)
+        self.has_web_result = True
+        return result
 
     async def find_home_setup(self, arguments):
         return await self.setup.find(arguments, await self.catalog())
@@ -824,6 +867,7 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
         context.append(
             {"role": "developer", "content": prompts.CATALOG_MISSING + str(error)}
         )
+    tools.search = getattr(provider, "search_web", None)
     tools.consent = ConsentEvaluator(provider, tools.user, tools.request_text,
                                      speaker_room=speaker_room)
     if tools.knowledge:
@@ -880,8 +924,8 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
 
 
 async def run_calls(tools: HomeTools, calls: list[dict]) -> dict[str, dict]:
-    """Run one round's tool calls, at most eight. Reads run three at a time; each write waits
-    for the reads before it and runs alone, in the order the model gave."""
+    """Run up to eight calls. Reads run three at a time. Writes and web search wait for
+    preceding reads and run alone, in the order the model gave."""
     slots = asyncio.Semaphore(3)
 
     async def run(call):
@@ -903,7 +947,7 @@ async def run_calls(tools: HomeTools, calls: list[dict]) -> dict[str, dict]:
         reads.clear()
 
     for call in calls[:8]:
-        if call["name"] not in WRITE_TOOLS:
+        if call["name"] not in WRITE_TOOLS and call["name"] != "web_search":
             reads.append(call)
             continue
         await run_reads()

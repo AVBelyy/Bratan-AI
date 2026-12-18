@@ -29,6 +29,7 @@ CATEGORY = """CASE
     WHEN settled = 0 AND billing = 'voice-reserved' THEN 'live_reserved'
     WHEN settled = 0 AND billing = 'speech-reserved' THEN 'speech_reserved'
     WHEN settled = 0 AND billing = 'transcription-reserved' THEN 'transcription_reserved'
+    WHEN settled = 0 AND billing = 'web-search' THEN 'web_search_reserved'
     WHEN settled = 0 THEN 'text_reserved'
     WHEN price_source IS NULL THEN 'unpriced'
     WHEN billing = 'voice-estimate' THEN 'live_estimated'
@@ -37,6 +38,7 @@ CATEGORY = """CASE
     WHEN billing = 'transcription' THEN 'transcription_reported'
     WHEN billing = 'transcription-estimate' THEN 'transcription_estimated'
     WHEN billing = 'text-estimate' THEN 'text_estimated'
+    WHEN billing = 'web-search' THEN 'web_search_reported'
     WHEN voice_seconds IS NOT NULL THEN 'live_reported'
     ELSE 'text_reported'
 END"""
@@ -425,7 +427,12 @@ class Store:
 
     def reserve(self, amount: int = CALL_HOLD, *, billing: str = "") -> int:
         """Hold an amount within the caps, charged to the current conversation (SPENDING)."""
+        return self.reserve_together((amount, billing))[0]
+
+    def reserve_together(self, *holds: tuple[int, str]) -> list[int]:
+        """Reserve all the components of one API request or leave no outstanding hold."""
         now = datetime.now(UTC)
+        amount = sum(hold for hold, _ in holds)
         caps = self._values()
         tab = SPENDING.get()
         # The tab's lock outlasts the commit, so assign() updates only receipts that exist.
@@ -435,15 +442,18 @@ class Store:
                 if self._total(db, start, end) + amount > SETTINGS[name].load(caps.get(name)):
                     raise AppError(f"The {name} OpenAI spending cap was reached.", 429,
                                    code="spending_cap")
-            receipt = db.execute(
-                "INSERT INTO usage (created, micro_usd, billing, thread_id, turn_id) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (now.isoformat(), amount, billing, tab and tab.thread_id, tab and tab.turn_id),
-            ).lastrowid
-            assert receipt is not None
+            receipts = []
+            for hold, billing in holds:
+                receipt = db.execute(
+                    "INSERT INTO usage (created, micro_usd, billing, thread_id, turn_id) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (now.isoformat(), hold, billing, tab and tab.thread_id, tab and tab.turn_id),
+                ).lastrowid
+                assert receipt is not None
+                receipts.append(receipt)
             if tab and tab.waits():
-                tab.waiting.append(receipt)
-        return receipt
+                tab.waiting.extend(receipts)
+        return receipts
 
     def assign(self, tab: SpendingTab, thread_id: str, turn_id: int | None = None) -> None:
         """Charge a tab, and the receipts waiting on it, to its thread and, once it is recorded,
@@ -488,7 +498,8 @@ class Store:
             return db.execute("DELETE FROM usage WHERE created<?", (cutoff,)).rowcount
 
     def settle_usage(self, receipt: int, model: str, quantities: dict | list[dict], *,
-                     billing: str | None = None, tokens: tuple | None = None) -> None:
+                     billing: str | None = None, tokens: tuple | None = None,
+                     unpriced_hold: int | None = None) -> None:
         """Record what a call used, as OpenAI reported it, and price it at OpenAI's prices.
 
         A call OpenAI has not priced yet keeps its hold toward the caps until a later refresh of
@@ -501,13 +512,14 @@ class Store:
         with self.connect() as db:
             db.execute("""
                 UPDATE usage SET settled=1, model=?, quantities=?, billing=COALESCE(?, billing),
-                    micro_usd=COALESCE(?, micro_usd), price_source=?,
+                    micro_usd=COALESCE(?, ?, micro_usd), price_source=?,
                     input_tokens=COALESCE(?, input_tokens),
                     output_tokens=COALESCE(?, output_tokens),
                     cache_read_tokens=?, cache_write_tokens=?
                 WHERE id=? AND settled=0
-            """, (model, json.dumps(options), billing, cost, None if cost is None else "openai",
-                  input_tokens, output_tokens, cache_read, cache_write, receipt))
+            """, (model, json.dumps(options), billing, cost, unpriced_hold,
+                  None if cost is None else "openai", input_tokens, output_tokens,
+                  cache_read, cache_write, receipt))
 
     def settle(self, receipt: int, input_tokens: int, output_tokens: int,
                cache_read: int | None = None, cache_write: int | None = None,

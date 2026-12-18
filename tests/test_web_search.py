@@ -1,0 +1,181 @@
+"""Public context isolation and the separate hosted-search fee through the normal chat route."""
+
+import asyncio
+import json
+from threading import Event
+from unittest.mock import AsyncMock
+
+import pytest
+from bratan_ai.assistant import HomeTools
+from bratan_ai.costs import prices_from
+from bratan_ai.demo import DemoHome, DemoProvider
+from bratan_ai.errors import AppError
+from bratan_ai.provider import ModelResult, OpenAIProvider
+from bratan_ai.store import Store
+from bratan_ai.web_search import public_result
+from openai_prices import price
+from test_app import HTTP
+from test_speaker import session_app
+
+RESULT = {
+    "type": "message", "content": [{"type": "output_text", "text": "Example public result.",
+                                    "annotations": [{"type": "url_citation", "title": "Source",
+                                                     "url": "https://example.org/release"}]}],
+}
+
+
+class SearchModel(OpenAIProvider):
+    def __init__(self, store):
+        super().__init__(store)
+        self.requests = []
+
+    async def stream(self, items, allowed=None, *, definitions, debug=False):
+        if not any(item.get("type") == "function_call_output" for item in items):
+            assert "Private household marker" in str(items)
+            if "web_search" in allowed:
+                yield DemoProvider.call("web_search", {"query": "Any public releases today?",
+                                                        "share_home_data": False})
+                return
+        else:
+            assert "control_home" not in allowed
+            assert "create_reminder" not in allowed
+            assert "https://example.org/release" in str(items)
+        yield "Response."
+        yield ModelResult([])
+
+    def _events(self, key, body):
+        self.requests.append(body)
+        search_action = {"type": "web_search_call", "id": "ws_1", "action": {"type": "search"}}
+        yield {"type": "response.output_item.done", "item": search_action}
+        yield {"type": "response.completed", "response": {
+            "output": [search_action, RESULT],
+            "usage": {"input_tokens": 1000, "output_tokens": 10},
+            # There may be more billed requests than visible output items.
+            "tool_usage": {"web_search": {"num_requests": 2}},
+        }}
+
+
+def test_search_isolated_costs_thread_and_usage_and_respects_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            model = runtime.provider = SearchModel(runtime.store)
+            price(runtime.store)
+            runtime.knowledge.save("Private household marker", "household", "requested")
+            client = HTTP(app)
+            _, raw = await client.post("/api/threads", {})
+            thread = json.loads(raw)["id"]
+            _, raw = await client.request("/api/knowledge")
+            assert any(row["name"] == "web_search" for row in json.loads(raw)["tools"])
+
+            async def ask(request_id):
+                status, raw = await client.post("/api/chat", {
+                    "thread_id": thread, "request_id": request_id,
+                    "text": "Any public releases today? My thermostat says 17.325 °C.",
+                })
+                assert status == 200 and b'"type": "done"' in raw
+
+            await ask("first")
+            [request] = model.requests
+            assert request["input"] == "Any public releases today?"
+            assert request["tools"] == [{"type": "web_search"}]
+            assert "previous_response_id" not in request
+            assert "Private household marker" not in str(request)
+            assert "17.325" not in str(request)
+            _, raw = await client.request("/api/threads/" + thread)
+            page = json.loads(raw)
+            assert page["thread"]["spending"] == {"text_reported": 105, "unpriced": 20_000}
+
+            quotes = [{"line_item": "Web Search Tool Calls", "amount": {"value": 0.02}}]
+            rates = prices_from([("2026-12-17", quotes[0])], {"2026-12-17": 2})
+            assert runtime.store.save_prices(rates, "now") == 1
+            _, raw = await client.request("/api/threads/" + thread)
+            page = json.loads(raw)
+            expected = {"text_reported": 105, "web_search_reported": 20_000}
+            assert page["thread"]["spending"] == expected
+            assert runtime.store.spending_history()["monthly_breakdown"] == expected
+            with runtime.store.connect() as db:
+                charged = {tuple(row) for row in db.execute("SELECT thread_id, turn_id FROM usage")}
+                assert charged == {(thread, page["turns"][0]["id"])}
+            status, _ = await client.post("/api/tools", {"name": "web_search", "enabled": False})
+            assert status == 204
+            await ask("second")
+            assert len(model.requests) == 1
+
+    asyncio.run(scenario())
+
+
+def test_search_waits_for_voice_commit_and_rejects_ungrounded_data(tmp_path):
+    async def scenario():
+        tools = HomeTools(DemoHome(), Store(tmp_path), "household",
+                          request_text="Check public weather in New York")
+        tools.search = AsyncMock(return_value={"answer": "Public answer"})
+        tools.consent = AsyncMock()
+        tools.consent.evaluate.return_value = None, {"approved": False}
+        tools.consent.traces = []
+        tools.write_gate = asyncio.Event()
+        task = asyncio.create_task(tools.run("web_search", {"query": "weather in New York",
+                                                            "share_home_data": False}))
+        await asyncio.sleep(0)
+        assert not task.done()
+        tools.search.assert_not_awaited()
+        tools.write_gate.set()
+        assert await task == {"answer": "Public answer"}
+        tools.search.assert_awaited_once_with("weather in New York")
+        assert "web_search" not in tools.allowed() and "control_home" not in tools.allowed()
+
+        tools.search_attempted = tools.has_web_result = False
+        ungrounded = {"query": "weather compared with a household reading of 17.325 C"}
+        result = await tools.run("web_search", {**ungrounded, "share_home_data": False})
+        assert result["status"] == "needs_public_query"
+        result = await tools.run("web_search", {**ungrounded, "share_home_data": True})
+        assert result["status"] == "not_authorized"
+        tools.search.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_no_partial_reservation_when_budget_blocks_search(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    store = Store(tmp_path)
+    store.save_settings(daily=20_000)
+    with pytest.raises(AppError, match="spending cap"):
+        asyncio.run(OpenAIProvider(store).search_web("Any public releases today?"))
+    assert store.spending_history()["receipts"] == []
+
+
+def test_interrupted_answer_still_settles_hosted_search_usage(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    store = Store(tmp_path)
+    price(store, {"web_search": {"calls": 13_000}})
+    started, release = Event(), Event()
+
+    class DelayedSearch(SearchModel):
+        def _events(self, key, body):
+            started.set()
+            assert release.wait(5)
+            yield from super()._events(key, body)
+
+    async def scenario():
+        task = asyncio.create_task(DelayedSearch(store).search_web("public facts"))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+
+    asyncio.run(scenario())  # asyncio.run joins the worker after the cancelled caller exits.
+    assert store.spending_history()["monthly_breakdown"]["web_search_reported"] == 26_000
+
+
+def test_weather_feed_can_return_retrieved_data_without_a_citation_url():
+    action = {"type": "web_search_call", "id": "weather", "action": {"type": "search"}}
+    answer = {"type": "message", "content": [{"type": "output_text", "text": "5 °C"}]}
+    assert public_result([action, answer]) == {"answer": "5 °C", "sources": []}
+    with pytest.raises(AppError, match="from retrieval"):
+        public_result([answer])

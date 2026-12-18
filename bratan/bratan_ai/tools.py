@@ -8,6 +8,7 @@ from .history import HISTORY_TOOLS
 from .reminders import REMINDER_TOOLS
 from .setup import SETUP_TOOLS
 from .toolkit import NULL_STRING, OFFSET, STRING, Tool, enum, function, names, object_schema
+from .web_search import WEB_SEARCH_TOOL
 
 # Its own items object: HomeTools.definitions narrows control_home's to the catalog.
 HANDLES = {"type": ["array", "null"], "items": {"type": "string"}, "minItems": 1,
@@ -125,7 +126,7 @@ CORE_TOOLS = (
 
 REGISTRY = {
     tool.name: tool
-    for tool in (*SETUP_TOOLS, *CORE_TOOLS, *REMINDER_TOOLS, *HISTORY_TOOLS)
+    for tool in (*SETUP_TOOLS, *CORE_TOOLS, *REMINDER_TOOLS, *HISTORY_TOOLS, WEB_SEARCH_TOOL)
 }
 TOOLS = [tool.definition for tool in REGISTRY.values()]
 WRITE_TOOLS = names(REGISTRY.values(), writes=True)

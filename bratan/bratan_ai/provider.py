@@ -9,6 +9,13 @@ from urllib3.exceptions import ProtocolError
 
 from .errors import AppError
 from .store import CALL_HOLD, IMAGE_CALL_HOLD, Store
+from .web_search import (
+    WEB_SEARCH_INSTRUCTIONS,
+    WEB_SEARCH_MODEL,
+    WEB_TOOL_LIMIT,
+    public_result,
+    search_actions,
+)
 
 RESPONSES = "https://api.openai.com/v1/responses"
 # One keep-alive pool for all model requests: on HA Green a new TLS connection to OpenAI takes
@@ -183,6 +190,67 @@ class OpenAIProvider:
 
         threading.Thread(target=head, name="openai-warm", daemon=True).start()
 
+    async def search_web(self, query: str) -> dict:
+        # The worker collects terminal usage even if a voice reply is interrupted after dispatch.
+        return await asyncio.to_thread(self._search_web, query)
+
+    def _search_web(self, query: str) -> dict:
+        model = self.store.settings()["model"]
+        key = self.store.require_key()
+        # Build a fresh request. Nothing from the home session (including its system prompt or
+        # cached prefix) is copied. The model can only search the public web in this request.
+        body = {
+            "model": model,
+            "instructions": WEB_SEARCH_INSTRUCTIONS,
+            "input": query,
+            "tools": [{"type": "web_search"}],
+            "tool_choice": {"type": "web_search"},
+            "max_tool_calls": WEB_TOOL_LIMIT,
+            "max_output_tokens": 950,
+            "service_tier": "default",
+            "store": False,
+            "stream": True,
+        }
+        fee_hold = max(CALL_HOLD, self.store.cost(WEB_SEARCH_MODEL, {"calls": 1}) or 0)
+        text_receipt, search_receipt = self.store.reserve_together(
+            (CALL_HOLD, ""), (fee_hold * WEB_TOOL_LIMIT, "web-search"),
+        )
+        response, observed = {}, set()
+        started = False
+        try:
+            for event in self._events(key, body):
+                started = True
+                kind = event.get("type")
+                if kind == "response.output_item.done":
+                    observed.update(search_actions([event["item"]]))
+                elif kind in {"response.completed", "response.failed", "response.incomplete"}:
+                    response = event["response"]
+                    if kind != "response.completed":
+                        raise AppError("OpenAI did not complete the web search.", 502)
+                    return public_result(response.get("output", []))
+                elif kind == "error":
+                    break
+            raise AppError("OpenAI ended the web search before completing it.", 502)
+        finally:
+            output = response.get("output", [])
+            reported = ((response.get("tool_usage") or {}).get("web_search") or {})
+            calls = reported.get("num_requests")
+            if type(calls) is not int or calls < 0:
+                calls = len(observed | search_actions(output))
+            self.store.settle_usage(search_receipt, WEB_SEARCH_MODEL, {"calls": calls},
+                                    unpriced_hold=calls * fee_hold)
+            if usage := response.get("usage"):
+                self._settle_text(text_receipt, usage, response.get("model") or model)
+            else:
+                self.store.settle(text_receipt, len(query.encode()) // 4 if started else 0, 0,
+                                  model=model, estimated=started)
+
+    def _settle_text(self, receipt: int, usage: dict, model: str) -> None:
+        detail = usage.get("input_tokens_details") or {}
+        self.store.settle(receipt, usage["input_tokens"], usage["output_tokens"],
+                          detail.get("cached_tokens", 0), detail.get("cache_write_tokens", 0),
+                          model)
+
     async def stream(
         self,
         items: list[dict],
@@ -261,16 +329,8 @@ class OpenAIProvider:
                     continue
                 response = event["response"]
                 if usage := response.get("usage"):
-                    detail = usage.get("input_tokens_details", {})
-                    self.store.settle(
-                        receipt,
-                        usage["input_tokens"],
-                        usage["output_tokens"],
-                        detail.get("cached_tokens", 0),
-                        detail.get("cache_write_tokens", 0),
-                        # OpenAI prices the model that answered, which may be a dated snapshot.
-                        response.get("model") or model,
-                    )
+                    # OpenAI prices the model that answered, which may be a dated snapshot.
+                    self._settle_text(receipt, usage, response.get("model") or model)
                     settled = True
                 if kind == "response.completed":
                     if debug:

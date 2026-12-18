@@ -123,3 +123,19 @@ test("usage scales both axes to the visible peak with matching ticks", () => {
   assert.ok(usageAxisScale(0, limit)[0].max >= limit);
   assert.equal(usageAxisScale(0, 0)[1].show, false);
 });
+
+test("web search fees appear separately from model tokens in Usage and thread totals", () => {
+  const context = vm.createContext({ window: { setInterval() {} } });
+  vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/usage.js"), "utf8"), context);
+  const points = context.cumulativeUsage([
+    [20, 550, 250, 50, "text_reported", "gpt-6-luna"],
+    [21, 10_000, null, null, "web_search_reported", "web_search"],
+  ], 0, 22);
+  assert.deepEqual({ ...points.at(-1).costs }, { "model:gpt-6-luna": 550, "model:web_search": 10_000 });
+  assert.equal(points.at(-1).input, 250);
+  assert.equal(context.usageSeriesStyle("model:web_search").label, "Web search");
+  const lines = context.spendingLines({ text_reported: 550, web_search_reported: 10_000 });
+  assert.equal(lines[0].label, "Web search");
+  assert.equal(lines[0].amount, 10_000);
+  assert.equal(lines[1].label, "Text LLM");
+});

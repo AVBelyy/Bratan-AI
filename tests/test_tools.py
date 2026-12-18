@@ -16,6 +16,7 @@ def test_a_turn_with_every_capability_is_offered_every_tool(tmp_path):
                            analysis_segments=object())
     tools = HomeTools(home, Store(tmp_path), "user", knowledge=SimpleNamespace(
         enabled=lambda name: True), journal=object(), reminders=object(), admin_setup=True)
+    tools.search = object()
     assert tools.available() == set(REGISTRY)
     bare = HomeTools(SimpleNamespace(setup_mcp=None, analysis_statistics=None,
                                      analysis_segments=None), Store(tmp_path), "user")

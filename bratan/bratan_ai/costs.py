@@ -14,11 +14,13 @@ from datetime import UTC, datetime, timedelta
 import requests
 
 from .provider import get_openai
+from .web_search import WEB_SEARCH_MODEL
 
 # Uvicorn's logger is the one the app log shows.
 LOGGER = logging.getLogger("uvicorn.error").getChild("costs")
 
 COSTS = "https://api.openai.com/v1/organization/costs"
+SEARCH_USAGE = "https://api.openai.com/v1/organization/usage/web_search_calls"
 # Prices are read again every hour; a receipt OpenAI has not priced yet waits for that.
 REFRESH_SECONDS = 3600
 # Each refresh reads this many days of charges. A price averages the latest days among them that
@@ -31,6 +33,8 @@ UNITS = {
     "duration_seconds": ("seconds", 1), "duration_minutes": ("seconds", 60),
     "duration_hours": ("seconds", 3600), "characters": ("characters", 1),
 }
+CALL_UNITS = {unit: factor for name in ("requests", "calls", "searches", "tool_calls", "queries")
+              for unit, factor in ((name, 1), ("1000_" + name, 1000))}
 TOKEN_TYPES = {"input", "output", "input_cached", "input_cache_write_30m", "input_cache_write_12h"}
 MODALITIES = {"text", "audio", "image"}
 # Bratan sends standard requests. Charges for other processing tiers price nothing it uses.
@@ -53,24 +57,43 @@ def openai_message(response: requests.Response) -> str:
     return f"OpenAI's Costs API answered {response.status_code}: {detail}"
 
 
-def fetch_costs(key: str, start: datetime) -> list[tuple[str, dict]]:
-    """Every charge OpenAI reported since start, as (UTC day, result) pairs."""
-    params = {"start_time": int(start.timestamp()), "bucket_width": "1d",
-              "limit": WINDOW_DAYS + 1, "group_by": ["line_item", "completion_window"]}
-    charges, page = [], None
+def daily_results(url: str, key: str, start: datetime, **params) -> list[tuple[str, dict]]:
+    params = {"start_time": int(start.timestamp()), "bucket_width": "1d", "limit": 31, **params}
+    results, page = [], None
     for _ in range(50):
-        response = get_openai(COSTS, key, params={**params, "page": page} if page else params,
+        response = get_openai(url, key, params={**params, "page": page} if page else params,
                               timeout=(5, 30))
         if response.status_code != 200:
             raise CostsError(openai_message(response))
         body = response.json()
         for bucket in body.get("data") or []:
             day = datetime.fromtimestamp(bucket["start_time"], UTC).date().isoformat()
-            charges.extend((day, result) for result in bucket.get("results") or [])
+            results.extend((day, result) for result in bucket.get("results") or [])
         page = body.get("next_page")
         if not body.get("has_more") or not page:
-            return charges
-    raise CostsError("OpenAI's Costs API returned more pages than expected.")
+            return results
+    raise CostsError("OpenAI's Usage API returned more pages than expected.")
+
+
+def fetch_costs(key: str, start: datetime) -> list[tuple[str, dict]]:
+    """Every charge OpenAI reported since start, as (UTC day, result) pairs."""
+    return daily_results(COSTS, key, start, group_by=["line_item", "completion_window"])
+
+
+def search_fee(result: dict) -> bool:
+    line = re.sub(r"[-_]", " ", (result.get("line_item") or "").lower())
+    return ("web search" in line and not result.get("token_type")
+            and (result.get("quantity_unit") is None or result["quantity_unit"] in CALL_UNITS)
+            and not any(word in line for word in ("preview", "image", "discount", "token")))
+
+
+def fetch_search_counts(key: str, start: datetime) -> dict[str, int]:
+    """The daily billed call counts used when Costs omits the fee's quantity or unit."""
+    counts = defaultdict(int)
+    for day, result in daily_results(SEARCH_USAGE, key, start):
+        if type(count := result.get("num_requests")) is int and count > 0:
+            counts[day] += count
+    return counts
 
 
 def charge_kind(result: dict) -> tuple[str, str, int] | None:
@@ -93,10 +116,11 @@ def charge_kind(result: dict) -> tuple[str, str, int] | None:
     return model, f"{modality}_{token_type}" if modality else token_type, factor
 
 
-def prices_from(charges: list[tuple[str, dict]]) -> list[dict]:
+def prices_from(charges: list[tuple[str, dict]], search_counts=None) -> list[dict]:
     """OpenAI's price per unit for each model and kind, in micro-USD: what it charged on the
     latest days it billed that kind, divided by the quantity it billed."""
     days = defaultdict(dict)
+    fee_days = defaultdict(list)
     for day, result in charges:
         line = result.get("line_item") or ""
         if result.get("completion_window") in FLEX_WINDOWS or any(
@@ -106,8 +130,12 @@ def prices_from(charges: list[tuple[str, dict]]) -> list[dict]:
         amount = result.get("amount") or {}
         value, quantity = amount.get("value"), result.get("quantity")
         if (str(amount.get("currency") or "usd").lower() != "usd"
-                or not isinstance(value, int | float) or not isinstance(quantity, int | float)
-                or quantity <= 0 or value < 0):
+                or not isinstance(value, int | float) or value < 0):
+            continue
+        if search_fee(result):
+            fee_days[day].append((value, quantity, result))
+            continue
+        if not isinstance(quantity, int | float) or quantity <= 0:
             continue
         kind = charge_kind(result)
         if kind is None:
@@ -116,6 +144,21 @@ def prices_from(charges: list[tuple[str, dict]]) -> list[dict]:
         entry = days[model, name].setdefault(day, [0.0, 0.0, line])
         entry[0] += value
         entry[1] += quantity * factor
+    # Costs can report the charge with a null quantity/unit. Match its whole day to the
+    # organization's call count rather than treating each such line as a single search.
+    mixed_days = {day for day, result in charges
+                  if "web search" in re.sub(r"[-_]", " ", (result.get("line_item") or "").lower())
+                  and any(word in (result.get("line_item") or "").lower()
+                          for word in ("preview", "image"))}
+    for day, results in fee_days.items():
+        counts = [quantity * CALL_UNITS.get(result.get("quantity_unit"), 0)
+                  if isinstance(quantity, int | float) else 0 for _, quantity, result in results]
+        count = sum(counts) if all(counts) else None
+        if count is None and day not in mixed_days:
+            count = (search_counts or {}).get(day)
+        if count:
+            days[WEB_SEARCH_MODEL, "calls"][day] = [sum(value for value, _, _ in results), count,
+                                                     results[0][2]["line_item"]]
     prices = []
     for (model, kind), billed in days.items():
         latest = sorted(billed, reverse=True)[:PRICE_DAYS]
@@ -159,7 +202,15 @@ class Costs:
                 self.store.costs_failed("OpenAI's Costs API could not be read.")
                 LOGGER.warning("OpenAI prices were not refreshed: %s", type(error).__name__)
                 return
-            prices = prices_from(charges)
+            counts = {}
+            if any(search_fee(result) and (result.get("quantity_unit") not in CALL_UNITS
+                                           or not result.get("quantity"))
+                   for _, result in charges):
+                try:
+                    counts = await asyncio.to_thread(fetch_search_counts, key, start)
+                except (CostsError, requests.RequestException, ValueError, KeyError, TypeError):
+                    LOGGER.warning("OpenAI web search counts could not be read.")
+            prices = prices_from(charges, counts)
             priced = self.store.save_prices(prices, now.isoformat(timespec="seconds"))
             LOGGER.info("OpenAI prices refreshed: %d prices, %d waiting receipts priced",
                         len(prices), priced)
