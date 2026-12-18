@@ -15,12 +15,12 @@ from struct import pack
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pyopen_wakeword
+import pymicro_wakeword
 import pytest
 from bratan_ai.options import Options
 from bratan_ai.satellite import SUBPROTOCOL, AudioSocket, Satellites
 from bratan_ai.store import Store
-from bratan_ai.wake_check import WakeChecker, WakeClips, WakeWord, phrase_file, wake_levels
+from bratan_ai.wake_check import NoModel, WakeChecker, WakeClips, WakeWord, wake_levels
 from websockets.exceptions import ConnectionClosedOK
 
 
@@ -110,7 +110,7 @@ def household(tmp_path):
 
     def build(**options):
         satellites = Satellites(store, enabled=True,
-                                checker=WakeChecker(Options(**options), models=tmp_path / "oww"),
+                                checker=WakeChecker(Options(**options), models=tmp_path / "mww"),
                                 clips=WakeClips(tmp_path / "wake_clips"))
         study = satellites.pair("Study", speaker_entity="assist_satellite.study")
         bedroom = satellites.pair("Bedroom", speaker_entity="assist_satellite.bedroom")
@@ -165,16 +165,23 @@ def test_the_speaker_that_heard_the_word_most_clearly_wins_and_both_clips_are_ke
     assert won["outcome"] == {"reason": "idle", "outcomes": ["answered"], "first_onset_ms": 640}
     assert lost["election"] == {**won["election"], "result": "lost"}
     assert lost["outcome"] is None
-    assert won["checks"]["peak"] == {"mode": "shadow", "threshold": 0.6, "score": 0.97,
-                                     "verdict": "accept"}
-    assert won["checks"]["oww"] == {"mode": "shadow", "threshold": 0.5, "score": None,
-                                    "reason": "no_model"}
-    assert 0 <= won["checks"]["speech"]["score"] <= 1
+    # The device was sure: the server model ran only for the record, and found no model here.
+    assert won["checks"]["peak"] == {"mode": "shadow", "threshold": 0.5, "score": 0.97,
+                                     "verdict": "accept", "device": 0.97, "server": "no_model"}
+    assert 0 <= won["checks"]["speech"]["score"] <= 1 and 0 <= won["checks"]["speech"]["ch1"] <= 1
     assert won["audio"]["clip_ms"] == 2000 and won["audio"]["tail_ms"] == 300
+    assert won["clip"] == "yes" and won["version"] == 2
     checks = [record.getMessage() for record in caplog.records
               if record.getMessage().startswith("wake check")]
-    assert len(checks) == 2 and all("peak=0.97/accept oww=none/no_model speech=" in line
+    assert len(checks) == 2 and all("peak=0.97/accept speech=" in line
                                     and " decision=shadow verify_ms=" in line for line in checks)
+    kept_lines = {record.getMessage().split()[2]: record.getMessage() for record in caplog.records
+                  if record.getMessage().startswith("wake record")}
+    assert " result=won " in kept_lines[f"call={'a' * 16}"]
+    assert kept_lines[f"call={'a' * 16}"].endswith(" outcome=answered")
+    assert " result=lost " in kept_lines[f"call={'b' * 16}"]
+    assert all(" peak=0.97 peak_device=0.97 peak_server=no_model speech=" in line
+               and " speech_ch1=" in line for line in kept_lines.values())
 
 
 def test_the_session_hears_the_command_from_its_first_moment(household):
@@ -236,18 +243,25 @@ def test_the_sound_of_acceptance_is_kept_out_only_for_a_call_with_its_clip(value
     assert (window >= 1200) if expected and wake.clip_expected else window == 0
 
 
+def word_models(directory: Path) -> Path:
+    """A models folder with microWakeWord's Hey Jarvis: its manifest and its model."""
+    directory.mkdir()
+    builtin = Path(pymicro_wakeword.__file__).parent / "models"
+    for name in ("hey_jarvis.json", "hey_jarvis.tflite"):
+        shutil.copy(builtin / name, directory / name)
+    (directory / "notes.json").write_text('{"type": "other"}')
+    return directory
+
+
 def test_the_models_load_before_the_first_wake_word(tmp_path, caplog):
-    models = tmp_path / "oww"
-    models.mkdir()
-    builtin = Path(pyopen_wakeword.__file__).parent / "models" / "hey_jarvis.tflite"
-    shutil.copy(builtin, models / "hey_jarvis.tflite")
+    models = word_models(tmp_path / "mww")
     checker = WakeChecker(Options(), models=models)
     try:
         with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
             checker.worker.submit(checker.warm).result(timeout=60)
     finally:
         checker.close()
-    assert set(checker.phrase_models) == {models / "hey_jarvis.tflite"}
+    assert set(checker.word_models) == {models / "hey_jarvis.json"}
     assert checker.features is not None and checker.vad is not None
     [loaded] = [record.getMessage() for record in caplog.records
                 if "models loaded" in record.getMessage()]
@@ -353,28 +367,123 @@ def test_an_invalid_clip_announcement_is_not_a_clip(text):
     assert not WakeWord(clip_expected=True).header(text)
 
 
-def test_the_openwakeword_judge_scores_both_channels_with_the_phrase_model(tmp_path):
-    models = tmp_path / "oww"
-    models.mkdir()
-    builtin = Path(pyopen_wakeword.__file__).parent / "models" / "hey_jarvis.tflite"
-    shutil.copy(builtin, models / f"{phrase_file('Hey  Jarvis!')}.tflite")
-    checker = WakeChecker(Options(), models=models)
+def test_the_server_model_hears_the_phrase_its_manifest_names(tmp_path):
+    checker = WakeChecker(Options(), models=word_models(tmp_path / "mww"))
 
     async def scenario():
-        wake = WakeWord(word="Hey  Jarvis!", peak=0.9, clip_expected=True)
+        wake = WakeWord(word=" hey JARVIS ", peak=0.3, clip_expected=True)
         assert wake.header(header(clip(2000), clip(400)))
         wake.take(clip(2000) + clip(400))
-        wake.add_tail(frames(*[20] * 15))
         return await checker.check(wake, call_id="a" * 16, speaker="assist_satellite.study")
 
     try:
         result = asyncio.run(scenario())
+        with pytest.raises(NoModel):
+            checker.server("Hey Example", bytes(32_000))
     finally:
         checker.close()
-    oww = result.verdicts["oww"]
-    assert oww.score is not None and oww.score < 0.5 and oww.accepted is False
-    assert set(oww.detail) == {"clip", "ch1", "tail_ms"} and oww.detail["tail_ms"] == 300
+    # The device was unsure, so the server model ran: a square wave is no "Hey Jarvis".
+    peak = result.verdicts["peak"]
+    assert set(peak.detail) == {"device", "server"} and 0 <= peak.detail["server"] < 0.3
+    assert peak.score == 0.3 and peak.accepted is False
     assert result.rejected_by == []  # Shadow verdicts decline nothing.
+
+
+def test_the_server_model_can_vouch_for_a_word_the_device_was_unsure_of(household, caplog):
+    satellites, study, bedroom, app = household(wake_check_peak="enforce",
+                                                wake_check_speech="enforce")
+    servers = []
+
+    def server(self, word, audio):
+        servers.append(word)
+        return 0.8
+
+    near = wake_call(study, "assist_satellite.study", "a" * 16, clip(2000), clip(400),
+                     frames(*[300] * 50), peak=0.41)
+    far = wake_call(bedroom, "assist_satellite.bedroom", "b" * 16, clip(2000), clip(100),
+                    frames(*[300] * 50), peak=0.88)
+    with (patch.object(WakeChecker, "server", server),
+          patch.object(WakeChecker, "speech", lambda self, audio: 0.9),
+          caplog.at_level(logging.INFO, logger="uvicorn.error.voice")):
+        asyncio.run(calls(satellites, app, near, far))
+
+    assert near.sent == [] and far.sent == [{"type": "skip", "value": None, "reason": "election"}]
+    [check] = [record.getMessage() for record in caplog.records
+               if record.getMessage().startswith(f"wake check call={'a' * 16}")]
+    assert " peak=0.80/accept speech=0.90/accept peak_device=0.41 peak_server=0.80 " in check
+    assert " decision=accept " in check
+    # Twice for the verdicts of the speaker that was unsure, once more for the other's record.
+    assert len(servers) == 2
+
+
+def test_speech_that_declines_a_word_spares_the_server_model_until_the_record(household, caplog):
+    satellites, study, _, app = household(wake_check_peak="enforce", wake_check_speech="enforce")
+    servers = []
+
+    def server(self, word, audio):
+        servers.append(word)
+        return 0.8
+
+    near = wake_call(study, "assist_satellite.study", "a" * 16, clip(2000), clip(400),
+                     frames(*[300] * 50), peak=0.41)
+    with (patch.object(WakeChecker, "server", server),
+          patch.object(WakeChecker, "speech", lambda self, audio: 0.2),
+          caplog.at_level(logging.INFO, logger="uvicorn.error.voice")):
+        asyncio.run(calls(satellites, app, near))
+
+    assert near.sent == [{"type": "skip", "value": None, "reason": "wake_check"}]
+    [check] = [record.getMessage() for record in caplog.records
+               if record.getMessage().startswith("wake check")]
+    assert " peak=0.41/reject speech=0.20/reject " in check and "peak_server" not in check
+    assert " decision=reject:peak,speech " in check
+    assert len(servers) == 1  # Only for the record, after the verdicts.
+    [kept] = records(satellites.clips.directory).values()
+    assert kept["checks"]["peak"]["server"] == 0.8 and kept["election"]["result"] == "rejected"
+
+
+def test_an_enforced_speech_check_declines_a_word_whose_clip_never_came(household, caplog):
+    satellites, study, _, app = household(wake_check_speech="enforce")
+    lost = Speaker(study, "assist_satellite.study", [
+        nomination("assist_satellite.study", call_id="a" * 16), frames(*[300] * 50)])
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(calls(satellites, app, lost))
+
+    assert lost.sent == [{"type": "skip", "value": None, "reason": "wake_check"}]
+    [check] = [record.getMessage() for record in caplog.records
+               if record.getMessage().startswith("wake check")]
+    assert " speech=none/no_clip " in check and " decision=reject:speech " in check
+    # The word is counted all the same: a record without audio.
+    [kept] = records(satellites.clips.directory).values()
+    assert kept["clip"] == "missing" and kept["audio"] is None
+    assert kept["checks"]["speech"] == {"mode": "enforce", "threshold": 0.5, "score": None,
+                                        "reason": "no_clip"}
+    assert list(satellites.clips.directory.glob("*.wav.xz")) == []
+
+
+def test_a_speaker_that_sends_no_clip_is_not_declined_for_it(household):
+    satellites, study, _, app = household(wake_check_speech="enforce")
+    old = Speaker(study, "assist_satellite.study", [
+        nomination("assist_satellite.study", call_id="a" * 16, clip=False), frames(*[300] * 50)])
+    asyncio.run(calls(satellites, app, old))
+    assert old.sent == []
+    [kept] = records(satellites.clips.directory).values()
+    assert kept["clip"] == "none" and kept["checks"]["speech"]["reason"] == "no_audio"
+
+
+def test_a_judge_whose_model_fails_abstains(household, caplog):
+    satellites, study, _, app = household(wake_check_speech="enforce")
+
+    def broken(self, audio):
+        raise RuntimeError("no model")
+
+    near = wake_call(study, "assist_satellite.study", "a" * 16, clip(2000), clip(400),
+                     frames(*[300] * 50))
+    with (patch.object(WakeChecker, "speech", broken),
+          caplog.at_level(logging.INFO, logger="uvicorn.error.voice")):
+        asyncio.run(calls(satellites, app, near))
+    assert near.sent == []
+    assert "wake check speech failed (RuntimeError)" in caplog.text
+    assert " speech=none/failed " in caplog.text and " decision=accept " in caplog.text
 
 
 def test_kept_clips_are_a_stereo_recording_with_the_command_after_the_word(tmp_path):
@@ -412,6 +521,14 @@ def test_the_levels_are_the_voice_support_arbitration_measure():
     assert wake_levels(frames(*[1000] * 9)) is None
 
 
+def test_a_wake_word_without_its_clip_is_kept_as_a_record(tmp_path):
+    clips = WakeClips(tmp_path / "wake_clips")
+    name = clips.save({"call": "a" * 16}, WakeWord(word="Hey Example", clip_expected=True),
+                      at=datetime(2020, 12, 16, 22, 30, 5, tzinfo=UTC))
+    assert json.loads((clips.directory / f"{name}.json").read_text())["audio"] is None
+    assert [path.name for path in clips.files()] == [f"{name}.json"] and clips.count() == 1
+
+
 def test_the_clip_store_ignores_other_files(tmp_path):
     clips = WakeClips(tmp_path / "wake_clips")
     clips.directory.mkdir()
@@ -434,14 +551,23 @@ def test_the_evaluation_judges_each_spoken_wake_word_once(tmp_path, capsys):
     wake.take(clip(2000, seconds=1))
     answered = {"reason": "idle", "outcomes": ["answered"], "first_onset_ms": 700}
     nobody = {"reason": "idle", "outcomes": [], "first_onset_ms": None}
-    # A real wake word that two speakers heard, then a false one that one speaker heard.
-    for call, winner, peak, outcome in (("a", "a", 0.9, answered), ("b", "a", 0.5, None),
-                                        ("c", "c", 0.4, nobody)):
-        clips.save({"call": call * 16, "election": {"winner": winner * 16},
-                    "checks": {"peak": {"score": peak}}, "outcome": outcome}, wake)
-    assert evaluation.main([str(clips.directory), "--wav", str(tmp_path / "wav")]) == 0
+    # A real wake word that two speakers heard, then a false one that one speaker heard, and a
+    # real one that a judge declined, with only a label to say it was real.
+    for call, result, peak, server, outcome in (
+            ("a", "won", 0.9, 0.2, answered), ("b", "lost", 0.5, None, None),
+            ("c", "won", 0.4, 0.3, nobody), ("d", "rejected", 0.3, 0.45, None)):
+        clips.save({"call": call * 16, "device": {"peak": peak},
+                    "election": {"winner": (call if result != "lost" else "a") * 16,
+                                 "result": result},
+                    "checks": {"peak": {"score": peak, "server": server}}, "outcome": outcome},
+                   wake)
+    (tmp_path / "labels.csv").write_text("# id,label\n" + "d" * 16 + ",real\n")
+    assert evaluation.main([str(clips.directory), "--wav", str(tmp_path / "wav"),
+                            "--labels", str(tmp_path / "labels.csv")]) == 0
     printed = capsys.readouterr().out
-    assert "2 wake words: 1 real, 1 false, 0 left out" in printed
-    [row] = [line for line in printed.splitlines() if line.startswith("peak         0.60")]
-    assert row.split()[2:5] == ["1/1", "1/1", "1.000"]
-    assert len(list((tmp_path / "wav").glob("*.wav"))) == 3
+    assert "3 wake words: 2 real, 1 false, 0 left out" in printed
+    assert "Decisions: TP 1, FP 1, TN 0, FN 1, not decided 0" in printed
+    # peak takes the higher of the device's and the server model's probabilities.
+    [row] = [line for line in printed.splitlines() if line.startswith("peak         0.45")]
+    assert row.split()[2:5] == ["2/2", "1/1", "1.000"]
+    assert len(list((tmp_path / "wav").glob("*.wav"))) == 4

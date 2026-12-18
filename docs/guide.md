@@ -178,8 +178,8 @@ The app's **Configuration** tab in Home Assistant holds options you rarely need 
 | `tentative_pause_ms` | `600` | The pause after which Bratan starts preparing a voice answer |
 | `answer_timeout_seconds` | `25` | How long a spoken answer may take |
 | `snooze_minutes` | `10` | How long a reminder is postponed when no time is named |
-| `wake_check_peak`, `wake_check_oww`, `wake_check_speech` | `shadow` | The [wake word checks](../satellite/README.md#wake-word-checks): `off`, `shadow` or `enforce` |
-| `wake_check_peak_threshold`, `wake_check_oww_threshold`, `wake_check_speech_threshold` | `0.6`, `0.5`, `0.5` | The lowest score each check accepts |
+| `wake_check_peak`, `wake_check_speech` | `shadow` | The [wake word checks](../satellite/README.md#wake-word-checks): `off`, `shadow` or `enforce` |
+| `wake_check_peak_threshold`, `wake_check_speech_threshold` | `0.5` | The lowest score each check accepts |
 | `wake_clip_ttl` | `30d` | How long wake word clips are kept, in days or hours |
 
 ## Development

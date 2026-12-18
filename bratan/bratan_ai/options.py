@@ -40,9 +40,7 @@ class Options:
     # Second opinions on each wake word (wake_check.py): off, shadow (only logged) or enforce
     # (a rejection declines the wake word), and the score each one accepts from.
     wake_check_peak: str = "shadow"
-    wake_check_peak_threshold: float = 0.6
-    wake_check_oww: str = "shadow"
-    wake_check_oww_threshold: float = 0.5
+    wake_check_peak_threshold: float = 0.5
     wake_check_speech: str = "shadow"
     wake_check_speech_threshold: float = 0.5
     # How long wake word clips are kept when the save_wake_clips setting keeps them.
@@ -77,7 +75,6 @@ RANGES = {
     "tentative_pause_ms": (200, 3000),
     "answer_timeout_seconds": (5, 120),
     "snooze_minutes": (1, 240),
-    **{f"wake_check_{judge}_threshold": (0.0, 1.0) for judge in ("peak", "oww", "speech")},
+    **{f"wake_check_{judge}_threshold": (0.0, 1.0) for judge in ("peak", "speech")},
 }
-CHOICES = {f"wake_check_{judge}": ("off", "shadow", "enforce")
-           for judge in ("peak", "oww", "speech")}
+CHOICES = {f"wake_check_{judge}": ("off", "shadow", "enforce") for judge in ("peak", "speech")}

@@ -74,17 +74,16 @@ Bratan hears speech by its loudness against the room's background level, in 20 m
 
 ## Wake word checks
 
-Voice PE from firmware 26.11 can send about two seconds of audio up to its wake word, on both microphone channels, and then waits up to two seconds for a verdict. Bratan uses that audio for the election and gives the word three checks:
+Voice PE from firmware 26.11 can send about two seconds of audio up to its wake word, on both microphone channels, and then waits up to two seconds for a verdict. Bratan uses that audio for the election and gives the word two checks:
 
-- `peak`: the highest probability the device's own wake word model gave during the word, from the device's debug log.
-- `oww`: an openWakeWord model for the phrase, from `/share/openwakeword/<phrase>.tflite` on the Home Assistant host, named in lower case with spaces as underscores (`hey_example.tflite` for "Hey Example").
+- `peak`: the device's wake word model's highest probability during the word, from its debug log, or the same model's over the processed channel, if higher, when its `.json` and `.tflite` are in `/share/microwakeword/` on the Home Assistant host.
 - `speech`: the highest speech probability that Silero VAD finds in the processed channel.
 
-The app options `wake_check_peak`, `wake_check_oww` and `wake_check_speech` set each check to `off`, `shadow` (the default: only logged) or `enforce`. A score below an enforced check's threshold (0.6, 0.5 and 0.5 by default) declines the word: the device goes back to idle, and another speaker that heard it can still win. A check without a score, such as `oww` without a model file, abstains. If Bratan hasn't answered within 1.6 seconds, the integration accepts the word itself.
+The app options `wake_check_peak` and `wake_check_speech` set each check to `off`, `shadow` (the default: only logged) or `enforce`. A score below an enforced check's threshold (0.5 by default) declines the word: the device goes back to idle, and another speaker that heard it can still win. A check without a score abstains, unless the speaker's promised audio never came: then an enforced check declines. If Bratan hasn't answered within 1.6 seconds, the integration accepts the word itself.
 
 While it sends wake word audio, Voice PE skips its own voice activity check, so words that the stock firmware would drop reach Bratan; `wake_check_speech: enforce` puts a speech check in its place.
 
-**Settings → Voice → Keep wake word clips**, on by default, keeps each wake word's audio, with the device's probabilities, the election, the check scores and how the call went, for `wake_clip_ttl` (30 days), outside backups. **Download clips** gets them as a zip file, and `scripts/wake_eval.py` shows how many real and false wake words each check and threshold would keep. A wake word counts as real when its call heard words; `--wav` writes the clips as WAV files to listen to.
+**Settings → Voice → Keep wake word clips**, on by default, keeps each wake word's audio, with the device's probabilities, the election, the check scores and how the call went, for `wake_clip_ttl` (30 days), outside backups. **Download clips** gets them as a zip file, and `scripts/wake_eval.py` counts the checks' right and wrong decisions and how many real and false wake words each threshold would keep. A wake word counts as real when its call heard words; a declined one needs `--labels`. `--wav` writes the clips as WAV files.
 
 ```sh
 python3 scripts/wake_eval.py ~/Downloads/wake-clips.zip --wav wake-wavs
@@ -104,7 +103,7 @@ The firmware keeps the device's name, Wi-Fi and encryption key, so the device st
 
 - makes your model the active wake word on its first connection after flashing. Later choices in Home Assistant stick, and **Wake word sensitivity** applies to the stock models only.
 - hears "stop" while listening and while the answer is prepared, as well as from about two seconds into a reply.
-- keeps two seconds of wake word audio instead of 1.5, which the openWakeWord check needs.
+- keeps two seconds of wake word audio instead of 1.5.
 - plays the wake sound when Bratan accepts the word, unless **Wake sound** is off.
 - has no firmware update entity, because installing Nabu Casa's build would remove your wake word. Rebuild with a newer `VOICE_PE_TAG` instead.
 

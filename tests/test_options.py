@@ -42,11 +42,12 @@ def test_valid_options_apply_and_invalid_ones_keep_their_default(caplog):
 
 
 def test_each_wake_word_judge_has_a_mode_and_a_threshold(caplog):
-    chosen = Options.load({"wake_check_oww": "enforce", "wake_check_oww_threshold": 0.7,
-                           "wake_check_peak_threshold": 1, "wake_clip_ttl": "7d"})
-    assert (chosen.wake_check_oww, chosen.wake_check_oww_threshold) == ("enforce", 0.7)
+    chosen = Options.load({"wake_check_speech": "enforce", "wake_check_speech_threshold": 0.7,
+                           "wake_check_peak_threshold": 1, "wake_clip_ttl": "7d",
+                           "wake_check_oww": "enforce"})  # A removed option is ignored.
+    assert (chosen.wake_check_speech, chosen.wake_check_speech_threshold) == ("enforce", 0.7)
     assert chosen.wake_check_peak_threshold == 1.0 and chosen.wake_clip_ttl == timedelta(days=7)
-    assert (chosen.wake_check_peak, chosen.wake_check_speech) == ("shadow", "shadow")
+    assert chosen.wake_check_peak == "shadow"
     with caplog.at_level(logging.WARNING):
         kept = Options.load({"wake_check_speech": "on", "wake_check_speech_threshold": 1.5,
                              "wake_check_peak_threshold": True, "wake_clip_ttl": "0d"})

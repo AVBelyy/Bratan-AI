@@ -346,33 +346,46 @@ class Satellites:
                 task.add_done_callback(self.keeping.discard)
 
     async def keep(self, app, wake, check, call_id, speaker_entity, report, session):
-        """Complete a wake word's record once its call is over, and keep it with its clip."""
+        """Complete a wake word's record once its call is over, log it and keep it, with its clip
+        when that came: every wake word counts, whether it won, lost, was declined or skipped."""
         result = None
         if check is not None:
             try:
                 async with asyncio.timeout(30):
                     result = await check
+                    result = await self.checker.complete(wake, result)
             except Exception:  # A failed check leaves the record without verdicts.
                 LOGGER.warning("wake check call=%s failed", call_id, exc_info=True)
-        if self.clips is None or wake.clip is None:
+        if wake.clip is not None:
+            await _wait_set(wake.tail_done, 2)
+        outcome = outcome_of(session)
+        LOGGER.info(
+            "wake record call=%s speaker=%s word=%s result=%s average=%s clip=%s %s outcome=%s",
+            call_id, speaker_entity, json.dumps(wake.word, ensure_ascii=False),
+            report.get("result", "none"), "none" if wake.average is None else f"{wake.average:.2f}",
+            "yes" if wake.clip is not None else "missing" if wake.clip_expected else "none",
+            result.scores() if result is not None else f"peak={wake.peak}",
+            ",".join(outcome["outcomes"]) or outcome["reason"] if outcome else "none")
+        if self.clips is None:
             return
         try:
             if not app.store.settings()["save_wake_clips"]:
                 return
         except (AttributeError, KeyError, OSError):
             return
-        await _wait_set(wake.tail_done, 2)
         record = {
-            "version": 1, "call": call_id, "speaker": speaker_entity, "word": wake.word,
+            "version": 2, "call": call_id, "speaker": speaker_entity, "word": wake.word,
             "device": {"average": wake.average, "peak": wake.peak, "cutoff": wake.cutoff},
             "levels": {f"ch{channel}": {"wake_db": round(levels[0], 2),
                                         "background_db": round(levels[1], 2)}
                        for channel, levels in enumerate(wake.levels) if levels is not None},
             "clip_arrived_ms": wake.clip_ms,
+            "clip": "yes" if wake.clip is not None else "missing" if wake.clip_expected
+                    else "none",
             "election": report,
             "checks": result.record() if result is not None else None,
             "verify_ms": result.verify_ms if result is not None else None,
-            "outcome": outcome_of(session),
+            "outcome": outcome,
         }
         try:
             await asyncio.to_thread(self.clips.save, record, wake)

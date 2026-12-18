@@ -5,15 +5,17 @@ forwards what the device heard up to the detection, about two seconds on each mi
 then the command after it. Bratan elects the speaker that heard the word best, and judges score
 the word:
 
-- peak: the device model's highest probability during the word, from the device's log;
-- oww: an openWakeWord model for the phrase, read from /share/openwakeword/<phrase>.tflite with
-  the phrase in lower case and its spaces as underscores;
-- speech: Silero VAD's highest speech probability in the clip.
+- peak: the device model's highest probability during the word, from the device's log, or, if
+  higher, the same model's over the clip's processed channel: a microWakeWord manifest in
+  /share/microwakeword whose wake_word is the phrase, with its .tflite beside it;
+- speech: Silero VAD's highest speech probability in the clip's processed channel.
 
 Each judge is off, in shadow (its verdict is only logged) or enforced (its rejection declines the
-wake word: the speaker returns to idle). One `wake check` line logs every score. With the
-save_wake_clips setting on, the clip, the scores and how the call went are kept as files in
-wake_clips/ for evaluation (scripts/wake_eval.py) until the wake_clip_ttl option.
+wake word: the speaker returns to idle; so does a clip that was promised and never came). One
+`wake check` line logs the verdicts as soon as they are in; the scores they did not need follow
+once the call is over, in a `wake record` line with how the election and the call went. With the
+save_wake_clips setting on, every wake word's record, and its clip when one came, is kept as files
+in wake_clips/ for evaluation (scripts/wake_eval.py) until the wake_clip_ttl option.
 """
 
 import asyncio
@@ -27,7 +29,7 @@ import wave
 import zipfile
 from array import array
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from math import log10, sqrt, sumprod
 from pathlib import Path
@@ -37,16 +39,16 @@ LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 MIC_RATE = 16_000
 BYTES_PER_MS = MIC_RATE * 2 // 1000
 MAX_CLIP_BYTES = 5 * MIC_RATE * 2  # A device buffers at most five seconds of its wake word.
-# openWakeWord scores a phrase 0.1-0.2 s after its end, which can come after the detection.
-TAIL_MS = 300
+TAIL_MS = 300  # The start of the command after the clip, kept with it.
 CLIP_WAIT_SECONDS = 1.0  # From the nomination until the clip has arrived
-TAIL_WAIT_SECONDS = 0.6  # and from the clip until the audio after it has.
-JUDGES = ("peak", "oww", "speech")
+JUDGES = ("peak", "speech")
 MODES = ("off", "shadow", "enforce")
-MODELS = Path("/share/openwakeword")
-# openWakeWord sees about two seconds at once: zeros in front give a short clip its context.
-AUTOFILL_SECONDS = 0.5
-OWW_CHUNK_BYTES = 2560  # 80 ms
+MODELS = Path("/share/microwakeword")
+# The server model hears silence before the clip, as a device listens before a word, and after
+# it, so the word's end goes through the model's whole sliding window.
+LEAD_BYTES = 500 * BYTES_PER_MS
+FLUSH_BYTES = 300 * BYTES_PER_MS
+MWW_CHUNK_BYTES = 10 * BYTES_PER_MS
 FRAME = MIC_RATE // 50  # 20 ms
 CLIP_NAME = re.compile(r"\d{8}T\d{6}-[a-f0-9]{16}\.(?:json|wav\.xz)")
 # From the nomination back to the detection, and from the verdict to the device's sound.
@@ -83,11 +85,6 @@ def wake_levels(pcm: bytes) -> tuple[float, float] | None:
         for frame in (values[start:start + FRAME] for start in range(0, frames * FRAME, FRAME))
     )
     return _percentile(levels, 90), _percentile(levels, 10)
-
-
-def phrase_file(word: str) -> str:
-    """The file name a phrase's openWakeWord model has: "Hey Example" → "hey_example"."""
-    return re.sub(r"\W+", "_", word.casefold()).strip("_")
 
 
 def _probability(value):
@@ -184,7 +181,7 @@ class WakeWord:
         return data
 
     def add_tail(self, data: bytes) -> None:
-        """Keep the start of the command after the clip, for the openWakeWord check."""
+        """Keep the start of the command after the clip, to be saved with it."""
         if self.tail_done.is_set():
             return
         self.tail.extend(data[:TAIL_MS * BYTES_PER_MS - len(self.tail)])
@@ -230,6 +227,10 @@ class WakeWord:
         return values
 
 
+class NoModel(LookupError):
+    """No microWakeWord manifest in the models folder names the phrase."""
+
+
 @dataclass(frozen=True)
 class Verdict:
     """One judge's opinion of a wake word; a score of None abstains."""
@@ -238,12 +239,17 @@ class Verdict:
     mode: str
     threshold: float
     score: float | None = None
-    detail: dict = field(default_factory=dict)  # More scores, such as the other channel's
-    reason: str = ""  # Why the judge abstained
+    detail: dict = field(default_factory=dict)  # The scores behind it, or why one is missing
+    reason: str = ""  # Why the judge has no score
 
     @property
     def accepted(self) -> bool | None:
         return None if self.score is None else self.score >= self.threshold
+
+    @property
+    def declines(self) -> bool:
+        """An enforced judge declines a word below its threshold, or whose clip never came."""
+        return self.mode == "enforce" and (self.accepted is False or self.reason == "no_clip")
 
     def text(self) -> str:
         if self.score is None:
@@ -269,17 +275,25 @@ class WakeCheck:
 
     @property
     def rejected_by(self) -> list[str]:
-        """The enforced judges that rejected the word."""
-        return [name for name, verdict in self.verdicts.items()
-                if verdict.mode == "enforce" and verdict.accepted is False]
+        """The enforced judges that declined the word."""
+        return [name for name, verdict in self.verdicts.items() if verdict.declines]
 
     def record(self) -> dict:
         return {name: verdict.record() for name, verdict in self.verdicts.items()}
 
+    def scores(self) -> str:
+        """Every score and the details behind it, as log fields."""
+        return " ".join(
+            f"{name}{'_' + key if key else ''}={value:.2f}" if isinstance(value, float)
+            else f"{name}{'_' + key if key else ''}={value}"
+            for name, verdict in self.verdicts.items()
+            for key, value in (("", verdict.score if verdict.score is not None
+                                else f"none/{verdict.reason}"), *verdict.detail.items()))
+
 
 class WakeChecker:
     """The judges of each wake word. Models load on first use and run one at a time, on a
-    worker thread with one TFLite thread, so a check never holds up the event loop."""
+    worker thread, so a check never holds up the event loop."""
 
     def __init__(self, options, models: Path = MODELS):
         self.modes = {judge: getattr(options, f"wake_check_{judge}") for judge in JUDGES}
@@ -287,10 +301,10 @@ class WakeChecker:
                            for judge in JUDGES}
         self.models = models
         self.worker = ThreadPoolExecutor(1, thread_name_prefix="wake-check")
-        self.features = None
-        self.phrase_models = {}  # file → (modification time, model)
         self.vad = None
-        self.failed = set()  # Judges whose libraries failed to load, logged once.
+        self.features = None  # microWakeWord's audio features, shared by its models
+        self.word_models = {}  # manifest → (modification times, model)
+        self.failed = set()  # Scores whose models failed to run, logged once.
 
     @property
     def active(self) -> bool:
@@ -303,29 +317,22 @@ class WakeChecker:
     def close(self) -> None:
         self.worker.shutdown(wait=False, cancel_futures=True)
 
+    def sure(self, wake: WakeWord) -> bool:
+        """Whether the device's own probability passes the peak judge without the server's."""
+        return wake.peak is not None and wake.peak >= self.thresholds["peak"]
+
     async def check(self, wake: WakeWord, *, call_id: str, speaker: str) -> WakeCheck:
+        """The verdicts, as soon as they can be given: the device's probability at once, then the
+        scores that can still change a verdict, once the clip has arrived."""
         started = monotonic()
-        verdicts = {}
-        if self.modes["peak"] != "off":
-            verdicts["peak"] = Verdict("peak", self.modes["peak"], self.thresholds["peak"],
-                                       wake.peak, reason="" if wake.peak is not None
-                                       else "not_logged")
-        audio_judges = [judge for judge in ("oww", "speech") if self.modes[judge] != "off"]
         scores = {}
-        if audio_judges and wake.clip_expected:
+        if wake.clip_expected and (self.modes["speech"] != "off" or (
+                self.modes["peak"] != "off" and not self.sure(wake))):
             await _wait(wake.clip_done, CLIP_WAIT_SECONDS - (monotonic() - wake.started))
-            if "oww" in audio_judges:
-                await _wait(wake.tail_done, TAIL_WAIT_SECONDS)
             if wake.clip is not None:
                 scores = await asyncio.get_running_loop().run_in_executor(
-                    self.worker, self.score, audio_judges, wake.word, wake.clip, bytes(wake.tail))
-        for judge in audio_judges:
-            mode, threshold = self.modes[judge], self.thresholds[judge]
-            if judge in scores:
-                score, detail, reason = scores[judge]
-                verdicts[judge] = Verdict(judge, mode, threshold, score, detail, reason)
-            else:
-                verdicts[judge] = Verdict(judge, mode, threshold, reason="no_clip")
+                    self.worker, self.decisive, wake)
+        verdicts = self.verdicts(wake, scores)
         result = WakeCheck(verdicts, round((monotonic() - started) * 1000))
         details = "".join(
             f" {name}_{key}={value:.2f}" if isinstance(value, float) else f" {name}_{key}={value}"
@@ -339,17 +346,78 @@ class WakeChecker:
             details, decision, result.verify_ms)
         return result
 
-    def score(self, judges, word, clip, tail) -> dict:
-        """(score, details, reason) per judge, on the worker thread."""
+    def decisive(self, wake: WakeWord) -> dict:
+        """The scores the verdicts need, on the worker thread: Silero's, then the server model's
+        if the device was not sure enough and speech has not declined the word already."""
+        scores = self.score(wake, ["speech"]) if self.modes["speech"] != "off" else {}
+        speech = scores.get("speech")
+        declined = (self.modes["speech"] == "enforce" and isinstance(speech, float)
+                    and speech < self.thresholds["speech"])
+        if self.modes["peak"] != "off" and not self.sure(wake) and not declined:
+            scores.update(self.score(wake, ["server"]))
+        return scores
+
+    async def complete(self, wake: WakeWord, result: WakeCheck) -> WakeCheck:
+        """The verdicts with the scores they did not need added, for evaluation: the server
+        model's where the device was sure, and Silero's on the second channel."""
+        clip, verdicts = wake.clip, dict(result.verdicts)
+        wanted = []
+        if clip is not None and "peak" in verdicts and "server" not in verdicts["peak"].detail:
+            wanted.append("server")
+        if (clip is not None and len(clip) > 1 and "speech" in verdicts
+                and "ch1" not in verdicts["speech"].detail):
+            wanted.append("speech_ch1")
+        if not wanted:
+            return result
+        scores = await asyncio.get_running_loop().run_in_executor(
+            self.worker, self.score, wake, wanted)
+        for key, (judge, name) in {"server": ("peak", "server"),
+                                   "speech_ch1": ("speech", "ch1")}.items():
+            if key in scores:
+                verdict = verdicts[judge]
+                verdicts[judge] = replace(verdict, detail={**verdict.detail, name: scores[key]})
+        return WakeCheck(verdicts, result.verify_ms)
+
+    def verdicts(self, wake: WakeWord, scores: dict) -> dict:
+        def value(key):
+            return scores[key] if isinstance(scores.get(key), float) else None
+
+        # A clip that was promised and never came declines the word where a judge needs it;
+        # a device that sends no clip leaves the judges without one.
+        missing = "no_audio" if not wake.clip_expected else "no_clip" if wake.clip is None else ""
+        verdicts = {}
+        if self.modes["peak"] != "off":
+            detail = {} if wake.peak is None else {"device": wake.peak}
+            if "server" in scores:
+                detail["server"] = scores["server"]
+            found = [score for score in (wake.peak, value("server")) if score is not None]
+            reason = "" if found else missing or detail.get("server") or "not_logged"
+            verdicts["peak"] = Verdict("peak", self.modes["peak"], self.thresholds["peak"],
+                                       max(found) if found else None, detail, reason)
+        if self.modes["speech"] != "off":
+            score = value("speech")
+            reason = "" if score is not None else missing or scores.get("speech") or "no_clip"
+            verdicts["speech"] = Verdict("speech", self.modes["speech"],
+                                         self.thresholds["speech"], score, {}, reason)
+        return verdicts
+
+    def score(self, wake: WakeWord, keys) -> dict:
+        """Each score by name, on the worker thread: a probability, or why there is none."""
+        clip = wake.clip
         scores = {}
-        for judge in judges:
+        for key in keys:
             try:
-                scores[judge] = self.oww(word, clip, tail) if judge == "oww" else self.speech(clip)
+                if key == "server":
+                    scores[key] = self.server(wake.word, clip[0])
+                else:
+                    scores[key] = self.speech(clip[1] if key == "speech_ch1" else clip[0])
+            except NoModel:
+                scores[key] = "no_model"
             except Exception as error:  # A model that cannot run abstains; the call goes on.
-                if judge not in self.failed:
-                    self.failed.add(judge)
-                    LOGGER.warning("wake check %s failed (%s)", judge, type(error).__name__)
-                scores[judge] = None, {}, "failed"
+                if key not in self.failed:
+                    self.failed.add(key)
+                    LOGGER.warning("wake check %s failed (%s)", key, type(error).__name__)
+                scores[key] = "failed"
         return scores
 
     def warm(self) -> None:
@@ -359,12 +427,12 @@ class WakeChecker:
         silence = bytes(MIC_RATE * 2)
         loaded = []
         try:
-            if self.modes["oww"] != "off":
-                for path in sorted(self.models.glob("*.tflite")):
-                    self.scan(self.phrase_model(path), silence, b"")
+            if self.modes["peak"] != "off":
+                for path, manifest in self.manifests():
+                    self.server(manifest["wake_word"], silence)
                     loaded.append(path.stem)
             if self.modes["speech"] != "off":
-                self.speech([silence])
+                self.speech(silence)
                 loaded.append("silero")
         except Exception as error:  # The judges load again, and fail, on the first wake word.
             LOGGER.warning("wake check models not loaded (%s)", type(error).__name__)
@@ -372,97 +440,67 @@ class WakeChecker:
         LOGGER.info("wake check models loaded in %d ms: %s",
                     round((monotonic() - started) * 1000), ", ".join(loaded) or "none")
 
-    def phrase_model(self, path: Path):
-        """The openWakeWord model in this file, loaded again when the file changes."""
-        modified = path.stat().st_mtime
+    def manifests(self):
+        """The microWakeWord manifests in the models folder, with the phrase each one hears."""
+        for path in sorted(self.models.glob("*.json")) if self.models.is_dir() else ():
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (isinstance(manifest, dict) and manifest.get("type") == "micro"
+                    and isinstance(manifest.get("wake_word"), str)
+                    and isinstance(manifest.get("model"), str)):
+                yield path, manifest
+
+    def word_model(self, word: str):
+        """The microWakeWord model for a phrase, loaded again when its files change."""
+        wanted = word.strip().casefold()
+        for path, manifest in self.manifests():
+            if manifest["wake_word"].strip().casefold() != wanted:
+                continue
+            try:
+                modified = path.stat().st_mtime, (path.parent / manifest["model"]).stat().st_mtime
+            except OSError:
+                continue
+            cached = self.word_models.get(path)
+            if cached is None or cached[0] != modified:
+                from pymicro_wakeword import MicroWakeWord
+
+                self.word_models[path] = cached = modified, MicroWakeWord.from_config(path)
+            return cached[1]
+        raise NoModel(word)
+
+    def server(self, word: str, audio: bytes) -> float:
+        """The phrase's microWakeWord model run again over one channel of the clip: its highest
+        probability, as the device's log gives it for the device's own run."""
+        model = self.word_model(word)
         if self.features is None:
-            from pyopen_wakeword import OpenWakeWordFeatures
+            from pymicro_wakeword import MicroWakeWordFeatures
 
-            self.features = one_thread(OpenWakeWordFeatures.from_builtin())
-        cached = self.phrase_models.get(path)
-        if cached is None or cached[0] != modified:
-            from pyopen_wakeword import OpenWakeWord
-
-            self.phrase_models[path] = cached = modified, one_thread(OpenWakeWord.from_model(path))
-        return cached[1]
-
-    def oww(self, word, clip, tail):
-        try:
-            model = self.phrase_model(self.models / f"{phrase_file(word)}.tflite")
-        except OSError:
-            return None, {}, "no_model"
-        clip_score, with_tail = self.scan(model, clip[0], tail)
-        detail = {"clip": clip_score, "tail_ms": len(tail) // BYTES_PER_MS}
-        if len(clip) > 1 and clip[1]:
-            detail["ch1"] = self.scan(model, clip[1], b"")[0]
-        return with_tail, detail, ""
-
-    def scan(self, model, clip, tail):
-        """The model's highest probability over the clip, and over the clip and the tail."""
-        from pyopen_wakeword.openwakeword import SAMPLE_RATE
-
+            self.features = MicroWakeWordFeatures()
         features = self.features
         features.reset()
-        features.new_audio_samples = int(AUTOFILL_SECONDS * SAMPLE_RATE)
         model.reset()
-        best = [0.0, 0.0]
-        for part, audio in enumerate((clip, tail)):
-            for start in range(0, len(audio), OWW_CHUNK_BYTES):
-                for embedding in features.process_streaming(audio[start:start + OWW_CHUNK_BYTES]):
-                    for probability in model.process_streaming(embedding):
-                        best[part] = max(best[part], probability)
-        return best[0], max(best)
+        best = 0.0
+        pcm = bytes(LEAD_BYTES) + audio + bytes(FLUSH_BYTES)
+        for start in range(0, len(pcm), MWW_CHUNK_BYTES):
+            for feature in features.process_streaming(pcm[start:start + MWW_CHUNK_BYTES]):
+                model.process_streaming_prob(feature)
+                # The probabilities behind the sliding average; the newest is this step's.
+                if model._probabilities:
+                    best = max(best, model._probabilities[-1])
+        return float(best)
 
-    def speech(self, clip):
+    def speech(self, audio: bytes) -> float:
+        """Silero VAD's highest speech probability over one channel of the clip."""
         if self.vad is None:
             from pysilero_vad import SileroVoiceActivityDetector
 
             self.vad = SileroVoiceActivityDetector()
         size = self.vad.chunk_bytes()
-        peaks = []
-        for audio in clip:
-            self.vad.reset()
-            peaks.append(max((self.vad(audio[start:start + size])
-                              for start in range(0, len(audio) - size + 1, size)), default=0.0))
-        detail = {"ch1": peaks[1]} if len(peaks) > 1 else {}
-        return peaks[0], detail, ""
-
-
-def one_thread(model):
-    """Recreate a pyopen-wakeword model's TFLite interpreters with one thread each: the default
-    spreads one small model over every core and is slower."""
-    import ctypes
-
-    lib = model.lib
-    lib.TfLiteInterpreterOptionsCreate.restype = ctypes.c_void_p
-    lib.TfLiteInterpreterOptionsSetNumThreads.argtypes = [ctypes.c_void_p, ctypes.c_int32]
-    lib.TfLiteInterpreterOptionsDelete.argtypes = [ctypes.c_void_p]
-
-    def interpreter(old, compiled, shape=None):
-        options = lib.TfLiteInterpreterOptionsCreate()
-        lib.TfLiteInterpreterOptionsSetNumThreads(options, 1)
-        created = lib.TfLiteInterpreterCreate(compiled, options)
-        lib.TfLiteInterpreterOptionsDelete(options)
-        if shape is not None:
-            dims = (ctypes.c_int32 * len(shape))(*shape)
-            lib.TfLiteInterpreterResizeInputTensor(created, ctypes.c_int32(0), dims,
-                                                   ctypes.c_int32(len(shape)))
-        lib.TfLiteInterpreterAllocateTensors(created)
-        lib.TfLiteInterpreterDelete(old)
-        return (created, lib.TfLiteInterpreterGetInputTensor(created, ctypes.c_int32(0)),
-                lib.TfLiteInterpreterGetOutputTensor(created, ctypes.c_int32(0)))
-
-    if hasattr(model, "mel_interpreter"):
-        from pyopen_wakeword.openwakeword import EMB_SHAPE, MEL_SHAPE
-
-        model.mel_interpreter, model.mel_input_tensor, model.mel_output_tensor = interpreter(
-            model.mel_interpreter, model.mel_model, MEL_SHAPE)
-        model.emb_interpreter, model.emb_input_tensor, model.emb_output_tensor = interpreter(
-            model.emb_interpreter, model.emb_model, EMB_SHAPE)
-    else:
-        model.interpreter, model.input_tensor, model.output_tensor = interpreter(
-            model.interpreter, model.model)
-    return model
+        self.vad.reset()
+        return float(max((self.vad(audio[start:start + size])
+                          for start in range(0, len(audio) - size + 1, size)), default=0.0))
 
 
 async def _wait(event: asyncio.Event, seconds: float) -> None:
@@ -475,10 +513,10 @@ async def _wait(event: asyncio.Event, seconds: float) -> None:
 
 
 class WakeClips:
-    """Wake word clips kept for evaluation: per wake word, a JSON record of what was measured,
-    decided and how the call went, and the audio as a compressed WAV file whose left channel is
-    the first microphone channel with the start of the command after the word, and whose right
-    channel is the second microphone channel."""
+    """Wake words kept for evaluation: per wake word, a JSON record of what was measured, decided
+    and how the call went, and, when its clip came, the audio as a compressed WAV file whose left
+    channel is the first microphone channel with the start of the command after the word, and
+    whose right channel is the second microphone channel."""
 
     def __init__(self, directory: Path):
         self.directory = directory
@@ -487,30 +525,32 @@ class WakeClips:
         at = at or datetime.now(UTC)
         name = f"{at:%Y%m%dT%H%M%S}-{record['call']}"
         clip = wake.clip
-        audio = io.BytesIO()
-        with wave.open(audio, "wb") as output:
-            output.setnchannels(len(clip))
-            output.setsampwidth(2)
-            output.setframerate(MIC_RATE)
-            if len(clip) == 1:
-                output.writeframes(clip[0] + bytes(wake.tail))
-            else:
-                first, second = samples(clip[0] + bytes(wake.tail)), samples(clip[1])
-                second.extend([0] * (len(first) - len(second)))
-                first.extend([0] * (len(second) - len(first)))
-                both = array("h", bytes(4 * len(first)))
-                both[0::2], both[1::2] = first, second
-                if sys.byteorder != "little":
-                    both.byteswap()
-                output.writeframes(both.tobytes())
-        record = {**record, "id": name, "at": at.isoformat(timespec="milliseconds"),
-                  "audio": {"file": f"{name}.wav.xz", "rate": MIC_RATE,
-                            "channels": ["ch0+tail", "ch1"][:len(clip)],
-                            "clip_ms": len(clip[0]) // BYTES_PER_MS,
-                            "tail_ms": len(wake.tail) // BYTES_PER_MS}}
         self.directory.mkdir(mode=0o700, exist_ok=True)
-        (self.directory / f"{name}.wav.xz").write_bytes(
-            lzma.compress(audio.getvalue(), preset=6))
+        audio = None
+        if clip is not None:
+            wav = io.BytesIO()
+            with wave.open(wav, "wb") as output:
+                output.setnchannels(len(clip))
+                output.setsampwidth(2)
+                output.setframerate(MIC_RATE)
+                if len(clip) == 1:
+                    output.writeframes(clip[0] + bytes(wake.tail))
+                else:
+                    first, second = samples(clip[0] + bytes(wake.tail)), samples(clip[1])
+                    second.extend([0] * (len(first) - len(second)))
+                    first.extend([0] * (len(second) - len(first)))
+                    both = array("h", bytes(4 * len(first)))
+                    both[0::2], both[1::2] = first, second
+                    if sys.byteorder != "little":
+                        both.byteswap()
+                    output.writeframes(both.tobytes())
+            (self.directory / f"{name}.wav.xz").write_bytes(lzma.compress(wav.getvalue(), preset=6))
+            audio = {"file": f"{name}.wav.xz", "rate": MIC_RATE,
+                     "channels": ["ch0+tail", "ch1"][:len(clip)],
+                     "clip_ms": len(clip[0]) // BYTES_PER_MS,
+                     "tail_ms": len(wake.tail) // BYTES_PER_MS}
+        record = {**record, "id": name, "at": at.isoformat(timespec="milliseconds"),
+                  "audio": audio}
         (self.directory / f"{name}.json").write_text(
             json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
         return name

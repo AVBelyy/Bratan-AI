@@ -73,7 +73,7 @@ script:
 
 voice_assistant:
   # When Bratan asks for the wake word audio, the device sends this much from before each
-  # detection. An openWakeWord check needs about two seconds of it; the stock buffer holds 1.5 s.
+  # detection; the stock buffer holds 1.5 s.
   wake_word_audio:
     buffer_duration: 2000ms
   # With wake word audio the stock firmware plays no wake sound, because a word is not accepted

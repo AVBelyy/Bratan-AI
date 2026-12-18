@@ -103,12 +103,12 @@ candidate shows its speaker, score and arrival, and the clarity of its wake word
 (`ch0_clarity_db`, `ch1_clarity_db`), or `clip=missing` when its audio came too late. A wake
 during a call logs `speaker skipped … reason=voice_active`.
 
-Each wake word with audio also gets one line from the [wake word
+Each wake word gets a line from the [wake word
 checks](../satellite/README.md#wake-word-checks): `wake check call=<id> speaker=<entity>
-word="<phrase>" peak=0.97/accept oww=0.98/accept speech=0.91/accept … decision=shadow
-verify_ms=<n>`. A check without a score shows `none/<reason>`: `not_logged`, `no_clip`,
-`no_model` or `failed`. `decision` is `shadow` while no check is enforced, and otherwise
-`accept` or `reject:<checks>`.
+word="<phrase>" peak=0.97/accept speech=0.91/accept … decision=accept verify_ms=<n>`;
+`decision` is `shadow` while no check is enforced, else `accept` or `reject:<checks>`; a missing
+score shows `none/<reason>`. After the call, `wake record … result=won … outcome=answered` adds
+every score.
 
 The speaker integration's main events, in the order of a call:
 

@@ -438,9 +438,9 @@ class Binding:
 
     def decline(self, wake_audio, reason):
         """Leave a wake word unanswered; a device waiting for a verdict on it is told no."""
+        _LOGGER.info("Bratan Live rejected a wake word on %s: %s",
+                     self.options["satellite"], reason)
         if wake_audio is not None:
-            _LOGGER.debug("Bratan Live rejected a wake word on %s: %s",
-                          self.options["satellite"], reason)
             with suppress(APIConnectionError):
                 self.native.cli.send_voice_assistant_event(
                     EVENT.VOICE_ASSISTANT_WAKE_WORD_REJECTED, None)
