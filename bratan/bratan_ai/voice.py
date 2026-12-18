@@ -21,8 +21,11 @@ from .journal import HOUSEHOLD, utcnow
 from .provider import DebugFrame
 from .store import SPENDING, SpendingTab
 
-SPOKEN_REPLY = {"role": "developer",
-                "content": "Delivery channel: voice. The reply will be spoken aloud."}
+SPOKEN_REPLY = {
+    "role": "developer",
+    "content": "Delivery channel: voice. Write simple spoken prose. Put any web citations "
+               "together in a final parenthesized list of links for the chat transcript.",
+}
 # An unsaved call keeps its recent exchanges in memory, up to this many bytes of text.
 HISTORY_BYTES = 24_000
 

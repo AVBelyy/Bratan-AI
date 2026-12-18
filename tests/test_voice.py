@@ -154,6 +154,18 @@ def test_a_finished_reply_is_spoken_part_by_part_on_one_connection(tmp_path):
     asyncio.run(scenario())
 
 
+def test_finished_speech_keeps_inline_link_labels_and_skips_urls():
+    from bratan_ai.speech import SpeechText, speech_parts
+
+    text = "Это [Eataly](https://example.org/eataly_(cafe)) в Нью-Йорке. <https://example.org>"
+    assert list(speech_parts(text)) == ["Это Eataly в Нью-Йорке."]
+
+    spoken = SpeechText()
+    parts = [spoken.feed(char) for char in "Детали на https://example.org/openings (в архиве)."]
+    parts.append(spoken.flush())
+    assert " ".join("".join(parts).split()) == "Детали на (в архиве)."
+
+
 def test_long_speech_keeps_all_sentences_after_the_former_limit():
     from bratan_ai.speech import SPEECH_PART_LIMIT, speech_parts
 

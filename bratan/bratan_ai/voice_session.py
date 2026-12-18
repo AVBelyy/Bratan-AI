@@ -28,7 +28,15 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 from .errors import AppError
 from .options import Options
 from .provider import DebugFrame
-from .speech import SPEECH_RATE, Notice, SpeechStream, stream_reply, transcribe
+from .speech import (
+    SPEECH_RATE,
+    Notice,
+    SpeechStream,
+    SpeechText,
+    speech_text,
+    stream_reply,
+    transcribe,
+)
 from .store import NO_KEY, charged_to
 from .streaming import LiveTranscriber, SentenceChunker
 from .voice import VoiceConversation, VoiceTurn
@@ -298,6 +306,7 @@ class Speculation:
 
     async def answer(self):
         chunker = SentenceChunker()
+        text_filter = SpeechText()
         segments = asyncio.Queue()
         self.speaker_task = asyncio.create_task(self.speak(segments))
         fed = []
@@ -307,7 +316,7 @@ class Speculation:
             if not fed:
                 self.mark("agent_first_text", ms=round((monotonic() - first) * 1000))
             fed.append(text)
-            for segment in chunker.feed(text):
+            for segment in chunker.feed(text_filter.feed(text)):
                 segments.put_nowait(segment)
 
         self.mark("agent_started")
@@ -334,9 +343,11 @@ class Speculation:
             # The app's own messages are said in the language the listener spoke.
             result = Notice(turn.result, turn.text) if turn.notice else turn.result
             if not streamed:
-                segments.put_nowait(result)
+                script = result if turn.notice else speech_text(result).strip()
+                if script:
+                    segments.put_nowait(script)
             else:
-                for segment in chunker.flush():
+                for segment in chunker.feed(text_filter.flush()) + chunker.flush():
                     segments.put_nowait(segment)
                 if turn.result != streamed:
                     # An error replaced a partially streamed answer; say what happened.

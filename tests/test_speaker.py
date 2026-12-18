@@ -294,6 +294,56 @@ def test_two_household_turns_stream_replies_and_ignore_echo(tmp_path, caplog):
     assert all("Как у тебя дела?" not in line and "Привет" not in line for line in events)
 
 
+def test_streamed_voice_skips_citations_and_keeps_them_in_the_transcript(tmp_path):
+    first = "Новое кафе открывается на Верхнем Вест-Сайде, рядом с 81-й улицей."
+    citations = (
+        " ([Patch](https://example.org/opening), "
+        "[West Side Rag](https://example.org/openings_(week)))"
+    )
+
+    async def scenario():
+        continue_reply = asyncio.Event()
+
+        class Provider:
+            async def stream(self, items, allowed, **kwargs):
+                yield first + " "
+                await continue_reply.wait()
+                yield "Она уже работает." + citations[:12]
+                for char in citations[12:]:
+                    yield char
+                yield ModelResult([])
+
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            runtime.provider = Provider()
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, spoken = services(["Когда откроется кафе?"])
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                assert (await socket.event("reply")).strip() == first
+                await wait_for(lambda: spoken == [first])  # Audio starts before the citations.
+                continue_reply.set()
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            assert spoken == [first, "Она уже работает."]
+            [thread] = runtime.journal.list(HOUSEHOLD)
+            [turn] = runtime.journal.page(thread["id"], HOUSEHOLD)["turns"]
+            assert turn["response"] == first + " Она уже работает." + citations
+
+    asyncio.run(scenario())
+
+
 def test_reply_audio_and_turn_wait_for_the_confirmed_end_of_speech(tmp_path):
     async def scenario():
         app = session_app(tmp_path)
