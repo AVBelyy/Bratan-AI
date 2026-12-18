@@ -380,6 +380,34 @@
           <label class="check-label"><input id="parallel-tools" type="checkbox"> Allow parallel tool calls</label>
           <div class="button-row"><button type="submit" class="primary" disabled>Save prompt and tool settings</button><p id="advanced-status" class="status" role="status"></p></div>
         </form>
+        <form id="search-location-form">
+          <h3>Web search location</h3>
+          <label for="web-search-location">Location source</label>
+          <select id="web-search-location">
+            <option value="off">Off</option>
+            <option value="home">Home Assistant home zone</option>
+            <option value="manual">Manual location</option>
+          </select>
+          <div id="web-search-location-fields" hidden>
+            <div id="web-search-home-fields" hidden>
+              <p class="muted">Local searches can send the Home zone coordinates to OpenAI. Bratan uses a rounded location to look up the city and neighborhood.</p>
+              <label for="web-search-home-landmark">Public landmark (optional)</label>
+              <input id="web-search-home-landmark" maxlength="120" placeholder="Intersection or public place">
+            </div>
+            <div id="web-search-manual-fields" hidden>
+              <label for="web-search-city">City</label>
+              <input id="web-search-city" maxlength="120">
+              <label for="web-search-region">State or region</label>
+              <input id="web-search-region" maxlength="120">
+              <label for="web-search-country">Country code</label>
+              <input id="web-search-country" maxlength="2" placeholder="US">
+              <label for="web-search-landmark">Public landmark (optional)</label>
+              <input id="web-search-landmark" maxlength="120" placeholder="Intersection or public place">
+            </div>
+            <p id="web-search-location-preview" class="muted" aria-live="polite"></p>
+          </div>
+          <div class="button-row"><button type="submit" class="primary" disabled>Save search location</button><p id="search-location-status" class="status" role="status"></p></div>
+        </form>
         <details id="tool-schemas">
           <summary>Tools and schemas</summary>
           <div id="tool-list"></div>

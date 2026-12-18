@@ -10,6 +10,7 @@ from bratan_ai.assistant import HomeTools
 from bratan_ai.costs import prices_from
 from bratan_ai.demo import DemoHome, DemoProvider
 from bratan_ai.errors import AppError
+from bratan_ai.home import HomeAssistant
 from bratan_ai.provider import ModelResult, OpenAIProvider
 from bratan_ai.store import Store
 from bratan_ai.web_search import public_result
@@ -188,3 +189,112 @@ def test_weather_feed_can_return_retrieved_data_without_a_citation_url():
     assert public_result([action, answer]) == {"answer": "5 °C", "sources": []}
     with pytest.raises(AppError, match="from retrieval"):
         public_result([answer])
+
+
+def test_location_modes_through_settings_and_chat(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    point = (44.980183, -93.270461)
+    geocodes = []
+
+    def geocode(*position):
+        geocodes.append(position)
+        return {"city": "Minneapolis", "region": "Minnesota", "country": "US",
+                "neighborhood": "Downtown West", "landmark": "Nicollet Mall"}
+
+    monkeypatch.setattr("bratan_ai.search_location.reverse_geocode", geocode)
+
+    class LocalSearchModel(SearchModel):
+        async def stream(self, items, allowed=None, *, definitions, debug=False):
+            if "web_search" in allowed:
+                user = next(item for item in reversed(items) if item.get("role") == "user")
+                query = user["content"]
+                yield DemoProvider.call("web_search", {
+                    "query": query, "share_home_data": False,
+                    "use_default_location": query.endswith("?"),
+                })
+            else:
+                yield "Response."
+                yield ModelResult([])
+
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            runtime.home.home_coordinates = lambda: point
+            model = runtime.provider = LocalSearchModel(runtime.store)
+            client = HTTP(app)
+
+            async def ask(query):
+                _, raw = await client.post("/api/threads", {})
+                thread = json.loads(raw)["id"]
+                status, raw = await client.post("/api/chat", {
+                    "thread_id": thread, "request_id": "ask", "text": query,
+                })
+                assert status == 200 and b'"type": "done"' in raw
+
+            await ask("How's the weather outside?")
+            assert not model.requests and not geocodes
+
+            status, raw = await client.post("/api/settings", {"web_search_location": "home"})
+            assert status == 200
+            assert json.loads(raw)["web_search_location"]["city"] == "Minneapolis"
+            assert str(point[0]) not in raw.decode()
+            assert geocodes == [(44.98, -93.27)]
+
+            await ask("Find a café within 10 minutes on foot?")
+            [request] = model.requests
+            assert request["input"] == "Find a café within 10 minutes on foot?"
+            assert request["tools"][0]["user_location"] == {
+                "type": "approximate", "city": "Minneapolis", "region": "Minnesota",
+                "country": "US",
+            }
+            assert "Downtown West" in request["instructions"]
+            assert all(str(value) in request["instructions"] for value in point)
+            assert "Never infer walking times" in request["instructions"]
+
+            # Opening a fresh Store/Home wrapper after saving reads the persisted cache.
+            reopened = Store(tmp_path)
+            home = DemoHome()
+            home.home_coordinates = lambda: point
+            assert (await home.search_location.resolve(reopened)).landmark == "Nicollet Mall"
+            assert len(geocodes) == 1
+
+            await ask("Find the weather in Boston.")
+            assert model.requests[-1]["tools"] == [{"type": "web_search"}]
+            assert "Minneapolis" not in str(model.requests[-1])
+
+            status, _ = await client.post("/api/settings", {"web_search_location": "manual"})
+            assert status == 400
+            status, _ = await client.post("/api/settings", {
+                "web_search_location": "manual", "web_search_city": "Lyon",
+                "web_search_country": "fr", "web_search_landmark": "Place Bellecour",
+            })
+            assert status == 200
+            await ask("Any bakeries near me?")
+            request = model.requests[-1]
+            assert request["tools"][0]["user_location"] == {
+                "type": "approximate", "city": "Lyon", "country": "FR",
+            }
+            assert "Place Bellecour" in request["instructions"]
+            assert str(point[0]) not in str(request)
+
+            runtime.home.home_coordinates = lambda: (48.1234, 11.5678)
+            status, _ = await client.post("/api/settings", {
+                "web_search_location": "home", "web_search_home_landmark": "Public square",
+            })
+            assert status == 200 and geocodes[-1] == (48.123, 11.568)
+            await ask("Any bakeries near me?")
+            assert "Public square" in model.requests[-1]["instructions"]
+            assert "Lyon" not in str(model.requests[-1])
+
+    asyncio.run(scenario())
+
+
+def test_home_zone_position_takes_priority_over_core_config():
+    home = HomeAssistant("token")
+    home._config = {"latitude": 45.1, "longitude": 13.1, "country": "hr"}
+    home._states = {"zone.home": {"attributes": {"latitude": 45.2, "longitude": 13.2}}}
+    assert home.home_coordinates() == (45.2, 13.2)
+    assert home.home_country() == "HR"
+    home._states.clear()
+    assert home.home_coordinates() == (45.1, 13.1)

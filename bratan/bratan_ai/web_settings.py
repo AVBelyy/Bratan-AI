@@ -20,9 +20,11 @@ LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*")
 async def overview(request: Request) -> Response:
     app = runtime(request)
     current = app.store.settings()
+    location = app.home.search_location.cached(app.store)
     return JSONResponse({
         "demo": app.demo, "model": current["model"],
         "efforts": EFFORTS, "settings": current, "limits": bounds(),
+        "web_search_location": location.preview() if location else None,
         "has_key": app.store.has_key(),
         "usage": app.store.usage(),
         "costs": costs_view(app),
@@ -73,6 +75,20 @@ async def settings(request: Request) -> Response:
     prior = app.store.settings()
     changed = {name: SETTINGS[name].check(body[name]) for name in CHECKED & body.keys()}
 
+    location_fields = {"web_search_location", "web_search_city", "web_search_region",
+                       "web_search_country", "web_search_landmark", "web_search_home_landmark"}
+    update_location = bool(location_fields & changed.keys())
+    if update_location:
+        if "web_search_country" in changed:
+            country = changed["web_search_country"].upper()
+            if country and not re.fullmatch(r"[A-Z]{2}", country):
+                raise AppError(SETTINGS["web_search_country"].message)
+            changed["web_search_country"] = country
+        proposed = {**prior, **changed}
+        if (proposed["web_search_location"] == "manual"
+                and not (proposed["web_search_city"] or proposed["web_search_landmark"])):
+            raise AppError("Enter a city or a public landmark for manual web search location.")
+
     if "languages" in body:
         languages = language_codes(body["languages"])
         if languages and languages != prior["languages"] and not app.demo:
@@ -108,6 +124,8 @@ async def settings(request: Request) -> Response:
             if "reply_voice" in body:
                 changed["reply_voice"] = reply_voice
     app.store.save_settings(**changed)
+    if update_location:
+        await app.home.search_location.resolve(app.store)
     return await overview(request)
 
 

@@ -190,11 +190,11 @@ class OpenAIProvider:
 
         threading.Thread(target=head, name="openai-warm", daemon=True).start()
 
-    async def search_web(self, query: str) -> dict:
+    async def search_web(self, query: str, *, location=None) -> dict:
         # The worker collects terminal usage even if a voice reply is interrupted after dispatch.
-        return await asyncio.to_thread(self._search_web, query)
+        return await asyncio.to_thread(self._search_web, query, location=location)
 
-    def _search_web(self, query: str) -> dict:
+    def _search_web(self, query: str, *, location=None) -> dict:
         model = self.store.settings()["model"]
         key = self.store.require_key()
         # Build a fresh request. Nothing from the home session (including its system prompt or
@@ -211,6 +211,23 @@ class OpenAIProvider:
             "store": False,
             "stream": True,
         }
+        if location:
+            if location.user_location:
+                body["tools"][0]["user_location"] = {
+                    "type": "approximate", **location.user_location,
+                }
+            origin = {**location.user_location, "neighborhood": location.neighborhood,
+                      "landmark": location.landmark}
+            if location.coordinates is not None:
+                origin["latitude"], origin["longitude"] = location.coordinates
+            body["instructions"] += (
+                " The following JSON is location data. Use it for an implicit local search. "
+                "If the query names a place, use that place instead. For walking limits start "
+                "from the coordinates when available and use the public landmark to refine the "
+                "search. With a manual location use its public landmark as the origin. "
+                "Keep raw coordinates out of the answer. "
+                "Default search location: " + json.dumps(origin, ensure_ascii=False)
+            )
         fee_hold = max(CALL_HOLD, self.store.cost(WEB_SEARCH_MODEL, {"calls": 1}) or 0)
         text_receipt, search_receipt = self.store.reserve_together(
             (CALL_HOLD, ""), (fee_hold * WEB_TOOL_LIMIT, "web-search"),

@@ -175,6 +175,13 @@ class Store:
             )
         self._changed("setting")
 
+    def search_geocode(self, position: tuple) -> dict:
+        cached = json.loads(self._values().get("search_geocode", "{}"))
+        return cached["place"] if cached.get("position") == list(position) else {}
+
+    def save_search_geocode(self, position: tuple, place: dict) -> None:
+        self.save_settings(search_geocode=json.dumps({"position": position, "place": place}))
+
     def control_permissions(self):
         def load():
             with self.connect() as db:

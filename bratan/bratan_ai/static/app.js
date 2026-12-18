@@ -193,7 +193,12 @@ async function loadSettings() {
   el("stop-words").value = settings.stop_words.join(", ");
   el("text-prompt").value = settings.text_prompt;
   el("parallel-tools").checked = settings.parallel_tools;
-  for (const button of document.querySelectorAll("#voice-form [type=submit], #model-form [type=submit], #advanced-form [type=submit]")) {
+  for (const [name, id] of Object.entries(searchLocationFields)) el(id).value = settings[name];
+  renderSearchLocation();
+  for (const button of document.querySelectorAll([
+    "#voice-form [type=submit]", "#model-form [type=submit]", "#advanced-form [type=submit]",
+    "#search-location-form [type=submit]",
+  ].join(", "))) {
     button.disabled = false;
   }
   showStatus("settings");
@@ -630,7 +635,7 @@ function clearConversation() {
   el("empty").hidden = false;
   showStatus("chat");
 }
-function saveSettingsForm(section, settingsBody) {
+function saveSettingsForm(section, settingsBody, afterSave) {
   el(section + "-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const button = event.submitter;
@@ -638,6 +643,7 @@ function saveSettingsForm(section, settingsBody) {
     try {
       await post("settings", settingsBody());
       await refreshStatus();
+      afterSave?.();
       showStatus(section, "Saved.");
     } catch (error) {
       showStatus(section, error.message);
@@ -666,6 +672,28 @@ saveSettingsForm("advanced", () => ({
   text_prompt: el("text-prompt").value,
   parallel_tools: el("parallel-tools").checked,
 }));
+const searchLocationFields = Object.fromEntries(
+  ["location", "city", "region", "country", "landmark", "home_landmark"].map((field) =>
+    [`web_search_${field}`, `web-search-${field.replaceAll("_", "-")}`]),
+);
+function renderSearchLocation() {
+  const mode = el("web-search-location").value;
+  const location = configuration.web_search_location;
+  el("web-search-location-fields").hidden = mode === "off";
+  el("web-search-home-fields").hidden = mode !== "home";
+  el("web-search-manual-fields").hidden = mode !== "manual";
+  const preview = el("web-search-location-preview");
+  preview.hidden = mode !== configuration.settings.web_search_location;
+  const parts = location ? [...new Set([
+    location.landmark, location.neighborhood, location.city, location.region, location.country,
+  ].filter(Boolean))] : [];
+  preview.textContent = parts.length ? `Current search area: ${parts.join(", ")}` :
+    location?.has_coordinates ? "Home coordinates are available." : "No location available yet.";
+}
+el("web-search-location").addEventListener("change", renderSearchLocation);
+saveSettingsForm("search-location", () => Object.fromEntries(
+  Object.entries(searchLocationFields).map(([name, id]) => [name, el(id).value.trim()]),
+), renderSearchLocation);
 // Closing a key form forgets what was typed in it. Leaving Settings → OpenAI closes both.
 function closeKeyForm(names = ["key", "admin-key"]) {
   for (const name of names) {

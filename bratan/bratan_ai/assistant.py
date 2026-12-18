@@ -688,8 +688,9 @@ class HomeTools:
     async def web_search(self, arguments):
         raw_query = arguments.get("query")
         share_home_data = arguments.get("share_home_data")
+        use_default_location = arguments.get("use_default_location", False)
         if (not isinstance(raw_query, str) or not 1 <= len(raw_query.strip()) <= 400
-                or type(share_home_data) is not bool):
+                or type(share_home_data) is not bool or type(use_default_location) is not bool):
             raise AppError("Choose a short public search query.")
         query = raw_query.strip()
         # Ordinary searches can copy a public excerpt, but cannot add values from the HA
@@ -715,8 +716,20 @@ class HomeTools:
             grant.consume(self.user, self.consent.request_id, plan)
         if "web_search" not in self.available():
             return {"error": "Web search is disabled."}
-        self.debug_frames.append(DebugFrame("Public web search input", {"query": query}).view())
-        result = await self.search(query)
+        location = None
+        if use_default_location:
+            location = await self.home.search_location.resolve(self.store)
+            if location is None:
+                return {"status": "needs_public_location",
+                        "reason": "Ask the user for a city or public landmark for this search."}
+        trace = {"query": query}
+        if location is not None:
+            trace["location"] = location.preview()
+        self.debug_frames.append(DebugFrame("Public web search input", trace).view())
+        if location:
+            result = await self.search(query, location=location)
+        else:
+            result = await self.search(query)
         self.has_web_result = True
         return result
 

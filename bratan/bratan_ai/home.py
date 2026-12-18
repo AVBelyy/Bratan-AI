@@ -24,6 +24,7 @@ from .errors import AppError
 from .home_control import DeviceControl
 from .home_recorder import Recorder
 from .mcp import HomeContextMCP, HomeSetupMCP
+from .search_location import HomeSearchLocation
 
 CORE = "http://supervisor/core"
 CORE_SOCKET = "ws://supervisor/core/websocket"
@@ -64,6 +65,16 @@ class HomeBase:
     @cached_property
     def recorder_gate(self) -> RecorderGate:
         return RecorderGate()
+
+    @cached_property
+    def search_location(self) -> HomeSearchLocation:
+        return HomeSearchLocation(self)
+
+    def home_coordinates(self) -> tuple[float, float] | None:
+        return None
+
+    def home_country(self) -> str:
+        return ""
 
     async def catalog(self) -> list[Entity]:
         raise NotImplementedError
@@ -477,6 +488,21 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         zone, timezone = time_zone(self._config.get("time_zone", "UTC"))
         now = datetime.now(zone)
         return {"now": now.isoformat(), "weekday": f"{now:%A}", "timezone": timezone}
+
+    def home_coordinates(self) -> tuple[float, float] | None:
+        zone = self._states.get("zone.home", {}).get("attributes", {})
+        for source in (zone, self._config):
+            latitude, longitude = source.get("latitude"), source.get("longitude")
+            if (type(latitude) in (float, int) and type(longitude) in (float, int)
+                    and -90 <= latitude <= 90 and -180 <= longitude <= 180):
+                return latitude, longitude
+        return None
+
+    def home_country(self) -> str:
+        code = self._config.get("country")
+        if isinstance(code, str) and len(code) == 2 and code.isascii() and code.isalpha():
+            return code.upper()
+        return ""
 
     def _entity(self, key: str, overrides: dict) -> Entity | None:
         """The one way an entity is built: Home Assistant's state and registries, then the

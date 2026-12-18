@@ -30,7 +30,7 @@ USD = re.compile(r"[0-9]{1,5}(?:\.[0-9]{1,2})?")
 @dataclass(frozen=True)
 class Setting:
     """kind is one of: model, choice, flag, number, clock, usd (stored in micro-USD), list
-    (stored comma-separated) or text. Numbers and amounts have bounds; choices have choices."""
+    (stored comma-separated), label or text. Numbers, amounts and labels have bounds."""
 
     kind: str
     default: object
@@ -66,6 +66,10 @@ class Setting:
                 return value
             case "clock" if isinstance(value, str) and CLOCK.fullmatch(value):
                 return value
+            case "label" if isinstance(value, str):
+                label = value.strip()
+                if not label or (label.isprintable() and len(label) <= self.maximum):
+                    return label
             case "usd" if isinstance(value, str) and USD.fullmatch(value):
                 amount = int(Decimal(value) * 1_000_000)
                 if self.minimum <= amount <= self.maximum:
@@ -89,6 +93,16 @@ SETTINGS = {
     "max_output_tokens": Setting("number", 800, "Choose a reply limit from 100 to 16,000 tokens.",
                                  100, 16_000),
     "parallel_tools": Setting("flag", True, "Choose whether to enable parallel read tools."),
+    "web_search_location": Setting("choice", "off", "Choose a location source for web search.",
+                                   choices=("off", "home", "manual")),
+    "web_search_city": Setting("label", "", "Enter a city of up to 120 characters.", maximum=120),
+    "web_search_region": Setting("label", "", "Enter a region of up to 120 characters.",
+                                 maximum=120),
+    "web_search_country": Setting("label", "", "Enter a two-letter country code.", maximum=2),
+    "web_search_landmark": Setting("label", "", "Enter a public landmark of up to 120 characters.",
+                                   maximum=120),
+    "web_search_home_landmark": Setting(
+        "label", "", "Enter a public landmark of up to 120 characters.", maximum=120),
     "text_prompt": Setting("text", TEXT_PROMPT,
                            "The system prompt must contain 1–6,000 characters."),
     "save_household_voice": Setting("flag", False,
