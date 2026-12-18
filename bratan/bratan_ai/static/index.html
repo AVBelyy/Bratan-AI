@@ -382,34 +382,51 @@
         </form>
         <form id="search-location-form">
           <h3>Web search location</h3>
-          <label for="web-search-location">Location source</label>
-          <select id="web-search-location">
-            <option value="off">Off</option>
-            <option value="home">Home Assistant home zone</option>
-            <option value="manual">Manual location</option>
-          </select>
+          <div class="setting-row">
+            <label for="web-search-location">Location source <small>For local searches that name no place, such as the weather or places nearby. With Off, Bratan asks where to search.</small></label>
+            <select id="web-search-location">
+              <option value="off">Off</option>
+              <option value="home">Home Assistant home zone</option>
+              <option value="manual">Manual location</option>
+            </select>
+          </div>
           <div id="web-search-location-fields" hidden>
             <div id="web-search-home-fields" hidden>
-              <p class="muted">Local searches can send the Home zone coordinates to OpenAI. Bratan uses a rounded location to look up the city and neighborhood.</p>
-              <label for="web-search-home-landmark">Public landmark (optional)</label>
-              <input id="web-search-home-landmark" maxlength="120" placeholder="Intersection or public place">
+              <p class="muted">Local searches send OpenAI the Home zone coordinates and the area found for them. Bratan finds the city and neighborhood with the public Photon geocoder (photon.komoot.io), sending it the Home zone rounded to about 100 m.</p>
+              <div class="setting-row">
+                <label for="web-search-home-landmark">Public landmark <small>Optional: an intersection or public place near home.</small></label>
+                <input id="web-search-home-landmark" type="text" maxlength="120" autocomplete="off">
+              </div>
               <details>
                 <summary>Fallback if the home area lookup is unavailable</summary>
-                <label for="web-search-home-city">Fallback city</label>
-                <input id="web-search-home-city" maxlength="120">
-                <label for="web-search-home-region">Fallback state or region</label>
-                <input id="web-search-home-region" maxlength="120">
+                <div class="setting-row">
+                  <label for="web-search-home-city">City</label>
+                  <input id="web-search-home-city" type="text" maxlength="120" autocomplete="off">
+                </div>
+                <div class="setting-row">
+                  <label for="web-search-home-region">State or region</label>
+                  <input id="web-search-home-region" type="text" maxlength="120" autocomplete="off">
+                </div>
               </details>
             </div>
             <div id="web-search-manual-fields" hidden>
-              <label for="web-search-city">City</label>
-              <input id="web-search-city" maxlength="120">
-              <label for="web-search-region">State or region</label>
-              <input id="web-search-region" maxlength="120">
-              <label for="web-search-country">Country code</label>
-              <input id="web-search-country" maxlength="2" placeholder="US">
-              <label for="web-search-landmark">Public landmark (optional)</label>
-              <input id="web-search-landmark" maxlength="120" placeholder="Intersection or public place">
+              <p class="muted">Enter a city or a public landmark. Local searches send these details to OpenAI.</p>
+              <div class="setting-row">
+                <label for="web-search-city">City</label>
+                <input id="web-search-city" type="text" maxlength="120" autocomplete="off">
+              </div>
+              <div class="setting-row">
+                <label for="web-search-region">State or region</label>
+                <input id="web-search-region" type="text" maxlength="120" autocomplete="off">
+              </div>
+              <div class="setting-row">
+                <label for="web-search-country">Country code <small>Two letters, such as US.</small></label>
+                <input id="web-search-country" type="text" maxlength="2" autocomplete="off" autocapitalize="characters" spellcheck="false">
+              </div>
+              <div class="setting-row">
+                <label for="web-search-landmark">Public landmark <small>Optional: an intersection or public place to search from.</small></label>
+                <input id="web-search-landmark" type="text" maxlength="120" autocomplete="off">
+              </div>
             </div>
             <p id="web-search-location-preview" class="muted" aria-live="polite"></p>
           </div>

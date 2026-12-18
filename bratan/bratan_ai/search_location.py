@@ -44,9 +44,14 @@ def reverse_geocode(latitude: float, longitude: float) -> dict:
             properties["locality"] = properties.get("locality") or properties.get("district")
             fields = {"city": "city", "region": "state", "country": "countrycode",
                       "neighborhood": "locality", "landmark": "name"}
-            return {key: value.strip() for key, field in fields.items()
-                    if isinstance(value := properties.get(field), str)
-                    and value.isprintable() and 0 < len(value.strip()) <= 120}
+            place = {key: value.strip() for key, field in fields.items()
+                     if isinstance(value := properties.get(field), str)
+                     and value.isprintable() and 0 < len(value.strip()) <= 120}
+            # OpenAI accepts only a two-letter ISO country code in a search location.
+            country = place.pop("country", "").upper()
+            if len(country) == 2 and country.isascii() and country.isalpha():
+                place["country"] = country
+            return place
     except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError) as error:
         LOGGER.info("Search geocoding unavailable (%s)", type(error).__name__)
         return {}

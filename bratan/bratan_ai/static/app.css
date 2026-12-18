@@ -250,7 +250,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--canvas);
 .setting-row label, .setting-row > span { min-width: 0; }
 .setting-row small { display: block; margin-top: .18rem; color: var(--muted); font-weight: 400; }
 .setting-row select { max-width: min(58%, 25rem); }
-#model-form input[type="text"] { width: min(52%, 24rem); min-width: 0; }
+#model-form input[type="text"], #search-location-form input[type="text"] { width: min(52%, 24rem); min-width: 0; }
 .setting-row .number-field { display: flex; align-items: center; gap: .35rem; color: var(--muted); }
 .setting-row input[type="number"] { width: 5rem; }
 .setting-row input[type="text"] { width: min(58%, 12rem); }
@@ -361,7 +361,7 @@ dialog::backdrop { background: #0008; }
   .entry-controls { flex-wrap: wrap; }
   .setting-row { flex-wrap: wrap; }
   .setting-row select { max-width: 100%; }
-  #model-form input[type="text"] { width: 100%; }
+  #model-form input[type="text"], #search-location-form input[type="text"] { width: 100%; }
 }
 @media (max-width: 760px) {
   .usage-grid { grid-template-columns: minmax(0, 1fr); }

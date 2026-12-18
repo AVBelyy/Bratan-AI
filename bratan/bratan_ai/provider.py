@@ -223,16 +223,17 @@ class OpenAIProvider:
                 body["tools"][0]["user_location"] = {
                     "type": "approximate", **location.user_location,
                 }
-            origin = {**location.user_location, "neighborhood": location.neighborhood,
-                      "landmark": location.landmark}
+            origin = {name: value for name, value in {
+                **location.user_location, "neighborhood": location.neighborhood,
+                "landmark": location.landmark,
+            }.items() if value}
             if location.coordinates is not None:
                 origin["latitude"], origin["longitude"] = location.coordinates
             body["instructions"] += (
                 " The following JSON is location data. Use it for an implicit local search. "
                 "If the query names a place, use that place instead. For walking limits start "
-                "from the coordinates when available and use the public landmark to refine the "
-                "search. With a manual location use its public landmark as the origin. "
-                "Keep raw coordinates out of the answer. "
+                "from the coordinates when available, otherwise from the public landmark, and "
+                "use the landmark to refine the search. Keep raw coordinates out of the answer. "
                 "Default search location: " + json.dumps(origin, ensure_ascii=False)
             )
         fee_hold = max(CALL_HOLD, self.store.cost(WEB_SEARCH_MODEL, {"calls": 1}) or 0)

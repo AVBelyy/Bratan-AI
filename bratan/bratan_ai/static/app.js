@@ -193,8 +193,7 @@ async function loadSettings() {
   el("stop-words").value = settings.stop_words.join(", ");
   el("text-prompt").value = settings.text_prompt;
   el("parallel-tools").checked = settings.parallel_tools;
-  for (const [name, id] of Object.entries(searchLocationFields)) el(id).value = settings[name];
-  renderSearchLocation();
+  showSearchLocation();
   for (const button of document.querySelectorAll([
     "#voice-form [type=submit]", "#model-form [type=submit]", "#advanced-form [type=submit]",
     "#search-location-form [type=submit]",
@@ -676,6 +675,11 @@ const searchLocationFields = Object.fromEntries(
   ["location", "city", "region", "country", "landmark", "home_landmark", "home_city", "home_region"].map((field) =>
     [`web_search_${field}`, `web-search-${field.replaceAll("_", "-")}`]),
 );
+// The saved location settings, as the app stored them (such as an uppercase country code).
+function showSearchLocation() {
+  for (const [name, id] of Object.entries(searchLocationFields)) el(id).value = configuration.settings[name];
+  renderSearchLocation();
+}
 function renderSearchLocation() {
   const mode = el("web-search-location").value;
   const location = configuration.web_search_location;
@@ -693,7 +697,7 @@ function renderSearchLocation() {
 el("web-search-location").addEventListener("change", renderSearchLocation);
 saveSettingsForm("search-location", () => Object.fromEntries(
   Object.entries(searchLocationFields).map(([name, id]) => [name, el(id).value.trim()]),
-), renderSearchLocation);
+), showSearchLocation);
 // Closing a key form forgets what was typed in it. Leaving Settings → OpenAI closes both.
 function closeKeyForm(names = ["key", "admin-key"]) {
   for (const name of names) {

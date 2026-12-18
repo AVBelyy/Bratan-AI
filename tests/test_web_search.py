@@ -2,16 +2,19 @@
 
 import asyncio
 import json
+import logging
 from threading import Event
 from unittest.mock import AsyncMock
 
 import pytest
+import requests
 from bratan_ai.assistant import HomeTools
 from bratan_ai.costs import prices_from
 from bratan_ai.demo import DemoHome, DemoProvider
 from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant
 from bratan_ai.provider import ModelResult, OpenAIProvider
+from bratan_ai.search_location import SearchLocation, reverse_geocode
 from bratan_ai.store import Store
 from bratan_ai.web_search import public_result
 from openai_prices import price
@@ -134,7 +137,7 @@ def test_search_waits_for_voice_commit_and_rejects_ungrounded_data(tmp_path):
         tools.search.assert_not_awaited()
         tools.write_gate.set()
         assert await task == {"answer": "Public answer"}
-        tools.search.assert_awaited_once_with("weather in New York")
+        tools.search.assert_awaited_once_with("weather in New York", location=None)
         assert "web_search" not in tools.allowed() and "control_home" not in tools.allowed()
 
         tools.search_attempted = tools.has_web_result = False
@@ -304,3 +307,182 @@ def test_home_zone_position_takes_priority_over_core_config():
     assert home.home_country() == "HR"
     home._states.clear()
     assert home.home_coordinates() == (45.1, 13.1)
+
+
+def test_home_location_adds_the_home_country_and_time_zone(tmp_path):
+    home = HomeAssistant("token")
+    home._config = {"time_zone": "America/Chicago", "country": "us"}
+    home._states = {"zone.home": {"attributes": {"latitude": 44.980183, "longitude": -93.270461}}}
+    store = Store(tmp_path)
+    store.save_settings(web_search_location="home", web_search_home_landmark="Public square")
+    store.save_search_geocode((44.98, -93.27), {"city": "Minneapolis", "landmark": "Nicollet Mall"})
+    location = home.search_location.cached(store)
+    assert location.coordinates == (44.980183, -93.270461)
+    # The preview shown in Settings has the area, not the coordinates.
+    assert location.preview() == {
+        "city": "Minneapolis", "country": "US", "timezone": "America/Chicago",
+        "neighborhood": "", "landmark": "Public square", "has_coordinates": True,
+    }
+
+
+class PhotonReply:
+    def __init__(self, status, payload):
+        self.status_code, self.payload = status, payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        return False
+
+    def json(self):
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+
+def test_reverse_geocode_keeps_only_public_area_labels(monkeypatch):
+    replies, requested = [], []
+
+    def get(url, **options):
+        requested.append(options)
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr("bratan_ai.search_location.requests.get", get)
+    street = {"properties": {
+        "name": "Nicollet Mall", "housenumber": "800", "postcode": "55402", "district": "Central",
+        "city": "Minneapolis", "state": "Minnesota", "country": "United States",
+        "countrycode": "us", "county": "Hennepin", "osm_id": 1,
+    }}
+    replies.append(PhotonReply(200, {"features": [street]}))
+    assert reverse_geocode(44.98, -93.27) == {
+        "city": "Minneapolis", "region": "Minnesota", "country": "US",
+        "neighborhood": "Central", "landmark": "Nicollet Mall",
+    }
+    [options] = requested
+    assert options["params"] == {"lat": 44.98, "lon": -93.27, "layer": "street", "limit": 1,
+                                 "lang": "en"}
+    assert options["allow_redirects"] is False and options["timeout"] == (2, 3)
+
+    odd = {"properties": {"name": "x" * 121, "locality": "Old\nTown", "city": 7,
+                          "state": " ", "countrycode": "USA"}}
+    replies.append(PhotonReply(200, {"features": [odd]}))
+    assert reverse_geocode(44.98, -93.27) == {}
+    for reply in (PhotonReply(503, {}), PhotonReply(200, {"features": []}),
+                  PhotonReply(200, ValueError("not JSON")),
+                  PhotonReply(200, {"features": [{"properties": None}]}),
+                  requests.ConnectionError("offline")):
+        replies.append(reply)
+        assert reverse_geocode(44.98, -93.27) == {}
+
+
+def test_failed_home_lookup_uses_fallbacks_and_retries_after_five_minutes(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.save_settings(web_search_location="home", web_search_home_city="Fallback City")
+    home = DemoHome()
+    home.home_coordinates = lambda: (44.980183, -93.270461)
+    clock = [1000.0]
+    monkeypatch.setattr("bratan_ai.search_location.monotonic", lambda: clock[0])
+    places, lookups = [{}, {"city": "Minneapolis", "country": "US"}], []
+
+    def geocode(*position):
+        lookups.append(position)
+        return places.pop(0)
+
+    monkeypatch.setattr("bratan_ai.search_location.reverse_geocode", geocode)
+
+    async def scenario():
+        location = await home.search_location.resolve(store)
+        assert location.user_location == {"city": "Fallback City"}
+        assert location.coordinates == (44.980183, -93.270461)
+        await home.search_location.resolve(store)
+        assert lookups == [(44.98, -93.27)]
+        clock[0] += 301
+        location = await home.search_location.resolve(store)
+        assert location.user_location == {"city": "Minneapolis", "country": "US"}
+        await home.search_location.resolve(Store(tmp_path))  # Saved for the next start too.
+        assert len(lookups) == 2
+
+    asyncio.run(scenario())
+
+
+def test_local_search_without_a_location_asks_for_a_place(tmp_path):
+    async def scenario():
+        store = Store(tmp_path)
+        # Off sends no location; the demo home has no Home zone to send.
+        for mode in ("off", "home"):
+            store.save_settings(web_search_location=mode)
+            tools = HomeTools(DemoHome(), store, "household", request_text="Weather near me?")
+            tools.search = AsyncMock()
+            arguments = {"query": "Weather near me?", "share_home_data": False,
+                         "use_default_location": True}
+            result = await tools.run("web_search", arguments)
+            assert result["status"] == "needs_public_location"
+            tools.search.assert_not_awaited()
+            assert "web_search" not in tools.allowed()
+        tools = HomeTools(DemoHome(), store, "household", request_text="Weather near me?")
+        tools.search = AsyncMock()
+        with pytest.raises(AppError):
+            await tools.run("web_search", {**arguments, "use_default_location": "yes"})
+
+    asyncio.run(scenario())
+
+
+def test_location_settings_check_their_values(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            client = HTTP(app)
+            for body in ({"web_search_location": "elsewhere"}, {"web_search_country": "F1"},
+                         {"web_search_country": "USA"}, {"web_search_city": "x" * 121},
+                         {"web_search_landmark": "Place\nBellecour"},
+                         {"web_search_location": "manual", "web_search_region": "Rhône"}):
+                status, _ = await client.post("/api/settings", body)
+                assert status == 400, body
+            status, raw = await client.post("/api/settings", {
+                "web_search_location": "manual", "web_search_landmark": "  Place Bellecour  ",
+            })
+            assert status == 200
+            page = json.loads(raw)
+            assert page["settings"]["web_search_landmark"] == "Place Bellecour"
+            assert page["web_search_location"] == {
+                "neighborhood": "", "landmark": "Place Bellecour", "has_coordinates": False,
+            }
+            status, raw = await client.post("/api/settings", {"web_search_location": "off"})
+            assert status == 200 and json.loads(raw)["web_search_location"] is None
+
+    asyncio.run(scenario())
+
+
+def test_landmark_without_an_area_stays_out_of_the_approximate_location(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    model = SearchModel(Store(tmp_path))
+    location = SearchLocation({}, landmark="Place Bellecour")
+    assert asyncio.run(model.search_web("Any bakeries near me?", location=location))["sources"]
+    [request] = model.requests
+    assert request["tools"] == [{"type": "web_search"}]
+    assert request["instructions"].endswith(
+        'Default search location: {"landmark": "Place Bellecour"}')
+
+
+def test_incomplete_search_logs_why(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    class Incomplete(SearchModel):
+        def _events(self, key, body):
+            yield {"type": "response.incomplete", "response": {
+                "output": [], "incomplete_details": {"reason": "max_output_tokens"},
+                "usage": {"input_tokens": 100, "output_tokens": 2000},
+            }}
+
+    store = Store(tmp_path)
+    price(store)
+    with (caplog.at_level(logging.INFO, logger="bratan_ai.provider"),
+          pytest.raises(AppError, match="did not complete")):
+        asyncio.run(Incomplete(store).search_web("Any bakeries near me?"))
+    assert "Hosted web search response.incomplete (max_output_tokens)" in caplog.text
+    # The tokens of an incomplete search are still charged.
+    assert store.spending_history()["monthly_breakdown"]["text_reported"] > 0

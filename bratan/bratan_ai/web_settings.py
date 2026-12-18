@@ -15,6 +15,8 @@ from .store import NO_KEY
 from .streaming import check_languages
 
 LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*")
+# The Web search location form: saving any of these resolves the location again.
+SEARCH_LOCATION = frozenset(name for name in SETTINGS if name.startswith("web_search_"))
 
 
 async def overview(request: Request) -> Response:
@@ -75,10 +77,7 @@ async def settings(request: Request) -> Response:
     prior = app.store.settings()
     changed = {name: SETTINGS[name].check(body[name]) for name in CHECKED & body.keys()}
 
-    location_fields = {"web_search_location", "web_search_city", "web_search_region",
-                       "web_search_country", "web_search_landmark", "web_search_home_landmark",
-                       "web_search_home_city", "web_search_home_region"}
-    update_location = bool(location_fields & changed.keys())
+    update_location = bool(SEARCH_LOCATION & changed.keys())
     if update_location:
         if "web_search_country" in changed:
             country = changed["web_search_country"].upper()

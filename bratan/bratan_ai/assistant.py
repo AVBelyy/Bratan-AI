@@ -726,10 +726,7 @@ class HomeTools:
         if location is not None:
             trace["location"] = location.preview()
         self.debug_frames.append(DebugFrame("Public web search input", trace).view())
-        if location:
-            result = await self.search(query, location=location)
-        else:
-            result = await self.search(query)
+        result = await self.search(query, location=location)
         self.has_web_result = True
         return result
 

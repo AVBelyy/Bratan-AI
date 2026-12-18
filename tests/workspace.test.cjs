@@ -293,3 +293,92 @@ test("dashboard routes use the Home Assistant address bar and restore subtabs on
   vm.runInContext('navigateDashboard("spending")', standaloneDashboard.context);
   assert.equal(standalone.location.hash, "#usage");
 });
+
+test("web search location shows the fields of the chosen source and saves them", async () => {
+  function element() {
+    return {
+      value: "", hidden: false, disabled: false, textContent: "", listeners: new Map(),
+      addEventListener(event, listener) { this.listeners.set(event, listener); },
+      append() {}, replaceChildren() {}, setAttribute() {}, classList: { toggle() {} },
+    };
+  }
+  const nodes = new Map();
+  const get = (id) => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id);
+  };
+  const limits = Object.fromEntries(["live_pause_ms", "live_idle_seconds", "live_max_seconds", "max_output_tokens", "daily"]
+    .map((name) => [name, { min: 1, max: 2, step: 1 }]));
+  let settings = {
+    effort: "low", languages: [], stop_words: [], text_prompt: "Prompt",
+    web_search_location: "home", web_search_city: "", web_search_region: "", web_search_country: "",
+    web_search_landmark: "", web_search_home_landmark: "", web_search_home_city: "Fallback City",
+    web_search_home_region: "",
+  };
+  let area = {
+    city: "Minneapolis", region: "Minnesota", country: "US", neighborhood: "Downtown West",
+    landmark: "Nicollet Mall", has_coordinates: true,
+  };
+  const saved = [];
+  const context = vm.createContext({
+    document: { getElementById: get, createElement: element, querySelectorAll: () => [] },
+    URL, window: createWindow("https://example.test/#settings/advanced"), queueMicrotask, setInterval() {},
+    async fetch(path, options) {
+      if (path === "api/settings") {
+        const body = JSON.parse(options.body);
+        saved.push(body);
+        // The app stores the country code in capitals and resolves the area again.
+        settings = { ...settings, ...body, web_search_country: body.web_search_country.toUpperCase() };
+        area = { city: settings.web_search_city, country: settings.web_search_country,
+          neighborhood: "", landmark: settings.web_search_landmark, has_coordinates: false };
+      }
+      return { ok: true, async json() {
+        return { demo: false, has_key: true, efforts: ["low"], settings, limits, costs: {}, wake_clips: 0,
+          web_search_location: area };
+      } };
+    },
+  });
+  vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/app.js"), "utf8"), context,
+    { filename: "app.js" });
+  await vm.runInContext("loadSettings()", context);
+  const shown = () => ["location", "home", "manual"].map((part) => !get(`web-search-${part}-fields`).hidden);
+  const preview = get("web-search-location-preview");
+
+  assert.equal(get("web-search-location").value, "home");
+  assert.equal(get("web-search-home-city").value, "Fallback City");
+  assert.deepEqual(shown(), [true, true, false]);
+  assert.equal(preview.textContent, "Current search area: Nicollet Mall, Downtown West, Minneapolis, Minnesota, US");
+
+  // Another source shows its own fields. The saved source's area stays hidden until a save.
+  get("web-search-location").value = "manual";
+  get("web-search-location").listeners.get("change")();
+  assert.deepEqual(shown(), [true, false, true]);
+  assert.equal(preview.hidden, true);
+
+  get("web-search-city").value = " Lyon ";
+  get("web-search-country").value = "fr";
+  get("web-search-landmark").value = "Place Bellecour";
+  const submitter = element();
+  await get("search-location-form").listeners.get("submit")({ preventDefault() {}, submitter });
+  assert.deepEqual(saved, [{
+    web_search_location: "manual", web_search_city: "Lyon", web_search_region: "", web_search_country: "fr",
+    web_search_landmark: "Place Bellecour", web_search_home_landmark: "", web_search_home_city: "Fallback City",
+    web_search_home_region: "",
+  }]);
+  assert.equal(get("search-location-status").textContent, "Saved.");
+  assert.equal(submitter.disabled, false);
+  // The form shows the values as stored, and the new area.
+  assert.equal(get("web-search-country").value, "FR");
+  assert.equal(preview.hidden, false);
+  assert.equal(preview.textContent, "Current search area: Place Bellecour, Lyon, FR");
+
+  get("web-search-location").value = "off";
+  get("web-search-location").listeners.get("change")();
+  assert.deepEqual(shown(), [false, false, false]);
+
+  // A Home zone that has coordinates but no area yet says so.
+  settings = { ...settings, web_search_location: "home" };
+  area = { neighborhood: "", landmark: "", has_coordinates: true };
+  await vm.runInContext("refreshStatus().then(showSearchLocation)", context);
+  assert.equal(preview.textContent, "Home coordinates are available.");
+});
