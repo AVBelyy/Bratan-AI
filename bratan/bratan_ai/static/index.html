@@ -252,6 +252,7 @@
         <button type="button" data-settings-view="voice-settings" aria-current="page">Voice</button>
         <button type="button" data-settings-view="secrets">OpenAI</button>
         <button type="button" data-settings-view="knowledge">Memories</button>
+        <button type="button" data-settings-view="location-settings">Location</button>
         <button type="button" data-settings-view="advanced-settings">Prompt and tools</button>
       </nav>
       <p id="settings-status" class="status" role="status"></p>
@@ -372,14 +373,7 @@
           <div class="button-row"><button type="submit" class="primary" disabled>Save model settings</button><p id="model-status" class="status" role="status"></p></div>
         </form>
       </section>
-      <section class="panel settings-panel" id="advanced-settings" aria-label="Prompt and tools" hidden>
-        <form id="advanced-form">
-          <h3>Agent instructions</h3>
-          <label for="text-prompt">System prompt</label>
-          <textarea id="text-prompt" rows="9" maxlength="6000" required></textarea>
-          <label class="check-label"><input id="parallel-tools" type="checkbox"> Allow parallel tool calls</label>
-          <div class="button-row"><button type="submit" class="primary" disabled>Save prompt and tool settings</button><p id="advanced-status" class="status" role="status"></p></div>
-        </form>
+      <section class="panel settings-panel" id="location-settings" aria-label="Location" hidden>
         <form id="search-location-form">
           <h3>Web search location</h3>
           <div class="setting-row">
@@ -431,6 +425,15 @@
             <p id="web-search-location-preview" class="muted" aria-live="polite"></p>
           </div>
           <div class="button-row"><button type="submit" class="primary" disabled>Save search location</button><p id="search-location-status" class="status" role="status"></p></div>
+        </form>
+      </section>
+      <section class="panel settings-panel" id="advanced-settings" aria-label="Prompt and tools" hidden>
+        <form id="advanced-form">
+          <h3>Agent instructions</h3>
+          <label for="text-prompt">System prompt</label>
+          <textarea id="text-prompt" rows="9" maxlength="6000" required></textarea>
+          <label class="check-label"><input id="parallel-tools" type="checkbox"> Allow parallel tool calls</label>
+          <div class="button-row"><button type="submit" class="primary" disabled>Save prompt and tool settings</button><p id="advanced-status" class="status" role="status"></p></div>
         </form>
         <details id="tool-schemas">
           <summary>Tools and schemas</summary>

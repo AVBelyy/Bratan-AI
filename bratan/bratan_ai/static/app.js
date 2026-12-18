@@ -446,6 +446,7 @@ const dashboardRoutes = new Map([
   ["settings/voice", ["settings", "voice-settings"]],
   ["settings/openai", ["settings", "secrets"]],
   ["settings/memories", ["settings", "knowledge"]],
+  ["settings/location", ["settings", "location-settings"]],
   ["settings/prompt-and-tools", ["settings", "advanced-settings"]],
 ]);
 

@@ -341,6 +341,9 @@ test("web search location shows the fields of the chosen source and saves them",
   vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/app.js"), "utf8"), context,
     { filename: "app.js" });
   await vm.runInContext("loadSettings()", context);
+  // The location has its own Settings tab.
+  assert.equal(vm.runInContext('JSON.stringify(dashboardRoutes.get("settings/location"))', context),
+    '["settings","location-settings"]');
   const shown = () => ["location", "home", "manual"].map((part) => !get(`web-search-${part}-fields`).hidden);
   const preview = get("web-search-location-preview");
 
