@@ -133,9 +133,9 @@ test("web search fees appear separately from model tokens in Usage and thread to
   ], 0, 22);
   assert.deepEqual({ ...points.at(-1).costs }, { "model:gpt-6-luna": 550, "model:web_search": 10_000 });
   assert.equal(points.at(-1).input, 250);
-  assert.equal(context.usageSeriesStyle("model:web_search").label, "Web search");
+  assert.equal(context.usageSeriesStyle("model:web_search").label, "web_search");
   const lines = context.spendingLines({ text_reported: 550, web_search_reported: 10_000 });
-  assert.equal(lines[0].label, "Web search");
+  assert.equal(lines[0].label, "web_search");
   assert.equal(lines[0].amount, 10_000);
   assert.equal(lines[1].label, "Text LLM");
 });
