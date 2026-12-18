@@ -561,11 +561,21 @@ class Binding:
             await self.stock[2](pcm, other)
 
     def close(self):
+        """Detach, and hand the device back to stock Assist through its current entity.
+
+        Home Assistant removes the satellite entity when the device disconnects and adds a new one
+        when it reconnects. After a quick reboot both happen before the bridge looks again. The
+        removed entity must not subscribe: its stock Assist would answer every wake word beside
+        the bridge on the new connection."""
         self.unsubscribe_player()
         if self.unsubscribe_logs is not None:
             self.unsubscribe_logs()
         if self.call is not None:
             self.call.stopped.set()
+        satellites = self.hass.data.get(SATELLITES)
+        current = satellites and satellites.get_entity(self.options["satellite"])
+        if current is not self.native:
+            return
         with suppress(APIConnectionError):
             self.rewire(self.stock)
 

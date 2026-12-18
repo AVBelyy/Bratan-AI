@@ -164,19 +164,30 @@ class Client:
     def __init__(self):
         self.commands = []
         self.events = []
-        self.subscription = None  # The handlers and flags of the voice assistant subscription.
+        # Every voice assistant subscription still registered on the connection, oldest first.
+        # aioesphomeapi calls each of them for every request from the device.
+        self.subscriptions = []
+
+    @property
+    def subscription(self):
+        """The handlers and flags of the newest voice assistant subscription."""
+        return self.subscriptions[-1] if self.subscriptions else None
 
     def subscribe_logs(self, *args, **kwargs):
         return lambda: None
 
     def subscribe_voice_assistant(self, **subscription):
         # The subscription keeps the handlers it was given, as aioesphomeapi does.
-        self.subscription = subscription
+        self.subscriptions.append(subscription)
 
         def unsubscribe():
-            self.subscription = None
+            self.subscriptions = [item for item in self.subscriptions if item is not subscription]
 
         return unsubscribe
+
+    def reconnect(self):
+        """The device came back: its old connection is gone, with every subscription on it."""
+        self.subscriptions = []
 
     def send_voice_assistant_event(self, event, data):
         self.events.append((event, data))
@@ -371,6 +382,38 @@ def test_a_speaker_whose_esphome_internals_changed_keeps_stock_assist(integratio
         assert satellite.subscribed_start == satellite.stock_start
         [record] = [record for record in caplog.records if "cannot attach" in record.getMessage()]
         assert "satellite._pipeline_task" in record.getMessage()
+
+    asyncio.run(scenario())
+
+
+def test_a_device_that_reconnects_between_checks_keeps_one_voice_subscription(integration):
+    """Home Assistant removes the satellite entity when its device disconnects and adds a new one
+    when it reconnects. A quick reboot does both before the bridge looks again. The bridge then
+    must not hand the device back to the removed entity: that entity would subscribe its stock
+    Assist beside the bridge, and stock Assist would answer every wake word too."""
+    module, _ = integration
+
+    async def scenario():
+        old, player = device()
+        client = old.cli
+        hass = Hass({"example_study": (old, player)})
+        speakers = module.Speakers(hass, view=None)
+        await speakers.configure(settings(example_study=TOKENS[0]))
+        await speakers.reconcile()
+
+        client.reconnect()
+        old._async_unsubscribe_voice_assistant()  # Home Assistant removes the old entity
+        new = Satellite(client)  # and adds a new one, which subscribes its stock Assist
+        hass.data["assist_satellite"].entities[STUDY] = new
+        await speakers.reconcile()
+
+        binding = speakers.bindings[STUDY]
+        assert binding.native is new
+        assert [item["handle_start"] for item in client.subscriptions] == [binding.start]
+
+        # Detaching from the current entity still hands the device back to stock Assist.
+        await speakers.configure(settings())
+        assert [item["handle_start"] for item in client.subscriptions] == [new.stock_start]
 
     asyncio.run(scenario())
 
