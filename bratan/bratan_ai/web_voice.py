@@ -22,7 +22,7 @@ VOICE_PROTOCOL = "bratan-voice"
 async def voice_ticket(request: Request) -> Response:
     app = runtime(request)
     if app.demo:
-        raise AppError("The demo uses a local voice fixture.")
+        raise AppError("The demo has no voice.")
     app.store.require_key()
     body = await json_body(request)
     thread_id = body.get("thread_id")

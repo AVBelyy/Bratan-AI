@@ -4,6 +4,8 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from struct import pack
 
+from bratan_ai.options import RANGES
+
 source = (
     Path(__file__).resolve().parents[1]
     / "satellite/home_assistant/custom_components/bratan_voice/audio.py"
@@ -78,6 +80,10 @@ class SatelliteAudioTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             playback.complete()
         self.assertFalse(playback.buffer)
+
+    def test_the_longest_reply_bratan_may_speak_fits(self):
+        longest = RANGES["reply_speech_seconds"][1]
+        self.assertLessEqual(longest * audio.LIVE_RATE * audio.SAMPLE_BYTES, audio.MAX_OUTPUT)
 
 
 def decode_flac(data):

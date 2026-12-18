@@ -73,7 +73,7 @@ class Options:
 
 RANGES = {
     "usage_ttl": (timedelta(days=32), None),  # The spending caps count the current month.
-    "reply_speech_seconds": (10, 600),
+    "reply_speech_seconds": (10, 100),  # The most reply audio a room speaker takes.
     "tentative_pause_ms": (200, 3000),
     "answer_timeout_seconds": (5, 120),
     "snooze_minutes": (1, 240),

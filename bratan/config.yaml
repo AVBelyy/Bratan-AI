@@ -1,7 +1,7 @@
 name: Bratan AI
 version: "0.1.0"
 slug: bratan
-description: Text and voice assistant with approval-gated Home Assistant tools
+description: Chat and voice assistant that knows your home, powered by OpenAI
 arch:
   - aarch64
   - amd64
@@ -47,7 +47,7 @@ schema:
   trace_ttl: match(^[1-9][0-9]{0,4}[dhDH]$)
   conversation_ttl: match(^[1-9][0-9]{0,4}[dhDH]$)
   usage_ttl: match(^[1-9][0-9]{0,4}[dD]$)
-  reply_speech_seconds: int(10,600)
+  reply_speech_seconds: int(10,100)
   tentative_pause_ms: int(200,3000)
   answer_timeout_seconds: int(5,120)
   snooze_minutes: int(1,240)
