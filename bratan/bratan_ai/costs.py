@@ -82,9 +82,21 @@ def fetch_costs(key: str, start: datetime) -> list[tuple[str, dict]]:
 
 def search_fee(result: dict) -> bool:
     line = re.sub(r"[-_]", " ", (result.get("line_item") or "").lower())
+    unit = result.get("quantity_unit")
+    # Costs can label the quantity on this exact line "tokens" even though it counts calls.
+    if line == "web search tool calls" and unit == "tokens":
+        return not result.get("token_type")
     return ("web search" in line and not result.get("token_type")
-            and (result.get("quantity_unit") is None or result["quantity_unit"] in CALL_UNITS)
+            and (unit is None or unit in CALL_UNITS)
             and not any(word in line for word in ("preview", "image", "discount", "token")))
+
+
+def search_fee_quantity(result: dict) -> int | float:
+    """Count the calls on a recognized fee line, or return zero if its quantity is unknown."""
+    quantity, unit = result.get("quantity"), result.get("quantity_unit")
+    if not isinstance(quantity, int | float) or quantity <= 0:
+        return 0
+    return quantity * (1 if unit == "tokens" else CALL_UNITS.get(unit, 0))
 
 
 def fetch_search_counts(key: str, start: datetime) -> dict[str, int]:
@@ -133,7 +145,7 @@ def prices_from(charges: list[tuple[str, dict]], search_counts=None) -> list[dic
                 or not isinstance(value, int | float) or value < 0):
             continue
         if search_fee(result):
-            fee_days[day].append((value, quantity, result))
+            fee_days[day].append((value, search_fee_quantity(result), line))
             continue
         if not isinstance(quantity, int | float) or quantity <= 0:
             continue
@@ -151,14 +163,13 @@ def prices_from(charges: list[tuple[str, dict]], search_counts=None) -> list[dic
                   and any(word in (result.get("line_item") or "").lower()
                           for word in ("preview", "image"))}
     for day, results in fee_days.items():
-        counts = [quantity * CALL_UNITS.get(result.get("quantity_unit"), 0)
-                  if isinstance(quantity, int | float) else 0 for _, quantity, result in results]
+        counts = [quantity for _, quantity, _ in results]
         count = sum(counts) if all(counts) else None
         if count is None and day not in mixed_days:
             count = (search_counts or {}).get(day)
         if count:
             days[WEB_SEARCH_MODEL, "calls"][day] = [sum(value for value, _, _ in results), count,
-                                                     results[0][2]["line_item"]]
+                                                     results[0][2]]
     prices = []
     for (model, kind), billed in days.items():
         latest = sorted(billed, reverse=True)[:PRICE_DAYS]
@@ -203,8 +214,7 @@ class Costs:
                 LOGGER.warning("OpenAI prices were not refreshed: %s", type(error).__name__)
                 return
             counts = {}
-            if any(search_fee(result) and (result.get("quantity_unit") not in CALL_UNITS
-                                           or not result.get("quantity"))
+            if any(search_fee(result) and not search_fee_quantity(result)
                    for _, result in charges):
                 try:
                     counts = await asyncio.to_thread(fetch_search_counts, key, start)

@@ -31,6 +31,7 @@ CATEGORY = """CASE
     WHEN settled = 0 AND billing = 'transcription-reserved' THEN 'transcription_reserved'
     WHEN settled = 0 AND billing = 'web-search' THEN 'web_search_reserved'
     WHEN settled = 0 THEN 'text_reserved'
+    WHEN price_source IS NULL AND billing = 'web-search' THEN 'web_search_unpriced'
     WHEN price_source IS NULL THEN 'unpriced'
     WHEN billing = 'voice-estimate' THEN 'live_estimated'
     WHEN billing = 'speech' THEN 'speech_reported'

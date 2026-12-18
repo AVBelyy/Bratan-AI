@@ -55,7 +55,10 @@ class SearchModel(OpenAIProvider):
         }}
 
 
-def test_search_isolated_costs_thread_and_usage_and_respects_settings(tmp_path, monkeypatch):
+@pytest.mark.parametrize("posted_quantity", [True, False])
+def test_search_isolated_costs_thread_and_usage_and_respects_settings(
+    tmp_path, monkeypatch, posted_quantity,
+):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     async def scenario():
@@ -87,10 +90,16 @@ def test_search_isolated_costs_thread_and_usage_and_respects_settings(tmp_path, 
             assert "17.325" not in str(request)
             _, raw = await client.request("/api/threads/" + thread)
             page = json.loads(raw)
-            assert page["thread"]["spending"] == {"text_reported": 105, "unpriced": 20_000}
+            assert page["thread"]["spending"] == {
+                "text_reported": 105, "web_search_unpriced": 20_000,
+            }
 
-            quotes = [{"line_item": "Web Search Tool Calls", "amount": {"value": 0.02}}]
-            rates = prices_from([("2026-12-17", quotes[0])], {"2026-12-17": 2})
+            fee = {"line_item": "web search tool calls", "amount": {"value": 0.04}}
+            day = "2026-12-17"
+            if posted_quantity:
+                fee.update(quantity_unit="tokens", quantity=4.0, token_type=None)
+            counts = None if posted_quantity else {day: 4}
+            rates = prices_from([(day, fee)], counts)
             assert runtime.store.save_prices(rates, "now") == 1
             _, raw = await client.request("/api/threads/" + thread)
             page = json.loads(raw)

@@ -174,6 +174,19 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   assert.deepEqual([get("thread-cost").textContent, get("thread-cost").title],
     ["≥2.4¢", "TTS 1.9¢\nText LLM 0.4¢\nSTT 0.1¢\nAwaiting OpenAI prices"]);
 
+  responses["api/threads"] = [latest, {
+    ...thread, spending: { ...thread.spending, speech_reserved: 0, web_search_unpriced: 10_000 },
+  }];
+  await vm.runInContext("refreshThreads()", context);
+  assert.equal(get("thread-cost").textContent, "≥1.4¢");
+  assert.match(get("thread-cost").title, /web_search · awaiting OpenAI price/);
+  responses["api/threads"][1].spending = {
+    ...thread.spending, speech_reserved: 0, web_search_reported: 10_000,
+  };
+  await vm.runInContext("refreshThreads()", context);
+  assert.equal(get("thread-cost").textContent, "2.4¢");
+  assert.match(get("thread-cost").title, /^web_search 1.0¢/);
+
   await get("thread-list").children[0].listeners.get("click")();
   assert.equal(window.location.hash, "#chat/" + latest.id);
   assert.equal(get("thread-title").textContent, latest.title);
