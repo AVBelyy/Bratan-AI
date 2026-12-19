@@ -17,13 +17,16 @@ from bratan_ai.costs import prices_from
 from bratan_ai.demo import DemoHome, DemoProvider
 from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant
+from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.provider import ModelResult, OpenAIProvider
 from bratan_ai.search_location import SearchLocation, reverse_geocode
 from bratan_ai.store import Store
+from bratan_ai.voice import VoiceConversation
 from bratan_ai.web_search import public_result
 from openai_prices import price
 from test_app import HTTP
 from test_speaker import session_app
+from test_voice import spoken_turn
 
 RESULT = {
     "type": "message", "content": [{"type": "output_text", "text": "Example public result.",
@@ -567,5 +570,91 @@ def test_query_may_reorder_the_users_words_but_add_none(tmp_path):
                                                     "use_default_location": False})
         assert result == {"answer": "Public answer"}
         tools.search.assert_awaited_once_with(reordered, location=None)
+
+    asyncio.run(scenario())
+
+
+# A brand misheard by speech recognition, then corrected (a real speaker conversation, reworded).
+MISHEARD = "Какие магазины Rewe есть около вокзала?"
+NOT_FOUND = "Магазинов REWE рядом с вокзалом не нашёл."
+CORRECTION = "Ты меня не так услышал, я сказал Levi's."
+JOINED = "магазины Levi's около вокзала"
+
+
+def test_a_follow_up_may_search_with_the_users_earlier_words(tmp_path):
+    """The query may join the user's words from every message the thread's context replays, but
+    take none from replies, the saved observations replayed beside them, or another thread."""
+    store = Store(tmp_path)
+    journal = Journal(store)
+    thread, other = journal.create(HOUSEHOLD)["id"], journal.create(HOUSEHOLD)["id"]
+    observation = {"source": "read_home", "data": {"result": {"zone": "Pinewood Lane"}}}
+    for request_id, (where, text, answer) in enumerate([
+        (thread, MISHEARD, NOT_FOUND), (other, "Где ближайший универмаг?", "Не знаю."),
+        (thread, CORRECTION, "Levi's около вокзала?"),
+    ]):
+        turn, _ = journal.start(where, HOUSEHOLD, "voice", text, str(request_id))
+        journal.finish(turn, answer, completed=True, observations=[observation])
+    confirmation = "Да, всё верно."
+    _, context = journal.start(thread, HOUSEHOLD, "voice", confirmation, "current")
+    # The model gets the saved observation as a user message, but it holds no words of the user.
+    assert any("Pinewood" in str(m["content"]) for m in context if m["role"] == "user")
+
+    async def scenario():
+        tools = HomeTools(DemoHome(), store, HOUSEHOLD, request_text=confirmation,
+                          journal=journal, thread_id=thread)
+        assert tools.user_messages() == [MISHEARD, CORRECTION, confirmation]
+        tools.search = AsyncMock(return_value={"answer": "Public answer"})
+        for query in ("Levi's рядом с вокзалом", "магазины Levi's Pinewood",
+                      "магазины Levi's универмаг", JOINED):
+            result = await tools.run("web_search", {"query": query, "share_home_data": False,
+                                                    "use_default_location": False})
+        assert result == {"answer": "Public answer"}
+        tools.search.assert_awaited_once_with(JOINED, location=None)
+
+    asyncio.run(scenario())
+
+
+class CorrectedSearch:
+    """On the correction, searches with the words of its own reply, then with the user's."""
+
+    def __init__(self):
+        self.searched = []
+
+    async def stream(self, items, allowed=None, *, definitions, debug=False):
+        outputs = [item for item in items if item.get("type") == "function_call_output"]
+        if any(item.get("content") == CORRECTION for item in items) and len(outputs) < 2:
+            query = ("Levi's рядом с вокзалом", JOINED)[len(outputs)]
+            yield ModelResult([{
+                "type": "function_call", "name": "web_search", "call_id": f"search{len(outputs)}",
+                "arguments": json.dumps({"query": query, "share_home_data": False,
+                                         "use_default_location": False}),
+            }])
+            return
+        yield NOT_FOUND
+        yield ModelResult([])
+
+    async def search_web(self, query, *, location=None):
+        self.searched.append(query)
+        return {"answer": "Public answer", "sources": []}
+
+
+def test_unsaved_chats_and_calls_search_with_the_users_earlier_words(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            runtime.provider = model = CorrectedSearch()
+            history = [{"role": "user", "content": MISHEARD},
+                       {"role": "assistant", "content": NOT_FOUND}]
+            await HTTP(app).ask(CORRECTION, history)
+            assert model.searched == [JOINED]
+
+            runtime.provider = model = CorrectedSearch()
+            session = VoiceConversation(None, runtime, "reader")
+            await spoken_turn(session, MISHEARD)
+            await spoken_turn(session, CORRECTION)
+            assert model.searched == [JOINED]
+            with runtime.store.connect() as db:
+                assert db.execute("SELECT COUNT(*) FROM turn").fetchone()[0] == 0
 
     asyncio.run(scenario())

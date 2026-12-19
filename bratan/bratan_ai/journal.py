@@ -319,8 +319,16 @@ class Journal:
                                  for row in rows[:12]],
                 "next_offset": offset + 12 if len(rows) > 12 else None}
 
-    def _context(self, db, thread_id, *, reserved=0):
-        """Replay bounded evidence independently of debug traces and model wording."""
+    def requests(self, thread_id: str, user: str, text: str) -> list[str]:
+        """The user's earlier messages that the context for text replays, oldest first."""
+        with self.store.connect() as db:
+            self.access(db, thread_id, user)
+            turns = self._turns(db, thread_id, reserved=len(text.encode()))
+        return [turn["user_text"] for turn in reversed(turns)]
+
+    @staticmethod
+    def _turns(db, thread_id, *, reserved=0):
+        """The latest finished turns that fit in the context, newest first."""
         turns, remaining = [], CONTEXT_BYTES - reserved
         for row in db.execute("""SELECT id,user_text,response,status FROM turn
                 WHERE thread_id=? AND status IN ('complete','interrupted')
@@ -336,6 +344,11 @@ class Journal:
                 break
             turns.append(row)
             remaining -= size
+        return turns
+
+    def _context(self, db, thread_id, *, reserved=0):
+        """Replay bounded evidence independently of debug traces and model wording."""
+        turns = self._turns(db, thread_id, reserved=reserved)
         evidence, remaining, image_remaining = {}, OBSERVATION_BYTES, IMAGE_BYTES
         for turn in turns:
             for row in db.execute("SELECT * FROM turn_observation WHERE turn_id=? ORDER BY id DESC",

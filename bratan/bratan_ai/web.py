@@ -365,6 +365,7 @@ async def chat(request: Request) -> Response:
     text = messages[-1]["content"]
     tools = HomeTools(app.home, app.store, actor,
                       knowledge=app.knowledge, request_text=text,
+                      earlier_requests=[m["content"] for m in messages[:-1] if m["role"] == "user"],
                       allow_memory=thread_id is not None,
                       journal=app.journal, thread_id=thread_id, admin_setup=True,
                       reminders=app.reminders, history_worker=app.history_worker)

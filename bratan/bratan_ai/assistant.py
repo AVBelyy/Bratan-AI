@@ -19,7 +19,7 @@ from .provider import DebugFrame
 from .setup import SETUP_WRITES, HomeSetup
 from .store import Store
 from .tools import REGISTRY, TOOLS, WRITE_TOOLS
-from .web_search import uses_request_words
+from .web_search import uses_user_words
 
 
 @dataclass(frozen=True)
@@ -220,6 +220,7 @@ class HomeTools:
         *,
         knowledge=None,
         request_text: str = "",
+        earlier_requests=(),
         allow_memory: bool = True,
         journal=None,
         thread_id=None,
@@ -232,6 +233,8 @@ class HomeTools:
         self.home, self.store, self.user = home, store, user
         self.knowledge = knowledge
         self.request_text, self.allow_memory = request_text, allow_memory
+        # An unsaved conversation's earlier user messages; a saved thread's are in the journal.
+        self.earlier_requests = tuple(earlier_requests)
         self.journal, self.thread_id = journal, thread_id
         self.speaker_entity = speaker_entity
         self.reminders = reminders
@@ -694,13 +697,15 @@ class HomeTools:
                 or type(share_home_data) is not bool or type(use_default_location) is not bool):
             raise AppError("Choose a short public search query.")
         query = raw_query.strip()
-        # Ordinary searches use the current request's own words, and so cannot add values
-        # from the HA catalog, tool output, memories, or earlier turns. Models reorder words.
-        if not share_home_data and not uses_request_words(query, self.request_text):
+        # Ordinary searches use only the words the user said in this conversation, and so cannot
+        # add values from the HA catalog, tool output, memories or replies. Models reorder words
+        # and join a follow-up with the topic of the user's earlier messages.
+        if not share_home_data and not uses_user_words(query, *self.user_messages()):
             return {"status": "needs_public_query",
-                    "reason": "Build the query only from words of the current user message, "
-                              "keeping their spelling, and call web_search again. Ask the user "
-                              "only if that message has no public topic."}
+                    "reason": "Build the query only from words the user wrote or said in this "
+                              "conversation, keeping their spelling, not from replies or tool "
+                              "results, and call web_search again. Ask the user only if their "
+                              "messages have no public topic."}
         self.search_attempted = True
         if share_home_data:
             if self.consent is None:
@@ -735,6 +740,15 @@ class HomeTools:
                     "error": str(error)}
         self.has_web_result = True
         return result
+
+    def user_messages(self) -> list[str]:
+        """What the user said in this conversation, oldest first: the earlier messages its
+        context replays, then the current one. Replies, tool output and the saved observations
+        replayed beside them are not the user's words."""
+        earlier = self.earlier_requests
+        if self.journal is not None and self.thread_id:
+            earlier = self.journal.requests(self.thread_id, self.user, self.request_text)
+        return [*earlier, self.request_text]
 
     async def find_home_setup(self, arguments):
         return await self.setup.find(arguments, await self.catalog())

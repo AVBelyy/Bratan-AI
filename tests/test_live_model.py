@@ -107,7 +107,7 @@ class Household:
                             "lamp. Leave the Ceiling light unchanged.", "fixture", "requested")
         self.thread = self.journal.create("fixture")["id"]
 
-    def ask(self, question, *, answering=False):
+    def ask(self, question, *, answering=False, provider=None):
         async def run():
             turn, messages = self.journal.start(self.thread, "fixture", "text", question,
                                                 uuid4().hex)
@@ -118,7 +118,8 @@ class Household:
                 tools.pending_clarification = self.journal.pending_home_clarification(
                     turn, "fixture")
             answer = ""
-            async for kind, value in reply(OpenAIProvider(self.store), tools, messages):
+            async for kind, value in reply(provider or OpenAIProvider(self.store), tools,
+                                           messages):
                 if kind == "delta":
                     answer += value
             clarification = ("fixture", tools.clarification) if tools.clarification else None
@@ -205,3 +206,45 @@ def test_a_ranking_is_computed_with_transforms(tmp_path):
     arguments = first_analysis(tools)
     steps = {step["op"]: step for step in arguments["transforms"] or []}
     assert steps.keys() >= {"subtract", "top_k"} and steps["top_k"]["k"] == 3, answer
+
+
+class SearchStub(OpenAIProvider):
+    """The real model with a stand-in for the hosted search: queries are recorded, not sent."""
+
+    def __init__(self, store):
+        super().__init__(store)
+        self.queries = []
+
+    async def search_web(self, query, *, location=None):
+        self.queries.append((query, location))
+        return {"answer": "The sources don't establish this.", "sources": []}
+
+
+# A brand misheard by speech recognition, its correction, the reply's question and a confirmation.
+FOLLOW_UPS = {
+    "russian": ("Какие рядом со мной есть магазины Rewe?", "Поблизости магазинов REWE не нашёл.",
+                "Ты меня не так услышал, я сказал Levi's.", "Ты про магазины Levi's поблизости?",
+                "Да, всё верно.", "магазин"),
+    "english": ("Are there any Rewe stores near me?", "I found no REWE stores nearby.",
+                "You misheard me, I said Levi's.", "You mean Levi's shops nearby?",
+                "Yes, that's right.", "store"),
+}
+
+
+@pytest.mark.parametrize("confirmed", [False, True], ids=["correction", "confirmation"])
+@pytest.mark.parametrize("language", sorted(FOLLOW_UPS))
+def test_a_follow_up_searches_with_the_earlier_request(tmp_path, language, confirmed):
+    misheard, not_found, correction, question, yes, topic = FOLLOW_UPS[language]
+    household = Household(tmp_path)
+    household.store.save_settings(web_search_location="manual", web_search_city="Hamburg",
+                                  web_search_country="DE")
+    for text, answer in [(misheard, not_found), (correction, question)][:1 + confirmed]:
+        turn, _ = household.journal.start(household.thread, "fixture", "voice", text,
+                                          uuid4().hex)
+        household.journal.finish(turn, answer, completed=True)
+    provider = SearchStub(household.store)
+    _, answer = household.ask(yes if confirmed else correction, provider=provider)
+    assert len(provider.queries) == 1, answer
+    [(query, location)] = provider.queries
+    assert "levi" in query.casefold() and topic in query.casefold(), query
+    assert location is not None, query

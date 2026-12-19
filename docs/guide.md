@@ -73,8 +73,8 @@ edits the system prompt and turns tools on or off.
 ## Web search
 
 When its home tools can't answer, Bratan can search the web through OpenAI, once per turn. The
-query uses only words from your message, unless you explicitly ask to share details from your
-home. After a search, the turn can't change anything.
+query uses only your words in the conversation, unless you explicitly ask to share home details.
+After a search, the turn can't change anything.
 
 In **Settings → OpenAI**, **Web search output limit** sets the token budget for the search,
 including reasoning. It shares the reasoning effort setting with chat and voice replies.
