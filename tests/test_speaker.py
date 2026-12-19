@@ -3,10 +3,13 @@
 import asyncio
 import json
 import logging
-from struct import pack
+import re
+from dataclasses import replace
+from struct import pack, unpack
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from bratan_ai import speech_check
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.provider import ModelResult
@@ -51,6 +54,14 @@ def test_detector_measures_the_speech_and_the_sound_that_resumes_it_for_the_logs
     assert detector.feed(faint * 3) == ["resumed"]  # measured; the decision is unchanged
     assert detector.resume_level == 300
     assert detector.speech_level == 1000  # sound after the first pause is not the speech level
+
+
+def test_detector_notes_where_in_the_stream_each_event_happened():
+    detector = TurnDetector(2000, 600)
+    detector.feed(QUIET * 10 + VOICE * 4)
+    assert detector.at == {"onset": 13}  # the third loud block of the stream
+    detector.feed(QUIET * TENTATIVE_QUIET + VOICE * 3)
+    assert detector.at == {"onset": 13, "tentative": 44, "resumed": 47}
 
 
 def test_capture_rejects_overlong_utterance_before_transcribing_partial_command():
@@ -704,8 +715,9 @@ def test_a_wake_without_a_request_closes_with_no_outcome(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
         asyncio.run(scenario())
     [closed] = [r.getMessage() for r in caplog.records if "event=closed" in r.getMessage()]
-    assert closed.endswith("phase=listening reason=idle outcomes=none first_onset_ms=none "
-                           "speaker=assist_satellite.study")
+    assert re.search(r"phase=listening reason=idle outcomes=none first_onset_ms=none "
+                     r"speech_check_ms=\d+ speech_audio_ms=\d+ speaker=assist_satellite.study$",
+                     closed)
 
 
 def test_sound_without_words_keeps_the_microphone_open(tmp_path, caplog):
@@ -1048,3 +1060,64 @@ def test_live_transcription_receives_audio_only_until_the_tentative_end(tmp_path
             assert len(streamed) <= len(VOICE * 4 + QUIET * TENTATIVE_QUIET)
 
     asyncio.run(scenario())
+
+
+class LoudSpeech:
+    """A speech model that hears speech wherever the audio is loud."""
+
+    def __call__(self, chunk):
+        return 0.9 if max(unpack(f"<{len(chunk) // 2}h", chunk)) > 500 else 0.1
+
+    def reset(self):
+        pass
+
+
+@pytest.mark.parametrize("mode", ["shadow", "off"])
+def test_the_shadow_speech_check_logs_each_start_of_speech_and_changes_nothing(
+        tmp_path, caplog, monkeypatch, mode):
+    monkeypatch.setattr(speech_check, "IDLE", [LoudSpeech()])
+
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            runtime.options = replace(runtime.options, turn_check_speech=mode)
+            configure(runtime, save_household_voice=1)
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, _ = services(["Привет"])
+            upload = AsyncMock(return_value="Привет, как дела")
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", upload),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak(quiet_blocks=TENTATIVE_QUIET + 5)
+                await wait_for(lambda: transcribers[0].commits == 1)
+                socket.speak(voice_blocks=6, quiet_blocks=PAUSE_QUIET)  # the user goes on
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            assert upload.await_count == 1
+            [thread] = runtime.journal.list("dashboard-admin")
+            page = runtime.journal.page(thread["id"], "dashboard-admin")
+            assert [turn["user_text"] for turn in page["turns"]] == ["Привет, как дела"]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    lines = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.voice"]
+    checks = [line for line in lines if "event=speech_check" in line]
+    [summary] = [line for line in lines if "event=turn_summary" in line]
+    [closed] = [line for line in lines if "event=closed" in line]
+    if mode == "off":
+        assert checks == [] and "speech_max" not in summary and "speech_check" not in closed
+        return
+    onset, resumed = checks
+    assert "kind=onset gen=0 " in onset and " speech=0.90/keep " in onset
+    assert "kind=resume gen=1 " in resumed and " speech=0.90/keep " in resumed
+    assert " speech_max=0.90 speech_ms=" in summary
+    assert re.search(r" speech_check_ms=\d+ speech_audio_ms=\d+\b", closed)

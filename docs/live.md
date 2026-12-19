@@ -81,17 +81,26 @@ as **Voice turn timing**.
 | `speculations`, `cancelled` | Speculative answers started, and how many were dropped |
 | `uploads`, `uploaded_ms` | Fallback transcriptions and the audio they sent, all of them billed |
 | `write_waits` | Changes and searches that waited for the turn to be confirmed |
+| `speech_max`, `speech_ms` | The speech check's highest probability in the request, and its milliseconds at the threshold or above |
 | `*_ms` | Milestones after the end of speech: tentative end, transcript, first agent text, agent done, first speech audio, confirmation, last audio sent |
 
 Each call ends with one `event=closed` line. It gives the `reason` (`ended`, `stopped`, `idle`,
 `session_limit` or an error name), each turn's `outcomes` in order (`none` when nobody spoke),
-`first_onset_ms` (from `ready` to the first speech) and, for a speaker, `speaker=<entity>`. A
+`first_onset_ms` (from `ready` to the first speech), the speech check's CPU time
+(`speech_check_ms`, for `speech_audio_ms` of audio) and, for a speaker, `speaker=<entity>`. A
 speaker call without an `answered` or `stopped` turn led to no request: counted per speaker,
 these point to false wakes.
 
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
 the background (`floor`); `stt_fallback`, `tts_fallback` and `tts_failed_midstream`;
 `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
+
+The speech check runs Silero VAD on the microphone audio and only logs what it hears. Each
+`speech_started` and `speech_resumed` gets a `speech_check kind=onset|resume` line: `speech`, the
+highest probability from 0.5 seconds before to 0.5 seconds after, with `keep` at the threshold or
+above and `veto` below it; `first_ms`, when it first reached the threshold; and `trace`, the
+highest of each 100 ms from 0.5 seconds before to 1 second after. The app options
+`turn_check_speech` (`shadow` or `off`) and `turn_check_speech_threshold` (0.5) set it.
 
 ### Speakers
 

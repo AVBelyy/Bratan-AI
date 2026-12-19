@@ -37,6 +37,7 @@ from .speech import (
     stream_reply,
     transcribe,
 )
+from .speech_check import SpeechCheck
 from .store import NO_KEY, charged_to
 from .streaming import LiveTranscriber, SentenceChunker
 from .voice import VoiceConversation, VoiceTurn
@@ -141,6 +142,10 @@ class TurnDetector:
         self.paused = False
         self.onset_level = 0.0
         self.resume_level = 0.0
+        # Blocks fed so far, the wake sound's too, and the count at each event's latest
+        # occurrence: where in the stream it happened.
+        self.blocks = 0
+        self.at = {}
 
     @property
     def noise(self) -> float:
@@ -163,12 +168,17 @@ class TurnDetector:
         trim = max(0, self.quiet - TAIL_BLOCKS) * MIC_BLOCK
         return bytes(self.audio[:len(self.audio) - trim])
 
+    def found(self, events: list[str], event: str):
+        events.append(event)
+        self.at[event] = self.blocks
+
     def feed(self, data: bytes) -> list[str]:
         self.remainder.extend(data)
         events = []
         while len(self.remainder) >= MIC_BLOCK:
             block = bytes(self.remainder[:MIC_BLOCK])
             del self.remainder[:MIC_BLOCK]
+            self.blocks += 1
             samples = struct.unpack("<320h", block)
             rms = sqrt(sum(sample * sample for sample in samples) / len(samples))
             if self.wake_sound_blocks:
@@ -187,7 +197,7 @@ class TurnDetector:
                     self.audio.extend(b"".join(self.lead_in))
                     self.onset_level = sum(self.onset_levels) / len(self.onset_levels)
                     self.speech_levels.extend(self.onset_levels)
-                    events.append("onset")
+                    self.found(events, "onset")
                 continue
             self.audio.extend(block)
             if rms > max(self.endpointing.quiet_floor, self.noise * self.endpointing.quiet_ratio):
@@ -199,7 +209,7 @@ class TurnDetector:
                     # A click or a brief noise does not end a pause; sustained sound does.
                     if self.quiet >= self.tentative_blocks:
                         self.resume_level = sum(self.run_levels) / len(self.run_levels)
-                        events.append("resumed")
+                        self.found(events, "resumed")
                     self.quiet = 0
             else:
                 self.loud_run = 0
@@ -207,9 +217,9 @@ class TurnDetector:
                 self.quiet += 1
                 if self.quiet == self.tentative_blocks:
                     self.paused = True
-                    events.append("tentative")
+                    self.found(events, "tentative")
                 if self.quiet == self.pause_blocks:
-                    events.append("confirmed")
+                    self.found(events, "confirmed")
                     return events
             if len(self.audio) >= (MAX_REQUEST_BLOCKS + self.quiet) * MIC_BLOCK:
                 raise AppError("The spoken request was too long. Please try a shorter request.")
@@ -432,6 +442,12 @@ class Utterance:
         self.live = False  # Live transcription has begun for this request.
         self.streamed = 0  # Bytes of its audio sent to live transcription.
         self.resumed = False  # Speech went on after a tentative endpoint.
+        # Where its audio starts in the listening stream, for the speech check.
+        self.offset = session.check.samples if session.check else 0
+
+    def sample(self, event: str) -> int:
+        """Where in the listening stream the detector's latest such event happened."""
+        return self.offset + self.detector.at[event] * (MIC_BLOCK // 2)
 
     async def stream(self, events):
         """Send new speech to live transcription, up to the first tentative endpoint."""
@@ -497,6 +513,9 @@ class VoiceSession(VoiceConversation):
         self.endpointing = endpointing or Endpointing()
         self.idle_seconds = settings["live_idle_seconds"]
         self.max_seconds = settings["live_max_seconds"]
+        # Silero's view of each turn's audio, only logged (speech_check.py).
+        self.check = (SpeechCheck(self.options.turn_check_speech_threshold, self.mark)
+                      if self.options.turn_check_speech == "shadow" else None)
         self.stop_command = stop_command(settings["stop_words"])
         self.call_id = call_id or uuid4().hex[:16]
         self.started = monotonic()
@@ -553,21 +572,27 @@ class VoiceSession(VoiceConversation):
     async def capture_turn(self, key):
         """Listen until a confirmed end of speech with words; returns its speculation."""
         await self.ensure_transcriber(key)
+        if self.check:
+            self.check.start()
         utterance = Utterance(self, self.wake_sound_ms)
         self.wake_sound_ms = 0
         deadline = asyncio.get_running_loop().time() + self.idle_seconds
         try:
             while True:
                 data = await self.microphone(utterance.detector.speaking, deadline)
+                if self.check:
+                    self.check.feed(data)
                 events = utterance.detector.feed(data)
                 if "onset" in events:
                     await self.speech_started(utterance.detector)
+                    self.note_speech("onset", utterance, "speech_started")
                 await utterance.stream(events)
                 for event in events:
                     if event == "tentative":
                         utterance.tentative(key)
                     elif event == "resumed" and utterance.speculation is not None:
                         await utterance.resume()
+                        self.note_speech("resumed", utterance, "speech_resumed")
                     elif event == "confirmed":
                         self.mark("confirmed", gen=utterance.generation, pause_ms=self.pause_ms)
                         self.timeline["speech_end"] = self.timeline["confirmed"] - self.pause_ms
@@ -575,6 +600,10 @@ class VoiceSession(VoiceConversation):
                         # "processing" closes a speaker's microphone, so it waits for a usable
                         # transcript. Sound without words keeps listening on the same stream.
                         await speculation.transcribed.wait()
+                        if self.check:
+                            self.turn_stats.update(self.check.stats(
+                                utterance.sample("onset") - LEAD_IN_BLOCKS * MIC_BLOCK // 2,
+                                utterance.sample("confirmed")))
                         if speculation.transcript is None:
                             # Re-raise the transcription error from the speculation.
                             await asyncio.gather(speculation.task)
@@ -595,6 +624,15 @@ class VoiceSession(VoiceConversation):
             await utterance.cancel("call_ended")
             if self.stt is not None:
                 self.stt.settle()
+            if self.check:
+                self.check.finish()
+
+    def note_speech(self, event, utterance, logged):
+        """Give the speech check a start or resumption of speech, with its line's time."""
+        if self.check:
+            self.check.note("onset" if event == "onset" else "resume", utterance.sample(event),
+                            gen=utterance.generation,
+                            event_ms=round(self.timeline.get(logged, 0)))
 
     async def microphone(self, speaking: bool, deadline: float) -> bytes:
         """The next microphone frame. Listening ends at the idle deadline, and a request fails
@@ -753,6 +791,8 @@ class VoiceSession(VoiceConversation):
         fields = {"phase": self.phase, "reason": reason,
                   "outcomes": ",".join(self.outcomes) or "none",
                   "first_onset_ms": "none" if self.first_onset_ms is None else self.first_onset_ms}
+        if self.check:
+            fields.update(self.check.close())
         if self.speaker_entity:
             fields["speaker"] = self.speaker_entity
         self.mark("closed", **fields)

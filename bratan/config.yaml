@@ -39,6 +39,8 @@ options:
   wake_check_peak_threshold: 0.5
   wake_check_speech: shadow
   wake_check_speech_threshold: 0.5
+  turn_check_speech: shadow
+  turn_check_speech_threshold: 0.5
   wake_clip_ttl: 30d
 schema:
   satellite_listener: bool
@@ -53,4 +55,6 @@ schema:
   wake_check_peak_threshold: float(0,1)
   wake_check_speech: list(off|shadow|enforce)
   wake_check_speech_threshold: float(0,1)
+  turn_check_speech: list(off|shadow)
+  turn_check_speech_threshold: float(0,1)
   wake_clip_ttl: match(^[1-9][0-9]{0,4}[dhDH]$)
