@@ -10,6 +10,7 @@ so a single failure is a reason to look, not proof of a regression.
 """
 
 import asyncio
+import json
 import os
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -24,7 +25,7 @@ from bratan_ai.entities import Entity
 from bratan_ai.home import HomeBase
 from bratan_ai.journal import Journal
 from bratan_ai.knowledge import Knowledge
-from bratan_ai.provider import OpenAIProvider
+from bratan_ai.provider import ModelResult, OpenAIProvider
 from bratan_ai.store import Store
 
 KEY_FILE = os.environ.get("BRATAN_LIVE_KEY_FILE")
@@ -248,3 +249,50 @@ def test_a_follow_up_searches_with_the_earlier_request(tmp_path, language, confi
     [(query, location)] = provider.queries
     assert "levi" in query.casefold() and topic in query.casefold(), query
     assert location is not None, query
+
+
+class RespelledFirst(SearchStub):
+    """The real model, except that its first search respells the user's words, as models tend to
+    when speech recognition wrote a brand in the user's script or a number in words."""
+
+    def __init__(self, store, query):
+        super().__init__(store)
+        self.respelled = query
+
+    async def stream(self, items, allowed=None, **kwargs):
+        if self.respelled:
+            query, self.respelled = self.respelled, None
+            yield ModelResult([{
+                "type": "function_call", "name": "web_search", "call_id": "respelled",
+                "arguments": json.dumps({"query": query, "share_home_data": False,
+                                         "use_default_location": False}),
+            }])
+            return
+        async for event in super().stream(items, allowed, **kwargs):
+            yield event
+
+
+# A misheard brand, its correction, the respelled first query, and words the retry must keep.
+RESPELLED = {
+    "russian": ("Есть ли в Чикаго севернее сорок седьмой улицы магазины Деннис?",
+                "Если вы про Denny's, то севернее 47-й улицы в Чикаго их в списке нет.",
+                "Я имел в виду Левис, Левис.", "магазины Levi's в Чикаго севернее 47-й улицы",
+                ("левис", "сорок")),
+    "english": ("Are there any Denny's stores north of seventy-second street in Chicago?",
+                "If you mean Denny's, none are listed north of 72nd Street in Chicago.",
+                "No, I meant Levi's.", "Levi's stores in Chicago north of 72nd Street",
+                ("levi", "seventy")),
+}
+
+
+@pytest.mark.parametrize("language", sorted(RESPELLED))
+def test_a_refused_search_is_retried_in_the_users_words(tmp_path, language):
+    first, not_found, correction, respelled, kept = RESPELLED[language]
+    household = Household(tmp_path)
+    turn, _ = household.journal.start(household.thread, "fixture", "voice", first, uuid4().hex)
+    household.journal.finish(turn, not_found, completed=True)
+    provider = RespelledFirst(household.store, respelled)
+    _, answer = household.ask(correction, provider=provider)
+    assert len(provider.queries) == 1, answer
+    [(query, _)] = provider.queries
+    assert all(word in query.casefold() for word in kept), query

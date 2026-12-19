@@ -563,7 +563,8 @@ def test_query_may_reorder_the_users_words_but_add_none(tmp_path):
         result = await tools.run("web_search", {"query": added, "share_home_data": False,
                                                 "use_default_location": False})
         assert result["status"] == "needs_public_query"
-        assert "location" not in result["reason"] and "call web_search again" in result["reason"]
+        reason = result["reason"].casefold()
+        assert "location" not in reason and "call web_search again" in reason
         assert "web_search" in tools.allowed()
         for query in ("?!", reordered):
             result = await tools.run("web_search", {"query": query, "share_home_data": False,
@@ -604,12 +605,18 @@ def test_a_follow_up_may_search_with_the_users_earlier_words(tmp_path):
                           journal=journal, thread_id=thread)
         assert tools.user_messages() == [MISHEARD, CORRECTION, confirmation]
         tools.search = AsyncMock(return_value={"answer": "Public answer"})
+        refused = {}
         for query in ("Levi's рядом с вокзалом", "магазины Levi's Pinewood",
                       "магазины Levi's универмаг", JOINED):
             result = await tools.run("web_search", {"query": query, "share_home_data": False,
                                                     "use_default_location": False})
+            refused[query] = result.get("unsaid_words")
         assert result == {"answer": "Public answer"}
         tools.search.assert_awaited_once_with(JOINED, location=None)
+        # The refusal names the words to replace, so the model can use the user's own.
+        assert refused == {"Levi's рядом с вокзалом": ["рядом", "с", "вокзалом"],
+                           "магазины Levi's Pinewood": ["Pinewood"],
+                           "магазины Levi's универмаг": ["универмаг"], JOINED: None}
 
     asyncio.run(scenario())
 
@@ -656,5 +663,26 @@ def test_unsaved_chats_and_calls_search_with_the_users_earlier_words(tmp_path):
             assert model.searched == [JOINED]
             with runtime.store.connect() as db:
                 assert db.execute("SELECT COUNT(*) FROM turn").fetchone()[0] == 0
+
+    asyncio.run(scenario())
+
+
+def test_a_refusal_names_the_words_the_user_spelled_otherwise(tmp_path):
+    """Speech recognition writes a brand in the user's script and a number in words; a query that
+    respells them is refused with exactly those words, once each, as the query wrote them."""
+    request = "Есть ли севернее сорок седьмой улицы магазины Левис, Левис?"
+
+    async def scenario():
+        tools = HomeTools(DemoHome(), Store(tmp_path), "household", request_text=request)
+        tools.search = AsyncMock(return_value={"answer": "Public answer"})
+        result = await tools.run("web_search", {
+            "query": "Levi's stores, Levi's севернее 47-й улицы", "share_home_data": False,
+            "use_default_location": False})
+        assert result["status"] == "needs_public_query"
+        assert result["unsaid_words"] == ["Levi", "s", "stores", "47", "й"]
+        result = await tools.run("web_search", {"query": "?!", "share_home_data": False,
+                                                "use_default_location": False})
+        assert result["unsaid_words"] == ["?!"]
+        tools.search.assert_not_awaited()
 
     asyncio.run(scenario())

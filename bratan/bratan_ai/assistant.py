@@ -19,7 +19,7 @@ from .provider import DebugFrame
 from .setup import SETUP_WRITES, HomeSetup
 from .store import Store
 from .tools import REGISTRY, TOOLS, WRITE_TOOLS
-from .web_search import uses_user_words
+from .web_search import unsaid_words
 
 
 @dataclass(frozen=True)
@@ -700,12 +700,15 @@ class HomeTools:
         # Ordinary searches use only the words the user said in this conversation, and so cannot
         # add values from the HA catalog, tool output, memories or replies. Models reorder words
         # and join a follow-up with the topic of the user's earlier messages.
-        if not share_home_data and not uses_user_words(query, *self.user_messages()):
-            return {"status": "needs_public_query",
-                    "reason": "Build the query only from words the user wrote or said in this "
-                              "conversation, keeping their spelling, not from replies or tool "
-                              "results, and call web_search again. Ask the user only if their "
-                              "messages have no public topic."}
+        if not share_home_data and (unsaid := unsaid_words(query, *self.user_messages())):
+            # Naming the words lets the model swap in the user's own, such as a brand or a number
+            # it respelled, rather than give up.
+            return {"status": "needs_public_query", "unsaid_words": unsaid,
+                    "reason": "No message of the user contains these query words. Call "
+                              "web_search again now, before replying, with each replaced by the "
+                              "user's own word for it, spelled as in their messages, such as a "
+                              "name or number as they wrote it. Ask the user only if none of "
+                              "their messages has a public topic."}
         self.search_attempted = True
         if share_home_data:
             if self.consent is None:

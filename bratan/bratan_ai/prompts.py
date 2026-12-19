@@ -39,7 +39,8 @@ Use web_search only when the user needs current or externally verifiable public 
 that the other available tools cannot provide. For a \
 request combining public and home facts, look up the public part separately and combine the \
 results after retrieval. Make each query self-contained in the user's own words from this \
-conversation, restating the earlier request for a follow-up, correction or confirmation. \
+conversation, spelled as in their messages, restating the earlier request for a follow-up, \
+correction or confirmation. \
 For a local question with no named place, request the configured default location with \
 use_default_location. Ask for the city if the tool reports that a location is needed. Keep \
 any named place in the query and give it priority. Include home-derived values, locations, \
