@@ -81,6 +81,7 @@ const settingInputs = {
   "live-idle": ["live_idle_seconds", 1],
   "live-max": ["live_max_seconds", 60],
   "max-output-tokens": ["max_output_tokens", 1],
+  "web-search-max-output-tokens": ["web_search_max_output_tokens", 1],
   "limit-amount": ["daily", 1e6],
 };
 
@@ -179,6 +180,7 @@ async function loadSettings() {
     option(effort, effort === "default" ? "Provider default" : effort)));
   el("effort").value = settings.effort;
   el("max-output-tokens").value = settings.max_output_tokens;
+  el("web-search-max-output-tokens").value = settings.web_search_max_output_tokens;
   el("save-household").checked = settings.save_household_voice;
   el("save-wake-clips").checked = settings.save_wake_clips;
   el("wake-clips-link").textContent = configuration.wake_clips
@@ -666,6 +668,7 @@ saveSettingsForm("model", () => ({
   ...Object.fromEntries(Object.entries(modelFields).map(([name, id]) => [name, el(id).value.trim()])),
   effort: el("effort").value,
   max_output_tokens: Number(el("max-output-tokens").value),
+  web_search_max_output_tokens: Number(el("web-search-max-output-tokens").value),
   reply_voice: el("reply-voice").value.trim(),
 }));
 saveSettingsForm("advanced", () => ({

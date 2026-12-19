@@ -728,7 +728,11 @@ class HomeTools:
         if location is not None:
             trace["location"] = location.preview()
         self.debug_frames.append(DebugFrame("Public web search input", trace).view())
-        result = await self.search(query, location=location)
+        try:
+            result = await self.search(query, location=location)
+        except AppError as error:
+            return {"status": "search_failed", "reason": error.code or "provider_error",
+                    "error": str(error)}
         self.has_web_result = True
         return result
 

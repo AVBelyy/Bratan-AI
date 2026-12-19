@@ -92,6 +92,9 @@ SETTINGS = {
     # The most tokens one model call may produce, reasoning included.
     "max_output_tokens": Setting("number", 800, "Choose a reply limit from 100 to 16,000 tokens.",
                                  100, 16_000),
+    "web_search_max_output_tokens": Setting(
+        "number", 2_000, "Choose a web search output limit from 100 to 16,000 tokens.",
+        100, 16_000),
     "parallel_tools": Setting("flag", True, "Choose whether to enable parallel read tools."),
     "web_search_location": Setting("choice", "off", "Choose a location source for web search.",
                                    choices=("off", "home", "manual")),

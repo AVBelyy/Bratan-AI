@@ -215,16 +215,14 @@ class OpenAIProvider:
             "tools": [{"type": "web_search"}],
             "tool_choice": {"type": "web_search"},
             "max_tool_calls": WEB_TOOL_LIMIT,
-            "max_output_tokens": 950,
+            "max_output_tokens": settings["web_search_max_output_tokens"],
             "service_tier": "default",
             "store": False,
             "stream": True,
         }
+        if settings["effort"] != "default":
+            body["reasoning"] = {"effort": settings["effort"]}
         if location:
-            # Neighborhood searches need room for search planning and source checks.
-            body["max_output_tokens"] = 2_000
-            if settings["effort"] != "default":
-                body["reasoning"] = {"effort": settings["effort"]}
             if location.user_location:
                 body["tools"][0]["user_location"] = {
                     "type": "approximate", **location.user_location,
@@ -258,9 +256,9 @@ class OpenAIProvider:
                     response = event["response"]
                     if kind != "response.completed":
                         detail = response.get("incomplete_details") or response.get("error") or {}
-                        LOGGER.info("Hosted web search %s (%s)", kind,
-                                    detail.get("reason") or detail.get("code") or "unknown")
-                        raise AppError("OpenAI did not complete the web search.", 502)
+                        reason = detail.get("reason") or detail.get("code")
+                        LOGGER.info("Hosted web search %s (%s)", kind, reason or "unknown")
+                        raise AppError("OpenAI did not complete the web search.", 502, code=reason)
                     return public_result(response.get("output", []))
                 elif kind == "error":
                     break

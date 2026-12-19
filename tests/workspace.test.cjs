@@ -66,6 +66,7 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
     "api/status": { demo: false, has_key: true, settings: { model: "fixture" }, limits: {
       live_pause_ms: { min: 500, max: 15_000, step: 1 }, live_idle_seconds: { min: 3, max: 300, step: 1 },
       live_max_seconds: { min: 60, max: 1800, step: 60 }, max_output_tokens: { min: 100, max: 16_000, step: 1 },
+      web_search_max_output_tokens: { min: 100, max: 16_000, step: 1 },
       daily: { min: 0, max: 10_000_000_000, step: 1 }, monthly: { min: 0, max: 10_000_000_000, step: 1 },
     }, costs: {
       admin_key: true, synced: "2026-12-14T19:00:00+00:00", error: null, unpriced: 1, models: [
@@ -134,6 +135,8 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   // Input ranges follow the app's settings table: caps up to $10,000, the pause in seconds.
   assert.deepEqual([get("limit-amount").min, get("limit-amount").max], [0, 10_000]);
   assert.deepEqual([get("live-pause").min, get("live-pause").max, get("live-max").max], [0.5, 15, 30]);
+  const searchLimit = get("web-search-max-output-tokens");
+  assert.deepEqual([searchLimit.min, searchLimit.max], [100, 16_000]);
 
   assert.equal(get("thread-list").children[0].children[0].textContent, latest.title);
   // The source and the cost share the line under the title, as in the header.
@@ -307,7 +310,8 @@ test("web search location shows the fields of the chosen source and saves them",
     if (!nodes.has(id)) nodes.set(id, element());
     return nodes.get(id);
   };
-  const limits = Object.fromEntries(["live_pause_ms", "live_idle_seconds", "live_max_seconds", "max_output_tokens", "daily"]
+  const limits = Object.fromEntries(["live_pause_ms", "live_idle_seconds", "live_max_seconds",
+    "max_output_tokens", "web_search_max_output_tokens", "daily"]
     .map((name) => [name, { min: 1, max: 2, step: 1 }]));
   let settings = {
     effort: "low", languages: [], stop_words: [], text_prompt: "Prompt",

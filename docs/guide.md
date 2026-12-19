@@ -76,6 +76,9 @@ When its home tools can't answer, Bratan can search the web through OpenAI, once
 query uses only words from your message, unless you explicitly ask to share details from your
 home. After a search, the turn can't change anything.
 
+In **Settings → OpenAI**, **Web search output limit** sets the token budget for the search,
+including reasoning. It shares the reasoning effort setting with chat and voice replies.
+
 **Settings → Location** sets where local searches look, as for the weather: **Off** (the default:
 Bratan asks), the **Home Assistant home zone**, or a **manual location**. A search that names a
 place uses that place.

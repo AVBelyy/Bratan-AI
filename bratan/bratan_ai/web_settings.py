@@ -16,7 +16,10 @@ from .streaming import check_languages
 
 LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*")
 # The Web search location form: saving any of these resolves the location again.
-SEARCH_LOCATION = frozenset(name for name in SETTINGS if name.startswith("web_search_"))
+SEARCH_LOCATION = frozenset(f"web_search_{field}" for field in (
+    "location", "city", "region", "country", "landmark",
+    "home_landmark", "home_city", "home_region",
+))
 
 
 async def overview(request: Request) -> Response:

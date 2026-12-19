@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 import pytest
 import requests
 from bratan_ai.assistant import HomeTools
+from bratan_ai.assistant import reply as agent_reply
 from bratan_ai.costs import prices_from
 from bratan_ai.demo import DemoHome, DemoProvider
 from bratan_ai.errors import AppError
@@ -80,6 +81,16 @@ def test_search_isolated_costs_thread_and_usage_and_respects_settings(
             thread = json.loads(raw)["id"]
             _, raw = await client.request("/api/knowledge")
             assert any(row["name"] == "web_search" for row in json.loads(raw)["tools"])
+            status, raw = await client.request("/api/status")
+            assert status == 200
+            assert json.loads(raw)["settings"]["web_search_max_output_tokens"] == 2_000
+            monkeypatch.setattr(runtime.home.search_location, "resolve", AsyncMock())
+            status, raw = await client.post("/api/settings", {
+                "web_search_max_output_tokens": 2_500, "max_output_tokens": 700, "effort": "medium",
+            })
+            assert status == 200
+            assert json.loads(raw)["settings"]["web_search_max_output_tokens"] == 2_500
+            runtime.home.search_location.resolve.assert_not_awaited()
 
             async def ask(request_id):
                 status, raw = await client.post("/api/chat", {
@@ -92,6 +103,8 @@ def test_search_isolated_costs_thread_and_usage_and_respects_settings(
             [request] = model.requests
             assert request["input"] == "Any public releases today?"
             assert request["tools"] == [{"type": "web_search"}]
+            assert request["max_output_tokens"] == 2_500
+            assert request["reasoning"] == {"effort": "medium"}
             assert "previous_response_id" not in request
             assert "Private household marker" not in str(request)
             assert "17.325" not in str(request)
@@ -462,11 +475,14 @@ def test_location_settings_check_their_values(tmp_path):
 
 def test_landmark_without_an_area_stays_out_of_the_approximate_location(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    model = SearchModel(Store(tmp_path))
+    store = Store(tmp_path)
+    store.save_settings(effort="default")
+    model = SearchModel(store)
     location = SearchLocation({}, landmark="Place Bellecour")
     assert asyncio.run(model.search_web("Any bakeries near me?", location=location))["sources"]
     [request] = model.requests
     assert request["tools"] == [{"type": "web_search"}]
+    assert "reasoning" not in request
     assert request["instructions"].endswith(
         'Default search location: {"landmark": "Place Bellecour"}')
     # Without a Home zone time zone, the search is told the time in UTC.
@@ -486,24 +502,47 @@ def test_search_is_told_the_local_time_of_the_home_zone(tmp_path, monkeypatch):
     assert now.isoformat()[-6:] + "." in request["instructions"]
 
 
-def test_incomplete_search_logs_why(tmp_path, monkeypatch, caplog):
+def test_incomplete_search_reports_why_and_charges_usage(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    query = "Any public releases today?"
 
     class Incomplete(SearchModel):
+        async def stream(self, items, allowed=None, *, definitions, debug=False):
+            if "web_search" in allowed:
+                yield DemoProvider.call("web_search", {"query": query, "share_home_data": False})
+                return
+            [result] = [item for item in items if item.get("type") == "function_call_output"]
+            assert json.loads(result["output"]) == {
+                "status": "search_failed", "reason": "max_output_tokens",
+                "error": "OpenAI did not complete the web search.",
+            }
+            yield "I couldn't verify that online."
+            yield ModelResult([])
+
         def _events(self, key, body):
+            self.requests.append(body)
             yield {"type": "response.incomplete", "response": {
                 "output": [], "incomplete_details": {"reason": "max_output_tokens"},
                 "usage": {"input_tokens": 100, "output_tokens": 2000},
+                "tool_usage": {"web_search": {"num_requests": 1}},
             }}
 
     store = Store(tmp_path)
     price(store)
-    with (caplog.at_level(logging.INFO, logger="uvicorn.error.web_search"),
-          pytest.raises(AppError, match="did not complete")):
-        asyncio.run(Incomplete(store).search_web("Any bakeries near me?"))
+    tools = HomeTools(DemoHome(), store, "household", request_text=query)
+    model = Incomplete(store)
+    tools.search = model.search_web
+
+    async def scenario():
+        messages = [{"role": "user", "content": query}]
+        return [event async for event in agent_reply(model, tools, messages)]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.web_search"):
+        assert asyncio.run(scenario()) == [("delta", "I couldn't verify that online.")]
     assert "Hosted web search response.incomplete (max_output_tokens)" in caplog.text
-    # The tokens of an incomplete search are still charged.
-    assert store.spending_history()["monthly_breakdown"]["text_reported"] > 0
+    assert len(model.requests) == 1 and not tools.has_web_result
+    breakdown = store.spending_history()["monthly_breakdown"]
+    assert breakdown["text_reported"] > 0 and breakdown["web_search_unpriced"] == 10_000
 
 
 def test_query_may_reorder_the_users_words_but_add_none(tmp_path):
