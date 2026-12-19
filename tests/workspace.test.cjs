@@ -64,7 +64,7 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   const requests = [];
   const responses = {
     "api/status": { demo: false, has_key: true, settings: { model: "fixture" }, limits: {
-      live_pause_ms: { min: 500, max: 15_000, step: 1 }, live_idle_seconds: { min: 5, max: 300, step: 1 },
+      live_pause_ms: { min: 500, max: 15_000, step: 1 }, live_idle_seconds: { min: 3, max: 300, step: 1 },
       live_max_seconds: { min: 60, max: 1800, step: 60 }, max_output_tokens: { min: 100, max: 16_000, step: 1 },
       daily: { min: 0, max: 10_000_000_000, step: 1 }, monthly: { min: 0, max: 10_000_000_000, step: 1 },
     }, costs: {

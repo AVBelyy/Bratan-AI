@@ -41,7 +41,7 @@ speech fails before any audio, Bratan speaks the reply again on a new connection
 | Setting in **Settings → Voice** | Default | Range |
 | --- | --- | --- |
 | Wait through a pause | 3 seconds | 0.5–15 seconds |
-| Listen after a reply | 15 seconds | 5–300 seconds |
+| Listen after a reply | 15 seconds | 3–300 seconds |
 | Maximum call length | 10 minutes | 1–30 minutes |
 
 A call ends when nobody speaks for **Listen after a reply** after the microphone opens, or at its

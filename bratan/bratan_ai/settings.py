@@ -116,7 +116,7 @@ SETTINGS = {
     "live_pause_ms": Setting("number", 3000, "Choose a voice speech pause from 0.5 to 15 seconds.",
                              500, 15_000),
     "live_idle_seconds": Setting(
-        "number", 15, "Choose a voice inactivity timeout from 5 to 300 seconds.", 5, 300),
+        "number", 15, "Choose a voice inactivity timeout from 3 to 300 seconds.", 3, 300),
     "live_max_seconds": Setting(
         "number", 600, "Choose a voice call limit from 1 to 30 whole minutes.", 60, 1800, 60),
     "reply_voice": Setting("text", "cedar",

@@ -47,7 +47,7 @@ def test_voice_settings_are_validated_and_survive_restart(tmp_path):
                 await http.post(
                     "/api/settings",
                     {
-                        "live_idle_seconds": 12,
+                        "live_idle_seconds": 3,
                         "live_max_seconds": 600,
                         "live_pause_ms": 4000,
                     },
@@ -55,7 +55,7 @@ def test_voice_settings_are_validated_and_survive_restart(tmp_path):
             )[0] == 200
             for body in [
                 {"live_idle_seconds": True},
-                {"live_idle_seconds": 0},
+                {"live_idle_seconds": 2},
                 {"live_max_seconds": 45},
                 {"live_max_seconds": 3601},
                 {"live_pause_ms": True},
@@ -63,7 +63,7 @@ def test_voice_settings_are_validated_and_survive_restart(tmp_path):
                 {"live_pause_ms": 15001},
             ]:
                 assert (await http.post("/api/settings", body))[0] == 400
-        assert Store(tmp_path).settings()["live_idle_seconds"] == 12
+        assert Store(tmp_path).settings()["live_idle_seconds"] == 3
         assert Store(tmp_path).settings()["live_max_seconds"] == 600
         assert Store(tmp_path).settings()["live_pause_ms"] == 4000
 
