@@ -47,7 +47,7 @@ function spendingLines(summary = {}) {
     Boolean(left.reserved) - Boolean(right.reserved) || right.amount - left.amount);
 }
 
-const usageModelPalette = ["#1685ad", "#8664c5", "#c67917", "#258968", "#bf577d", "#7c8433", "#a86642", "#626cc7"];
+const usageModelPalette = ["#1685ad", "#8664c5", "#c67917", "#258968", "#7c8433", "#a86642", "#626cc7"];
 const usageModelColors = new Map();
 
 function cumulativeUsage(receipts, from, now) {
@@ -70,7 +70,7 @@ function cumulativeUsage(receipts, from, now) {
 
 function usageSeriesStyle(id) {
   if (id === "Other") return { label: "Other", color: "#7b8794" };
-  if (id === "model:web_search") return { label: "web_search", color: "#417c48" };
+  if (id === "model:web_search") return { label: "web_search", color: "#bf577d" };
   if (!usageModelColors.has(id)) usageModelColors.set(id, usageModelPalette[usageModelColors.size % usageModelPalette.length]);
   return { label: id.slice("model:".length), color: usageModelColors.get(id) };
 }
