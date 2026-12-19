@@ -4,6 +4,15 @@ const { readFileSync } = require("node:fs");
 const { resolve } = require("node:path");
 const vm = require("node:vm");
 
+const staticDir = resolve(__dirname, "../bratan/bratan_ai/static");
+
+function runDashboardScripts(context) {
+  const html = readFileSync(resolve(staticDir, "index.html"), "utf8");
+  for (const [, filename] of html.matchAll(/<script defer src="static\/([^"]+)"/g)) {
+    vm.runInContext(readFileSync(resolve(staticDir, filename), "utf8"), context, { filename });
+  }
+}
+
 function createWindow(address) {
   const location = new URL(address);
   const listeners = new Map();
@@ -28,6 +37,70 @@ function createWindow(address) {
     setInterval() {},
   };
 }
+
+test("opening the Home Assistant Reminders URL loads data on first render", async () => {
+  const host = createWindow("https://example.test/local_bratan#reminders");
+  const window = createWindow("https://example.test/ingress/");
+  window.parent = host;
+  window.frameElement = { ownerDocument: { querySelector: () => ({}) } };
+  const listeners = new Map();
+  const requests = [];
+  const nodes = new Map();
+  function element() {
+    return {
+      children: [], addEventListener() {}, setAttribute() {}, removeAttribute() {},
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+    };
+  }
+  const get = (id) => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id);
+  };
+  const save = { disabled: true };
+  get("reminder-settings-form").querySelector = () => save;
+  const due = "2026-12-21T14:00:00Z";
+  const responses = {
+    "api/status": {
+      has_key: true, settings: { reminder_morning: "09:00" },
+      limits: Object.fromEntries(["live_pause_ms", "live_idle_seconds", "live_max_seconds",
+        "max_output_tokens", "web_search_max_output_tokens", "daily"].map((name) => [name, { min: 1, max: 2 }])),
+    },
+    "api/satellites": { enabled: false, paired: [] },
+    "api/reminders": {
+      available: true, timezone: "America/New_York",
+      upcoming: [{ id: 1, text: "Buy milk", due, urgency: "normal" }],
+      recent: [{ id: 2, text: "Water the plants", due, status: "delivered" }],
+    },
+  };
+  const context = vm.createContext({
+    URL, window, setInterval() {},
+    document: {
+      getElementById: get, createElement: element,
+      querySelectorAll: (selector) => selector === "[data-view]" ? ["chat", "reminders"].map((id) => ({
+        getAttribute: () => id, setAttribute() {}, removeAttribute() {}, addEventListener() {},
+      })) : [],
+      addEventListener(name, callback) { listeners.set(name, callback); },
+    },
+    async fetch(path) {
+      requests.push(path);
+      assert.ok(path in responses, `Unexpected request ${path}`);
+      return { ok: true, async json() { return responses[path]; } };
+    },
+  });
+
+  runDashboardScripts(context);
+  await listeners.get("DOMContentLoaded")();
+
+  assert.equal(get("reminders").hidden, false);
+  assert.equal(get("chat").hidden, true);
+  assert.equal(get("reminder-list").children[0].children[0].textContent, "Buy milk");
+  assert.equal(get("reminder-history").children[0].children[0].textContent, "Water the plants");
+  assert.equal(get("reminder-morning").value, "09:00");
+  assert.equal(save.disabled, false);
+  await window.listeners.get("pageshow")();
+  assert.equal(requests.filter((path) => path === "api/reminders").length, 1);
+});
 
 test("dashboard restores the thread from the URL and tracks thread changes", async () => {
   function element() {
@@ -96,8 +169,12 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
     ["api/threads/" + deleted.id]: { thread: deleted, turns: [] },
   };
   const window = createWindow("https://example.test/#chat/" + thread.id);
+  const listeners = new Map();
   const context = vm.createContext({
-    document: { getElementById: get, createElement: element, querySelectorAll: () => [] },
+    document: {
+      getElementById: get, createElement: element, querySelectorAll: () => [],
+      addEventListener(name, callback) { listeners.set(name, callback); },
+    },
     URL, window, queueMicrotask,
     renderMarkdown(node, text) { node.textContent = text; },
     setInterval() {},
@@ -116,9 +193,10 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
     },
   });
   for (const file of ["app.js", "usage.js", "voice.js", "workspace.js"]) {
-    const source = readFileSync(resolve(__dirname, "../bratan/bratan_ai/static", file), "utf8");
-    await vm.runInContext(source, context, { filename: file });
+    const source = readFileSync(resolve(staticDir, file), "utf8");
+    vm.runInContext(source, context, { filename: file });
   }
+  await listeners.get("DOMContentLoaded")();
   await new Promise(setImmediate);
 
   // Each model setting shows what OpenAI charges for that model, in its pricing page's units.
@@ -253,6 +331,7 @@ test("dashboard routes use the Home Assistant address bar and restore subtabs on
           return nodes.get(id);
         },
         querySelectorAll: () => [],
+        addEventListener() {},
       },
       async fetch() {
         return { ok: true, async json() { return { has_key: true }; } };
@@ -325,7 +404,7 @@ test("web search location shows the fields of the chosen source and saves them",
   };
   const saved = [];
   const context = vm.createContext({
-    document: { getElementById: get, createElement: element, querySelectorAll: () => [] },
+    document: { getElementById: get, createElement: element, querySelectorAll: () => [], addEventListener() {} },
     URL, window: createWindow("https://example.test/#settings/advanced"), queueMicrotask, setInterval() {},
     async fetch(path, options) {
       if (path === "api/settings") {

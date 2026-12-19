@@ -523,6 +523,8 @@ function startDashboardNavigation() {
   return restoreDashboardRoute();
 }
 
+// Restore the initial route after every deferred view script has run.
+document.addEventListener("DOMContentLoaded", startDashboardNavigation, { once: true });
 window.addEventListener("pageshow", startDashboardNavigation);
 window.addEventListener("pagehide", () => {
   urlWindow.removeEventListener("popstate", restoreDashboardRoute);
