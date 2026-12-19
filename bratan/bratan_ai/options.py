@@ -43,8 +43,9 @@ class Options:
     wake_check_peak_threshold: float = 0.5
     wake_check_speech: str = "shadow"
     wake_check_speech_threshold: float = 0.5
-    # Silero's speech probability on each turn's audio (speech_check.py): off, or shadow (logged
-    # around each start and resumption of speech), and the probability that counts as speech.
+    # Silero's speech probability on each turn's audio (speech_check.py): off, shadow (logged
+    # around each start and resumption of speech) or enforce (a sound without speech neither
+    # starts a turn nor resumes one), and the probability that counts as speech.
     turn_check_speech: str = "shadow"
     turn_check_speech_threshold: float = 0.5
     # How long wake word clips are kept when the save_wake_clips setting keeps them.
@@ -82,5 +83,5 @@ RANGES = {
     **{f"wake_check_{judge}_threshold": (0.0, 1.0) for judge in ("peak", "speech")},
     "turn_check_speech_threshold": (0.0, 1.0),
 }
-CHOICES = {**{f"wake_check_{judge}": ("off", "shadow", "enforce") for judge in ("peak", "speech")},
-           "turn_check_speech": ("off", "shadow")}
+CHOICES = {name: ("off", "shadow", "enforce")
+           for name in ("wake_check_peak", "wake_check_speech", "turn_check_speech")}

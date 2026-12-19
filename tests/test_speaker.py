@@ -1,11 +1,13 @@
 """Voice turns: speculative answers, confirmation, streamed replies and local stop behavior."""
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 from dataclasses import replace
 from struct import pack, unpack
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -19,6 +21,7 @@ from bratan_ai.web import create_app
 from starlette.websockets import WebSocketState
 
 VOICE = pack("<h", 1000) * (MIC_BLOCK // 2)
+NOISE = pack("<h", 1500) * (MIC_BLOCK // 2)  # As loud as speech; VoiceOnly hears none in it.
 QUIET = bytes(MIC_BLOCK)
 TENTATIVE_QUIET = 30  # 600 ms
 PAUSE_QUIET = 100  # the 2 s pause used by these tests
@@ -62,6 +65,31 @@ def test_detector_notes_where_in_the_stream_each_event_happened():
     assert detector.at == {"onset": 13}  # the third loud block of the stream
     detector.feed(QUIET * TENTATIVE_QUIET + VOICE * 3)
     assert detector.at == {"onset": 13, "tentative": 44, "resumed": 47}
+
+
+def test_detector_drops_a_start_without_speech_and_listens_again():
+    detector = TurnDetector(2000, 600)
+    assert detector.feed(QUIET * 10 + NOISE * 4) == ["onset"]
+    assert detector.feed(QUIET * TENTATIVE_QUIET) == ["tentative"]
+    detector.drop()
+    assert not detector.speaking
+    assert detector.feed(QUIET * 10 + VOICE * 4) == ["onset"]
+    # The request keeps its lead-in, which no longer reaches the dropped sound.
+    assert detector.trimmed() == QUIET * 22 + VOICE * 4 and detector.onset_level == 1000
+
+
+def test_detector_overlooks_a_resumption_without_speech():
+    detector = TurnDetector(2000, 600)
+    detector.feed(VOICE * 4 + QUIET * 35)
+    assert detector.feed(NOISE * 3) == ["resumed"]
+    assert detector.feed(NOISE * 3 + QUIET * 10) == []
+    assert detector.overlook() == []  # The pause has gone on for 51 blocks, noise included.
+    assert detector.feed(QUIET * (PAUSE_QUIET - 52)) == []
+    assert detector.feed(QUIET) == ["confirmed"]
+    long = TurnDetector(2000, 600)
+    long.feed(VOICE * 4 + QUIET * 95)
+    assert long.feed(NOISE * 10) == ["resumed"]
+    assert long.overlook() == ["confirmed"]  # The noise outlasted the pause.
 
 
 def test_capture_rejects_overlong_utterance_before_transcribing_partial_command():
@@ -1072,8 +1100,8 @@ class LoudSpeech:
         pass
 
 
-@pytest.mark.parametrize("mode", ["shadow", "off"])
-def test_the_shadow_speech_check_logs_each_start_of_speech_and_changes_nothing(
+@pytest.mark.parametrize("mode", ["shadow", "off", "enforce"])
+def test_the_speech_check_logs_each_start_of_speech_and_keeps_speech(
         tmp_path, caplog, monkeypatch, mode):
     monkeypatch.setattr(speech_check, "IDLE", [LoudSpeech()])
 
@@ -1121,3 +1149,158 @@ def test_the_shadow_speech_check_logs_each_start_of_speech_and_changes_nothing(
     assert "kind=resume gen=1 " in resumed and " speech=0.90/keep " in resumed
     assert " speech_max=0.90 speech_ms=" in summary
     assert re.search(r" speech_check_ms=\d+ speech_audio_ms=\d+\b", closed)
+    [started] = [line for line in lines if "event=speech_started" in line]
+    [speech_resumed] = [line for line in lines if "event=speech_resumed" in line]
+    if mode == "shadow":
+        assert "action=" not in onset + resumed and "check=" not in started + speech_resumed
+        assert "speech_vetoed" not in closed
+        return
+    # The first start of speech after a wake word is never vetoed: the wake sound can hide it.
+    assert onset.endswith(" action=exempt decided_ms=0") and started.endswith(" check=exempt")
+    assert resumed.endswith(" action=kept decided_ms=0")
+    assert speech_resumed.endswith(" check=kept check_ms=0")
+    assert closed.endswith(" speech_vetoed=0")
+
+
+class VoiceOnly:
+    """A speech model that hears speech in VOICE and in no other sound."""
+
+    def __call__(self, chunk):
+        return 0.9 if 1000 in unpack(f"<{len(chunk) // 2}h", chunk) else 0.1
+
+    def reset(self):
+        pass
+
+
+@contextlib.asynccontextmanager
+async def enforced_call(tmp_path, monkeypatch, transcripts):
+    """A speaker call with the speech check enforced, ready for speech."""
+    monkeypatch.setattr(speech_check, "IDLE", [VoiceOnly()])
+    app = session_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        runtime = app.state.runtime
+        runtime.options = replace(runtime.options, turn_check_speech="enforce")
+        configure(runtime, save_household_voice=1)
+        socket = SpeakerSocket()
+        speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+        Transcriber, Speech, transcribers, spoken = services(transcripts)
+        upload = AsyncMock(return_value="unused")
+        with (
+            patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+            patch("bratan_ai.voice_session.SpeechStream", Speech),
+            patch("bratan_ai.voice_session.transcribe", upload),
+            patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+        ):
+            task = asyncio.create_task(speaker.run())
+            await socket.event("ready")
+            await wait_for(lambda: transcribers and transcribers[0].available)
+            yield SimpleNamespace(runtime=runtime, socket=socket, task=task,
+                                  transcribers=transcribers, upload=upload)
+
+
+async def answer_and_listen(socket):
+    """The reply plays, and the microphone reopens for a follow-up."""
+    await socket.event("audio_end")
+    socket.put(command="playback_finished")
+    socket.put(command="listen")
+
+
+def requests(runtime):
+    [thread] = runtime.journal.list("dashboard-admin")
+    page = runtime.journal.page(thread["id"], "dashboard-admin")
+    return [turn["user_text"] for turn in page["turns"]]
+
+
+def voice_lines(caplog, event):
+    return [r.getMessage() for r in caplog.records
+            if r.name == "uvicorn.error.voice" and f" event={event}" in r.getMessage()]
+
+
+def test_an_enforced_check_lets_a_pause_run_on_through_noise(tmp_path, caplog, monkeypatch):
+    async def scenario():
+        async with enforced_call(tmp_path, monkeypatch, ["Привет"]) as call:
+            call.socket.speak(quiet_blocks=TENTATIVE_QUIET + 5)
+            call.socket.put(pcm=NOISE * 6)  # a knock in the pause
+            # The pause ends on time: 2 s after the speech, the knock included.
+            call.socket.speak(voice_blocks=0, quiet_blocks=PAUSE_QUIET - TENTATIVE_QUIET - 11)
+            await call.socket.event("audio_end")
+            call.socket.put(command="stop")
+            await call.task
+            assert call.transcribers[0].commits == 1 and call.upload.await_count == 0
+            assert requests(call.runtime) == ["Привет"]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert not voice_lines(caplog, "speech_resumed")
+    assert not voice_lines(caplog, "speculation_cancelled")
+    [vetoed] = voice_lines(caplog, "speech_vetoed")
+    assert re.search(r" kind=resume gen=1 event_ms=\d+ speech=0.10 sound_ms=520 rms=1500 floor=0$",
+                     vetoed)
+    _, resume = voice_lines(caplog, "speech_check")
+    assert "kind=resume gen=1 " in resume and " speech=0.10/veto " in resume
+    assert resume.endswith(" action=vetoed decided_ms=520")
+    [closed] = voice_lines(caplog, "closed")
+    assert " outcomes=answered " in closed and closed.endswith(" speech_vetoed=1")
+
+
+def test_an_enforced_check_starts_no_turn_on_noise(tmp_path, caplog, monkeypatch):
+    async def scenario():
+        async with enforced_call(tmp_path, monkeypatch, ["Привет", "Как дела"]) as call:
+            socket = call.socket
+            socket.speak()
+            await answer_and_listen(socket)
+            socket.speak(voice_blocks=0, quiet_blocks=20)
+            socket.put(pcm=NOISE * 6)  # a clatter as the microphone reopens
+            socket.speak(voice_blocks=0, quiet_blocks=PAUSE_QUIET)
+            socket.speak()  # the follow-up
+            await answer_and_listen(socket)
+            socket.speak(voice_blocks=0, quiet_blocks=20)
+            socket.put(pcm=NOISE * 6)  # a sound the call ends in
+            socket.put(command="stop")
+            await call.task
+            # The clatter neither lit up the speaker nor reached transcription.
+            assert socket.kinds().count("speech_started") == 2
+            assert call.transcribers[0].commits == 2 and call.upload.await_count == 0
+            assert pack("<h", 1500) not in call.transcribers[0].audio
+            assert requests(call.runtime) == ["Привет", "Как дела"]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    [vetoed] = voice_lines(caplog, "speech_vetoed")
+    assert " turn=1 " in vetoed
+    assert re.search(r" kind=onset gen=0 event_ms=\d+ speech=0.10 sound_ms=660 rms=1500 floor=\d+$",
+                     vetoed)
+    exempt, noise, follow_up, unfinished = voice_lines(caplog, "speech_check")
+    assert exempt.endswith(" action=exempt decided_ms=0")
+    assert " speech=0.10/veto " in noise and noise.endswith(" action=vetoed decided_ms=660")
+    assert " speech=0.90/keep " in follow_up and follow_up.endswith(" action=kept decided_ms=0")
+    assert unfinished.endswith(" action=unfinished decided_ms=60")
+    _, started = voice_lines(caplog, "speech_started")
+    assert " turn=2 " in started and started.endswith(" check=kept check_ms=0")
+    [closed] = voice_lines(caplog, "closed")
+    assert " outcomes=answered,answered " in closed and closed.endswith(" speech_vetoed=1")
+
+
+def test_speech_that_follows_noise_in_one_sound_starts_the_turn(tmp_path, caplog, monkeypatch):
+    async def scenario():
+        async with enforced_call(tmp_path, monkeypatch, ["Привет", "Как дела"]) as call:
+            socket = call.socket
+            socket.speak()
+            await answer_and_listen(socket)
+            socket.put(pcm=NOISE * 10)  # a door, and the user right after it
+            socket.speak()
+            await socket.event("audio_end")
+            socket.put(command="stop")
+            await call.task
+            # Transcription gets the whole sound: the turn began when speech was heard in it.
+            assert NOISE + VOICE in call.transcribers[0].audio
+            assert requests(call.runtime) == ["Привет", "Как дела"]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert not voice_lines(caplog, "speech_vetoed") and not voice_lines(caplog, "stt_late_start")
+    _, started = voice_lines(caplog, "speech_started")
+    # Heard in the first complete 32 ms of speech, nine blocks after the noise started the sound.
+    assert started.endswith(" check=kept check_ms=180")
+    [closed] = voice_lines(caplog, "closed")
+    assert " outcomes=answered,answered " in closed and closed.endswith(" speech_vetoed=0")

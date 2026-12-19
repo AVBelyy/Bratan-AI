@@ -95,12 +95,11 @@ Other useful events: `speech_started` and `speech_resumed`, with the sound's lev
 the background (`floor`); `stt_fallback`, `tts_fallback` and `tts_failed_midstream`;
 `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
 
-The speech check runs Silero VAD on the microphone audio and only logs what it hears. Each
-`speech_started` and `speech_resumed` gets a `speech_check kind=onset|resume` line: `speech`, the
-highest probability from 0.5 seconds before to 0.5 seconds after, with `keep` at the threshold or
-above and `veto` below it; `first_ms`, when it first reached the threshold; and `trace`, the
-highest of each 100 ms from 0.5 seconds before to 1 second after. The app options
-`turn_check_speech` (`shadow` or `off`) and `turn_check_speech_threshold` (0.5) set it.
+The speech check runs Silero VAD on the microphone audio. Enforced, a sound without speech
+neither starts a turn, except the first after a wake word, nor resumes one (`speech_vetoed`).
+Each start and resumption gets a `speech_check kind=onset|resume` line: `speech`, the highest
+probability from 0.2 s before to 0.5 s after; `first_ms`; `trace`, each 100 ms from 0.5 s before
+to 1 s after; and, enforced, `action`. `turn_check_speech` (`off`, `shadow` or `enforce`) sets it.
 
 ### Speakers
 

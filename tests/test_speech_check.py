@@ -1,4 +1,4 @@
-"""The shadow speech check: Silero's probability around each start of speech, only logged."""
+"""The speech check: Silero's probability around each start and resumption of speech."""
 
 import logging
 from struct import pack, unpack
@@ -73,6 +73,28 @@ def test_a_sound_without_speech_would_be_vetoed(model):
                                        "trace": "/".join(["0.10"] * 15)})]
 
 
+def test_an_enforced_note_waits_for_its_decision_and_the_call_counts_vetoes(model):
+    lines = []
+    check = SpeechCheck(0.5, lambda event, **fields: lines.append((event, fields)), enforce=True)
+    feed(check, audio((500, False), (200, True), (300, False)))
+    note = check.note("resume", 1000 * 16, gen=1, event_ms=7)
+    # Speech that ended 300 ms before the sound says nothing about it; 120 ms before, it does.
+    assert not check.hears(note.at) and check.highest(note.at) == "0.10"
+    assert check.hears(820 * 16) and check.highest(820 * 16) == "0.90"
+    feed(check, audio((480, False)))
+    assert not check.heard_past(note.at, 500)
+    feed(check, audio((60, False)))
+    assert check.heard_past(note.at, 500)
+    feed(check, audio((560, False)))
+    assert lines == []
+    check.decide(note, "vetoed", 500)
+    [(event, fields)] = lines
+    assert event == "speech_check" and fields["speech"] == "0.10/veto"
+    assert fields["first_ms"] == "none" and fields["trace"].startswith("0.90/0.90/0.90/0.10/")
+    assert (fields["action"], fields["decided_ms"]) == ("vetoed", 500)
+    assert check.close()["speech_vetoed"] == 1
+
+
 def test_the_end_of_listening_logs_what_is_left_with_the_audio_there_is(model):
     check, lines = checker()
     feed(check, audio((300, False), (200, True)))
@@ -102,6 +124,7 @@ def test_a_new_listening_window_starts_the_model_over_and_the_call_returns_it(mo
     feed(check, audio((64, False)))
     totals = check.close()
     assert totals["speech_audio_ms"] == (3 + 2) * 32 and totals["speech_check_ms"] >= 0
+    assert "speech_vetoed" not in totals  # Only an enforced check vetoes.
     assert speech_check.IDLE == [model]  # The next call reuses the loaded model.
 
 
@@ -114,7 +137,9 @@ def test_a_failing_model_turns_the_check_off_without_failing_the_call(monkeypatc
     check, lines = checker()
     with caplog.at_level(logging.ERROR, logger="uvicorn.error.voice"):
         feed(check, audio((500, True)))
-    check.note("onset", 100, gen=0, event_ms=0)
+    assert check.note("onset", 100, gen=0, event_ms=0) is None
+    assert check.hears(100)  # It vetoes nothing.
+    check.decide(None, "kept", 0)
     check.finish()
     assert lines == [] and check.stats(0, 8000) == {}
     assert caplog.text.count("Speech check failed") == 1
