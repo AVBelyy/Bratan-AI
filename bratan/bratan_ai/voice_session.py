@@ -370,6 +370,8 @@ class Speculation:
         try:
             await self.opening
             while (segment := await segments.get()) is not None:
+                if not self.spoken_text:
+                    self.note_synthesis_start()
                 self.spoken_text.append(segment)
                 await self.speech.speak(segment, self.emit)
         except SPEECH_ERRORS as error:
@@ -384,6 +386,8 @@ class Speculation:
             script = " ".join(rest)
             if rest and all(isinstance(part, Notice) for part in rest):
                 script = Notice(script, rest[0].sample)
+            if not self.spoken_text:
+                self.note_synthesis_start()
             try:
                 await stream_reply(self.session.app.store, self.key, script, self.emit,
                                    self.session.reply_voice, model=self.session.tts_model,
@@ -397,6 +401,12 @@ class Speculation:
         finally:
             await self.speech.close()
             self.pcm.put_nowait(None)
+
+    def note_synthesis_start(self):
+        # Queue the marker with this speculation's audio. An abandoned attempt never advances
+        # the speaker's ring, and synthesis proceeds without waiting for the speaker.
+        if self.session.household:
+            self.pcm.put_nowait(b"")
 
     async def emit(self, pcm: bytes):
         if self.pcm_bytes + len(pcm) > SPEECH_RATE * 2 * self.session.options.reply_speech_seconds:
@@ -674,6 +684,9 @@ class VoiceSession(VoiceConversation):
         await self.send("reply", text[:500])
         sent = 0
         while (pcm := await speculation.pcm.get()) is not None:
+            if not pcm:
+                await self.send("synthesizing")
+                continue
             if not sent:
                 self.mark("first_audio_sent")
             for offset in range(0, len(pcm), REPLY_CHUNK):

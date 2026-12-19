@@ -273,6 +273,10 @@ class Speaker:
     def processing(self):
         self.event(EVENT.VOICE_ASSISTANT_STT_VAD_END)
 
+    def synthesizing(self):
+        # With no streaming flag or URL this only invokes the device's progress callback.
+        self.event(EVENT.VOICE_ASSISTANT_INTENT_PROGRESS)
+
     def play(self, text):
         self.text = text
         self.playback = StreamingPlayback() if self.format == "flac" else Playback()

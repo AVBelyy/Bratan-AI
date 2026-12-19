@@ -29,6 +29,9 @@ ENTITY_ID = re.compile(
     r"\b(?:sensor|binary_sensor|light|switch|camera|lock|input_boolean|media_player)\.[a-z0-9_]+\b"
 )
 FIXTURE_ENTITY = re.compile(r"[a-z_]+\.example(?:_[a-z0-9_]+)?\Z")
+ESPHOME_LIGHT_ACTION = re.compile(
+    r"(?m)^[ \t]*(?:-[ \t]+)?light\.(?:turn_on|turn_off|is_on)(?=[ \t]*:)"
+)
 # The files that have held the ingress peer constant: --history checks the older commits too.
 INGRESS_PEER_FILES = {"bratan/bratan_ai/runtime.py", "bratan/bratan_ai/web.py"}
 
@@ -76,6 +79,9 @@ def source_errors(path: str, source: bytes) -> set[str]:
             tokens = tokenize.generate_tokens(io.StringIO(contents).readline)
             comments = (token.string for token in tokens if token.type == tokenize.COMMENT)
             literal_contents += "\n" + "\n".join(comments)
+    if entry.parts[:2] == ("satellite", "voice_pe") and entry.suffix == ".yaml":
+        # These YAML keys are ESPHome actions and conditions, never Home Assistant entity IDs.
+        literal_contents = ESPHOME_LIGHT_ACTION.sub("", literal_contents)
     if any(not FIXTURE_ENTITY.fullmatch(value) for value in ENTITY_ID.findall(literal_contents)):
         violations.add("literal HA entity ID")
     return violations

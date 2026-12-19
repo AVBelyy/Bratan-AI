@@ -10,6 +10,8 @@ packages:
   stock: !include stock/home-assistant-voice.factory.yaml
 
 esphome:
+  includes:
+    - bratan_voice_ring.h
   project:
     name: Nabu Casa.Home Assistant Voice PE
     version: ${firmware_version}
@@ -21,6 +23,9 @@ micro_wake_word:
       id: bratan_wake_word
 
 globals:
+  - id: bratan_reply_synthesizing
+    type: bool
+    initial_value: "false"
   - id: bratan_wake_word_selected
     type: bool
     restore_value: true
@@ -46,10 +51,87 @@ api:
           - micro_wake_word.enable_model: bratan_wake_word
           - lambda: id(bratan_wake_word_selected) = true;
 
+light:
+  - id: !extend voice_assistant_leds
+    effects:
+      - addressable_lambda:
+          name: "Bratan Voice"
+          update_interval: 16ms
+          lambda: |-
+            using bratan::RingPhase;
+            static bratan::VoiceRing animation;
+            const auto now = millis();
+            if (initial_run)
+              animation.reset(now);
+
+            RingPhase phase = RingPhase::idle;
+            switch (id(voice_assistant_phase)) {
+              case ${voice_assist_waiting_for_command_phase_id}: phase = RingPhase::waiting; break;
+              case ${voice_assist_listening_for_command_phase_id}: phase = RingPhase::listening; break;
+              case ${voice_assist_thinking_phase_id}:
+                phase = id(bratan_reply_synthesizing) ? RingPhase::synthesizing : RingPhase::thinking;
+                break;
+              case ${voice_assist_replying_phase_id}: phase = RingPhase::replying; break;
+            }
+            const auto color_values = id(led_ring).current_values;
+            const auto brightness = color_values.get_brightness();
+            const auto idle_level = color_values.get_state() * brightness / std::max(brightness, 0.2f);
+            const Color color(color_values.get_red() * 255, color_values.get_green() * 255,
+                              color_values.get_blue() * 255);
+            const auto levels = animation.frame(now, phase, idle_level);
+            for (int pixel = 0; pixel < bratan::VoiceRing::LEDS; ++pixel)
+              it[pixel] = color * static_cast<uint8_t>(levels[pixel] * 255.0f + 0.5f);
+
 # The stock firmware hears "stop" only while it speaks or a timer rings. Here "stop" also ends
 # a conversation while the device listens and while it prepares the answer, from a second after
 # listening starts, when the wake chime and the wake phrase are over.
 script:
+  # Keep the stock dispatch and its priority for buttons, timers and errors. Use one effect
+  # throughout a conversation so its angular position survives voice phase changes.
+  - id: !remove control_leds_voice_assistant_waiting_for_command_phase
+  - id: !remove control_leds_voice_assistant_listening_for_command_phase
+  - id: !remove control_leds_voice_assistant_thinking_phase
+  - id: !remove control_leds_voice_assistant_replying_phase
+  - id: !remove control_leds_voice_assistant_idle_phase
+  - id: control_leds_voice_assistant_waiting_for_command_phase
+    then:
+      - script.execute: show_bratan_voice_ring
+  - id: control_leds_voice_assistant_listening_for_command_phase
+    then:
+      - script.execute: show_bratan_voice_ring
+  - id: control_leds_voice_assistant_thinking_phase
+    then:
+      - script.execute: show_bratan_voice_ring
+  - id: control_leds_voice_assistant_replying_phase
+    then:
+      - script.execute: show_bratan_voice_ring
+  - id: show_bratan_voice_ring
+    then:
+      - light.turn_on:
+          id: voice_assistant_leds
+          brightness: !lambda return std::max(id(led_ring).current_values.get_brightness(), 0.2f);
+          effect: "Bratan Voice"
+  - id: control_leds_voice_assistant_idle_phase
+    then:
+      - if:
+          condition:
+            lambda: return id(voice_assistant_leds).get_effect_name() == "Bratan Voice";
+          then:
+            - delay: 260ms
+            - if:
+                condition:
+                  # The next turn or another stock effect can take over while the ring fades.
+                  lambda: |-
+                    return id(voice_assistant_phase) != ${voice_assist_idle_phase_id} ||
+                           id(voice_assistant_leds).get_effect_name() != "Bratan Voice";
+                then:
+                  - script.stop: control_leds_voice_assistant_idle_phase
+      - light.turn_off: voice_assistant_leds
+      - if:
+          condition:
+            light.is_on: led_ring
+          then:
+            - light.turn_on: led_ring
   - id: listen_for_stop
     mode: restart
     then:
@@ -91,6 +173,8 @@ voice_assistant:
               sound_file: "wake_word_triggered_sound"
   on_listening:
     - script.execute: listen_for_stop
+  on_stt_vad_end:
+    - lambda: id(bratan_reply_synthesizing) = false;
   # A reply hands "stop" to the stock reply script, which turns it on a second into the reply.
   # A model that is turned on ignores its first second, so "stop" works from about two seconds
   # into a reply. Left on from listening, it stopped replies within their first second.
@@ -100,6 +184,9 @@ voice_assistant:
           lambda: return !x.empty();  # a streamed Assist reply started playing
         then:
           - script.execute: stop_listening_for_stop
+    - lambda: |-
+        if (x.empty() && id(voice_assistant_phase) == ${voice_assist_thinking_phase_id})
+          id(bratan_reply_synthesizing) = true;
   on_tts_start:
     - script.execute: stop_listening_for_stop
   on_end:

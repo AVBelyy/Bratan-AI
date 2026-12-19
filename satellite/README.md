@@ -103,6 +103,7 @@ The firmware keeps the device's name, Wi-Fi and encryption key, so the device st
 
 - makes your model the active wake word on its first connection after flashing. Later choices in Home Assistant stick, and **Wake word sensitivity** applies to the stock models only.
 - hears "stop" while listening and while the answer is prepared, as well as from about two seconds into a reply.
+- carries the LED ring's rotation through the voice phases. A clockwise arc grows during synthesis and closes as the reply starts. The ring uses the listening brightness setting and runs independently of audio.
 - keeps two seconds of wake word audio instead of 1.5.
 - plays the wake sound when Bratan accepts the word, unless **Wake sound** is off.
 - has no firmware update entity, because installing Nabu Casa's build would remove your wake word. Rebuild with a newer `VOICE_PE_TAG` instead.
@@ -152,5 +153,6 @@ The app and the integration speak the same protocol version; update them togethe
 | Wait | `skip` means close quietly. Its `reason` says why: `election` (another speaker heard the word better), `wake_check` (an enforced check declined the word), `voice_active` (a conversation is under way) or another reason. `ready` means start sending audio. Keep a short buffer of what follows the wake word on the device, and send it only after `ready`, unless the wake word audio is being sent. |
 | Listen | Send mono 16 kHz signed 16-bit little-endian PCM, preferably 20–40 ms per frame. On `processing`, stop sending microphone audio. |
 | Reply | After `reply`, mono 24 kHz signed 16-bit little-endian PCM frames arrive while the reply is synthesized. Playback may start before `audio_end`, which marks the end of the reply. |
+| Reply progress | An optional `synthesizing` event after `reply` marks synthesis of the first spoken segment. Clients can ignore it. |
 | Resume | Send `playback_finished` when the device reports that playback finished or was stopped, then `listen` when the microphone has actually reopened. |
 | Close | `error` and `closed` end the call; an `error` may carry a `code` such as `spending_cap`. Send a `stop` text frame to end the conversation. |

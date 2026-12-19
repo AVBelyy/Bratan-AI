@@ -410,6 +410,8 @@ class BridgeCall:
                         self.reply_complete = False
                         self.mark("reply_received", format=self.speaker.format)
                         self.speaker.play(event["value"])
+                    case "synthesizing" if self.phase == "buffering" and not self.announcing:
+                        self.speaker.synthesizing()
                     case "audio_end":
                         self.reply_complete = True
                         self.mark("reply_audio_complete", audio_ms=self.reply_ms)
