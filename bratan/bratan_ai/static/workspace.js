@@ -76,6 +76,11 @@ function showThreadCost(node, thread) {
   node.textContent = !lines.length ? "" : !waiting ? formatCents(spent) :
     spent ? "≥" + formatCents(spent) : "…";
   const details = lines.map(({ label, amount, pending }) => pending ? label : label + " " + formatCents(amount));
+  const models = Object.entries(thread?.spending_models ?? {}).filter(([, amount]) => amount)
+    .sort((a, b) => b[1] - a[1]);
+  if (models.length) {
+    details.push("", "By model", ...models.map(([model, amount]) => model + " " + formatCents(amount)));
+  }
   if (lines.length && thread.spending_since) {
     details.push("Turns before " + new Date(thread.spending_since)
       .toLocaleDateString(undefined, { dateStyle: "medium" }) + " are not counted.");

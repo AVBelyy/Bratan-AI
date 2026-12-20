@@ -186,7 +186,7 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         runtime.provider = Capped()
         events = await self.http.ask("Turn on the lamp.")
         self.assertEqual(events[-1], {"type": "error", "code": "spending_cap",
-                                      "value": "The daily OpenAI spending cap was reached."})
+                                      "value": "The daily spending cap was reached."})
 
     async def test_usage_endpoint_returns_spending_series_with_configured_caps(self):
         store = self.app.state.runtime.store

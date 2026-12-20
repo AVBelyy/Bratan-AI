@@ -7,7 +7,7 @@ Chat with it in Home Assistant, or just talk to it from any room.</p>
   <a href="https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FAVBelyy%2FBratan-AI"><img src="https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg" alt="Add app repository to My Home Assistant"></a>
 </p>
 
-Bratan (Russian for “bro”) is a Home Assistant OS app powered by OpenAI models. It reads your
+Bratan (Russian for “bro”) is a Home Assistant OS app with an OpenAI agent and configurable speech providers. It reads your
 rooms, devices, aliases and dashboards straight from Home Assistant, so there is nothing to
 expose and no phrases to teach. Ask it anything about the house in the languages your
 household speaks: type in the dashboard, or talk to speakers around the home.
@@ -27,7 +27,7 @@ household speaks: type in the dashboard, or talk to speakers around the home.
   are out of its reach.
 - **Remembers and reminds.** Teach it nicknames, preferences and routines. Reminders arrive on
   your phone, or a speaker says them in the room you named.
-- **Honest about cost.** Bratan shows what OpenAI actually charged, down to each conversation,
+- **Honest about cost.** Bratan tracks OpenAI, ElevenLabs and Inworld usage down to each conversation,
   and local caps ($1 a day and $10 a month by default) stop runaway spending.
 
 ## Things to ask
@@ -51,8 +51,9 @@ You need Home Assistant OS and an OpenAI API key.
 
 1. Click the button above to add this repository to Home Assistant, then install **Bratan AI**.
    Start it and open its **Web UI**: **Devices → Inventory** has already filled in.
-2. In **Settings → OpenAI**, add your API key. Add an OpenAI Admin key as well if you want
-   **Usage** to show what OpenAI charged.
+2. In **Settings → Models & keys**, add your API key. Add an OpenAI Admin key as well if you want
+   **Usage** to show what OpenAI charged. Optionally configure ElevenLabs STT and Inworld TTS
+   separately, with OpenAI fallback.
 3. Open **Chat** and ask away. Over HTTPS, **Start voice** lets you talk to Bratan from the
    browser.
 

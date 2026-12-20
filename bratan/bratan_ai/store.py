@@ -110,6 +110,10 @@ class Store:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "bratan.sqlite3"
         self.vault = Vault(directory)
+        self.speech_vaults = {
+            "elevenlabs": Vault(directory, "elevenlabs", prefix="", label="an ElevenLabs API key"),
+            "inworld": Vault(directory, "inworld", prefix="", label="an Inworld API key"),
+        }
         # Read-only access to the organization's Costs API, the source of every price.
         self.admin_vault = Vault(directory, "openai-admin", prefix="sk-admin-",
                                  label="an OpenAI Admin key")
@@ -235,6 +239,24 @@ class Store:
     def clear_key(self) -> None:
         self.vault.clear()
         self._changed("api_key")
+
+    def speech_key(self, provider: str) -> str:
+        vault = self.speech_vaults[provider]
+        return self._cached(
+            f"{provider}_key", lambda: vault.read() or os.getenv(f"{provider.upper()}_API_KEY", "")
+        )
+
+    def has_speech_key(self, provider: str) -> bool:
+        return (self.speech_vaults[provider].exists()
+                or bool(os.getenv(f"{provider.upper()}_API_KEY")))
+
+    def replace_speech_key(self, provider: str, key: str) -> None:
+        self.speech_vaults[provider].save(key)
+        self._changed(f"{provider}_key")
+
+    def clear_speech_key(self, provider: str) -> None:
+        self.speech_vaults[provider].clear()
+        self._changed(f"{provider}_key")
 
     def read_admin_key(self) -> str:
         return self.admin_vault.read()
@@ -448,7 +470,7 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             for name, (start, end) in (("daily", self._day(now)), ("monthly", self._month(now))):
                 if self._total(db, start, end) + amount > SETTINGS[name].load(caps.get(name)):
-                    raise AppError(f"The {name} OpenAI spending cap was reached.", 429,
+                    raise AppError(f"The {name} spending cap was reached.", 429,
                                    code="spending_cap")
             receipts = []
             for hold, billing in holds:
@@ -495,7 +517,19 @@ class Store:
             WHERE thread_id IN ({",".join("?" * len(ids))}) GROUP BY thread_id, category
         """, ids):
             spent.setdefault(thread_id, {})[category] = amount
+        models = {}
+        for thread_id, model, source, amount in db.execute(f"""
+            SELECT thread_id, model, price_source, SUM(micro_usd) FROM usage
+            WHERE thread_id IN ({",".join("?" * len(ids))})
+                AND settled=1 AND price_source IS NOT NULL AND model IS NOT NULL
+            GROUP BY thread_id, model, price_source
+        """, ids):
+            provider = source if source in ("elevenlabs", "inworld") else "openai"
+            name = f"{provider}/{model}"
+            group = models.setdefault(thread_id, {})
+            group[name] = group.get(name, 0) + amount
         return [{**thread, "spending": spent.get(thread["id"], {}),
+                 "spending_models": models.get(thread["id"], {}),
                  "spending_since": since if thread["created"] < since else None}
                 for thread in threads]
 
@@ -528,6 +562,15 @@ class Store:
             """, (model, json.dumps(options), billing, cost, unpriced_hold,
                   None if cost is None else "openai", input_tokens, output_tokens,
                   cache_read, cache_write, receipt))
+
+    def settle_external(self, receipt: int, provider: str, model: str, quantity: dict,
+                        cost: int, *, billing: str) -> None:
+        """Price external speech at its configured tariff, never at OpenAI's prices."""
+        with self.connect() as db:
+            db.execute("""
+                UPDATE usage SET settled=1, model=?, quantities=?, billing=?, micro_usd=?,
+                    price_source=? WHERE id=? AND settled=0
+            """, (model, json.dumps([quantity]), billing, cost, provider, receipt))
 
     def settle(self, receipt: int, input_tokens: int, output_tokens: int,
                cache_read: int | None = None, cache_write: int | None = None,

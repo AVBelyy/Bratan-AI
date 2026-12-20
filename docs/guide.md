@@ -19,8 +19,16 @@ through [MCP](#home-assistant-mcp), raw history in [history analysis](history.md
 
 1. Start the app and open its **Web UI** (administrators only). **Devices → Inventory** fills in
    by itself, even before you add an OpenAI key.
-2. In **Settings → OpenAI**, save your OpenAI API key. The same page picks the models, reasoning
-   effort and reply limit.
+2. In **Settings → Models & keys**, save your OpenAI API key. The same page picks the models, reasoning
+   effort and reply limit. For speech, choose the STT and TTS providers independently:
+   - ElevenLabs STT: create a restricted API key with Speech to Text access, save it in the
+     ElevenLabs key panel and choose ElevenLabs with model ID `scribe_v3_live`.
+   - Inworld TTS: in Manage → API Keys, create a Standard key (no Voice or Router write
+     permissions needed), copy its Base64 credential as-is, save it in the Inworld key panel
+     and choose Inworld with model ID `inworld-tts-2` and a voice ID such as `Lev`.
+   - Keep the OpenAI fallback toggles enabled for reliability. Both OpenAI speech model IDs
+     and its reply voice remain saved when another provider is selected.
+   - Credentials are encrypted at rest; configured tariff changes apply to future calls.
 3. Add an OpenAI Admin key there too, so that **Usage** shows what OpenAI charged. An
    organization owner creates it on the OpenAI platform under **Settings → Organization → Admin
    keys**, with **Restricted** permissions: **Read** for **Usage API**, **None** for the rest.
@@ -76,7 +84,7 @@ When its home tools can't answer, Bratan can search the web through OpenAI, once
 query uses only your words in the conversation, unless you explicitly ask to share home details.
 After a search, the turn can't change anything.
 
-In **Settings → OpenAI**, **Web search output limit** sets the token budget for the search,
+In **Settings → Models & keys**, **Web search output limit** sets the token budget for the search,
 including reasoning. It shares the reasoning effort setting with chat and voice replies.
 
 **Settings → Location** sets where local searches look, as for the weather: **Off** (the default:
@@ -145,8 +153,10 @@ clips** is on, it keeps about two seconds of audio for each wake word.
 
 What leaves your home:
 
-- **OpenAI** gets your speech, from half a second before you start to the end of each request;
-  with every model call, the system prompt, home catalog, memories, conversation and tool
+- **The selected STT provider** (OpenAI or ElevenLabs) gets your speech from half a second
+  before you start to the end of each request; OpenAI also receives it on STT fallback.
+- **Inworld**, when selected for TTS, gets only the text to synthesize.
+- **OpenAI** gets, with every model call, the system prompt, home catalog, memories, conversation and tool
   results; the camera frames you allow; and web searches with their location, including the
   Home zone's exact coordinates when searches use it.
 - **Photon** (photon.komoot.io), a public geocoder, gets the Home zone rounded to about 100 m
@@ -158,14 +168,20 @@ spending receipts for 365 days. The [app options](#app-options) change that.
 ## Spending
 
 **Usage** shows spending per UTC day and month, by kind of usage, and each chat shows its own
-cost under its title. Bratan has no price list: every hour it reads your organization's charges
-from OpenAI's Costs API with the Admin key, and prices each call from them. A call keeps its price
-when prices change later.
+cost under its title, including a by-model breakdown. Every hour Bratan reads your organization's
+OpenAI charges with the Admin key and prices OpenAI calls from them. ElevenLabs STT is estimated
+from audio seconds sent and its configured USD/hour tariff; Inworld TTS uses the provider's
+processed-character count and configured USD/million-character tariff (sent characters are
+estimated on interrupted calls without complete usage). A receipt keeps its historical price
+when rates change later. These external-provider amounts are estimates of monetary charges, not
+a reconciliation with the vendor's invoices.
 
-Local caps stop requests at $1 per UTC day and $10 per UTC month by default. Change them with
-**Edit limit** on the Usage page; $0 pauses all requests. Until Bratan can price a call, it counts
-toward the caps at a fixed hold: 1¢, or 10¢ with a camera frame. Without an Admin key, every call
-counts at its hold.
+One shared ledger counts all providers toward the $1 per UTC day and $10 per UTC month defaults.
+Change them with **Edit limit** on the Usage page; $0 pauses paid requests. Calls reserve a
+budget before sending, then replace that hold with their measured or estimated cost (including
+speculation and fallback). OpenAI calls without prices retain their hold: 1¢, or 10¢ with a
+camera frame. Already-started work, rate differences and vendor billing rounding can cause
+actual bills to differ; use provider-side budgets as a second line of defense.
 
 ## App options
 

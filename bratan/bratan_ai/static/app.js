@@ -97,7 +97,7 @@ async function refreshStatus() {
   configuration = await (await api("status")).json();
   applySettingLimits(configuration.limits);
   const { demo, has_key: hasKey } = configuration;
-  el("connection").textContent = demo ? "Demo mode" : "Add a key in Settings → OpenAI";
+  el("connection").textContent = demo ? "Demo mode" : "Add a key in Settings → Models & keys";
   el("connection").hidden = !demo && hasKey;
   el("key-panel").hidden = demo;
   el("demo-key-note").hidden = !demo;
@@ -105,6 +105,14 @@ async function refreshStatus() {
   el("key-change").textContent = hasKey ? "Change key" : "Add key";
   el("key-clear").hidden = !hasKey;
   el("admin-key-panel").hidden = demo;
+  for (const provider of ["elevenlabs", "inworld"]) {
+    const name = provider + "-key";
+    const saved = configuration.speech_keys?.[provider];
+    el(name + "-panel").hidden = demo;
+    el(name + "-status").textContent = saved ? "API key configured." : "No API key configured.";
+    el(name + "-change").textContent = saved ? "Change key" : "Add key";
+    el(name + "-clear").hidden = !saved;
+  }
   showPrices(configuration.costs);
   syncComposer();
 }
@@ -190,6 +198,13 @@ async function loadSettings() {
   el("live-idle").value = settings.live_idle_seconds;
   el("live-pause").value = settings.live_pause_ms / 1000;
   el("reply-voice").value = settings.reply_voice;
+  for (const [name, value] of Object.entries(speechDefaults)) {
+    const field = el(name.replaceAll("_", "-"));
+    const selected = settings[name] ?? value;
+    if (typeof value === "boolean") field.checked = selected;
+    else field.value = name.endsWith("_rate") ? (selected / 1e6).toFixed(2) : selected;
+  }
+  renderSpeechSettings();
   el("live-max").value = settings.live_max_seconds / 60;
   el("languages").value = settings.languages.join(", ");
   el("stop-words").value = settings.stop_words.join(", ");
@@ -628,7 +643,7 @@ el("debug").addEventListener("change", () => {
 el("mic").addEventListener("click", () => {
   if (voiceActive) return endVoice();
   if (configuration?.has_key) return startVoice();
-  showStatus("chat", "Add an OpenAI API key in Settings → OpenAI.");
+  showStatus("chat", "Add an OpenAI API key in Settings → Models & keys.");
 });
 el("stop").addEventListener("click", () => {
   if (voiceReplyPlaying) stopVoiceReply();
@@ -666,7 +681,29 @@ saveSettingsForm("voice", () => ({
   save_household_voice: el("save-household").checked,
   save_wake_clips: el("save-wake-clips").checked,
 }));
+const speechDefaults = {
+  stt_provider: "openai", tts_provider: "openai", eleven_stt_model: "scribe_v3_live",
+  inworld_tts_model: "inworld-tts-2", inworld_voice: "Lev",
+  stt_openai_fallback: true, tts_openai_fallback: true,
+  eleven_stt_rate: 220000, inworld_tts_rate: 20000000,
+};
+function renderSpeechSettings() {
+  const eleven = el("stt-provider").value === "elevenlabs";
+  const inworld = el("tts-provider").value === "inworld";
+  el("eleven-stt-fields").hidden = !eleven;
+  el("openai-stt-live-fields").hidden = eleven;
+  el("openai-stt-fallback-fields").hidden = eleven && !el("stt-openai-fallback").checked;
+  el("inworld-tts-fields").hidden = !inworld;
+  el("openai-tts-fields").hidden = inworld && !el("tts-openai-fallback").checked;
+}
+for (const field of ["stt-provider", "tts-provider", "stt-openai-fallback", "tts-openai-fallback"]) {
+  el(field).addEventListener("change", renderSpeechSettings);
+}
 saveSettingsForm("model", () => ({
+  ...Object.fromEntries(Object.entries(speechDefaults).map(([name, value]) => {
+    const field = el(name.replaceAll("_", "-"));
+    return [name, typeof value === "boolean" ? field.checked : field.value.trim()];
+  })),
   ...Object.fromEntries(Object.entries(modelFields).map(([name, id]) => [name, el(id).value.trim()])),
   effort: el("effort").value,
   max_output_tokens: Number(el("max-output-tokens").value),
@@ -704,8 +741,8 @@ el("web-search-location").addEventListener("change", renderSearchLocation);
 saveSettingsForm("search-location", () => Object.fromEntries(
   Object.entries(searchLocationFields).map(([name, id]) => [name, el(id).value.trim()]),
 ), showSearchLocation);
-// Closing a key form forgets what was typed in it. Leaving Settings → OpenAI closes both.
-function closeKeyForm(names = ["key", "admin-key"]) {
+// Closing a key form forgets what was typed in it. Leaving Settings → Models & keys closes both.
+function closeKeyForm(names = ["key", "admin-key", "elevenlabs-key", "inworld-key"]) {
   for (const name of names) {
     el(name).value = "";
     el(name + "-form").hidden = true;
@@ -713,7 +750,7 @@ function closeKeyForm(names = ["key", "admin-key"]) {
 }
 
 // Both keys use one form shape: NAME-change opens NAME-form, which saves, cancels or clears.
-function keyForm(name, section, label, checking = "") {
+function keyForm(name, section, label, checking = "", endpoint = name) {
   el(name + "-change").addEventListener("click", () => {
     el(name + "-form").hidden = false;
     el(name).focus();
@@ -731,7 +768,7 @@ function keyForm(name, section, label, checking = "") {
     if (button) button.disabled = true;
     if (checking) showStatus(section, checking);
     try {
-      await post(name, { key });
+      await post(endpoint, { key });
       closeKeyForm([name]);
       await refreshStatus();
       showStatus(section, label + " saved on this Home Assistant installation.");
@@ -743,7 +780,7 @@ function keyForm(name, section, label, checking = "") {
   });
   el(name + "-clear").addEventListener("click", async () => {
     try {
-      await post(name, { clear: true });
+      await post(endpoint, { clear: true });
       closeKeyForm([name]);
       await refreshStatus();
       showStatus(section, label + " removed.");
@@ -751,6 +788,8 @@ function keyForm(name, section, label, checking = "") {
   });
 }
 keyForm("key", "secrets", "Key");
+keyForm("elevenlabs-key", "secrets", "ElevenLabs key", "", "speech-key/elevenlabs");
+keyForm("inworld-key", "secrets", "Inworld key", "", "speech-key/inworld");
 // OpenAI checks the Admin key before it is saved: it must read the organization's charges.
 keyForm("admin-key", "costs", "Admin key", "Checking the key with OpenAI…");
 

@@ -26,5 +26,5 @@ installation.*
 *.tar
 *.zip
 inventory.toml
-openai.enc
+*.enc
 *.bundle

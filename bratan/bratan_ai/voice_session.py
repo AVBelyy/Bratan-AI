@@ -38,6 +38,7 @@ from .speech import (
     transcribe,
 )
 from .speech_check import DECIDE_MS, Note, SpeechCheck
+from .speech_providers import ElevenTranscriber, InworldSpeech, can_fallback, eleven_replay
 from .store import NO_KEY, charged_to
 from .streaming import LiveTranscriber, SentenceChunker
 from .voice import VoiceConversation, VoiceTurn
@@ -268,6 +269,10 @@ class Speculation:
         self.abandoned = None
         self.transcript = None
         self.stt_mode = "live" if live else "upload"
+        self.stt_provider = session.stt_provider
+        self.stt_model = session.active_stt_model
+        self.tts_provider = session.tts_provider
+        self.tts_model = session.active_tts_model
         self.transcribed = asyncio.Event()
         self.prepared = asyncio.Event()
         self.turn = None
@@ -278,9 +283,16 @@ class Speculation:
         self.agent_task = None
         self.speaker_task = None
         self.answering = asyncio.Event()
-        self.speech = SpeechStream(session.app.store, key, self.mark_tts, session.reply_voice,
-                                   model=session.tts_model,
-                                   max_seconds=session.options.reply_speech_seconds)
+        if self.tts_provider == "inworld":
+            self.speech = InworldSpeech(
+                session.app.store, session.inworld_key, self.mark_tts,
+                voice=session.inworld_voice, model=self.tts_model,
+                tariff=session.inworld_tts_rate, max_seconds=session.options.reply_speech_seconds,
+            )
+        else:
+            self.speech = SpeechStream(session.app.store, key, self.mark_tts, session.reply_voice,
+                                       model=session.tts_model,
+                                       max_seconds=session.options.reply_speech_seconds)
         self.opening = asyncio.create_task(self.open_speech())
         self.task = asyncio.create_task(self.run())
 
@@ -288,26 +300,59 @@ class Speculation:
         self.session.mark(event, gen=self.generation, **fields)
 
     def mark_tts(self, event, *, attempt="primary", **fields):
+        fields.setdefault("provider", self.tts_provider)
+        fields.setdefault("model", self.tts_model)
         self.mark(event, attempt=attempt, **fields)
 
     async def open_speech(self):
         try:
             await self.speech.open()
         except SPEECH_ERRORS as error:
-            self.mark("tts_unavailable", error=type(error).__name__)
+            self.mark_tts("tts_unavailable", error=type(error).__name__)
             raise
 
     async def transcribe(self) -> str:
         session = self.session
         if self.live:
-            self.mark("stt_commit", mode="live", audio_ms=len(self.audio) * 500 // MIC_RATE)
+            self.mark("stt_commit", mode="live", audio_ms=len(self.audio) * 500 // MIC_RATE,
+                      provider=self.stt_provider, model=self.stt_model)
             try:
                 return await session.stt.commit()
             except AppError as error:
-                self.mark("stt_fallback", reason=type(error).__name__)
+                if not can_fallback(error):
+                    raise
+                self.mark("stt_fallback", reason=type(error).__name__,
+                          provider=self.stt_provider, model=self.stt_model)
                 self.stt_mode = "upload_after_live_failure"
+                if self.stt_provider == "elevenlabs" and not session.stt_openai_fallback:
+                    # A fresh session may still recover an interrupted live request.
+                    self.live = False
+        if self.stt_provider == "elevenlabs":
+            # Resumed speech must be transcribed as a whole, not appended to a committed
+            # fragment. Use a fresh ElevenLabs stream, or OpenAI if the primary failed.
+            if not self.live and (not session.stt_openai_fallback
+                                  or session.stt is None or session.stt.failure is None):
+                self.stt_mode = "eleven_replay"
+                self.mark("stt_commit", mode=self.stt_mode, provider=self.stt_provider,
+                          model=self.stt_model, audio_ms=len(self.audio) * 500 // MIC_RATE)
+                try:
+                    return await eleven_replay(
+                        session.app.store, session.eleven_key, self.audio, self.mark,
+                        model=self.stt_model, tariff=session.eleven_stt_rate)
+                except SPEECH_ERRORS as error:
+                    if not session.stt_openai_fallback or not can_fallback(error):
+                        raise
+                    self.mark("stt_fallback", reason=type(error).__name__,
+                              provider=self.stt_provider, model=self.stt_model)
+            if not session.stt_openai_fallback:
+                raise AppError("ElevenLabs transcription is unavailable.", 502)
+            self.mark("stt_provider_fallback", source="elevenlabs", target="openai",
+                      model=session.upload_stt_model)
+            self.stt_mode = "upload_after_live_failure" if self.stt_mode != "upload" else "upload"
+        self.stt_provider, self.stt_model = "openai", session.upload_stt_model
         audio_ms = len(self.audio) * 500 // MIC_RATE
-        self.mark("stt_commit", mode="upload", audio_ms=audio_ms)
+        self.mark("stt_commit", mode="upload", audio_ms=audio_ms,
+                  provider=self.stt_provider, model=self.stt_model)
         self.stats["uploads"] += 1
         self.stats["uploaded_ms"] += audio_ms
         # A sent upload runs to the end and OpenAI bills it, even when resumed speech abandons
@@ -335,7 +380,8 @@ class Speculation:
                 self.transcript = await self.transcribe()
             finally:
                 self.transcribed.set()
-            self.mark("stt_final", mode=self.stt_mode, chars=len(self.transcript),
+            self.mark("stt_final", mode=self.stt_mode, provider=self.stt_provider,
+                      model=self.stt_model, chars=len(self.transcript),
                       ms=round((monotonic() - started) * 1000), usable=bool(self.transcript))
             if not self.transcript or session.only_stop_words(self.transcript):
                 return  # Stop words end the call: there is nothing to answer.
@@ -406,13 +452,31 @@ class Speculation:
                 if not self.spoken_text:
                     self.note_synthesis_start()
                 self.spoken_text.append(segment)
+                if (self.tts_provider == "inworld" and isinstance(segment, Notice)
+                        and segment.sample and not self.pcm_bytes
+                        and self.session.tts_openai_fallback):
+                    # OpenAI can translate app notices into the listener's language;
+                    # Inworld is a literal renderer, not an instruction-following model.
+                    raise AppError("Local notice requires language-aware rendering.", 502,
+                                   code="notice_translation")
                 await self.speech.speak(segment, self.emit)
+            if self.tts_provider == "inworld":
+                await self.speech.finish()
         except SPEECH_ERRORS as error:
             if self.pcm_bytes:
                 self.speech_failure = "midstream"
-                self.mark("tts_failed_midstream", error=type(error).__name__)
+                self.mark_tts("tts_failed_midstream", error=type(error).__name__)
                 return
-            self.mark("tts_fallback", error=type(error).__name__)
+            if (not can_fallback(error) or (self.tts_provider == "inworld"
+                                            and not self.session.tts_openai_fallback)):
+                self.speech_failure = (str(error) if isinstance(error, AppError)
+                                       else "The voice service could not finish the reply.")
+                self.mark_tts("tts_failed", error=type(error).__name__)
+                return
+            self.mark_tts("tts_fallback", error=type(error).__name__,
+                          reason=getattr(error, "code", None), target="openai")
+            await self.speech.close()
+            self.tts_provider, self.tts_model = "openai", self.session.tts_model
             rest = self.spoken_text[-1:] if self.spoken_text else []
             while (segment := await segments.get()) is not None:
                 rest.append(segment)
@@ -578,6 +642,21 @@ class VoiceSession(VoiceConversation):
         self.live_stt_model = settings["live_stt_model"]
         self.upload_stt_model = settings["upload_stt_model"]
         self.tts_model = settings["tts_model"]
+        self.stt_provider = settings["stt_provider"]
+        self.tts_provider = settings["tts_provider"]
+        self.stt_openai_fallback = settings["stt_openai_fallback"]
+        self.tts_openai_fallback = settings["tts_openai_fallback"]
+        self.eleven_stt_rate = settings["eleven_stt_rate"]
+        self.inworld_tts_rate = settings["inworld_tts_rate"]
+        self.inworld_voice = settings["inworld_voice"]
+        self.eleven_key = (self.external_key("elevenlabs")
+                           if self.stt_provider == "elevenlabs" else "")
+        self.inworld_key = (self.external_key("inworld")
+                            if self.tts_provider == "inworld" else "")
+        self.active_stt_model = (settings["eleven_stt_model"] if self.stt_provider == "elevenlabs"
+                                 else self.live_stt_model)
+        self.active_tts_model = (settings["inworld_tts_model"] if self.tts_provider == "inworld"
+                                 else self.tts_model)
         self.wake_sound_ms = wake_sound_ms  # Applies to the first turn of the call only.
         self.endpointing = endpointing or Endpointing()
         self.idle_seconds = settings["live_idle_seconds"]
@@ -613,6 +692,13 @@ class VoiceSession(VoiceConversation):
         self.first_onset_ms = None
         self.turn_stats = new_turn_stats()
 
+    def external_key(self, provider):
+        try:
+            return self.app.store.speech_key(provider)
+        except AppError:
+            LOGGER.warning("speech provider=%s event=credential_unavailable", provider)
+            return ""
+
     def mark(self, event, **fields):
         elapsed = (monotonic() - self.started) * 1000
         # The latest occurrence wins: later generations replace abandoned speculations.
@@ -644,7 +730,15 @@ class VoiceSession(VoiceConversation):
             return
         if self.stt is not None:
             await self.stt.close()  # Already failed: closing does not wait for the server.
-        self.stt = LiveTranscriber(self.app.store, key, self.mark, model=self.live_stt_model)
+        if self.stt_provider == "elevenlabs":
+            self.stt = ElevenTranscriber(
+                self.app.store, self.eleven_key, self.mark, model=self.active_stt_model,
+                tariff=self.eleven_stt_rate,
+            )
+        else:
+            def stt_mark(event, **fields):
+                self.mark(event, provider="openai", model=self.live_stt_model, **fields)
+            self.stt = LiveTranscriber(self.app.store, key, stt_mark, model=self.live_stt_model)
         self.stt_opening = asyncio.create_task(self.stt.open())
 
     async def capture_turn(self, key):
@@ -770,7 +864,7 @@ class VoiceSession(VoiceConversation):
         if not speculation.transcript:
             utterance.speculation = None
             await speculation.cancel("no_speech")
-            self.end_turn("no_speech", **speculation.stats)
+            self.end_turn("no_speech", **self.turn_timing(speculation), **speculation.stats)
             return None
         if self.only_stop_words(speculation.transcript):
             await self.end_on_stop_words(utterance, "confirmed")
@@ -808,7 +902,8 @@ class VoiceSession(VoiceConversation):
         await speculation.cancel("stop_command")
         if endpoint == "tentative":
             self.note_speech_stats(utterance, endpoint)
-        self.end_turn("stop_command", endpoint=endpoint, **speculation.stats)
+        self.end_turn("stop_command", endpoint=endpoint, **self.turn_timing(speculation),
+                      **speculation.stats)
         raise EndCall("stopped")
 
     def note_speech(self, kind, utterance):
@@ -956,7 +1051,9 @@ class VoiceSession(VoiceConversation):
     def turn_timing(self, speculation) -> dict:
         """Milestones in milliseconds after the end of the user's speech."""
         end = self.timeline.get("speech_end")
-        values = {"stt": speculation.stt_mode, "speculations": speculation.generation}
+        values = {"stt": speculation.stt_mode, "speculations": speculation.generation,
+                  "stt_provider": speculation.stt_provider, "stt_model": speculation.stt_model,
+                  "tts_provider": speculation.tts_provider, "tts_model": speculation.tts_model}
         for event in ("tentative_endpoint", "stt_final", "agent_first_text", "agent_finished",
                       "tts_first_audio", "confirmed", "first_audio_sent", "audio_sent"):
             if end is not None and event in self.timeline:
@@ -1086,8 +1183,11 @@ class VoiceSession(VoiceConversation):
             self.mark_closed(reason)
             warning.cancel()
             await asyncio.gather(warning, return_exceptions=True)
+            if self.stt_opening is not None and not self.stt_opening.done():
+                self.stt_opening.cancel()
+                await asyncio.gather(self.stt_opening, return_exceptions=True)
             if self.stt is not None:
-                # Closing waits for OpenAI, up to 0.2 s, so it comes after the client heard
+                # Closing waits for the provider, up to 0.2 s, so it comes after the client heard
                 # that the call ended.
                 await self.stt.close()
 

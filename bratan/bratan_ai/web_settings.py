@@ -31,6 +31,8 @@ async def overview(request: Request) -> Response:
         "efforts": EFFORTS, "settings": current, "limits": bounds(),
         "web_search_location": location.preview() if location else None,
         "has_key": app.store.has_key(),
+        "speech_keys": {provider: app.store.has_speech_key(provider)
+                        for provider in app.store.speech_vaults},
         "usage": app.store.usage(),
         "costs": costs_view(app),
         "wake_clips": app.satellites.clips.count() if app.satellites.clips else 0,
@@ -126,6 +128,12 @@ async def settings(request: Request) -> Response:
         else:
             if "reply_voice" in body:
                 changed["reply_voice"] = reply_voice
+    if not app.demo:
+        for field in ("stt_provider", "tts_provider"):
+            provider = changed.get(field)
+            if (provider and provider != "openai" and provider != prior[field]
+                    and not app.store.has_speech_key(provider)):
+                raise AppError(f"Add the {provider} API key before selecting this provider.")
     app.store.save_settings(**changed)
     if update_location:
         await app.home.search_location.resolve(app.store)
@@ -144,6 +152,23 @@ async def api_key(request: Request) -> Response:
     else:
         raise AppError("Enter an OpenAI API key.")
     return JSONResponse({"has_key": bool(app.store.api_key())})
+
+
+async def speech_key(request: Request) -> Response:
+    app = runtime(request)
+    if app.demo:
+        raise AppError("The demo does not accept credentials.", 403)
+    provider = request.path_params["provider"]
+    if provider not in app.store.speech_vaults:
+        raise AppError("Unknown speech provider.", 404)
+    body = await json_body(request)
+    if body.get("clear") is True:
+        app.store.clear_speech_key(provider)
+    elif isinstance(key := body.get("key"), str):
+        app.store.replace_speech_key(provider, key.strip())
+    else:
+        raise AppError("Enter an API key.")
+    return JSONResponse({"has_key": app.store.has_speech_key(provider)})
 
 
 async def admin_key(request: Request) -> Response:

@@ -489,8 +489,9 @@ function loadUsage() {
   usageRequest ??= Promise.all([api("usage").then((response) => response.json()), loadUsageChartLibrary()])
     .then(([{ as_of, daily, monthly, receipts, costs }]) => {
       const synced = costs?.synced;
-      el("spending-prices").textContent = "Costs are based on OpenAI's prices" +
-        (synced ? ", read " + usageTime.format(new Date(synced)) + " UTC." : ".");
+      el("spending-prices").textContent = "OpenAI costs use its reported prices" +
+        (synced ? ", read " + usageTime.format(new Date(synced)) + " UTC" : "") +
+        ". ElevenLabs and Inworld use configured tariffs.";
       const asOf = Date.parse(as_of);
       const dated = receipts.map(([created, ...values]) => [Date.parse(created), ...values]);
       renderUsage("daily", daily, asOf, dated);

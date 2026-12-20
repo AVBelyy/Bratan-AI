@@ -117,10 +117,10 @@ test("usage loads categorized receipts for both charts and shows when prices wer
     assert.deepEqual([...receipts[0]], [Date.parse(usage.receipts[0][0]), ...usage.receipts[0].slice(1)]);
   }
   const read = vm.runInContext('usageTime.format(new Date("2028-02-29T11:00:00Z"))', context);
-  assert.equal(prices.textContent, "Costs are based on OpenAI's prices, read " + read + " UTC.");
+  assert.equal(prices.textContent, "OpenAI costs use its reported prices, read " + read + " UTC. ElevenLabs and Inworld use configured tariffs.");
   usage.costs = { admin_key: false, synced: null, unpriced: 2 };
   await context.loadUsage();
-  assert.equal(prices.textContent, "Costs are based on OpenAI's prices.");
+  assert.equal(prices.textContent, "OpenAI costs use its reported prices. ElevenLabs and Inworld use configured tariffs.");
   assert.deepEqual([0, 499, 1_000, 67_756].map(context.formatUsageCost),
     ["$0.00", "<$0.001", "$0.001", "$0.068"]);
   assert.deepEqual([0, 0.0003, 0.067756, 0.25].map(context.formatUsagePercent),

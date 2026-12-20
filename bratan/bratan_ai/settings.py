@@ -88,6 +88,20 @@ SPENDING_CAP = "Enter a USD amount between 0 and 10,000 with up to two decimals.
 SETTINGS = {
     **{name: Setting("model", DEFAULT_MODELS[name], f"Enter a valid {label} model ID.")
        for name, label in MODEL_LABELS.items()},
+    "stt_provider": Setting("choice", "openai", "Choose a transcription provider.",
+                            choices=("openai", "elevenlabs")),
+    "tts_provider": Setting("choice", "openai", "Choose a speech provider.",
+                            choices=("openai", "inworld")),
+    "eleven_stt_model": Setting("model", "scribe_v3_live", "Enter an ElevenLabs STT model ID."),
+    "inworld_tts_model": Setting("model", "inworld-tts-2", "Enter an Inworld TTS model ID."),
+    "inworld_voice": Setting("model", "Lev", "Enter an Inworld voice ID."),
+    "stt_openai_fallback": Setting("flag", True, "Choose whether to fall back to OpenAI STT."),
+    "tts_openai_fallback": Setting("flag", True, "Choose whether to fall back to OpenAI TTS."),
+    # Provider tariffs are separate from OpenAI's organization Costs API.
+    "eleven_stt_rate": Setting("usd", 220_000, "Enter the ElevenLabs USD per audio hour.",
+                               0, 10_000_000_000),
+    "inworld_tts_rate": Setting("usd", 20_000_000, "Enter the Inworld USD per million characters.",
+                                0, 10_000_000_000),
     "effort": Setting("choice", "low", "Choose a supported reasoning effort.", choices=EFFORTS),
     # The most tokens one model call may produce, reasoning included.
     "max_output_tokens": Setting("number", 800, "Choose a reply limit from 100 to 16,000 tokens.",

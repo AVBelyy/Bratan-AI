@@ -8,7 +8,8 @@ time, so a wake on another speaker during a call is ignored.
 ## A turn, step by step
 
 1. While you speak, Bratan streams the microphone audio to the live transcription model, with the
-   **Languages spoken at home** as hints. It keeps the half second before you started, so the
+   **Languages spoken at home** as hints for OpenAI; ElevenLabs Scribe v3 Live uses automatic
+   multilingual recognition and returns partial transcripts before the manual commit. It keeps the half second before you started, so the
    first word arrives whole.
 2. Bratan finds speech by its loudness against the room's background level: the quietest tenth
    of the last three seconds, carried over from turn to turn. Steady noise doesn't hold a turn
@@ -24,7 +25,8 @@ time, so a wake on another speaker during a call is ignored.
    chat, lets the waiting work run, and streams the reply while it is still being synthesized.
 5. If you start speaking again before the pause ends, Bratan drops the speculative answer without
    side effects. At the next pause, the fallback transcription model transcribes the whole
-   request again as one recording. OpenAI bills each such upload.
+   request again as a whole, using a fresh ElevenLabs session when available or the configured
+   OpenAI upload fallback. Each sent request costs money, including abandoned work.
 6. After the reply, the microphone reopens for a follow-up, with no wake word needed. **Stop
    reply** in the dashboard stops the reply and listens again. A speaker's stop word during a
    reply, or **Stop words** alone after 0.6 seconds of quiet, end the conversation. An answer
@@ -33,8 +35,11 @@ time, so a wake on another speaker during a call is ignored.
 The pause is a trade-off: a shorter one answers complete requests sooner, but cuts off people
 who pause to think.
 
-If live transcription is unavailable, the fallback model transcribes each request. If reply
-speech fails before any audio, Bratan speaks the reply again on a new connection.
+If the selected STT is unavailable, the OpenAI upload fallback transcribes the buffered request
+when enabled. Inworld generates 24 kHz PCM with a continuous context and sentence flushes. If it
+fails before any reply audio and fallback is enabled, Bratan retries via OpenAI. Once audio was
+generated it does not retry the reply, to avoid repetition. Local notices use OpenAI's ability
+to translate into the request's language when fallback is enabled and no audio has started.
 
 ## Settings and limits
 
@@ -59,7 +64,7 @@ speakers](../satellite/README.md).
 
 Usage counts live transcription, fallback uploads, text tokens and reply speech. Dropped
 speculative work is still billed for what it sent. Waiting for a follow-up costs nothing: no
-audio goes to OpenAI until you speak.
+audio goes to the STT provider until you speak.
 
 ## Diagnostics
 
@@ -77,7 +82,8 @@ as **Voice turn timing**.
 | --- | --- |
 | `outcome` | `answered`, `stopped` (the reply was stopped), `not_delivered`, `commit_failed`, `no_speech` or `stop_command`; for a reminder, `announced`, `announcement_unconfirmed` or `announcement_failed` |
 | `ttfu_ms` | From the end of your speech to the first reply audio sent to the device. A speaker's player adds its own delay before you hear it. |
-| `stt` | `live`, `upload` (speech resumed) or `upload_after_live_failure` |
+| `stt` | `live`, `eleven_replay` (whole request), `upload` or `upload_after_live_failure` |
+| `stt_provider`, `stt_model`, `tts_provider`, `tts_model` | Effective providers and models that served this turn, including fallback |
 | `speculations`, `cancelled` | Speculative answers started, and how many were dropped |
 | `uploads`, `uploaded_ms` | Fallback transcriptions and the audio they sent, all of them billed |
 | `write_waits` | Changes and searches that waited for the turn to be confirmed |
@@ -94,6 +100,9 @@ these point to false wakes.
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
 the background (`floor`); `stt_fallback`, `tts_fallback` and `tts_failed_midstream`;
 `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
+ElevenLabs adds connection time, first partial, commit-to-final time and audio duration/cost
+(`stt_usage`). Inworld adds context creation, first PCM and per-segment finish times, audio
+duration, processed characters, cost, cancellations and provider error codes (`tts_usage`).
 
 The speech check runs Silero VAD on the microphone audio. Enforced, a sound without speech
 neither starts a turn, except the first after a wake word, nor resumes one (`speech_vetoed`).
