@@ -117,10 +117,10 @@ test("usage loads categorized receipts for both charts and shows when prices wer
     assert.deepEqual([...receipts[0]], [Date.parse(usage.receipts[0][0]), ...usage.receipts[0].slice(1)]);
   }
   const read = vm.runInContext('usageTime.format(new Date("2028-02-29T11:00:00Z"))', context);
-  assert.equal(prices.textContent, "OpenAI costs use its reported prices, read " + read + " UTC. ElevenLabs and Inworld use configured tariffs.");
+  assert.equal(prices.textContent, "OpenAI costs use its reported prices, read " + read + " UTC. ElevenLabs uses observed rates; Inworld uses manual tariffs. Holds are excluded from charts.");
   usage.costs = { admin_key: false, synced: null, unpriced: 2 };
   await context.loadUsage();
-  assert.equal(prices.textContent, "OpenAI costs use its reported prices. ElevenLabs and Inworld use configured tariffs.");
+  assert.equal(prices.textContent, "OpenAI costs use its reported prices. ElevenLabs uses observed rates; Inworld uses manual tariffs. Holds are excluded from charts.");
   assert.deepEqual([0, 499, 1_000, 67_756].map(context.formatUsageCost),
     ["$0.00", "<$0.001", "$0.001", "$0.068"]);
   assert.deepEqual([0, 0.0003, 0.067756, 0.25].map(context.formatUsagePercent),
@@ -188,4 +188,25 @@ test("web search fees appear separately from model tokens in Usage and thread to
   assert.equal(lines[0].label, "web_search");
   assert.equal(lines[0].amount, 10_000);
   assert.equal(lines[1].label, "Text LLM");
+});
+
+
+test("metered receipts exclude holds and keep same model IDs from different providers distinct", () => {
+  const context = vm.createContext({ window: { setInterval() {} } });
+  vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/usage.js"), "utf8"), context);
+  const receipts = [
+    [100, 200, 0, 0, "speech_estimated", "same", "inworld", "tts", "manual"],
+    [105, 300, 0, 0, "text_reported", "same", "openai", "llm", "openai_costs"],
+    [110, 400, 0, 0, "transcription_estimated", "scribe", "elevenlabs", "stt", "eleven_usage"],
+    [120, 10000, 0, 0, "unpriced", "same", "openai", "llm", null],
+    [130, 10000, 0, 0, "speech_reserved", "same", "inworld", "tts", null],
+  ];
+  const total = (group) => context.cumulativeUsage(receipts, 0, 200, group).at(-1);
+  assert.equal(total("model").amount, 900);
+  assert.deepEqual({...total("model").costs}, {
+    "provider-model:inworld:same": 200, "provider-model:openai:same": 300,
+    "provider-model:elevenlabs:scribe": 400,
+  });
+  assert.deepEqual({...total("component").costs}, {"component:tts": 200, "component:llm": 300, "component:stt": 400});
+  assert.deepEqual({...total("provider").costs}, {"provider:inworld": 200, "provider:openai": 300, "provider:elevenlabs": 400});
 });

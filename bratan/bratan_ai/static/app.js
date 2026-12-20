@@ -1,12 +1,6 @@
 "use strict";
 
 const el = (id) => document.getElementById(id);
-const modelFields = {
-  model: "text-model",
-  live_stt_model: "live-stt-model",
-  upload_stt_model: "upload-stt-model",
-  tts_model: "tts-model",
-};
 let configuration;
 let activeThreadId = null;
 let threadArchived = false;
@@ -80,8 +74,6 @@ const settingInputs = {
   "live-pause": ["live_pause_ms", 1000],
   "live-idle": ["live_idle_seconds", 1],
   "live-max": ["live_max_seconds", 60],
-  "max-output-tokens": ["max_output_tokens", 1],
-  "web-search-max-output-tokens": ["web_search_max_output_tokens", 1],
   "limit-amount": ["daily", 1e6],
 };
 
@@ -97,7 +89,7 @@ async function refreshStatus() {
   configuration = await (await api("status")).json();
   applySettingLimits(configuration.limits);
   const { demo, has_key: hasKey } = configuration;
-  el("connection").textContent = demo ? "Demo mode" : "Add a key in Settings → Models & keys";
+  el("connection").textContent = demo ? "Demo mode" : "Add a key in Settings → Providers";
   el("connection").hidden = !demo && hasKey;
   el("key-panel").hidden = demo;
   el("demo-key-note").hidden = !demo;
@@ -153,7 +145,7 @@ function priceSummary(model, prices) {
 
 // The Admin key that reads OpenAI's prices, and next to each model setting the prices OpenAI
 // charges for that model.
-function showPrices({ admin_key: hasKey, synced, error, models = [], unpriced = 0 } = {}) {
+function showPrices({ admin_key: hasKey, synced, error, unpriced = 0 } = {}) {
   const waiting = !unpriced ? "" : unpriced === 1 ? " 1 call waits for its price." :
     " " + unpriced + " calls wait for their prices.";
   el("admin-key-status").textContent = (!hasKey ? "No Admin key: new calls wait for their prices." :
@@ -162,14 +154,9 @@ function showPrices({ admin_key: hasKey, synced, error, models = [], unpriced = 
     "Reading prices from OpenAI…") + waiting;
   el("admin-key-change").textContent = hasKey ? "Change key" : "Add key";
   el("admin-key-clear").hidden = !hasKey;
-  for (const { setting, model, billed_as: billed, prices } of models) {
-    if (!(setting in modelFields)) continue;
-    const node = el(modelFields[setting] + "-price");
-    node.hidden = !hasKey && !prices.length;
-    node.textContent = !prices.length ?
-      "OpenAI has not billed " + model + " in the last month: its calls are priced once it does." :
-      (billed === model ? "OpenAI charges " : "Priced as " + billed + ": ") + priceSummary(billed, prices) + ".";
-  }
+  renderProviderPrices();
+  updateModelPrices();
+
 }
 
 function option(value, label) {
@@ -183,12 +170,7 @@ async function loadSettings() {
   showStatus("settings", "Loading settings…");
   await refreshStatus();
   const settings = configuration.settings;
-  for (const [name, id] of Object.entries(modelFields)) el(id).value = settings[name];
-  el("effort").replaceChildren(...configuration.efforts.map((effort) =>
-    option(effort, effort === "default" ? "Provider default" : effort)));
-  el("effort").value = settings.effort;
-  el("max-output-tokens").value = settings.max_output_tokens;
-  el("web-search-max-output-tokens").value = settings.web_search_max_output_tokens;
+  renderModelSettings(settings);
   el("save-household").checked = settings.save_household_voice;
   el("save-wake-clips").checked = settings.save_wake_clips;
   el("wake-clips-link").textContent = configuration.wake_clips
@@ -197,14 +179,6 @@ async function loadSettings() {
   el("wake-clips-link").hidden = !configuration.wake_clips;
   el("live-idle").value = settings.live_idle_seconds;
   el("live-pause").value = settings.live_pause_ms / 1000;
-  el("reply-voice").value = settings.reply_voice;
-  for (const [name, value] of Object.entries(speechDefaults)) {
-    const field = el(name.replaceAll("_", "-"));
-    const selected = settings[name] ?? value;
-    if (typeof value === "boolean") field.checked = selected;
-    else field.value = name.endsWith("_rate") ? (selected / 1e6).toFixed(2) : selected;
-  }
-  renderSpeechSettings();
   el("live-max").value = settings.live_max_seconds / 60;
   el("languages").value = settings.languages.join(", ");
   el("stop-words").value = settings.stop_words.join(", ");
@@ -461,7 +435,10 @@ const dashboardRoutes = new Map([
   ["devices/speakers", ["home", "speakers"]],
   ["devices/permissions", ["home", "permissions"]],
   ["settings/voice", ["settings", "voice-settings"]],
+  ["settings/models", ["settings", "models"]],
+  ["settings/providers", ["settings", "secrets"]],
   ["settings/openai", ["settings", "secrets"]],
+  ["settings/secrets", ["settings", "secrets"]],
   ["settings/memories", ["settings", "knowledge"]],
   ["settings/location", ["settings", "location-settings"]],
   ["settings/prompt-and-tools", ["settings", "advanced-settings"]],
@@ -643,7 +620,7 @@ el("debug").addEventListener("change", () => {
 el("mic").addEventListener("click", () => {
   if (voiceActive) return endVoice();
   if (configuration?.has_key) return startVoice();
-  showStatus("chat", "Add an OpenAI API key in Settings → Models & keys.");
+  showStatus("chat", "Add an OpenAI API key in Settings → Providers.");
 });
 el("stop").addEventListener("click", () => {
   if (voiceReplyPlaying) stopVoiceReply();
@@ -681,35 +658,7 @@ saveSettingsForm("voice", () => ({
   save_household_voice: el("save-household").checked,
   save_wake_clips: el("save-wake-clips").checked,
 }));
-const speechDefaults = {
-  stt_provider: "openai", tts_provider: "openai", eleven_stt_model: "scribe_v3_live",
-  inworld_tts_model: "inworld-tts-2", inworld_voice: "Lev",
-  stt_openai_fallback: true, tts_openai_fallback: true,
-  eleven_stt_rate: 220000, inworld_tts_rate: 20000000,
-};
-function renderSpeechSettings() {
-  const eleven = el("stt-provider").value === "elevenlabs";
-  const inworld = el("tts-provider").value === "inworld";
-  el("eleven-stt-fields").hidden = !eleven;
-  el("openai-stt-live-fields").hidden = eleven;
-  el("openai-stt-fallback-fields").hidden = eleven && !el("stt-openai-fallback").checked;
-  el("inworld-tts-fields").hidden = !inworld;
-  el("openai-tts-fields").hidden = inworld && !el("tts-openai-fallback").checked;
-}
-for (const field of ["stt-provider", "tts-provider", "stt-openai-fallback", "tts-openai-fallback"]) {
-  el(field).addEventListener("change", renderSpeechSettings);
-}
-saveSettingsForm("model", () => ({
-  ...Object.fromEntries(Object.entries(speechDefaults).map(([name, value]) => {
-    const field = el(name.replaceAll("_", "-"));
-    return [name, typeof value === "boolean" ? field.checked : field.value.trim()];
-  })),
-  ...Object.fromEntries(Object.entries(modelFields).map(([name, id]) => [name, el(id).value.trim()])),
-  effort: el("effort").value,
-  max_output_tokens: Number(el("max-output-tokens").value),
-  web_search_max_output_tokens: Number(el("web-search-max-output-tokens").value),
-  reply_voice: el("reply-voice").value.trim(),
-}));
+saveSettingsForm("model", () => modelSettingsBody(), () => renderModelSettings(configuration.settings));
 saveSettingsForm("advanced", () => ({
   text_prompt: el("text-prompt").value,
   parallel_tools: el("parallel-tools").checked,
@@ -741,7 +690,7 @@ el("web-search-location").addEventListener("change", renderSearchLocation);
 saveSettingsForm("search-location", () => Object.fromEntries(
   Object.entries(searchLocationFields).map(([name, id]) => [name, el(id).value.trim()]),
 ), showSearchLocation);
-// Closing a key form forgets what was typed in it. Leaving Settings → Models & keys closes both.
+// Closing a key form forgets what was typed in it. Leaving Settings → Providers closes both.
 function closeKeyForm(names = ["key", "admin-key", "elevenlabs-key", "inworld-key"]) {
   for (const name of names) {
     el(name).value = "";
@@ -793,4 +742,17 @@ keyForm("inworld-key", "secrets", "Inworld key", "", "speech-key/inworld");
 // OpenAI checks the Admin key before it is saved: it must read the organization's charges.
 keyForm("admin-key", "costs", "Admin key", "Checking the key with OpenAI…");
 
+for (const button of document.querySelectorAll("[data-price-refresh]")) {
+  button.addEventListener("click", () => syncModelPrices(button));
+}
+el("inworld-plan").addEventListener("change", async () => {
+  try {
+    await post("settings", { inworld_plan: el("inworld-plan").value });
+    await refreshStatus();
+    showStatus("secrets", "Billing plan saved.");
+  } catch (error) {
+    el("inworld-plan").value = configuration.settings.inworld_plan;
+    showStatus("secrets", error.message);
+  }
+});
 refreshStatus().catch((error) => showStatus("chat", error.message));

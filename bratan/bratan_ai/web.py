@@ -46,7 +46,15 @@ from .satellite import Satellites, satellite_listener
 from .store import SpendingTab, Store, charged_to
 from .tools import REGISTRY, tool_definitions
 from .wake_check import WakeChecker, WakeClips
-from .web_settings import admin_key, api_key, overview, settings, speech_key, spending_history
+from .web_settings import (
+    admin_key,
+    api_key,
+    overview,
+    provider_prices,
+    settings,
+    speech_key,
+    spending_history,
+)
 from .web_voice import satellites_view, voice_audio, voice_ticket, wake_clips
 
 STATIC = Path(__file__).with_name("static")
@@ -586,6 +594,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/settings", settings, methods=["POST"]),
         Route("/api/key", api_key, methods=["POST"]),
         Route("/api/speech-key/{provider}", speech_key, methods=["POST"]),
+        Route("/api/provider-prices/{provider}", provider_prices, methods=["POST"]),
         Route("/api/admin-key", admin_key, methods=["POST"]),
         Route("/api/home", home_view),
         Route("/api/control-permissions", control_permissions, methods=["GET", "POST"]),

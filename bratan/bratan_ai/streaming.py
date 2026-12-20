@@ -179,7 +179,8 @@ class LiveTranscriber:
     async def begin(self) -> None:
         """Start a new utterance: discard uncommitted audio and hold toward its transcription."""
         self.settle()
-        self.receipt = self.store.reserve(CALL_HOLD, billing="transcription-reserved")
+        self.receipt = self.store.reserve(CALL_HOLD, billing="transcription-reserved",
+                                          model=self.model)
         self.streamed_bytes = 0
         self.reported = []
         self.resampler = Resampler(self.rate, LIVE_TRANSCRIPTION_RATE)

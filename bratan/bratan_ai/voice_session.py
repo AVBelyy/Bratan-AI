@@ -287,7 +287,7 @@ class Speculation:
             self.speech = InworldSpeech(
                 session.app.store, session.inworld_key, self.mark_tts,
                 voice=session.inworld_voice, model=self.tts_model,
-                tariff=session.inworld_tts_rate, max_seconds=session.options.reply_speech_seconds,
+                snapshot=session.inworld_price, max_seconds=session.options.reply_speech_seconds,
             )
         else:
             self.speech = SpeechStream(session.app.store, key, self.mark_tts, session.reply_voice,
@@ -338,7 +338,7 @@ class Speculation:
                 try:
                     return await eleven_replay(
                         session.app.store, session.eleven_key, self.audio, self.mark,
-                        model=self.stt_model, tariff=session.eleven_stt_rate)
+                        model=self.stt_model, snapshot=session.eleven_price)
                 except SPEECH_ERRORS as error:
                     if not session.stt_openai_fallback or not can_fallback(error):
                         raise
@@ -646,8 +646,12 @@ class VoiceSession(VoiceConversation):
         self.tts_provider = settings["tts_provider"]
         self.stt_openai_fallback = settings["stt_openai_fallback"]
         self.tts_openai_fallback = settings["tts_openai_fallback"]
-        self.eleven_stt_rate = settings["eleven_stt_rate"]
-        self.inworld_tts_rate = settings["inworld_tts_rate"]
+        self.eleven_price = (app.store.speech_tariff("elevenlabs", "stt",
+                                                    settings["eleven_stt_model"])
+                             if self.stt_provider == "elevenlabs" else None)
+        self.inworld_price = (app.store.speech_tariff("inworld", "tts",
+                                                     settings["inworld_tts_model"])
+                              if self.tts_provider == "inworld" else None)
         self.inworld_voice = settings["inworld_voice"]
         self.eleven_key = (self.external_key("elevenlabs")
                            if self.stt_provider == "elevenlabs" else "")
@@ -733,7 +737,7 @@ class VoiceSession(VoiceConversation):
         if self.stt_provider == "elevenlabs":
             self.stt = ElevenTranscriber(
                 self.app.store, self.eleven_key, self.mark, model=self.active_stt_model,
-                tariff=self.eleven_stt_rate,
+                snapshot=self.eleven_price,
             )
         else:
             def stt_mark(event, **fields):

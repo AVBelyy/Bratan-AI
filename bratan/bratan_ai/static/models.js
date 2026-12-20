@@ -1,0 +1,275 @@
+"use strict";
+
+let modelDraft = {};
+let modelPriceControls = [];
+const sourceLabels = {
+  openai_costs: "Costs API", eleven_usage: "Observed analytics",
+  manual: "Manual tariff", legacy_configured: "Previous configured tariff",
+};
+const componentLabels = {
+  stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", audio_llm: "Audio LLM",
+};
+const providerLabel = (provider) => configuration?.model_registry?.providers[provider]?.label || provider;
+const modelNode = (tag, text, className) => {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+};
+
+function modelRates(provider, component, model) {
+  const rates = configuration.costs?.providers?.[provider]?.prices || [];
+  const plan = configuration.settings.inworld_plan;
+  return selectModelRates(rates, provider, component, model, plan);
+}
+
+function selectModelRates(rates, provider, component, model, plan) {
+  if (!model) return [];
+  const alias = (id) => id.replace(/-\d{4}-\d{2}-\d{2}$/, "");
+  const matches = rates.filter((row) => (row.component === component || row.component === "*")
+    && (!row.scope || row.scope === plan)
+    && (row.model === model || provider === "openai" && alias(row.model) === alias(model)));
+  const billed = matches.some((row) => row.model === model) ? model :
+    [...matches].sort((a, b) => b.observed.localeCompare(a.observed))[0]?.model;
+  const kinds = new Map();
+  const order = {manual: 0, openai_costs: 1, eleven_usage: 1, legacy_configured: 3};
+  for (const row of matches.filter((row) => row.model === billed)
+    .sort((a, b) => (order[a.source] ?? 99) - (order[b.source] ?? 99)
+      || Number(a.component === "*") - Number(b.component === "*"))) {
+    if (!kinds.has(row.kind)) kinds.set(row.kind, row);
+  }
+  return [...kinds.values()];
+}
+
+function effectiveModel(key) {
+  const model = modelDraft[key]?.trim();
+  return model === "inherit" && key === "web_search_model" ? modelDraft.model?.trim() : model;
+}
+
+function buildModelField(field) {
+  const { key, label, help, kind, choices, min, max, step } = field;
+  const row = modelNode("div", "", "setting-row");
+  const caption = modelNode("label", label);
+  caption.htmlFor = "model-" + key;
+  if (help) caption.append(modelNode("small", help));
+  const input = modelNode(kind === "choice" ? "select" : "input");
+  input.id = caption.htmlFor;
+  if (kind === "choice") {
+    for (const value of choices) input.append(option(value, value === "default" ? "Provider default"
+      : value === "inherit" ? "Use Text LLM setting" : value));
+  } else if (kind === "number") {
+    input.type = "number";
+    input.min = min; input.max = max; input.step = step;
+  } else {
+    input.type = "text"; input.maxLength = key === "reply_voice" ? 64 : 200;
+    input.autocomplete = "off"; input.spellcheck = false;
+  }
+  input.required = true;
+  input.value = modelDraft[key] ?? "";
+  input.addEventListener("input", () => {
+    modelDraft[key] = kind === "number" ? Number(input.value) : input.value;
+  });
+  input.addEventListener("change", updateModelPrices);
+  row.append(caption, input);
+  return row;
+}
+
+function rateText(provider, model, rates) {
+  if (!rates.length) return provider === "openai"
+    ? "Awaiting reported prices · holds count toward limits"
+    : "No tariff · requests use fallback if enabled";
+  const first = rates[0];
+  const amount = provider === "elevenlabs" ? priceMoney.format(first.micro_usd * 3600 / 1e6) + " / audio hour"
+    : provider === "inworld" ? priceMoney.format(first.micro_usd) + " / 1M characters"
+      : priceSummary(first.model, rates);
+  return amount + " · " + (sourceLabels[first.source] || first.source) +
+    (first.model !== model ? " (" + first.model + ")" : "");
+}
+
+function updateModelPrices() {
+  for (const control of modelPriceControls) {
+    const { provider, component, modelKey, status, input, clear } = control;
+    const model = effectiveModel(modelKey);
+    const rates = modelRates(provider, component, model);
+    status.textContent = rateText(provider, model, rates);
+    if (rates[0]?.source === "eleven_usage" &&
+        Date.now() - Date.parse(rates[0].observed) > 31 * 86400000) {
+      status.textContent += " · No recent billed data";
+    }
+    status.title = rates[0]?.observed ? "Rate observed or entered: " + rates[0].observed : "";
+    if (input && input.dataset.model !== model) {
+      input.dataset.model = model || "";
+      input.value = rates.length ? String(Number((rates[0].micro_usd *
+        (provider === "elevenlabs" ? 3600 / 1e6 : 1)).toFixed(2))) : "";
+    }
+    if (clear) clear.hidden = rates[0]?.source !== "manual";
+  }
+}
+
+function rateControls(component, provider, adapter) {
+  const box = modelNode("div", "", "model-rate");
+  const status = modelNode("p", "", "muted");
+  box.append(status);
+  const control = { provider, component, modelKey: adapter.model, status };
+  modelPriceControls.push(control);
+  if (adapter.meter) {
+    const unit = provider === "elevenlabs" ? "USD / audio hour" : "USD / 1M characters";
+    const label = modelNode("label", unit);
+    const input = modelNode("input");
+    input.type = "number"; input.min = "0"; input.max = "10000"; input.step = "0.01";
+    input.setAttribute("aria-label", unit);
+    label.append(input);
+    const save = modelNode("button", provider === "elevenlabs" ? "Override" : "Set tariff");
+    save.type = "button";
+    const clear = modelNode("button", "Use automatic");
+    clear.type = "button"; clear.hidden = true;
+    control.input = input;
+    if (provider === "elevenlabs") control.clear = clear;
+    async function changeRate(reset) {
+      if (!reset && (!input.value || !input.checkValidity())) {
+        showStatus("model", "Enter a valid tariff first."); return;
+      }
+      save.disabled = clear.disabled = true;
+      try {
+        const result = await post("provider-prices/" + provider, {
+          component, model: effectiveModel(adapter.model),
+          ...(reset ? { clear: true } : { amount: input.value }),
+        });
+        configuration.costs = await result.json();
+        delete input.dataset.model;
+        showPrices(configuration.costs);
+        showStatus("model", "Tariff saved.");
+      } catch (error) { showStatus("model", error.message); }
+      finally { save.disabled = clear.disabled = false; }
+    }
+    save.addEventListener("click", () => changeRate(false));
+    clear.addEventListener("click", () => changeRate(true));
+    const row = modelNode("div", "", "model-rate-edit");
+    row.append(label, save);
+    if (provider === "elevenlabs") row.append(clear);
+    box.append(row);
+    if (provider === "inworld") {
+      const link = modelNode("a", "Official pricing ↗");
+      link.href = configuration.model_registry.providers.inworld.pricing_url;
+      link.target = "_blank"; link.rel = "noopener noreferrer";
+      box.append(link);
+    }
+  }
+  return box;
+}
+
+function renderModelCards() {
+  const parent = el("model-cards");
+  const expanded = new Set([...parent.querySelectorAll("details[open]")].map((node) => node.dataset.component));
+  modelPriceControls = [];
+  const cards = [];
+  for (const [component, route] of Object.entries(configuration.model_registry.routes)) {
+    const providers = Object.keys(route.adapters);
+    const provider = route.selector ? modelDraft[route.selector] : providers[0];
+    const adapter = route.adapters[provider];
+    const card = modelNode("article", "", "panel model-card");
+    const heading = modelNode("div", "", "heading-row");
+    heading.append(modelNode("h3", route.label));
+    card.append(heading);
+    const row = modelNode("div", "", "setting-row");
+    const label = modelNode("label", "Provider");
+    const select = modelNode("select");
+    select.id = "provider-" + component; label.htmlFor = select.id;
+    for (const id of providers) select.append(option(id, providerLabel(id)));
+    select.value = provider; select.disabled = providers.length === 1;
+    select.addEventListener("change", () => {
+      modelDraft[route.selector] = select.value;
+      renderModelCards();
+    });
+    row.append(label, select);
+    card.append(row, ...adapter.fields.map(buildModelField), rateControls(component, provider, adapter));
+    const fallback = route.fallback;
+    if (fallback && !fallback.hide_for?.includes(provider)) {
+      const always = fallback.always_for?.includes(provider);
+      const details = modelNode("details", "", "model-fallback");
+      details.dataset.component = component;
+      details.open = expanded.has(component);
+      const enabled = always || modelDraft[fallback.enabled];
+      details.append(modelNode("summary", "Fallback · " + (enabled ? providerLabel(fallback.provider) : "Off")));
+      details.append(modelNode("p", fallback.note, "muted"));
+      if (!always) {
+        const toggle = modelNode("label", "Enable fallback", "setting-row");
+        const check = modelNode("input");
+        check.type = "checkbox"; check.checked = enabled;
+        check.addEventListener("change", () => {
+          modelDraft[fallback.enabled] = check.checked;
+          renderModelCards();
+        });
+        toggle.append(check); details.append(toggle);
+      }
+      if (enabled) details.append(...fallback.fields.map(buildModelField),
+        rateControls(component, fallback.provider, fallback));
+      card.append(details);
+    }
+    cards.push(card);
+  }
+  parent.replaceChildren(...cards);
+  updateModelPrices();
+}
+
+function renderModelSettings(settings) {
+  modelDraft = {};
+  for (const route of Object.values(configuration.model_registry.routes)) {
+    if (route.selector) modelDraft[route.selector] = settings[route.selector];
+    for (const adapter of [...Object.values(route.adapters), route.fallback].filter(Boolean)) {
+      for (const field of adapter.fields) modelDraft[field.key] = settings[field.key];
+      if (adapter.enabled) modelDraft[adapter.enabled] = settings[adapter.enabled];
+    }
+  }
+  renderModelCards();
+}
+
+function modelSettingsBody() {
+  return Object.fromEntries(Object.entries(modelDraft).map(([key, value]) =>
+    [key, typeof value === "string" ? value.trim() : value]));
+}
+
+function renderProviderPrices() {
+  if (!configuration.model_registry) return;
+  for (const provider of ["openai", "elevenlabs"]) {
+    const entry = configuration.costs?.providers?.[provider] || {};
+    const key = provider === "openai" ? configuration.costs.admin_key : configuration.speech_keys?.[provider];
+    let message = entry.error ? entry.error + " · Last rates retained."
+      : entry.synced ? "Last sync: " + priceTime.format(new Date(entry.synced)) + " UTC"
+      : !key ? "Add a key to sync prices." : "Waiting for first sync.";
+    if (provider === "elevenlabs" && entry.synced && !entry.error) {
+      if (!entry.metadata?.observed_models) message += " · No billed STT data in the last month.";
+      if (entry.metadata?.plan) message += " · Plan: " + entry.metadata.plan;
+      for (const field of ["models_status", "subscription_status"]) {
+        if (entry.metadata?.[field]) message += " · " + entry.metadata[field];
+      }
+    }
+    el(provider + "-price-status").textContent = message;
+    const button = document.querySelector('[data-price-refresh="' + provider + '"]');
+    if (button) button.disabled = !key || configuration.demo;
+  }
+  el("inworld-plan").value = configuration.settings.inworld_plan;
+  for (const provider of ["elevenlabs", "inworld"]) {
+    const data = configuration.costs?.providers?.[provider] || {};
+    const component = provider === "elevenlabs" ? "stt" : "tts";
+    const models = [...new Set((data.prices || []).map((row) => row.model))];
+    const rows = models.map((model) => {
+      const rates = modelRates(provider, component, model);
+      if (!rates.length) return null;
+      return modelNode("div", model + " · " + rateText(provider, model, rates) +
+        " · " + rates[0].observed.slice(0, 10), "provider-rate-row");
+    }).filter(Boolean);
+    el(provider + "-price-list").replaceChildren(...rows);
+  }
+}
+
+async function syncModelPrices(button) {
+  button.disabled = true;
+  try {
+    const response = await post("provider-prices/" + button.dataset.priceRefresh, { refresh: true });
+    configuration.costs = await response.json();
+    showPrices(configuration.costs);
+    showStatus("secrets", "Price sync completed.");
+  } catch (error) { showStatus("secrets", error.message); }
+  finally { button.disabled = false; }
+}

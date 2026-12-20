@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+from datetime import UTC, datetime
 from math import ceil
 from time import monotonic
 from urllib.parse import urlencode
@@ -12,6 +13,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from .errors import AppError
+from .rates import SPEECH_METERS, price_row
 from .speech import (
     CONNECT_TIMEOUT,
     LOGGER,
@@ -40,12 +42,29 @@ def can_fallback(error):
     return not isinstance(error, AppError) or error.code != "spending_cap"
 
 
+def tariff_snapshot(store, provider, component, model, tariff, snapshot):
+    if snapshot is not None:
+        return snapshot
+    if tariff is None:
+        return store.speech_tariff(provider, component, model)
+    # Explicit tariffs are supported for legacy callers and transport fixtures.
+    kind, factor = SPEECH_METERS[provider, component]
+    return price_row(provider, component, model, kind, "legacy_configured", tariff / factor,
+                     datetime.now(UTC).isoformat(timespec="seconds"))
+
+
+def priced(snapshot, quantity):
+    return ceil(quantity * snapshot["micro_usd"]) if snapshot is not None else None
+
+
 class ElevenTranscriber:
     """One manual-commit STT connection per call; never commit an abandoned buffer twice."""
 
-    def __init__(self, store, key, mark, *, model, tariff, rate=16000):
+    def __init__(self, store, key, mark, *, model, tariff=None, snapshot=None, rate=16000):
         self.store, self.key, self.mark = store, key, mark
-        self.model, self.tariff, self.rate = model, tariff, rate
+        self.model, self.rate = model, rate
+        self.snapshot = tariff_snapshot(store, "elevenlabs", "stt", model, tariff, snapshot)
+        self.tariff = self.snapshot["micro_usd"] * 3600 if self.snapshot else None
         self.socket = self.reader = self.failure = self.receipt = self.pending = None
         self.resampler = Resampler(rate, ELEVEN_RATE) if rate != ELEVEN_RATE else None
         self.buffer = bytearray()
@@ -73,6 +92,8 @@ class ElevenTranscriber:
         started = monotonic()
         self.log("stt_connect_start")
         try:
+            if self.snapshot is None:
+                raise AppError("Set a price for this ElevenLabs model in Settings → Models.", 400)
             if not self.key:
                 raise AppError("Add an ElevenLabs API key in Settings.", 400)
             query = {"model_id": self.model, "audio_format": "pcm_16000",
@@ -144,7 +165,8 @@ class ElevenTranscriber:
             self.resampler = Resampler(self.rate, ELEVEN_RATE)
         # Hold enough for the bounded utterance (25s plus lead-in and tentative pause).
         self.receipt = self.store.reserve(
-            max(CALL_HOLD, ceil(self.tariff * 42 / 3600)), billing="transcription-reserved")
+            max(CALL_HOLD, priced(self.snapshot, 42) or 0), billing="transcription-reserved",
+            provider="elevenlabs", model=self.model)
 
     async def send(self, pcm, *, commit=False):
         if not self.available:
@@ -194,13 +216,14 @@ class ElevenTranscriber:
     def settle(self):
         if self.receipt is not None:
             seconds = self.streamed_bytes / (ELEVEN_RATE * 2)
-            cost = ceil(seconds * self.tariff / 3600)
+            cost = priced(self.snapshot, seconds)
             self.store.settle_external(
                 self.receipt, "elevenlabs", self.model,
-                {"seconds": seconds, "rate_micro_usd_per_hour": self.tariff},
-                cost, billing="transcription-estimate")
+                {"seconds": seconds}, cost, billing="transcription-estimate",
+                snapshot=self.snapshot)
             self.log("stt_usage", audio_ms=round(seconds * 1000), micro_usd=cost,
-                     usd_per_hour=self.tariff / 1e6, estimated=True)
+                     usd_per_hour=self.tariff / 1e6 if self.tariff is not None else None,
+                     estimated=True)
             self.receipt = None
 
     async def close(self):
@@ -218,9 +241,9 @@ class ElevenTranscriber:
             self.log("stt_closed")
 
 
-async def eleven_replay(store, key, audio, mark, *, model, tariff):
+async def eleven_replay(store, key, audio, mark, *, model, tariff=None, snapshot=None):
     """A whole buffered request after speech resumes or a live connection fails."""
-    stt = ElevenTranscriber(store, key, mark, model=model, tariff=tariff)
+    stt = ElevenTranscriber(store, key, mark, model=model, tariff=tariff, snapshot=snapshot)
     try:
         await stt.open()
         if not stt.available:
@@ -235,8 +258,11 @@ async def eleven_replay(store, key, audio, mark, *, model, tariff):
 class InworldSpeech:
     """Bidirectional TTS using one context per reply and flushes at sentence boundaries."""
 
-    def __init__(self, store, key, mark=None, *, model, voice, tariff, max_seconds):
-        self.store, self.key, self.model, self.voice, self.tariff = store, key, model, voice, tariff
+    def __init__(self, store, key, mark=None, *, model, voice, max_seconds,
+                 tariff=None, snapshot=None):
+        self.store, self.key, self.model, self.voice = store, key, model, voice
+        self.snapshot = tariff_snapshot(store, "inworld", "tts", model, tariff, snapshot)
+        self.tariff = self.snapshot["micro_usd"] * 1e6 if self.snapshot else None
         self.mark = mark or self.log
         self.id = uuid4().hex[:16]
         self.socket = None
@@ -258,6 +284,8 @@ class InworldSpeech:
         started = monotonic()
         self.note("tts_connect_start", timeout_ms=CONNECT_TIMEOUT * 1000)
         try:
+            if self.snapshot is None:
+                raise AppError("Set a price for this Inworld model in Settings → Models.", 400)
             if not self.key:
                 raise AppError("Add an Inworld API key in Settings.", 400)
             self.socket = await connect(
@@ -296,7 +324,8 @@ class InworldSpeech:
         text = str(script) + " "
         submitted_chars = len(text.encode("utf-16-le")) // 2
         receipt = self.store.reserve(
-            max(CALL_HOLD, ceil(submitted_chars * self.tariff / 1e6)), billing="speech-reserved")
+            max(CALL_HOLD, priced(self.snapshot, submitted_chars) or 0), billing="speech-reserved",
+            provider="inworld", model=self.model)
         started = monotonic()
         pcm = used = 0
         first_ms = None
@@ -343,13 +372,14 @@ class InworldSpeech:
             # estimate the submitted characters if there is no complete usage report.
             estimated = not (complete and reported and used > 0)
             chars = max(used, submitted_chars if requested else 0) if estimated else used
-            cost = ceil(chars * self.tariff / 1e6)
+            cost = priced(self.snapshot, chars)
             self.store.settle_external(
                 receipt, "inworld", self.model,
-                {"characters": chars, "rate_micro_usd_per_million": self.tariff}, cost,
-                billing="speech-estimate" if estimated else "speech")
+                {"characters": chars}, cost, billing="speech-estimate" if estimated else "speech",
+                snapshot=self.snapshot)
             self.note("tts_usage", segment=number, characters=chars, micro_usd=cost,
-                      usd_per_million=self.tariff / 1e6, estimated=estimated)
+                      usd_per_million=self.tariff / 1e6 if self.tariff is not None else None,
+                      estimated=estimated)
         self.note("tts_segment_finished", segment=number, chars=len(text), first_audio_ms=first_ms,
                   audio_ms=pcm * 500 // SPEECH_RATE, ms=ms(started))
         return pcm
@@ -386,7 +416,9 @@ class InworldSpeech:
 
 async def inworld_reply(store, key, reply, emit, *, settings, max_seconds):
     speech = InworldSpeech(store, key, model=settings["inworld_tts_model"],
-                          voice=settings["inworld_voice"], tariff=settings["inworld_tts_rate"],
+                          voice=settings["inworld_voice"],
+                          snapshot=store.speech_tariff("inworld", "tts",
+                                                      settings["inworld_tts_model"]),
                           max_seconds=max_seconds)
     try:
         await speech.open()

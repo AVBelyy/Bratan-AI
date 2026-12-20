@@ -200,7 +200,12 @@ class OpenAIProvider:
 
     def _search_web(self, query: str, *, location=None) -> dict:
         settings = self.store.settings()
-        model = settings["model"]
+        model = settings["web_search_model"]
+        if model == "inherit":
+            model = settings["model"]
+        effort = settings["web_search_effort"]
+        if effort == "inherit":
+            effort = settings["effort"]
         key = self.store.require_key()
         # Build a fresh request. Nothing from the home session (including its system prompt or
         # cached prefix) is copied. The model can only search the public web in this request.
@@ -220,8 +225,8 @@ class OpenAIProvider:
             "store": False,
             "stream": True,
         }
-        if settings["effort"] != "default":
-            body["reasoning"] = {"effort": settings["effort"]}
+        if effort != "default":
+            body["reasoning"] = {"effort": effort}
         if location:
             if location.user_location:
                 body["tools"][0]["user_location"] = {
@@ -242,7 +247,8 @@ class OpenAIProvider:
             )
         fee_hold = max(CALL_HOLD, self.store.cost(WEB_SEARCH_MODEL, {"calls": 1}) or 0)
         text_receipt, search_receipt = self.store.reserve_together(
-            (CALL_HOLD, ""), (fee_hold * WEB_TOOL_LIMIT, "web-search"),
+            (CALL_HOLD, "", "openai", model, "web_search"),
+            (fee_hold * WEB_TOOL_LIMIT, "web-search", "openai", WEB_SEARCH_MODEL, "web_search"),
         )
         response, observed = {}, set()
         started = False
@@ -330,7 +336,7 @@ class OpenAIProvider:
         )
         if size > (1_500_000 if has_image else 256_000):
             raise AppError("The conversation is too long. Start a new chat and try again.", 413)
-        receipt = self.store.reserve(IMAGE_CALL_HOLD if has_image else CALL_HOLD)
+        receipt = self.store.reserve(IMAGE_CALL_HOLD if has_image else CALL_HOLD, model=model)
         if debug:
             yield DebugFrame("OpenAI Responses request", body)
         events = EventStream(self._events(key, body))

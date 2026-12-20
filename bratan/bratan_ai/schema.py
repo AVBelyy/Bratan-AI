@@ -243,8 +243,54 @@ def former_default_prompts(db) -> None:
         db.execute("DELETE FROM setting WHERE name='text_prompt'")
 
 
+def provider_prices(db) -> None:
+    """Separate provider identity, metering and price provenance without repricing history."""
+    add_column(db, "usage", "provider", "TEXT")
+    add_column(db, "usage", "component", "TEXT")
+    add_column(db, "usage", "rate_snapshot", "TEXT")
+    db.execute("""UPDATE usage SET provider=CASE
+        WHEN price_source IN ('elevenlabs','inworld') THEN price_source
+        WHEN model IS NOT NULL OR price_source IN ('openai','builtin') THEN 'openai'
+        ELSE NULL END,
+        component=CASE
+        WHEN billing='web-search' THEN 'web_search'
+        WHEN billing LIKE 'transcription%' THEN 'stt'
+        WHEN billing LIKE 'speech%' THEN 'tts'
+        WHEN billing LIKE 'voice%' OR voice_seconds IS NOT NULL THEN 'audio_llm'
+        ELSE 'llm' END""")
+    db.execute("""UPDATE usage SET price_source=CASE
+        WHEN price_source='openai' THEN 'openai_costs'
+        WHEN price_source IN ('elevenlabs','inworld') THEN 'legacy_configured'
+        ELSE price_source END""")
+    db.execute("""CREATE TABLE IF NOT EXISTS model_price (
+        provider TEXT NOT NULL, component TEXT NOT NULL, model TEXT NOT NULL,
+        kind TEXT NOT NULL, source TEXT NOT NULL, scope TEXT NOT NULL,
+        micro_usd REAL NOT NULL, line_item TEXT NOT NULL, observed TEXT NOT NULL,
+        PRIMARY KEY(provider, component, model, kind, source, scope)
+    )""")
+    db.execute("""INSERT OR IGNORE INTO model_price
+        SELECT 'openai', '*', model, kind, 'openai_costs', '', micro_usd, line_item, observed
+        FROM price""")
+    # Preserve the tariff that was configured on the existing model only; never apply it to
+    # another model. Automatic rates outrank this migration fallback.
+    from .settings import SETTINGS
+    values = dict(db.execute("SELECT name,value FROM setting"))
+    for provider, component, model_key, rate_key, kind, factor, scope in (
+        ("elevenlabs", "stt", "eleven_stt_model", "eleven_stt_rate", "seconds", 3600, ""),
+        ("inworld", "tts", "inworld_tts_model", "inworld_tts_rate", "characters", 1_000_000,
+         "on_demand"),
+    ):
+        if rate_key not in values and values.get(f"{component}_provider") != provider:
+            continue
+        model = SETTINGS[model_key].load(values.get(model_key))
+        rate = SETTINGS[rate_key].load(values.get(rate_key)) / factor
+        db.execute("""INSERT OR IGNORE INTO model_price VALUES (?,?,?,?,?,?,?,?,?)""",
+                   (provider, component, model, kind, "legacy_configured", scope, rate,
+                    model, datetime.now(UTC).isoformat(timespec="seconds")))
+
+
 MIGRATIONS = (baseline, trace_blobs, thread_spending, openai_prices, turn_spending,
-              review_observations, voice_reserves, former_default_prompts)
+              review_observations, voice_reserves, former_default_prompts, provider_prices)
 
 
 def migrate(db) -> int:

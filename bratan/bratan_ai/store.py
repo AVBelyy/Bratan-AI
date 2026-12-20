@@ -10,11 +10,12 @@ from pathlib import Path
 
 from .errors import AppError
 from .prompts import TEXT_PROMPT
+from .rates import SOURCE_ORDER, SPEECH_METERS, component_for, dated_alias, price_row, valid_rate
 from .schema import migrate
 from .settings import DEFAULT_MODELS, SETTINGS
 from .vault import Vault
 
-NO_KEY = "Add an OpenAI API key in Settings → OpenAI first."
+NO_KEY = "Add an OpenAI API key in Settings → Providers first."
 
 # What a call holds toward the spending caps while it runs, and afterwards until OpenAI's price
 # for what it used is known: one cent, or ten for a call that sends images. A hold is not a price:
@@ -277,118 +278,176 @@ class Store:
     def clear_admin_key(self) -> None:
         self.admin_vault.clear()
         with self.connect() as db:
-            db.execute("DELETE FROM setting WHERE name='costs_error'")
+            db.execute("DELETE FROM setting WHERE name IN ('costs_error', 'price_error.openai')")
         self._changed("setting", "admin_key")
 
-    def _price_book(self) -> dict:
+    def _price_book(self) -> list[dict]:
         def load():
-            book = {}
             with self.connect() as db:
-                for model, kind, micro_usd, observed in db.execute(
-                    "SELECT model, kind, micro_usd, observed FROM price"
-                ):
-                    book.setdefault(model, {})[kind] = (micro_usd, observed)
-            return book
+                return [dict(row) for row in db.execute("SELECT * FROM model_price")]
+        return self._cached("model_price", load)
 
-        return self._cached("price", load)
+    def rate_rows(self, provider: str, component: str, model: str, *, plan=None) -> list[dict]:
+        """Select rates for the actual billing provider, component, model and account plan.
+        Only OpenAI dated snapshots may share a price with their exact alias."""
+        if not model:
+            return []
+        if provider == "inworld" and plan is None:
+            plan = self.settings()["inworld_plan"]
+        candidates = [
+            row for row in self._price_book()
+            if row["provider"] == provider and row["component"] in (component, "*")
+            and (not row["scope"] or row["scope"] == plan)
+            and (row["model"] == model or (provider == "openai"
+                 and dated_alias(row["model"]) == dated_alias(model)))
+        ]
+        # Never combine the prices of unrelated model variants, or mix different dated
+        # snapshots. Use an exact model when present, otherwise the latest billed alias.
+        if candidates and not any(row["model"] == model for row in candidates):
+            billed = max(candidates, key=lambda row: row["observed"])["model"]
+        else:
+            billed = model
+        by_kind = {}
+        for row in sorted(candidates, key=lambda row: (
+            SOURCE_ORDER.get(row["source"], 99), row["component"] == "*",
+            row["model"] != model,
+        )):
+            if row["model"] == billed:
+                by_kind.setdefault(row["kind"], row)
+        return list(by_kind.values())
 
-    def _billed_as(self, model: str) -> str | None:
-        """The model whose charges price this one: itself, or the latest billed of its dated
-        snapshots or alias, since a snapshot and its alias are one product."""
-        book = self._price_book()
-        if model in book:
-            return model
-        related = [name for name in book
-                   if name.startswith(model + "-") or model.startswith(name + "-")]
-        return max(related, key=lambda name: max(seen for _, seen in book[name].values()),
-                   default=None)
-
-    def _rates(self, model: str) -> dict[str, float]:
-        """OpenAI's price per unit for each kind a model bills, in micro-USD."""
-        billed = self._billed_as(model)
-        return {kind: micro_usd for kind, (micro_usd, _) in self._price_book()[billed].items()} \
-            if billed else {}
-
-    def cost(self, model: str | None, quantities: dict | list[dict]) -> int | None:
-        """What a call used, at OpenAI's prices, in micro-USD; None until OpenAI has priced it.
-
-        `quantities` maps kinds ("input", "audio_output", "seconds" …) to amounts. A call that
-        OpenAI may bill in more than one way (by tokens or by duration) lists one map per way,
-        preferred first: the first that OpenAI's prices cover in full counts."""
+    def quote(self, provider, component, model, quantities):
+        """Return (micro-USD, immutable price evidence) for the first fully priced meter set."""
+        rows = {row["kind"]: row for row in self.rate_rows(provider, component, model)}
         options = quantities if isinstance(quantities, list) else [quantities]
-        rates = self._rates(model) if model else {}
         for option in options:
-            total = 0.0
+            total, applied = 0.0, {}
             for kind, amount in option.items():
                 if not amount:
                     continue
-                rate = next((rates[name] for name in price_kinds(kind) if name in rates), None)
-                if rate is None:
+                kinds = price_kinds(kind) if provider == "openai" else [kind]
+                row = next((rows[name] for name in kinds if name in rows), None)
+                if row is None:
                     break
-                total += amount * rate
+                total += amount * row["micro_usd"]
+                applied[kind] = row
             else:
-                return round(total)
-        return None if options else 0
+                return round(total), applied
+        return (None, {}) if options else (0, {})
+
+    def cost(self, model: str | None, quantities: dict | list[dict]) -> int | None:
+        """Compatibility helper for OpenAI's model/tool quotes."""
+        return self.quote("openai", "*", model, quantities)[0]
+
+    def speech_tariff(self, provider, component, model, *, plan=None):
+        """A snapshot selected once per call, including the exact unit rate and provenance."""
+        kind, _ = SPEECH_METERS[provider, component]
+        return next((dict(row) for row in self.rate_rows(provider, component, model, plan=plan)
+                     if row["kind"] == kind), None)
+
+    def save_provider_prices(self, provider, prices, synced=None, *, metadata=None):
+        """Refresh only this source's rates. Existing settled receipts are immutable."""
+        rows = list(prices)
+        if any(row["provider"] != provider or not valid_rate(row["micro_usd"]) for row in rows):
+            raise ValueError("Invalid provider prices.")
+        with self.connect() as db:
+            db.executemany("""INSERT OR REPLACE INTO model_price VALUES (
+                :provider,:component,:model,:kind,:source,:scope,:micro_usd,:line_item,:observed
+            )""", rows)
+            if synced is not None:
+                db.executemany("INSERT OR REPLACE INTO setting VALUES (?,?)", (
+                    (f"price_sync.{provider}", synced), (f"price_error.{provider}", ""),
+                    (f"price_metadata.{provider}", json.dumps(metadata or {})),
+                ))
+        self._changed("model_price", "setting")
+        return self.reprice(provider)
+
+    def manual_price(self, provider, component, model, amount=None):
+        """A manual override belongs to exactly one model and meter. None restores automatic."""
+        kind, factor = SPEECH_METERS[provider, component]
+        scope = self.settings()["inworld_plan"] if provider == "inworld" else ""
+        if amount is not None:
+            return self.save_provider_prices(provider, [price_row(
+                provider, component, model, kind, "manual", amount / factor,
+                datetime.now(UTC).isoformat(timespec="seconds"), scope=scope,
+            )])
+        with self.connect() as db:
+            db.execute("""DELETE FROM model_price WHERE provider=? AND component=?
+                AND model=? AND kind=? AND scope=? AND source='manual'""",
+                       (provider, component, model, kind, scope))
+        self._changed("model_price")
 
     def save_prices(self, prices: list[dict], synced: str) -> int:
-        """Keep OpenAI's latest prices and price the receipts that waited for them; return how
-        many were priced. A model OpenAI has not billed lately keeps its last price."""
+        """Import the OpenAI Costs adapter's prices into the shared rate book."""
+        # Keep the old table current for a possible source rollback.
         with self.connect() as db:
-            db.executemany(
-                "INSERT OR REPLACE INTO price "
-                "VALUES (:model, :kind, :micro_usd, :line_item, :observed)",
-                prices,
-            )
+            db.executemany("INSERT OR REPLACE INTO price VALUES "
+                           "(:model,:kind,:micro_usd,:line_item,:observed)", prices)
             db.executemany("INSERT OR REPLACE INTO setting VALUES (?, ?)",
                            (("costs_synced", synced), ("costs_error", "")))
-        self._changed("price", "setting")
-        return self.reprice()
+        self._changed("setting")
+        return self.save_provider_prices("openai", [
+            {**row, "provider": "openai", "component": "*", "source": "openai_costs", "scope": ""}
+            for row in prices
+        ], synced)
 
     def costs_failed(self, message: str) -> None:
-        with self.connect() as db:
-            db.execute("INSERT OR REPLACE INTO setting VALUES ('costs_error', ?)", (message,))
-        self._changed("setting")
+        self.save_settings(costs_error=message, **{"price_error.openai": message})
 
-    def reprice(self) -> int:
-        """Price the receipts that waited for OpenAI's prices; return how many were priced."""
+    def pricing_failed(self, provider, message):
+        self.save_settings(**{f"price_error.{provider}": message})
+
+    def reprice(self, provider="openai") -> int:
+        """Price only waiting receipts for this provider, not historic settled charges."""
         with self.connect() as db:
             waiting = db.execute("""
-                SELECT id, model, quantities FROM usage
+                SELECT id, model, component, quantities FROM usage
                 WHERE settled=1 AND price_source IS NULL AND quantities IS NOT NULL
-            """).fetchall()
-            costs = ((self.cost(row["model"], json.loads(row["quantities"])), row["id"])
-                     for row in waiting)
-            priced = [(cost, receipt) for cost, receipt in costs if cost is not None]
-            db.executemany(
-                "UPDATE usage SET micro_usd=?, price_source='openai' "
-                "WHERE id=? AND price_source IS NULL",
-                priced,
-            )
+                AND provider=?
+            """, (provider,)).fetchall()
+            priced = []
+            for row in waiting:
+                cost, snapshot = self.quote(provider, row["component"] or "*",
+                                            row["model"], json.loads(row["quantities"]))
+                if cost is not None:
+                    source = next(iter(snapshot.values()), {}).get("source", "no_usage")
+                    priced.append((cost, source, json.dumps(snapshot), row["id"]))
+            db.executemany("""UPDATE usage SET micro_usd=?, price_source=?, rate_snapshot=?
+                WHERE id=? AND price_source IS NULL""", priced)
         return len(priced)
 
-    def prices(self) -> dict:
-        """OpenAI's prices as last read, when, and how many receipts still wait for one.
-
-        `prices` holds every model OpenAI billed the organization for lately; `models` lists the
-        models Bratan is set to use, each with the prices that apply to it, if any."""
+    def provider_prices(self) -> dict:
+        """Price evidence and independent refresh status, with no credentials."""
+        from .model_registry import PROVIDERS
         values = self._values()
-        with self.connect() as db:
-            rows = [dict(row) for row in db.execute(
-                "SELECT model, kind, micro_usd, line_item, observed FROM price ORDER BY model, kind"
-            )]
-            unpriced = db.execute(
-                "SELECT COUNT(*) FROM usage WHERE settled=1 AND price_source IS NULL"
-            ).fetchone()[0]
+        rows = self._price_book()
+        return {provider: {
+            "synced": values.get(f"price_sync.{provider}") or (
+                values.get("costs_synced") if provider == "openai" else None),
+            "error": values.get(f"price_error.{provider}") or (
+                (values.get("costs_error") or None) if provider == "openai" else None),
+            "metadata": json.loads(values.get(f"price_metadata.{provider}", "{}")),
+            "prices": [row for row in rows if row["provider"] == provider],
+        } for provider in PROVIDERS}
+
+    def prices(self) -> dict:
+        """Legacy OpenAI view plus the shared provider rate book."""
+        providers = self.provider_prices()
         current = self.settings()
+        rows = providers["openai"]["prices"]
         models = []
         for setting in DEFAULT_MODELS:
             model = current[setting]
-            billed = self._billed_as(model)
-            models.append({"setting": setting, "model": model, "billed_as": billed,
-                           "prices": [row for row in rows if row["model"] == billed]})
-        return {"synced": values.get("costs_synced") or None,
-                "error": values.get("costs_error") or None, "prices": rows, "models": models,
-                "unpriced": unpriced}
+            matches = self.rate_rows("openai", "*", model)
+            models.append({"setting": setting, "model": model,
+                           "billed_as": matches[0]["model"] if matches else None,
+                           "prices": matches})
+        with self.connect() as db:
+            unpriced = db.execute(
+                "SELECT COUNT(*) FROM usage WHERE settled=1 AND price_source IS NULL"
+            ).fetchone()[0]
+        return {"synced": providers["openai"]["synced"], "error": providers["openai"]["error"],
+                "prices": rows, "models": models, "unpriced": unpriced, "providers": providers}
 
     def usage(self) -> dict:
         now = datetime.now(UTC)
@@ -427,7 +486,8 @@ class Store:
                 "SELECT name, value FROM setting WHERE name IN ('daily', 'monthly')"
             ))
             receipts = [tuple(row) for row in db.execute(f"""
-                SELECT created, micro_usd, input_tokens, output_tokens, {CATEGORY}, model FROM usage
+                SELECT created, micro_usd, input_tokens, output_tokens, {CATEGORY}, model,
+                    provider, component, price_source FROM usage
                 WHERE created >= ? AND created < ?
                 ORDER BY created, id
             """, (month.isoformat(), next_month.isoformat()))]
@@ -452,17 +512,19 @@ class Store:
                 "start": month.isoformat(), "end": next_month.isoformat(),
                 "limit": SETTINGS["monthly"].load(caps.get("monthly")),
             },
-            "receipts": receipts,
+            "receipts": [row[:6] for row in receipts],
+            "metered_receipts": receipts,
         }
 
-    def reserve(self, amount: int = CALL_HOLD, *, billing: str = "") -> int:
+    def reserve(self, amount: int = CALL_HOLD, *, billing: str = "", provider="openai",
+                model=None, component=None) -> int:
         """Hold an amount within the caps, charged to the current conversation (SPENDING)."""
-        return self.reserve_together((amount, billing))[0]
+        return self.reserve_together((amount, billing, provider, model, component))[0]
 
-    def reserve_together(self, *holds: tuple[int, str]) -> list[int]:
+    def reserve_together(self, *holds: tuple) -> list[int]:
         """Reserve all the components of one API request or leave no outstanding hold."""
         now = datetime.now(UTC)
-        amount = sum(hold for hold, _ in holds)
+        amount = sum(hold[0] for hold in holds)
         caps = self._values()
         tab = SPENDING.get()
         # The tab's lock outlasts the commit, so assign() updates only receipts that exist.
@@ -473,11 +535,13 @@ class Store:
                     raise AppError(f"The {name} spending cap was reached.", 429,
                                    code="spending_cap")
             receipts = []
-            for hold, billing in holds:
+            for hold, billing, *identity in holds:
+                provider, model, component = identity or ("openai", None, None)
                 receipt = db.execute(
-                    "INSERT INTO usage (created, micro_usd, billing, thread_id, turn_id) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (now.isoformat(), hold, billing, tab and tab.thread_id, tab and tab.turn_id),
+                    "INSERT INTO usage (created, micro_usd, billing, thread_id, turn_id, "
+                    "provider, model, component) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (now.isoformat(), hold, billing, tab and tab.thread_id, tab and tab.turn_id,
+                     provider, model, component or component_for(billing)),
                 ).lastrowid
                 assert receipt is not None
                 receipts.append(receipt)
@@ -518,14 +582,13 @@ class Store:
         """, ids):
             spent.setdefault(thread_id, {})[category] = amount
         models = {}
-        for thread_id, model, source, amount in db.execute(f"""
-            SELECT thread_id, model, price_source, SUM(micro_usd) FROM usage
+        for thread_id, model, provider, amount in db.execute(f"""
+            SELECT thread_id, model, provider, SUM(micro_usd) FROM usage
             WHERE thread_id IN ({",".join("?" * len(ids))})
                 AND settled=1 AND price_source IS NOT NULL AND model IS NOT NULL
-            GROUP BY thread_id, model, price_source
+            GROUP BY thread_id, model, provider
         """, ids):
-            provider = source if source in ("elevenlabs", "inworld") else "openai"
-            name = f"{provider}/{model}"
+            name = f"{provider or 'unknown'}/{model}"
             group = models.setdefault(thread_id, {})
             group[name] = group.get(name, 0) + amount
         return [{**thread, "spending": spent.get(thread["id"], {}),
@@ -541,36 +604,48 @@ class Store:
 
     def settle_usage(self, receipt: int, model: str, quantities: dict | list[dict], *,
                      billing: str | None = None, tokens: tuple | None = None,
-                     unpriced_hold: int | None = None) -> None:
-        """Record what a call used, as OpenAI reported it, and price it at OpenAI's prices.
-
-        A call OpenAI has not priced yet keeps its hold toward the caps until a later refresh of
-        the prices covers it (see reprice)."""
+                     unpriced_hold: int | None = None, provider="openai",
+                     component=None) -> None:
+        """Settle normalized measurements with the correct provider's prices."""
         options = quantities if isinstance(quantities, list) else [quantities]
         options = [{kind: amount for kind, amount in option.items() if amount}
                    for option in options]
-        cost = self.cost(model, options)
         input_tokens, output_tokens, cache_read, cache_write = tokens or (None, None, 0, 0)
         with self.connect() as db:
+            prior = db.execute("SELECT billing,component FROM usage WHERE id=?",
+                               (receipt,)).fetchone()
+            if not prior:
+                return
+            component = component or (component_for(billing) if billing else prior["component"])
+            component = component or component_for(prior["billing"])
+            # A search-model reservation remains web_search even on an estimated token report.
+            if prior["component"] == "web_search":
+                component = "web_search"
+            cost, snapshot = self.quote(provider, component, model, options)
+            source = next(iter(snapshot.values()), {}).get("source", "no_usage")
             db.execute("""
                 UPDATE usage SET settled=1, model=?, quantities=?, billing=COALESCE(?, billing),
-                    micro_usd=COALESCE(?, ?, micro_usd), price_source=?,
-                    input_tokens=COALESCE(?, input_tokens),
+                    micro_usd=COALESCE(?, ?, micro_usd), price_source=?, provider=?, component=?,
+                    rate_snapshot=?, input_tokens=COALESCE(?, input_tokens),
                     output_tokens=COALESCE(?, output_tokens),
                     cache_read_tokens=?, cache_write_tokens=?
                 WHERE id=? AND settled=0
             """, (model, json.dumps(options), billing, cost, unpriced_hold,
-                  None if cost is None else "openai", input_tokens, output_tokens,
-                  cache_read, cache_write, receipt))
+                  None if cost is None else source, provider, component, json.dumps(snapshot),
+                  input_tokens, output_tokens, cache_read, cache_write, receipt))
 
     def settle_external(self, receipt: int, provider: str, model: str, quantity: dict,
-                        cost: int, *, billing: str) -> None:
-        """Price external speech at its configured tariff, never at OpenAI's prices."""
+                        cost: int | None, *, billing: str, snapshot=None) -> None:
+        """Settle external speech at the snapshot selected when the request was dispatched."""
+        component = component_for(billing)
+        source = (snapshot or {}).get("source", "legacy_configured") if cost is not None else None
         with self.connect() as db:
             db.execute("""
-                UPDATE usage SET settled=1, model=?, quantities=?, billing=?, micro_usd=?,
-                    price_source=? WHERE id=? AND settled=0
-            """, (model, json.dumps([quantity]), billing, cost, provider, receipt))
+                UPDATE usage SET settled=1, model=?, quantities=?, billing=?,
+                    micro_usd=COALESCE(?,micro_usd), price_source=?, provider=?, component=?,
+                    rate_snapshot=? WHERE id=? AND settled=0
+            """, (model, json.dumps([quantity]), billing, cost, source, provider, component,
+                  json.dumps({snapshot["kind"]: snapshot}) if snapshot else None, receipt))
 
     def settle(self, receipt: int, input_tokens: int, output_tokens: int,
                cache_read: int | None = None, cache_write: int | None = None,

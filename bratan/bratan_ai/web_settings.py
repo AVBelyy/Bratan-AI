@@ -8,6 +8,8 @@ from starlette.responses import JSONResponse, Response
 
 from .costs import CostsError, check_key
 from .errors import AppError
+from .model_registry import ROUTES, model_registry
+from .rates import SPEECH_METERS
 from .runtime import Runtime, json_body, runtime
 from .settings import CHECKED, EFFORTS, SETTINGS, bounds
 from .speech import check_voice
@@ -29,6 +31,7 @@ async def overview(request: Request) -> Response:
     return JSONResponse({
         "demo": app.demo, "model": current["model"],
         "efforts": EFFORTS, "settings": current, "limits": bounds(),
+        "model_registry": model_registry(),
         "web_search_location": location.preview() if location else None,
         "has_key": app.store.has_key(),
         "speech_keys": {provider: app.store.has_speech_key(provider)
@@ -129,12 +132,21 @@ async def settings(request: Request) -> Response:
             if "reply_voice" in body:
                 changed["reply_voice"] = reply_voice
     if not app.demo:
-        for field in ("stt_provider", "tts_provider"):
+        for route in ROUTES.values():
+            field = route["selector"]
             provider = changed.get(field)
             if (provider and provider != "openai" and provider != prior[field]
                     and not app.store.has_speech_key(provider)):
                 raise AppError(f"Add the {provider} API key before selecting this provider.")
     app.store.save_settings(**changed)
+    # Old clients can still edit tariffs; record them against the selected model only.
+    current = app.store.settings()
+    for provider, component, model_key, rate_key in (
+        ("elevenlabs", "stt", "eleven_stt_model", "eleven_stt_rate"),
+        ("inworld", "tts", "inworld_tts_model", "inworld_tts_rate"),
+    ):
+        if rate_key in changed:
+            app.store.manual_price(provider, component, current[model_key], changed[rate_key])
     if update_location:
         await app.home.search_location.resolve(app.store)
     return await overview(request)
@@ -193,4 +205,26 @@ async def admin_key(request: Request) -> Response:
         await app.costs.refresh()
     else:
         raise AppError("Enter an OpenAI Admin key.")
+    return JSONResponse(costs_view(app))
+
+
+async def provider_prices(request: Request) -> Response:
+    """Manual model tariffs and explicit refresh of supported automatic sources."""
+    app = runtime(request)
+    provider = request.path_params["provider"]
+    body = await json_body(request)
+    if body.get("refresh") is True:
+        if provider not in ("openai", "elevenlabs") or app.costs is None:
+            raise AppError("This provider has no automatic price source.")
+        await app.costs.refresh_provider(provider)
+    else:
+        component = body.get("component")
+        if not isinstance(component, str) or (provider, component) not in SPEECH_METERS:
+            raise AppError("Unknown provider meter.")
+        model = SETTINGS["eleven_stt_model"].check(body.get("model"))
+        rate_key = "eleven_stt_rate" if provider == "elevenlabs" else "inworld_tts_rate"
+        amount = None if body.get("clear") is True else SETTINGS[rate_key].check(body.get("amount"))
+        if amount is None and provider == "inworld":
+            raise AppError("Inworld needs an explicit model tariff.")
+        app.store.manual_price(provider, component, model, amount)
     return JSONResponse(costs_view(app))

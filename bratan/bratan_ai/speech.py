@@ -369,7 +369,7 @@ class SpeechStream:
         # retried after its first audio was already played.
         limit = 2 * (280 + len(script) * 3)
         instructions, text = speech_request(script)
-        receipt = self.store.reserve(CALL_HOLD, billing="speech-reserved")
+        receipt = self.store.reserve(CALL_HOLD, billing="speech-reserved", model=self.model)
         pcm, used, requested, started, first_ms = 0, None, False, monotonic(), None
         stage, last_event, response_id = "send", None, None
         self.mark("tts_segment_start", segment=number, chars=len(script),
@@ -505,7 +505,7 @@ def _transcribe(store, key, pcm, rate, model):
         output.setparams((1, 2, rate, 0, "NONE", "not compressed"))
         output.writeframes(pcm)
     seconds = len(pcm) / (rate * 2)
-    receipt = store.reserve(CALL_HOLD, billing="transcription-reserved")
+    receipt = store.reserve(CALL_HOLD, billing="transcription-reserved", model=model)
     # What OpenAI reports it used, else the recording's duration.
     used, reported = [{"seconds": seconds}], False
     languages = store.settings()["languages"]

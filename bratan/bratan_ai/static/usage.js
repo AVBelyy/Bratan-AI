@@ -57,13 +57,31 @@ function spendingLines(summary = {}) {
 const usageModelPalette = ["#1685ad", "#8664c5", "#c67917", "#258968", "#7c8433", "#a86642", "#626cc7"];
 const usageModelColors = new Map();
 
-function cumulativeUsage(receipts, from, now) {
+const usageProviderLabels = {openai: "OpenAI", elevenlabs: "ElevenLabs", inworld: "Inworld"};
+const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", audio_llm: "Audio LLM"};
+let usageGroup = "model";
+let usageModelCollisions = new Set();
+
+function heldReceipt(row) {
+  return row.length >= 9 && (row[4] === "unpriced" || /_(?:reserved|unpriced)$/.test(row[4] || ""));
+}
+
+function usageReceiptId(row, group) {
+  const [, , , , , model, provider, component] = row;
+  if (group === "provider") return provider ? "provider:" + provider : "Other";
+  if (group === "component") return component ? "component:" + component : "Other";
+  if (!model) return "Other";
+  return provider ? "provider-model:" + provider + ":" + model : "model:" + model;
+}
+
+function cumulativeUsage(receipts, from, now, group = "model") {
   const points = [];
   const costs = {};
   let amount = 0;
-  for (const [time, cost, , , , model] of receipts) {
-    if (time < from || time > now) continue;
-    const id = model ? "model:" + model : "Other";
+  for (const row of receipts) {
+    const [time, cost] = row;
+    if (time < from || time > now || heldReceipt(row)) continue;
+    const id = usageReceiptId(row, group);
     amount += cost;
     costs[id] = (costs[id] ?? 0) + cost;
     const point = { time, amount, costs: { ...costs } };
@@ -75,9 +93,19 @@ function cumulativeUsage(receipts, from, now) {
 
 function usageSeriesStyle(id) {
   if (id === "Other") return { label: "Other", color: "#7b8794" };
-  if (id === "model:web_search") return { label: "web_search", color: "#bf577d" };
+  if (id === "model:web_search" || id.endsWith(":web_search") && id.startsWith("provider-model:"))
+    return { label: "web_search", color: "#bf577d" };
   if (!usageModelColors.has(id)) usageModelColors.set(id, usageModelPalette[usageModelColors.size % usageModelPalette.length]);
-  return { label: id.slice("model:".length), color: usageModelColors.get(id) };
+  const [prefix, ...parts] = id.split(":");
+  let label;
+  if (prefix === "provider-model") {
+    const provider = parts.shift();
+    const model = parts.join(":");
+    label = usageModelCollisions.has(model) ? model + " · " + (usageProviderLabels[provider] || provider) : model;
+  } else if (prefix === "provider") label = usageProviderLabels[parts[0]] || parts.join(":");
+  else if (prefix === "component") label = usageComponentLabels[parts[0]] || parts.join(":");
+  else label = parts.join(":");
+  return { label, color: usageModelColors.get(id) };
 }
 
 function usageBalance(limit, total) {
@@ -176,7 +204,7 @@ function createUsageChart(container) {
     button.className = className;
     button.textContent = label;
     button.setAttribute("aria-pressed", String(!hiddenSeries.has(id)));
-    if (id === "Other") button.title = "Includes receipts without a model and reservations";
+    if (id === "Other") button.title = "Includes settled receipts without a known identity";
     button.addEventListener("click", () => {
       if (hiddenSeries.has(id)) hiddenSeries.delete(id);
       else hiddenSeries.add(id);
@@ -209,7 +237,7 @@ function createUsageChart(container) {
     // Keep Other last and retain the same controls across refreshes when the series are unchanged.
     const ids = Object.keys(costs)
       .filter((id) => id !== "Other" && costs[id])
-      .sort((first, second) => first.localeCompare(second, "en-US"));
+      .sort((first, second) => usageSeriesStyle(first).label.localeCompare(usageSeriesStyle(second).label, "en-US"));
     if (costs.Other) ids.push("Other");
     if (ids.length === rows.length && ids.every((id, index) => rows[index].id === id)) return;
     const previous = new Map(rows.map((row) => [row.id, row]));
@@ -437,10 +465,16 @@ function renderUsage(period, { start, end, limit }, asOf, receipts) {
   const from = Date.parse(start);
   const until = Date.parse(end);
   const now = Math.min(until, asOf);
-  const points = cumulativeUsage(receipts, from, now);
+  const points = cumulativeUsage(receipts, from, now, usageGroup);
   const total = points.at(-1)?.amount ?? 0;
-  const fraction = limit ? total / limit : 0;
-  el(period + "-remaining").textContent = usageBalance(limit, total);
+  const held = receipts.filter((row) => row[0] >= from && row[0] <= now && heldReceipt(row))
+    .reduce((sum, row) => sum + row[1], 0);
+  const fraction = limit ? (total + held) / limit : 0;
+  el(period + "-remaining").textContent = usageBalance(limit, total + held);
+  if (receipts.some((row) => row.length >= 9)) {
+    el(period + "-cost-breakdown").textContent = formatUsageCost(total) + " settled"
+      + (held ? " · " + formatUsageCost(held) + " held" : "");
+  }
   const reset = new Date(until);
   const time = reset.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", timeZoneName: "short" });
   const date = period === "daily" ? "" : reset.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " ";
@@ -450,7 +484,7 @@ function renderUsage(period, { start, end, limit }, asOf, receipts) {
   const container = el(period + "-chart");
   if (!usageCharts.has(period)) usageCharts.set(period, createUsageChart(container));
   container.querySelector(".usage-plot").setAttribute("aria-label",
-    (period === "daily" ? "Daily" : "Monthly") + " cumulative costs by model and tool, UTC. " +
+    (period === "daily" ? "Daily" : "Monthly") + " cumulative costs by " + usageGroup + ", UTC. " +
     (limit ? formatUsagePercent(fraction) + " of the limit used." : "The limit is zero dollars."));
   usageCharts.get(period)({ from, until, now, limit, points });
 }
@@ -487,13 +521,20 @@ async function saveLimit(event) {
 
 function loadUsage() {
   usageRequest ??= Promise.all([api("usage").then((response) => response.json()), loadUsageChartLibrary()])
-    .then(([{ as_of, daily, monthly, receipts, costs }]) => {
+    .then(([{ as_of, daily, monthly, receipts, metered_receipts, costs }]) => {
       const synced = costs?.synced;
       el("spending-prices").textContent = "OpenAI costs use its reported prices" +
         (synced ? ", read " + usageTime.format(new Date(synced)) + " UTC" : "") +
-        ". ElevenLabs and Inworld use configured tariffs.";
+        ". ElevenLabs uses observed rates; Inworld uses manual tariffs. Holds are excluded from charts.";
       const asOf = Date.parse(as_of);
-      const dated = receipts.map(([created, ...values]) => [Date.parse(created), ...values]);
+      const dated = (metered_receipts || receipts).map(([created, ...values]) => [Date.parse(created), ...values]);
+      const identities = new Map();
+      for (const row of dated) {
+        if (!row[5] || !row[6]) continue;
+        if (!identities.has(row[5])) identities.set(row[5], new Set());
+        identities.get(row[5]).add(row[6]);
+      }
+      usageModelCollisions = new Set([...identities].filter(([, providers]) => providers.size > 1).map(([model]) => model));
       renderUsage("daily", daily, asOf, dated);
       renderUsage("monthly", monthly, asOf, dated);
       usageLimits.daily = daily.limit;
@@ -503,6 +544,11 @@ function loadUsage() {
     }).finally(() => { usageRequest = null; });
   return usageRequest;
 }
+
+if (typeof document !== "undefined") document.getElementById?.("usage-group")?.addEventListener("change", (event) => {
+  usageGroup = event.target.value;
+  loadUsage().catch((error) => showStatus("spending", error.message));
+});
 
 window.setInterval(() => {
   if (!document.hidden && !el("spending").hidden) {

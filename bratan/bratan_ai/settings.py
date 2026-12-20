@@ -106,6 +106,13 @@ SETTINGS = {
     # The most tokens one model call may produce, reasoning included.
     "max_output_tokens": Setting("number", 800, "Choose a reply limit from 100 to 16,000 tokens.",
                                  100, 16_000),
+    # Existing installations inherit the text model until this separate route is saved.
+    "web_search_model": Setting("model", "inherit", "Enter a web search model ID."),
+    "web_search_effort": Setting("choice", "inherit", "Choose a web search reasoning effort.",
+                                 choices=("inherit", *EFFORTS)),
+    "inworld_plan": Setting("choice", "on_demand", "Choose your Inworld billing plan.",
+                             choices=("on_demand", "creator", "builder", "developer", "growth",
+                                      "enterprise")),
     "web_search_max_output_tokens": Setting(
         "number", 2_000, "Choose a web search output limit from 100 to 16,000 tokens.",
         100, 16_000),

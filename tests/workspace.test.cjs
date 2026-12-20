@@ -192,29 +192,27 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
       return { ok: true, async json() { return responses[path]; } };
     },
   });
-  for (const file of ["app.js", "usage.js", "voice.js", "workspace.js"]) {
+  for (const file of ["models.js", "app.js", "usage.js", "voice.js", "workspace.js"]) {
     const source = readFileSync(resolve(staticDir, file), "utf8");
     vm.runInContext(source, context, { filename: file });
   }
   await listeners.get("DOMContentLoaded")();
   await new Promise(setImmediate);
 
-  // Each model setting shows what OpenAI charges for that model, in its pricing page's units.
-  assert.deepEqual(["text", "live-stt", "upload-stt", "tts"].map((name) => get(name + "-model-price").textContent), [
-    "OpenAI charges input $0.10 · cached input $0.01 · output $0.50 per 1M tokens.",
-    "OpenAI charges $0.017 per minute.",
-    "OpenAI has not billed gpt-x-transcribe in the last month: its calls are priced once it does.",
-    "Priced as gpt-voice-2026-11-01: text input $0.60 · audio output $20.00 per 1M tokens.",
+  // Price formatting is independent from the component card layout.
+  const summaries = vm.runInContext('configuration.costs.models.map(({model, prices, billed_as}) => rateText("openai", model, prices.map((row) => ({...row, model: billed_as, source: "openai_costs"}))))', context);
+  assert.deepEqual(Array.from(summaries), [
+    "input $0.10 · cached input $0.01 · output $0.50 per 1M tokens · Costs API",
+    "$0.017 per minute · Costs API",
+    "Awaiting reported prices · holds count toward limits",
+    "text input $0.60 · audio output $20.00 per 1M tokens · Costs API (gpt-voice-2026-11-01)",
   ]);
-  assert.equal(get("tts-model-price").hidden, false);
   assert.equal(get("admin-key-status").textContent,
     "Prices read from OpenAI 14 Dec, 19:00 UTC. 1 call waits for its price.");
   assert.deepEqual([get("admin-key-clear").hidden, get("admin-key-panel").hidden], [false, false]);
   // Input ranges follow the app's settings table: caps up to $10,000, the pause in seconds.
   assert.deepEqual([get("limit-amount").min, get("limit-amount").max], [0, 10_000]);
   assert.deepEqual([get("live-pause").min, get("live-pause").max, get("live-max").max], [0.5, 15, 30]);
-  const searchLimit = get("web-search-max-output-tokens");
-  assert.deepEqual([searchLimit.min, searchLimit.max], [100, 16_000]);
 
   assert.equal(get("thread-list").children[0].children[0].textContent, latest.title);
   // The source and the cost share the line under the title, as in the header.
@@ -348,7 +346,7 @@ test("dashboard routes use the Home Assistant address bar and restore subtabs on
   const { context, views } = await openDashboard(child);
   assert.deepEqual(views, [["home", "speakers"]]);
   vm.runInContext('navigateDashboard("settings", "secrets")', context);
-  assert.equal(host.location.href, "https://example.test/my-dashboard?mode=full#settings/openai");
+  assert.equal(host.location.href, "https://example.test/my-dashboard?mode=full#settings/providers");
   assert.equal(child.location.href, "https://example.test/ingress/");
   assert.deepEqual(views.at(-1), ["settings", "secrets"]);
 
@@ -423,6 +421,7 @@ test("web search location shows the fields of the chosen source and saves them",
   });
   vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/app.js"), "utf8"), context,
     { filename: "app.js" });
+  Object.assign(context, { renderModelSettings() {}, renderProviderPrices() {}, updateModelPrices() {} });
   await vm.runInContext("loadSettings()", context);
   // The location has its own Settings tab.
   assert.equal(vm.runInContext('JSON.stringify(dashboardRoutes.get("settings/location"))', context),

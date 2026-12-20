@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 
 import requests
 
+from .external_costs import RateError, fetch_eleven
 from .provider import get_openai
 from .web_search import WEB_SEARCH_MODEL
 
@@ -191,6 +192,7 @@ class Costs:
     def __init__(self, store):
         self.store = store
         self.lock = asyncio.Lock()
+        self.external_locks = {"elevenlabs": asyncio.Lock()}
 
     def key(self) -> str:
         return self.store.admin_key()
@@ -220,13 +222,42 @@ class Costs:
                     counts = await asyncio.to_thread(fetch_search_counts, key, start)
                 except (CostsError, requests.RequestException, ValueError, KeyError, TypeError):
                     LOGGER.warning("OpenAI web search counts could not be read.")
-            prices = prices_from(charges, counts)
-            priced = self.store.save_prices(prices, now.isoformat(timespec="seconds"))
+            try:
+                prices = prices_from(charges, counts)
+                priced = self.store.save_prices(prices, now.isoformat(timespec="seconds"))
+            except (ValueError, TypeError, KeyError):
+                self.store.costs_failed("OpenAI returned invalid price data; cached rates kept.")
+                LOGGER.warning("OpenAI returned invalid price data")
+                return
             LOGGER.info("OpenAI prices refreshed: %d prices, %d waiting receipts priced",
                         len(prices), priced)
+
+    async def refresh_provider(self, provider) -> None:
+        """Refresh adapters independently; the last good price stays cached on any failure."""
+        if provider == "openai":
+            await self.refresh()
+            return
+        if provider != "elevenlabs" or not self.store.has_speech_key(provider):
+            return
+        async with self.external_locks[provider]:
+            now = datetime.now(UTC)
+            try:
+                key = self.store.speech_key(provider)
+                prices, metadata = await asyncio.to_thread(fetch_eleven, key, now)
+                self.store.save_provider_prices(
+                    provider, prices, now.isoformat(timespec="seconds"), metadata=metadata)
+                LOGGER.info("%s prices refreshed: %d rates", provider, len(prices))
+            except RateError as error:
+                self.store.pricing_failed(provider, str(error))
+                LOGGER.warning("%s prices not refreshed: %s", provider, error)
+            except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+                self.store.pricing_failed(
+                    provider, "Price data could not be read; cached rates kept.")
+                LOGGER.warning("%s prices not refreshed", provider)
 
     async def run(self) -> None:
         """Refresh the prices hourly; saving an Admin key refreshes them at once."""
         while True:
-            await self.refresh()
+            await asyncio.gather(*(self.refresh_provider(provider) for provider in
+                                   ("openai", "elevenlabs")))
             await asyncio.sleep(REFRESH_SECONDS)

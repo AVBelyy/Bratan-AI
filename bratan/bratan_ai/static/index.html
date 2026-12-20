@@ -10,6 +10,7 @@
   <script defer src="static/vendor/markdown-it-15.0.3.min.js"></script>
   <script defer src="static/markdown.js"></script>
   <script defer src="static/debug.js"></script>
+  <script defer src="static/models.js"></script>
   <script defer src="static/app.js"></script>
   <script defer src="static/usage.js"></script>
   <script defer src="static/voice.js"></script>
@@ -222,12 +223,14 @@
 
     <section id="spending" aria-labelledby="spending-title" data-chart-library="static/vendor/echarts-6.1.0.min.js" hidden>
       <h2 class="page-title" id="spending-title">Usage</h2>
-      <p id="spending-prices" class="muted">OpenAI costs use its reported prices; ElevenLabs and Inworld use configured rates.</p>
+      <p id="spending-prices" class="muted">Settled usage costs; reserves are included in limits, not the chart.</p>
+      <div class="heading-row usage-group"><label for="usage-group">Group by</label><select id="usage-group"><option value="model">Model</option><option value="provider">Provider</option><option value="component">Component</option></select></div>
       <p id="spending-status" class="status" role="status"></p>
       <div class="usage-grid">
         <article class="panel usage-panel">
           <div class="heading-row"><h3>Daily limit</h3><button type="button" data-limit="daily" aria-label="Edit daily limit" disabled>Edit limit</button></div>
           <p class="usage-summary"><strong id="daily-remaining"></strong></p>
+          <p class="muted" id="daily-cost-breakdown"></p>
           <p class="muted" id="daily-reset"></p>
           <div id="daily-chart" class="usage-chart">
             <div class="usage-chart-toolbar"><span>UTC</span><button type="button" aria-label="Reset daily zoom" hidden>Reset zoom</button></div>
@@ -237,6 +240,7 @@
         <article class="panel usage-panel">
           <div class="heading-row"><h3>Monthly limit</h3><button type="button" data-limit="monthly" aria-label="Edit monthly limit" disabled>Edit limit</button></div>
           <p class="usage-summary"><strong id="monthly-remaining"></strong></p>
+          <p class="muted" id="monthly-cost-breakdown"></p>
           <p class="muted" id="monthly-reset"></p>
           <div id="monthly-chart" class="usage-chart">
             <div class="usage-chart-toolbar"><span>UTC</span><button type="button" aria-label="Reset monthly zoom" hidden>Reset zoom</button></div>
@@ -250,7 +254,8 @@
       <h2 class="page-title" id="settings-title">Settings</h2>
       <nav class="subnav" aria-label="Settings sections">
         <button type="button" data-settings-view="voice-settings" aria-current="page">Voice</button>
-        <button type="button" data-settings-view="secrets">Models &amp; keys</button>
+        <button type="button" data-settings-view="models">Models</button>
+        <button type="button" data-settings-view="secrets">Providers</button>
         <button type="button" data-settings-view="knowledge">Memories</button>
         <button type="button" data-settings-view="location-settings">Location</button>
         <button type="button" data-settings-view="advanced-settings">Prompt and tools</button>
@@ -302,9 +307,17 @@
         <p id="knowledge-status" class="status" role="status"></p>
         <div id="memory-list"></div>
       </section>
-      <section class="panel settings-panel" id="secrets" aria-labelledby="secrets-title" hidden>
-        <h3 id="secrets-title">OpenAI API key</h3>
+      <section class="settings-panel" id="models" aria-label="Models" hidden>
+        <form id="model-form">
+          <div id="model-cards" class="model-grid"></div>
+          <div class="button-row"><button type="submit" class="primary" disabled>Save model settings</button><p id="model-status" class="status" role="status"></p></div>
+        </form>
+      </section>
+      <section class="settings-panel" id="secrets" aria-label="Providers" hidden>
         <p id="demo-key-note" hidden>Demo mode uses synthetic responses.</p>
+        <article class="panel provider-card">
+          <h3>OpenAI</h3>
+          <p class="muted">Inference API key</p>
         <div id="key-panel">
           <div class="heading-row">
             <p id="key-status"></p>
@@ -320,41 +333,6 @@
             </div>
           </form>
         </div>
-        <div id="elevenlabs-key-panel">
-          <h3>ElevenLabs API key</h3>
-          <p class="muted">Streaming speech recognition (STT).</p>
-          <div class="heading-row">
-            <p id="elevenlabs-key-status"></p>
-            <button type="button" id="elevenlabs-key-change">Add key</button>
-          </div>
-          <form id="elevenlabs-key-form" autocomplete="off" hidden>
-            <label for="elevenlabs-key">New ElevenLabs key</label>
-            <input id="elevenlabs-key" type="password" autocomplete="new-password" spellcheck="false" required>
-            <div class="button-row">
-              <button type="submit" class="primary">Save key</button>
-              <button type="button" id="elevenlabs-key-cancel">Cancel</button>
-              <button type="button" id="elevenlabs-key-clear">Remove key</button>
-            </div>
-          </form>
-        </div>
-        <div id="inworld-key-panel">
-          <h3>Inworld API key</h3>
-          <p class="muted">Streaming reply speech (TTS).</p>
-          <div class="heading-row">
-            <p id="inworld-key-status"></p>
-            <button type="button" id="inworld-key-change">Add key</button>
-          </div>
-          <form id="inworld-key-form" autocomplete="off" hidden>
-            <label for="inworld-key">New Inworld key</label>
-            <input id="inworld-key" type="password" autocomplete="new-password" spellcheck="false" required>
-            <div class="button-row">
-              <button type="submit" class="primary">Save key</button>
-              <button type="button" id="inworld-key-cancel">Cancel</button>
-              <button type="button" id="inworld-key-clear">Remove key</button>
-            </div>
-          </form>
-        </div>
-        <p id="secrets-status" class="status" role="status"></p>
         <div id="admin-key-panel">
           <h3>OpenAI Admin key</h3>
           <p class="muted">Bratan prices OpenAI calls at what OpenAI charged for them, read from the organization's Costs API. Create an Admin key whose only permission is read access to usage.</p>
@@ -373,91 +351,55 @@
           </form>
           <p id="costs-status" class="status" role="status"></p>
         </div>
-        <form id="model-form">
-          <h3>Text LLM · OpenAI</h3>
-          <div class="setting-row">
-            <label for="text-model">Text model <small>Used for chat and voice answers.</small><small id="text-model-price" class="model-price" hidden></small></label>
-            <input id="text-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
+          <div class="heading-row"><p id="openai-price-status" class="muted"></p><button type="button" data-price-refresh="openai">Sync prices</button></div>
+        </article>
+        <article class="panel provider-card">
+          <h3>ElevenLabs</h3>
+        <div id="elevenlabs-key-panel">
+
+          <p class="muted">Streaming speech recognition (STT).</p>
+          <div class="heading-row">
+            <p id="elevenlabs-key-status"></p>
+            <button type="button" id="elevenlabs-key-change">Add key</button>
           </div>
-          <div class="setting-row">
-            <label for="effort">Reasoning effort <small>Use Provider default for models that choose their own reasoning settings.</small></label>
-            <select id="effort"></select>
+          <form id="elevenlabs-key-form" autocomplete="off" hidden>
+            <label for="elevenlabs-key">New ElevenLabs key</label>
+            <input id="elevenlabs-key" type="password" autocomplete="new-password" spellcheck="false" required>
+            <div class="button-row">
+              <button type="submit" class="primary">Save key</button>
+              <button type="button" id="elevenlabs-key-cancel">Cancel</button>
+              <button type="button" id="elevenlabs-key-clear">Remove key</button>
+            </div>
+          </form>
+        </div>
+          <div class="heading-row"><p id="elevenlabs-price-status" class="muted"></p><button type="button" data-price-refresh="elevenlabs">Sync prices</button></div>
+          <div id="elevenlabs-price-list"></div>
+        </article>
+        <article class="panel provider-card">
+          <h3>Inworld</h3>
+        <div id="inworld-key-panel">
+
+          <p class="muted">Streaming reply speech (TTS).</p>
+          <div class="heading-row">
+            <p id="inworld-key-status"></p>
+            <button type="button" id="inworld-key-change">Add key</button>
           </div>
-          <div class="setting-row">
-            <label for="max-output-tokens">Reply limit <small>Most tokens one model call may write, reasoning included. A reply that needs more stops with an error.</small></label>
-            <div class="number-field"><input id="max-output-tokens" type="number" required aria-label="Reply limit in tokens"> tokens</div>
-          </div>
-          <div class="setting-row">
-            <label for="web-search-max-output-tokens">Web search output limit <small>Budget for one web search, including reasoning.</small></label>
-            <div class="number-field"><input id="web-search-max-output-tokens" type="number" required aria-label="Web search output limit in tokens"> tokens</div>
-          </div>
-          <h3>Speech recognition (STT)</h3>
-          <div class="setting-row">
-            <label for="stt-provider">Provider</label>
-            <select id="stt-provider"><option value="openai">OpenAI</option><option value="elevenlabs">ElevenLabs</option></select>
-          </div>
-          <div id="eleven-stt-fields" hidden>
-            <div class="setting-row">
-              <label for="eleven-stt-model">ElevenLabs model ID</label>
-              <input id="eleven-stt-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off">
+          <form id="inworld-key-form" autocomplete="off" hidden>
+            <label for="inworld-key">New Inworld key</label>
+            <input id="inworld-key" type="password" autocomplete="new-password" spellcheck="false" required>
+            <div class="button-row">
+              <button type="submit" class="primary">Save key</button>
+              <button type="button" id="inworld-key-cancel">Cancel</button>
+              <button type="button" id="inworld-key-clear">Remove key</button>
             </div>
-            <div class="setting-row">
-              <label for="eleven-stt-rate">Estimated tariff <small>USD per hour of audio sent</small></label>
-              <div class="number-field">$ <input id="eleven-stt-rate" type="number" min="0" max="10000" step="0.01" required></div>
-            </div>
-            <div class="setting-row">
-              <label for="stt-openai-fallback">Fall back to OpenAI <small>If ElevenLabs transcription is unavailable, transcribe the buffered request with OpenAI.</small></label>
-              <input id="stt-openai-fallback" type="checkbox">
-            </div>
-          </div>
-          <div id="openai-stt-live-fields">
-            <div class="setting-row">
-              <label for="live-stt-model">OpenAI live model ID <small>Used while you speak.</small><small id="live-stt-model-price" class="model-price" hidden></small></label>
-              <input id="live-stt-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
-            </div>
-          </div>
-          <div id="openai-stt-fallback-fields">
-            <div class="setting-row">
-              <label for="upload-stt-model">OpenAI fallback model ID <small>Transcribes a complete buffered request.</small><small id="upload-stt-model-price" class="model-price" hidden></small></label>
-              <input id="upload-stt-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
-            </div>
-          </div>
-          <h3>Reply speech (TTS)</h3>
-          <div class="setting-row">
-            <label for="tts-provider">Provider</label>
-            <select id="tts-provider"><option value="openai">OpenAI</option><option value="inworld">Inworld</option></select>
-          </div>
-          <div id="inworld-tts-fields" hidden>
-            <div class="setting-row">
-              <label for="inworld-tts-model">Inworld model ID</label>
-              <input id="inworld-tts-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off">
-            </div>
-            <div class="setting-row">
-              <label for="inworld-voice">Inworld voice ID <small>Case sensitive, e.g. Lev.</small></label>
-              <input id="inworld-voice" type="text" required maxlength="200" spellcheck="false" autocomplete="off">
-            </div>
-            <div class="setting-row">
-              <label for="inworld-tts-rate">Estimated tariff <small>USD per million characters</small></label>
-              <div class="number-field">$ <input id="inworld-tts-rate" type="number" min="0" max="10000" step="0.01" required></div>
-            </div>
-            <div class="setting-row">
-              <label for="tts-openai-fallback">Fall back to OpenAI <small>Before reply audio starts; also translates local error notices.</small></label>
-              <input id="tts-openai-fallback" type="checkbox">
-            </div>
-          </div>
-          <div id="openai-tts-fields">
-            <div class="setting-row">
-              <label for="tts-model">OpenAI TTS model ID <small id="tts-model-price" class="model-price" hidden></small></label>
-              <input id="tts-model" type="text" required maxlength="200" spellcheck="false" autocomplete="off" autocapitalize="off">
-            </div>
-            <div class="setting-row">
-              <label for="reply-voice">OpenAI reply voice</label>
-              <input id="reply-voice" type="text" required maxlength="64" spellcheck="false" autocomplete="off" autocapitalize="off">
-            </div>
-          </div>
-          <p class="muted">All providers count toward the same daily and monthly limits. OpenAI uses its reported prices; external providers use the tariffs above. Changes take effect with the next voice call.</p>
-          <div class="button-row"><button type="submit" class="primary" disabled>Save model settings</button><p id="model-status" class="status" role="status"></p></div>
-        </form>
+          </form>
+        </div>
+          <div class="setting-row"><label for="inworld-plan">Billing plan</label><select id="inworld-plan"><option value="on_demand">On-Demand</option><option value="creator">Creator</option><option value="builder">Builder</option><option value="developer">Developer</option><option value="growth">Growth</option><option value="enterprise">Enterprise</option></select></div>
+          <p class="muted">Enter your model tariff in Models. <a href="https://inworld.ai/pricing" target="_blank" rel="noopener noreferrer">Official pricing ↗</a></p>
+          <div id="inworld-price-list"></div>
+        </article>
+        <p id="secrets-status" class="status" role="status"></p>
+
       </section>
       <section class="panel settings-panel" id="location-settings" aria-label="Location" hidden>
         <form id="search-location-form">

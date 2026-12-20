@@ -420,3 +420,22 @@ dialog::backdrop { background: #0008; }
 }
 #inventory-more { margin-top: .7rem; }
 .review ul { margin: 0 0 .8rem; }
+
+/* Provider and model settings use the same surfaces as the rest of the dashboard. */
+.model-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; }
+.model-card { margin: 0; min-width: 0; padding: 1rem; }
+.model-card h3 { margin: 0; }
+.model-card .setting-row input[type="text"] { width: min(58%, 16rem); }
+.model-rate { border-top: 1px solid var(--line); padding-block: .55rem; }
+.model-rate p { margin: .2rem 0; font-size: .85rem; overflow-wrap: anywhere; }
+.model-rate-edit { display: flex; flex-wrap: wrap; align-items: end; gap: .4rem; margin-top: .55rem; }
+.model-rate-edit label { display: grid; gap: .25rem; font-size: .8rem; color: var(--muted); }
+.model-rate-edit input { width: 8rem; }
+.model-rate a { font-size: .8rem; display: inline-block; margin-top: .4rem; }
+.model-fallback { border-top: 1px solid var(--line); padding-top: .7rem; margin-top: .35rem; }
+.model-fallback summary { cursor: pointer; }
+.provider-card .heading-row p { margin: .4rem 0; }
+.provider-card #admin-key-panel { border-top: 1px solid var(--line); margin-top: .8rem; padding-top: .8rem; }
+.provider-rate-row { border-top: 1px solid var(--line); padding-block: .5rem; font-size: .85rem; overflow-wrap: anywhere; }
+.usage-group { justify-content: flex-end; margin-bottom: .75rem; }
+@media (max-width: 720px) { .model-grid { grid-template-columns: 1fr; } }
