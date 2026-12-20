@@ -642,7 +642,9 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, _ = services(["Привет"], speak_error=fail)
 
-            async def full_reply(_store, _key, text, emit, _voice=None, *, model, max_seconds):
+            async def full_reply(_store, _key, text, emit, _voice=None, *,
+                                 model, max_seconds, mark):
+                mark("tts_connect_start")
                 await emit(b"cd" * len(text))
 
             with (
@@ -668,6 +670,8 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
         asyncio.run(scenario())
     expected = "tts_failed_midstream" if midstream else "tts_fallback"
     assert any(f"event={expected}" in r.getMessage() for r in caplog.records)
+    assert any("event=tts_connect_start" in r.getMessage() and "attempt=retry" in r.getMessage()
+               for r in caplog.records) is not midstream
 
 
 @pytest.mark.parametrize("speech_fails", [False, True])
@@ -692,7 +696,8 @@ def test_a_failed_turn_speaks_its_notice_in_the_language_of_the_request(tmp_path
                 ["Какая завтра погода?"], speak_error=fail if speech_fails else None)
             fallback = []
 
-            async def full_reply(_store, _key, text, emit, _voice=None, *, model, max_seconds):
+            async def full_reply(_store, _key, text, emit, _voice=None, *,
+                                 model, max_seconds, mark):
                 fallback.append(text)
                 await emit(b"cd" * len(text))
 

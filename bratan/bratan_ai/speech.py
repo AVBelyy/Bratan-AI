@@ -7,14 +7,16 @@ import json
 import logging
 import re
 import wave
+from functools import partial
 from math import ceil
 from textwrap import wrap
 from time import monotonic
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import requests
-from websockets.asyncio.client import connect
-from websockets.exceptions import WebSocketException
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .errors import AppError
 from .options import Options
@@ -24,6 +26,7 @@ from .store import CALL_HOLD, DEFAULT_MODELS
 SPEECH_RATE = 24_000
 SPEECH_VOICE = "cedar"
 SPEECH_PART_LIMIT = 380
+CONNECT_TIMEOUT = 5
 SEGMENT_TIMEOUT = 30
 # Realtime speech carries about 20 audio tokens a second: the count for a segment whose usage
 # OpenAI did not report.
@@ -152,9 +155,9 @@ async def check_voice(
 
 async def stream_reply(store, key: str, reply: str, emit, voice: str = SPEECH_VOICE,
                        *, model: str = DEFAULT_MODELS["tts_model"],
-                       max_seconds: int = Options.reply_speech_seconds):
+                       max_seconds: int = Options.reply_speech_seconds, mark=None):
     """Speak a finished reply on one connection, part by part, forwarding PCM as it arrives."""
-    speech = SpeechStream(store, key, voice=voice, model=model, max_seconds=max_seconds)
+    speech = SpeechStream(store, key, mark, voice=voice, model=model, max_seconds=max_seconds)
     try:
         await speech.open()
         for script in speech_parts(reply):
@@ -261,6 +264,50 @@ def speech_request(script: str) -> tuple[str, str]:
     return SPEECH_INSTRUCTIONS, script
 
 
+def diagnostic_token(value):
+    """Only short protocol identifiers/codes, never headers, messages or content verbatim."""
+    return (value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,100}", value)
+            and not value.startswith(("sk-", "Bearer")) else None)
+
+
+def error_fields(error):
+    fields = {"error": type(error).__name__}
+    if error.__cause__ is not None:
+        fields["cause"] = type(error.__cause__).__name__
+    if isinstance(error, OSError) and error.errno is not None:
+        fields["errno"] = error.errno
+    if isinstance(error, ConnectionClosed):
+        fields["received_close_code"] = error.rcvd.code if error.rcvd else None
+        fields["sent_close_code"] = error.sent.code if error.sent else None
+    return fields
+
+
+class SpeechConnection(ClientConnection):
+    """Observe the existing transport/upgrade without another DNS lookup or connection."""
+
+    def __init__(self, *args, observe, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.observe = observe
+
+    def connection_made(self, transport):
+        super().connection_made(transport)
+        # For wss://, asyncio calls this only after TCP and TLS have succeeded.
+        self.observe("transport_ready")
+
+    def process_event(self, event):
+        handshake = self.response is None
+        super().process_event(event)
+        if handshake:
+            headers = self.response.headers
+
+            def header(name):
+                values = headers.get_all(name)
+                return diagnostic_token(values[0]) if len(values) == 1 else None
+
+            self.observe("upgrade_response", status=self.response.status_code,
+                         request_id=header("x-request-id"), edge_id=header("cf-ray"))
+
+
 class SpeechStream:
     """One Realtime connection that speaks reply segments in order. Each segment's PCM is
     forwarded as soon as it is generated. A voice call opens it before the reply text exists."""
@@ -270,20 +317,42 @@ class SpeechStream:
                  max_seconds: int = Options.reply_speech_seconds):
         self.store, self.key, self.voice, self.model = store, key, voice, model
         self.max_bytes = SPEECH_RATE * 2 * max_seconds
-        self.mark = mark or (lambda *_, **__: None)
+        self.mark = mark or self.log
+        self.id = uuid4().hex[:16]
         self.socket = None
         self.segments = 0
         self.truncated = 0
         self.total = 0
 
+    def log(self, event, **fields):
+        LOGGER.info("speech id=%s event=%s%s", self.id, event,
+                    "".join(f" {key}={value}" for key, value in fields.items()))
+
     async def open(self) -> None:
         started = monotonic()
-        self.socket = await connect(
-            speech_socket(self.model), additional_headers={"Authorization": f"Bearer {self.key}"},
-            # The reply and usage are final at response.done. Keep the close
-            # handshake from delaying delivery of otherwise complete audio.
-            proxy=None, open_timeout=5, close_timeout=0.15, max_size=512 * 1024,
-        )
+        stage = "dns_tcp_tls"
+        self.mark("tts_connect_start", model=diagnostic_token(self.model),
+                  timeout_ms=CONNECT_TIMEOUT * 1000)
+
+        def observe(event, **fields):
+            nonlocal stage
+            stage = "upgrade" if event == "transport_ready" else "upgrade_response"
+            self.mark(f"tts_{event}", connect_ms=round((monotonic() - started) * 1000), **fields)
+
+        try:
+            self.socket = await connect(
+                speech_socket(self.model),
+                additional_headers={"Authorization": f"Bearer {self.key}"},
+                # The reply and usage are final at response.done. Keep the close
+                # handshake from delaying delivery of otherwise complete audio.
+                proxy=None, open_timeout=CONNECT_TIMEOUT, close_timeout=0.15, max_size=512 * 1024,
+                create_connection=partial(SpeechConnection, observe=observe),
+            )
+        except (Exception, asyncio.CancelledError) as error:
+            self.mark("tts_connect_cancelled" if isinstance(error, asyncio.CancelledError)
+                      else "tts_connect_failed", stage=stage,
+                      connect_ms=round((monotonic() - started) * 1000), **error_fields(error))
+            raise
         self.mark("tts_opened", connect_ms=round((monotonic() - started) * 1000))
 
     async def speak(self, script: str, emit) -> int:
@@ -302,6 +371,9 @@ class SpeechStream:
         instructions, text = speech_request(script)
         receipt = self.store.reserve(CALL_HOLD, billing="speech-reserved")
         pcm, used, requested, started, first_ms = 0, None, False, monotonic(), None
+        stage, last_event, response_id = "send", None, None
+        self.mark("tts_segment_start", segment=number, chars=len(script),
+                  timeout_ms=SEGMENT_TIMEOUT * 1000)
         try:
             await self.socket.send(json.dumps({"type": "response.create", "response": {
                 "conversation": "none", "output_modalities": ["audio"],
@@ -312,10 +384,19 @@ class SpeechStream:
                                      "voice": self.voice}},
             }}))
             requested = True
+            stage = "wait_first_audio"
             async with asyncio.timeout(SEGMENT_TIMEOUT):
                 async for raw in self.socket:
                     event = json.loads(raw)
                     kind = event.get("type")
+                    last_event = kind
+                    if kind == "session.created":
+                        session_id = diagnostic_token(details(event, "session").get("id"))
+                        self.mark("tts_session_created", session_id=session_id)
+                    elif kind == "response.created":
+                        response_id = diagnostic_token(details(event, "response").get("id"))
+                        self.mark("tts_response_created", segment=number, response_id=response_id,
+                                  ms=round((monotonic() - started) * 1000))
                     if kind == "response.output_audio.delta":
                         audio = base64.b64decode(event["delta"], validate=True)
                         if not audio or len(audio) % 2:
@@ -324,6 +405,7 @@ class SpeechStream:
                             raise AppError("The speech service sent too much audio.", 502)
                         if not pcm:
                             first_ms = round((monotonic() - started) * 1000)
+                            stage = "streaming"
                             if number == 1:
                                 self.mark("tts_first_audio", ms=first_ms)
                         pcm += len(audio)
@@ -333,21 +415,43 @@ class SpeechStream:
                         response = event["response"]
                         used = speech_usage(response.get("usage"))
                         status = response.get("status")
-                        details = response.get("status_details") or {}
+                        status_details = details(response, "status_details")
+                        failure = details(status_details, "error")
+                        self.mark("tts_response_done", segment=number,
+                                  response_id=diagnostic_token(response.get("id")) or response_id,
+                                  status=diagnostic_token(status),
+                                  reason=diagnostic_token(status_details.get("reason")),
+                                  code=diagnostic_token(failure.get("code")),
+                                  error_type=diagnostic_token(failure.get("type")),
+                                  audio_ms=pcm * 500 // SPEECH_RATE,
+                                  ms=round((monotonic() - started) * 1000))
                         if status == "completed" and pcm:
                             break
-                        if status == "incomplete" and details.get("reason") == "max_output_tokens":
+                        if (status == "incomplete"
+                                and status_details.get("reason") == "max_output_tokens"):
                             self.truncated += 1
                             LOGGER.info("Voice synthesis hit the token limit for a speech segment")
                             self.mark("tts_segment_truncated", segment=number)
                             break
                         raise AppError("The speech service did not finish the reply.", 502)
                     elif kind == "error":
+                        failure = details(event, "error")
+                        self.mark("tts_provider_error", segment=number, response_id=response_id,
+                                  type=diagnostic_token(failure.get("type")),
+                                  code=diagnostic_token(failure.get("code")))
                         requested = bool(pcm)
                         raise AppError("The speech service rejected the request.", 502)
                 else:
                     raise AppError(
                         "The speech connection closed before the reply was complete.", 502)
+        except (Exception, asyncio.CancelledError) as error:
+            self.mark("tts_segment_cancelled" if isinstance(error, asyncio.CancelledError)
+                      else "tts_segment_failed", segment=number, stage=stage,
+                      last_event=diagnostic_token(last_event), response_id=response_id,
+                      close_code=getattr(self.socket, "close_code", None),
+                      audio_ms=pcm * 500 // SPEECH_RATE, ms=round((monotonic() - started) * 1000),
+                      **error_fields(error))
+            raise
         finally:
             # Without OpenAI's report, count the script as text tokens (at most one a byte, with
             # the instructions) and the audio by its length.
@@ -364,10 +468,15 @@ class SpeechStream:
 
     async def close(self) -> None:
         if self.socket is not None:
+            started = monotonic()
             try:
                 await self.socket.close()
-            except (OSError, WebSocketException):
-                pass
+            except (OSError, WebSocketException) as error:
+                self.mark("tts_close_failed", ms=round((monotonic() - started) * 1000),
+                          **error_fields(error))
+            else:
+                self.mark("tts_closed", ms=round((monotonic() - started) * 1000),
+                          close_code=getattr(self.socket, "close_code", None))
 
 
 TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions"

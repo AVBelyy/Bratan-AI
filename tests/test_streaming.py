@@ -365,20 +365,94 @@ def test_a_notice_is_spoken_in_the_language_the_listener_spoke(tmp_path):
 
 
 def test_speech_stream_raises_when_the_service_rejects_a_segment(tmp_path):
+    marks = []
+
     async def scenario():
-        socket = Socket(lambda event: [{"type": "error", "error": {"code": "invalid"}}])
+        socket = Socket(lambda event: [
+            {"type": "session.created", "session": {"id": "sess_fixture"}},
+            {"type": "response.created", "response": {"id": "resp_fixture"}},
+            {"type": "error", "error": {"code": "invalid", "type": "invalid_request_error",
+                                       "message": "Private reply text and secret key"}},
+        ])
 
         async def emit(pcm):
             raise AssertionError("no audio expected")
 
         with patch("bratan_ai.speech.connect", connected(socket)):
-            stream = SpeechStream(Store(tmp_path), "fixture", lambda *a, **f: None)
+            stream = SpeechStream(Store(tmp_path), "fixture", lambda e, **f: marks.append((e, f)))
             await stream.open()
             with pytest.raises(AppError, match="rejected"):
                 await stream.speak("Привет.", emit)
         assert Store(tmp_path).usage()["unsettled"] == 0
 
     asyncio.run(scenario())
+    events = dict(marks)
+    assert events["tts_provider_error"]["code"] == "invalid"
+    assert events["tts_provider_error"]["response_id"] == "resp_fixture"
+    assert events["tts_segment_failed"]["stage"] == "wait_first_audio"
+    assert events["tts_segment_failed"]["last_event"] == "error"
+    assert events["tts_segment_failed"]["audio_ms"] == 0
+    assert "Private reply text" not in repr(marks)
+
+
+def test_speech_connection_failure_before_transport_is_distinguished(tmp_path):
+    marks = []
+
+    async def unavailable(*args, **kwargs):
+        raise TimeoutError("private error detail")
+
+    async def scenario():
+        stream = SpeechStream(Store(tmp_path), "fixture", lambda e, **f: marks.append((e, f)))
+        with patch("bratan_ai.speech.connect", unavailable), pytest.raises(TimeoutError):
+            await stream.open()
+
+    asyncio.run(scenario())
+    assert dict(marks)["tts_connect_failed"]["stage"] == "dns_tcp_tls"
+    assert dict(marks)["tts_connect_failed"]["error"] == "TimeoutError"
+    assert "private error detail" not in repr(marks)
+
+
+@pytest.mark.parametrize("reject", [True, False])
+def test_speech_connection_logs_actual_upgrade_response_or_timeout(tmp_path, reject):
+    marks = []
+
+    async def handle(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            if reject:
+                writer.write(b"HTTP/1.1 503 Service Unavailable\r\n"
+                             b"Content-Length: 0\r\nX-Request-Id: req_fixture\r\n"
+                             b"X-Private: private-secret-value\r\n\r\n")
+                await writer.drain()
+            await reader.read()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def scenario():
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        async with server:
+            host, port = server.sockets[0].getsockname()[:2]
+            stream = SpeechStream(Store(tmp_path), "fixture", lambda e, **f: marks.append((e, f)))
+            from websockets.exceptions import InvalidStatus
+            with (
+                patch("bratan_ai.speech.speech_socket", lambda model: f"ws://{host}:{port}"),
+                patch("bratan_ai.speech.CONNECT_TIMEOUT", 0.25),
+                pytest.raises(InvalidStatus if reject else TimeoutError),
+            ):
+                await stream.open()
+
+    asyncio.run(scenario())
+    events = dict(marks)
+    assert "tts_transport_ready" in events
+    if reject:
+        assert events["tts_upgrade_response"]["status"] == 503
+        assert events["tts_upgrade_response"]["request_id"] == "req_fixture"
+        assert events["tts_connect_failed"]["stage"] == "upgrade_response"
+    else:
+        assert "tts_upgrade_response" not in events
+        assert events["tts_connect_failed"]["stage"] == "upgrade"
+    assert "private-secret-value" not in repr(marks)
 
 
 def test_agent_requests_cache_the_stable_prefix_explicitly(tmp_path):

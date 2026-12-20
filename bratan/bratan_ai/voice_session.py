@@ -278,7 +278,7 @@ class Speculation:
         self.agent_task = None
         self.speaker_task = None
         self.answering = asyncio.Event()
-        self.speech = SpeechStream(session.app.store, key, self.mark, session.reply_voice,
+        self.speech = SpeechStream(session.app.store, key, self.mark_tts, session.reply_voice,
                                    model=session.tts_model,
                                    max_seconds=session.options.reply_speech_seconds)
         self.opening = asyncio.create_task(self.open_speech())
@@ -286,6 +286,9 @@ class Speculation:
 
     def mark(self, event, **fields):
         self.session.mark(event, gen=self.generation, **fields)
+
+    def mark_tts(self, event, *, attempt="primary", **fields):
+        self.mark(event, attempt=attempt, **fields)
 
     async def open_speech(self):
         try:
@@ -419,9 +422,13 @@ class Speculation:
             if not self.spoken_text:
                 self.note_synthesis_start()
             try:
+                def retry_mark(event, **fields):
+                    self.mark_tts(event, attempt="retry", **fields)
+
                 await stream_reply(self.session.app.store, self.key, script, self.emit,
                                    self.session.reply_voice, model=self.session.tts_model,
-                                   max_seconds=self.session.options.reply_speech_seconds)
+                                   max_seconds=self.session.options.reply_speech_seconds,
+                                   mark=retry_mark)
             except SPEECH_ERRORS as fallback:
                 self.speech_failure = (
                     str(fallback) if isinstance(fallback, AppError)
