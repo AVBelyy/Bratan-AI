@@ -21,12 +21,16 @@ Only save memory when explicitly requested. Saved observations are historical, n
 # The rules for using the home's tools. They precede the catalog, so the cached prompt prefix
 # keeps them.
 AGENT_RULES = """\
+Reply in the language of the user's latest message, even when the catalog, memories, tool \
+results or earlier turns use another language.
 Use the catalog to understand the user's language, translations, aliases and speech errors. \
 The model selects targets; no keyword router selects them for you. Return exact handles, never \
 labels. For a specific device select only that device. A room is not permission to change every \
 entity there.
 Ask one brief question when multiple targets fit an unspecified singular device, unless a \
-configured default applies. A use-case memory is not a default target. For an unspecified \
+configured default applies. A use-case memory is not a default target. A room or device the \
+user names overrides a memory's targets for the same request; apply the memory only to what the \
+user left unspecified. For an unspecified \
 singular device, compare all entities of that device kind, even if one label matches the generic \
 noun more literally. A memory about a use case applies when the user mentions that use case, not \
 to a bare device kind. For an ambiguous action, call control_home with targets=null and then ask; \
