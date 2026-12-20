@@ -4,7 +4,7 @@ const { readFileSync } = require("node:fs");
 const { resolve } = require("node:path");
 const vm = require("node:vm");
 
-test("usage inspection selects cumulative spending by model and tokens at the hovered time", () => {
+test("usage inspection selects cumulative spending by model at the hovered time", () => {
   const context = vm.createContext({ window: { setInterval() {} } });
   vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/usage.js"), "utf8"), context);
   const { cumulativeUsage, usageIndexAt } = context;
@@ -22,21 +22,72 @@ test("usage inspection selects cumulative spending by model and tokens at the ho
   const points = cumulativeUsage(receipts, 200, 300);
   assert.equal(usageIndexAt(points, 199), -1);
   assert.equal(points[usageIndexAt(points, 248)].amount, 75);
-  assert.equal(points[usageIndexAt(points, 248)].input, null);
   const atReceipt = points[usageIndexAt(points, 249)];
   assert.equal(atReceipt.amount, 180);
   assert.deepEqual({ ...atReceipt.costs }, {
     "model:example-transcribe": 70, "model:example-text": 105, "model:example-speech": 5,
   });
-  assert.equal(atReceipt.input, 440);
-  assert.equal(atReceipt.output, 80);
   assert.equal(points.at(-1).amount, 285);
   assert.deepEqual({ ...points.at(-1).costs }, { ...atReceipt.costs, Other: 105 });
   const monthly = cumulativeUsage(receipts, 100, 300);
   const monthlyPoint = monthly[usageIndexAt(monthly, 249)];
-  assert.equal(monthlyPoint.input, 1440);
   assert.equal(monthlyPoint.costs["model:example-text"], 155);
   assert.equal(usageIndexAt([], 250), -1);
+});
+
+test("daily and monthly chart tooltips show only costs, ranked at the hovered time with three decimals", () => {
+  function element() {
+    return {
+      children: [], listeners: new Map(), style: { setProperty() {} }, textContent: "",
+      clientWidth: 500, clientHeight: 200, offsetWidth: 100, offsetTop: 0,
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      addEventListener(name, callback) { this.listeners.set(name, callback); },
+      setAttribute() {}, removeAttribute() {},
+      getBoundingClientRect() { return { left: 0, top: 0 }; },
+    };
+  }
+  const chart = {
+    setOption() {}, dispatchAction() {}, on() {},
+    convertToPixel: (_axis, value) => value, convertFromPixel: (_axis, value) => value,
+    containPixel: () => true,
+  };
+  const context = vm.createContext({
+    window: { setInterval() {}, echarts: { init: () => chart }, matchMedia: () => element() },
+    document: { createElement: element },
+    ResizeObserver: class { observe() {} }, MutationObserver: class { observe() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+  });
+  vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/usage.js"), "utf8"), context);
+  const points = context.cumulativeUsage([
+    [100, 100_000, 100, 10, "text_reported", "z-model"],
+    [150, 20_000, null, null, "speech_estimated", "a-model"],
+    [200, 200_000, null, null, "text_reported", "a-model"],
+    [210, 400, null, null, "unpriced", null],
+  ], 0, 300);
+  for (const period of ["daily", "monthly"]) {
+    const container = element(), plot = element(), reset = element();
+    container.id = period + "-chart";
+    container.querySelector = (selector) => selector === ".usage-plot" ? plot : reset;
+    context.createUsageChart(container)({ from: 0, until: 400, now: 300, limit: 1_000_000, points });
+    const [legend, tooltip] = container.children;
+    const [, total, visibleTotal, breakdown] = tooltip.children;
+    const hover = (time) => plot.listeners.get("pointermove")({ clientX: time, clientY: 100, pointerType: "mouse", buttons: 0 });
+    const lines = () => breakdown.children.map(({ children }) => children.map(({ textContent }) => textContent));
+    assert.equal(tooltip.children.length, 4, "no token summary");
+    hover(160);
+    assert.equal(total.textContent, "Total $0.120 · 12%");
+    assert.deepEqual(lines(), [["z-model", "$0.100"], ["a-model", "$0.020"], ["Other", "$0.000"]]);
+    hover(220);
+    assert.equal(total.textContent, "Total $0.320 · 32%" );
+    assert.deepEqual(lines(), [["a-model", "$0.220"], ["z-model", "$0.100"], ["Other", "<$0.001"]]);
+    assert.deepEqual(legend.children.map(({ textContent }) => textContent), ["Total", "a-model", "z-model", "Other"]);
+    legend.children[1].listeners.get("click")();
+    hover(220);
+    assert.equal(visibleTotal.hidden, false);
+    assert.equal(visibleTotal.textContent, "Visible total $0.100 · 10%" );
+    assert.deepEqual(lines(), [["z-model", "$0.100"], ["Other", "<$0.001"]]);
+  }
 });
 
 test("usage loads categorized receipts for both charts and shows when prices were read", async () => {
@@ -132,7 +183,6 @@ test("web search fees appear separately from model tokens in Usage and thread to
     [21, 10_000, null, null, "web_search_reported", "web_search"],
   ], 0, 22);
   assert.deepEqual({ ...points.at(-1).costs }, { "model:gpt-6-luna": 550, "model:web_search": 10_000 });
-  assert.equal(points.at(-1).input, 250);
   assert.equal(context.usageSeriesStyle("model:web_search").label, "web_search");
   const lines = context.spendingLines({ text_reported: 550, web_search_reported: 10_000 });
   assert.equal(lines[0].label, "web_search");

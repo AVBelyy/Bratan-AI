@@ -3,6 +3,9 @@
 const usageMoney = new Intl.NumberFormat("en-US", {
   style: "currency", currency: "USD", maximumFractionDigits: 3,
 });
+const usageTooltipMoney = new Intl.NumberFormat("en-US", {
+  style: "currency", currency: "USD", minimumFractionDigits: 3, maximumFractionDigits: 3,
+});
 const usagePercent = new Intl.NumberFormat("en-US", {
   style: "percent", maximumFractionDigits: 1,
 });
@@ -16,6 +19,10 @@ const usageCents = new Intl.NumberFormat("en-US", {
 
 function formatUsageCost(amount) {
   return amount > 0 && amount < 500 ? "<$0.001" : usageMoney.format(amount / 1e6);
+}
+
+function formatUsageTooltipCost(amount) {
+  return amount > 0 && amount < 500 ? "<$0.001" : usageTooltipMoney.format(amount / 1e6);
 }
 
 function formatUsagePercent(fraction) {
@@ -53,15 +60,13 @@ const usageModelColors = new Map();
 function cumulativeUsage(receipts, from, now) {
   const points = [];
   const costs = {};
-  let amount = 0, input = null, output = null;
-  for (const [time, cost, inputTokens, outputTokens, , model] of receipts) {
+  let amount = 0;
+  for (const [time, cost, , , , model] of receipts) {
     if (time < from || time > now) continue;
     const id = model ? "model:" + model : "Other";
     amount += cost;
     costs[id] = (costs[id] ?? 0) + cost;
-    if (inputTokens !== null) input = (input ?? 0) + inputTokens;
-    if (outputTokens !== null) output = (output ?? 0) + outputTokens;
-    const point = { time, amount, costs: { ...costs }, input, output };
+    const point = { time, amount, costs: { ...costs } };
     if (points.at(-1)?.time === time) points[points.length - 1] = point;
     else points.push(point);
   }
@@ -157,9 +162,7 @@ function createUsageChart(container) {
   const visibleSpending = document.createElement("div");
   const breakdown = document.createElement("div");
   breakdown.className = "usage-tooltip-categories";
-  const tokens = document.createElement("div");
-  tokens.className = "usage-tooltip-tokens";
-  tip.append(stamp, spending, visibleSpending, breakdown, tokens);
+  tip.append(stamp, spending, visibleSpending, breakdown);
   container.append(tip);
 
   let period;
@@ -261,28 +264,27 @@ function createUsageChart(container) {
       return;
     }
     const { limit, points } = period;
-    const { amount, costs, input, output } = points[usageIndexAt(points, time)] ??
-      { amount: 0, costs: {}, input: null, output: null };
+    const { amount, costs } = points[usageIndexAt(points, time)] ?? { amount: 0, costs: {} };
+    const visibleRows = rows.filter(({ id }) => !hiddenSeries.has(id))
+      .sort((left, right) => (costs[right.id] ?? 0) - (costs[left.id] ?? 0));
     let visibleAmount = 0;
-    let filtered = false;
-    for (const { id, row, value } of rows) {
-      row.hidden = hiddenSeries.has(id);
-      filtered ||= row.hidden;
-      if (row.hidden) continue;
+    for (const { id, value } of visibleRows) {
       const cost = costs[id] ?? 0;
       visibleAmount += cost;
-      value.textContent = formatUsageCost(cost);
+      value.textContent = formatUsageTooltipCost(cost);
     }
-    const formatSpending = (cost) => formatUsageCost(cost) +
-      (limit ? " · " + formatUsagePercent(cost / limit) : " · $0 limit");
+    const sortedRows = visibleRows.map(({ row }) => row);
+    if (sortedRows.length !== breakdown.children.length ||
+        sortedRows.some((row, index) => row !== breakdown.children[index])) {
+      breakdown.replaceChildren(...sortedRows);
+    }
+    const formatSpending = (cost) => formatUsageTooltipCost(cost) +
+      (limit ? " · " + formatUsagePercent(cost / limit) : " · $0.000 limit");
     stamp.textContent = usageTime.format(time) + " UTC";
     spending.hidden = hiddenSeries.has("total");
     spending.textContent = "Total " + formatSpending(amount);
-    visibleSpending.hidden = !filtered && !spending.hidden;
+    visibleSpending.hidden = visibleRows.length === rows.length && !spending.hidden;
     visibleSpending.textContent = "Visible total " + formatSpending(visibleAmount);
-    tokens.hidden = input === null && output === null;
-    tokens.textContent = "Total tokens · Input " + (input?.toLocaleString("en-US") ?? "—") +
-      " · Output " + (output?.toLocaleString("en-US") ?? "—");
     tip.hidden = false;
     const beside = x + tip.offsetWidth + 10 <= plot.clientWidth ? x + 10 : x - tip.offsetWidth - 10;
     tip.style.left = Math.max(0, beside) + "px";
