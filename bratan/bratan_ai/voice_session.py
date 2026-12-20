@@ -1006,7 +1006,7 @@ class VoiceSession(VoiceConversation):
                 self.stt_opening.cancel()
                 await asyncio.gather(self.stt_opening, return_exceptions=True)
             if self.stt is not None:
-                await self.stt.close()
+                self.stt.settle()  # run() closes the session once the client knows the end.
 
     async def announce(self):
         """Play the reminder this call was opened for; True once the microphone reopens."""
@@ -1079,6 +1079,10 @@ class VoiceSession(VoiceConversation):
             self.mark_closed(reason)
             warning.cancel()
             await asyncio.gather(warning, return_exceptions=True)
+            if self.stt is not None:
+                # Closing waits for OpenAI, up to 0.2 s, so it comes after the client heard
+                # that the call ended.
+                await self.stt.close()
 
 
 class EndCall(Exception):

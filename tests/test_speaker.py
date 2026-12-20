@@ -1058,6 +1058,36 @@ def test_speech_after_stop_words_goes_on_to_a_request(tmp_path, caplog, monkeypa
     assert " outcome=answered " in summary
 
 
+def test_the_client_hears_that_the_call_ended_before_transcription_closes(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, spoken = services([])
+            heard = []
+
+            async def close(self):
+                heard.append(socket.kinds()[-1])  # what the client had heard by then
+
+            Transcriber.close = close
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.put(command="stop")
+                await call
+            assert heard == ["closed"]
+
+    asyncio.run(scenario())
+
+
 def test_the_wake_sound_neither_starts_a_turn_nor_sets_the_background():
     chime = background(2000, 35)  # 700 ms of the speaker's own wake sound
     detector = TurnDetector(2000, 600, wake_sound_ms=700)
