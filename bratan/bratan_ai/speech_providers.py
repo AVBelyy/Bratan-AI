@@ -29,6 +29,9 @@ from .streaming import COMMIT_TIMEOUT, Resampler
 
 ELEVEN_SOCKET = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
 INWORLD_SOCKET = "wss://api.inworld.ai/tts/v1/voice:streamBidirectional"
+# Only models documented to accept the native strategy. Free-form model IDs retain manual mode.
+INWORLD_SENTENCE_MODELS = frozenset({"inworld-tts-2", "inworld-tts-2-flash"})
+ELEVEN_BACKGROUND_MODELS = frozenset({"scribe_v3_live", "scribe_v2_realtime"})
 ELEVEN_RATE = 16000
 ELEVEN_CHUNK = 3200  # 100 ms of mono PCM16.
 SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
@@ -57,12 +60,20 @@ def priced(snapshot, quantity):
     return ceil(quantity * snapshot["micro_usd"]) if snapshot is not None else None
 
 
+def eleven_background_enabled(settings):
+    return (settings.get("stt_provider") == "elevenlabs"
+            and settings.get("eleven_background_filter", False)
+            and settings.get("eleven_stt_model") in ELEVEN_BACKGROUND_MODELS)
+
+
 class ElevenTranscriber:
     """One manual-commit STT connection per call; never commit an abandoned buffer twice."""
 
-    def __init__(self, store, key, mark, *, model, tariff=None, snapshot=None, rate=16000):
+    def __init__(self, store, key, mark, *, model, tariff=None, snapshot=None, rate=16000,
+                 background_filter=False):
         self.store, self.key, self.mark = store, key, mark
         self.model, self.rate = model, rate
+        self.background_filter = bool(background_filter and model in ELEVEN_BACKGROUND_MODELS)
         self.snapshot = tariff_snapshot(store, "elevenlabs", "stt", model, tariff, snapshot)
         self.tariff = self.snapshot["micro_usd"] * 3600 if self.snapshot else None
         self.socket = self.reader = self.failure = self.receipt = self.pending = None
@@ -78,7 +89,8 @@ class ElevenTranscriber:
         return self.socket is not None and self.reader is not None and self.failure is None
 
     def log(self, event, **fields):
-        self.mark(event, provider="elevenlabs", model=self.model, **fields)
+        self.mark(event, provider="elevenlabs", model=self.model,
+                  background_filter=self.background_filter, **fields)
 
     def fail(self, reason):
         if self.failure is None:
@@ -100,6 +112,8 @@ class ElevenTranscriber:
                      "commit_strategy": "manual"}
             if self.model.startswith("scribe_v3"):
                 query["multilang_mode"] = "true"
+            if self.background_filter:
+                query["filter_background_audio"] = "true"
             async with asyncio.timeout(CONNECT_TIMEOUT):
                 self.socket = await connect(
                     ELEVEN_SOCKET + "?" + urlencode(query),
@@ -241,9 +255,11 @@ class ElevenTranscriber:
             self.log("stt_closed")
 
 
-async def eleven_replay(store, key, audio, mark, *, model, tariff=None, snapshot=None):
+async def eleven_replay(store, key, audio, mark, *, model, tariff=None, snapshot=None,
+                        background_filter=False):
     """A whole buffered request after speech resumes or a live connection fails."""
-    stt = ElevenTranscriber(store, key, mark, model=model, tariff=tariff, snapshot=snapshot)
+    stt = ElevenTranscriber(store, key, mark, model=model, tariff=tariff, snapshot=snapshot,
+                            background_filter=background_filter)
     try:
         await stt.open()
         if not stt.available:
@@ -280,6 +296,9 @@ class InworldSpeech:
     async def send(self, event):
         await self.socket.send(json.dumps({"contextId": self.id, **event}))
 
+    def strategy(self):
+        return {"autoMode": False}
+
     async def open(self):
         started = monotonic()
         self.note("tts_connect_start", timeout_ms=CONNECT_TIMEOUT * 1000)
@@ -294,7 +313,7 @@ class InworldSpeech:
                 max_size=1024 * 1024,
             )
             await self.send({"create": {
-                "voiceId": self.voice, "modelId": self.model, "autoMode": False,
+                "voiceId": self.voice, "modelId": self.model, **self.strategy(),
                 "audioConfig": {"audioEncoding": "PCM", "sampleRateHertz": SPEECH_RATE},
             }})
             self.note("tts_opened", connect_ms=ms(started), context_id=self.id)
@@ -414,7 +433,176 @@ class InworldSpeech:
             self.note("tts_closed", ms=ms(started), complete=self.finished)
 
 
+def inworld_native_enabled(settings):
+    """An opt-in capability of the selected Inworld model, not a global speech mode."""
+    return (settings.get("tts_provider") == "inworld"
+            and settings.get("inworld_native_streaming", False)
+            and settings.get("inworld_tts_model") in INWORLD_SENTENCE_MODELS)
+
+
+class InworldNativeSpeech(InworldSpeech):
+    """One duplex context per reply: send text as it arrives and read PCM independently.
+
+    There is no one-to-one relationship between text fragments and synthesis batches.
+    The server flushes complete sentences, and closeContext flushes the unfinished tail.
+    Cancel never flushes pending text. One reservation covers all dispatched characters.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.reader = None
+        self.receipt = None
+        self.hold = self.submitted = self.used = 0
+        self.reported = self.closing = self.cancelled = self.context_closed = False
+        self.started = None
+        self.close_lock = asyncio.Lock()
+
+    def strategy(self):
+        return {"autoMode": True, "autoModeStrategy": "SENTENCE_BOUNDARY"}
+
+    async def open(self):
+        await super().open()
+        # The manual path reads this acknowledgement on its first flush. Confirm it now so
+        # an unsupported strategy fails before accepting any text (and can use the fallback).
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            result = await self.result()
+        if "contextCreated" not in result:
+            raise AppError("Inworld did not create the speech context.", 502)
+        self.note("tts_context_created", context_id=self.id, strategy="sentence_boundary")
+
+    def reserve_text(self, chars):
+        total = self.submitted + chars
+        amount = max(CALL_HOLD, priced(self.snapshot, total) or 0)
+        if self.receipt is None:
+            self.receipt = self.store.reserve(amount, billing="speech-reserved",
+                                              provider="inworld", model=self.model)
+        elif amount > self.hold:
+            self.store.grow_reservation(self.receipt, amount)
+        self.hold = amount
+        # Count an uncertain send conservatively: it could have reached the provider.
+        self.submitted = total
+
+    async def speak(self, script, emit):
+        """Enqueue the exact filtered fragment; no inserted spaces or per-fragment flushes."""
+        if not script:
+            return 0
+        if self.reader is not None and self.reader.done():
+            self.reader.result()
+            raise AppError("Inworld speech context closed early.", 502)
+        chars = len(str(script).encode("utf-16-le")) // 2
+        self.reserve_text(chars)
+        if self.reader is None:
+            self.started = monotonic()
+            self.reader = asyncio.create_task(self.receive(emit))
+            self.note("tts_native_started", strategy="sentence_boundary")
+        await self.send({"sendText": {"text": str(script)}})
+        return 0
+
+    async def next_segment(self, queue):
+        """Wake up on an asynchronous synthesis failure even if the agent has stalled.
+
+        If both tasks are ready, return the queued fragment first. The next send/finish
+        surfaces the reader's error; the caller retains that fragment for fallback.
+        """
+        if self.reader is None:
+            return await queue.get()
+        pending = asyncio.create_task(queue.get())
+        try:
+            await asyncio.wait((pending, self.reader), return_when=asyncio.FIRST_COMPLETED)
+            if pending.done():
+                return pending.result()
+            self.reader.result()
+            raise AppError("Inworld speech context closed early.", 502)
+        finally:
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+    async def receive(self, emit):
+        while True:
+            result = await self.result()
+            chunk = result.get("audioChunk") or {}
+            count = (chunk.get("usage") or {}).get("processedCharactersCount")
+            if type(count) is int and count >= 0:
+                self.used += count
+                self.reported = True
+            if encoded := chunk.get("audioContent"):
+                audio = base64.b64decode(encoded, validate=True)
+                if not audio or len(audio) % 2 or self.total + len(audio) > self.max_bytes:
+                    raise AppError("Inworld sent invalid or excessive audio.", 502)
+                if not self.cancelled:
+                    if not self.total:
+                        self.note("tts_first_audio", ms=ms(self.started))
+                    self.total += len(audio)
+                    await emit(audio)
+            if "flushCompleted" in result:
+                self.segments += 1
+                self.note("tts_native_batch", batch=self.segments, characters=self.used)
+            if "contextClosed" in result:
+                self.context_closed = True
+                if not (self.closing or self.cancelled):
+                    raise AppError("Inworld speech context closed early.", 502)
+                return
+
+    async def finish(self):
+        if self.socket is None or self.finished:
+            return
+        if self.reader is None:
+            # No spoken fragments (e.g. a stop command or empty response).
+            await super().finish()
+            return
+        if self.reader.done():
+            self.reader.result()
+            raise AppError("Inworld speech context closed early.", 502)
+        self.closing = True
+        await self.send({"closeContext": {}})
+        # Shield so interruption can still send cancelContext and drain usage acknowledgements.
+        async with asyncio.timeout(SEGMENT_TIMEOUT):
+            await asyncio.shield(self.reader)
+        if not self.context_closed or not self.total:
+            raise AppError("Inworld returned no audio or incomplete speech.", 502)
+        self.finished = True
+        self.note("tts_context_finished", ms=ms(self.started), strategy="sentence_boundary")
+
+    def settle(self):
+        if self.receipt is None:
+            return
+        estimated = not (self.finished and self.reported and self.used > 0)
+        chars = max(self.used, self.submitted) if estimated else self.used
+        cost = priced(self.snapshot, chars)
+        self.store.settle_external(
+            self.receipt, "inworld", self.model, {"characters": chars}, cost,
+            billing="speech-estimate" if estimated else "speech", snapshot=self.snapshot)
+        self.receipt = None
+        self.note("tts_usage", characters=chars, reported_characters=self.used,
+                  submitted_characters=self.submitted, micro_usd=cost,
+                  usd_per_million=self.tariff / 1e6 if self.tariff is not None else None,
+                  estimated=estimated, strategy="sentence_boundary")
+
+    async def close(self):
+        async with self.close_lock:
+            try:
+                if self.socket is not None and self.reader is not None and not self.context_closed:
+                    self.cancelled = True  # Discard late PCM; still collect usage.
+                    try:
+                        # Bounded wait: a resumed user utterance must not wait for synthesis.
+                        async with asyncio.timeout(0.25):
+                            await self.send({"cancelContext": {}})
+                            if not self.reader.done():
+                                await asyncio.shield(self.reader)
+                    except SPEECH_ERRORS:
+                        pass
+                    self.note("tts_native_cancelled", acknowledged=self.context_closed)
+            finally:
+                if self.reader is not None:
+                    self.reader.cancel()
+                    await asyncio.gather(self.reader, return_exceptions=True)
+                self.settle()
+                await super().close()
+
+
 async def inworld_reply(store, key, reply, emit, *, settings, max_seconds):
+    # Finished reminder text keeps the existing manual path: native benefits incremental LLM output.
     speech = InworldSpeech(store, key, model=settings["inworld_tts_model"],
                           voice=settings["inworld_voice"],
                           snapshot=store.speech_tariff("inworld", "tts",

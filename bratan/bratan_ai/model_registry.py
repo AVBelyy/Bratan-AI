@@ -21,7 +21,8 @@ ROUTES = {
         "label": "Speech recognition (STT)", "selector": "stt_provider",
         "adapters": {
             "openai": {"model": "live_stt_model"},
-            "elevenlabs": {"model": "eleven_stt_model", "meter": "seconds"},
+            "elevenlabs": {"model": "eleven_stt_model", "meter": "seconds",
+                           "fields": ["eleven_background_filter"]},
         },
         "fallback": {
             "provider": "openai", "model": "upload_stt_model", "enabled": "stt_openai_fallback",
@@ -39,7 +40,9 @@ ROUTES = {
         "adapters": {
             "openai": {"model": "tts_model", "fields": ["reply_voice"]},
             "inworld": {
-                "model": "inworld_tts_model", "fields": ["inworld_voice"], "meter": "characters",
+                "model": "inworld_tts_model",
+                "fields": ["inworld_voice", "inworld_native_streaming"],
+                "meter": "characters",
             },
         },
         "fallback": {
@@ -63,6 +66,14 @@ FIELDS = {
     "max_output_tokens": ("Reply limit (tokens)", "Includes reasoning tokens."),
     "reply_voice": ("Voice ID", "OpenAI voice name."),
     "inworld_voice": ("Voice ID", "Case-sensitive Inworld voice ID."),
+    "eleven_background_filter": (
+        "Background speech filtering",
+        "Reduce nearby conversations and noise on Scribe Live. May suppress quiet speech.",
+    ),
+    "inworld_native_streaming": (
+        "Native sentence streaming",
+        "TTS-2 / TTS-2 Flash detect sentence boundaries; other models use manual chunking.",
+    ),
     "web_search_effort": ("Reasoning effort", "Independent of the primary Text LLM."),
     "web_search_max_output_tokens": ("Output limit (tokens)", "Includes reasoning tokens."),
 }

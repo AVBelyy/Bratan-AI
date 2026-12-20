@@ -93,8 +93,12 @@ SETTINGS = {
     "tts_provider": Setting("choice", "openai", "Choose a speech provider.",
                             choices=("openai", "inworld")),
     "eleven_stt_model": Setting("model", "scribe_v3_live", "Enter an ElevenLabs STT model ID."),
+    "eleven_background_filter": Setting("flag", False,
+                                       "Choose whether ElevenLabs filters background speech."),
     "inworld_tts_model": Setting("model", "inworld-tts-2", "Enter an Inworld TTS model ID."),
     "inworld_voice": Setting("model", "Lev", "Enter an Inworld voice ID."),
+    "inworld_native_streaming": Setting("flag", False,
+                                       "Choose whether Inworld detects sentence boundaries."),
     "stt_openai_fallback": Setting("flag", True, "Choose whether to fall back to OpenAI STT."),
     "tts_openai_fallback": Setting("flag", True, "Choose whether to fall back to OpenAI TTS."),
     # Provider tariffs are separate from OpenAI's organization Costs API.

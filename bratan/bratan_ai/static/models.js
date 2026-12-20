@@ -60,14 +60,20 @@ function buildModelField(field) {
   } else if (kind === "number") {
     input.type = "number";
     input.min = min; input.max = max; input.step = step;
+  } else if (kind === "flag") {
+    input.type = "checkbox";
+    input.checked = modelDraft[key] === true;
   } else {
     input.type = "text"; input.maxLength = key === "reply_voice" ? 64 : 200;
     input.autocomplete = "off"; input.spellcheck = false;
   }
-  input.required = true;
-  input.value = modelDraft[key] ?? "";
+  if (kind !== "flag") {
+    input.required = true;
+    input.value = modelDraft[key] ?? "";
+  }
   input.addEventListener("input", () => {
-    modelDraft[key] = kind === "number" ? Number(input.value) : input.value;
+    modelDraft[key] = kind === "flag" ? input.checked :
+      kind === "number" ? Number(input.value) : input.value;
   });
   input.addEventListener("change", updateModelPrices);
   row.append(caption, input);

@@ -549,6 +549,30 @@ class Store:
                 tab.waiting.extend(receipts)
         return receipts
 
+    def grow_reservation(self, receipt: int, amount: int) -> None:
+        """Increase an unsettled call's hold before sending more metered input.
+
+        The existing receipt keeps its original thread, turn and accounting period.
+        Check and update under one write transaction, including other active holds.
+        """
+        caps = self._values()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT created, micro_usd FROM usage WHERE id=? AND settled=0",
+                               (receipt,)).fetchone()
+            if prior is None:
+                raise AppError("The spending reservation is no longer available.", 409)
+            increase = amount - prior["micro_usd"]
+            if increase <= 0:
+                return
+            created = datetime.fromisoformat(prior["created"])
+            for name, (start, end) in (("daily", self._day(created)),
+                                       ("monthly", self._month(created))):
+                if self._total(db, start, end) + increase > SETTINGS[name].load(caps.get(name)):
+                    raise AppError(f"The {name} spending cap was reached.", 429,
+                                   code="spending_cap")
+            db.execute("UPDATE usage SET micro_usd=? WHERE id=? AND settled=0", (amount, receipt))
+
     def assign(self, tab: SpendingTab, thread_id: str, turn_id: int | None = None) -> None:
         """Charge a tab, and the receipts waiting on it, to its thread and, once it is recorded,
         to its turn."""

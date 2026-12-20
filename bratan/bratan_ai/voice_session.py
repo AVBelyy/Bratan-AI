@@ -38,7 +38,15 @@ from .speech import (
     transcribe,
 )
 from .speech_check import DECIDE_MS, Note, SpeechCheck
-from .speech_providers import ElevenTranscriber, InworldSpeech, can_fallback, eleven_replay
+from .speech_providers import (
+    ElevenTranscriber,
+    InworldNativeSpeech,
+    InworldSpeech,
+    can_fallback,
+    eleven_background_enabled,
+    eleven_replay,
+    inworld_native_enabled,
+)
 from .store import NO_KEY, charged_to
 from .streaming import LiveTranscriber, SentenceChunker
 from .voice import VoiceConversation, VoiceTurn
@@ -273,6 +281,7 @@ class Speculation:
         self.stt_model = session.active_stt_model
         self.tts_provider = session.tts_provider
         self.tts_model = session.active_tts_model
+        self.tts_native = self.tts_provider == "inworld" and session.inworld_native_streaming
         self.transcribed = asyncio.Event()
         self.prepared = asyncio.Event()
         self.turn = None
@@ -284,7 +293,8 @@ class Speculation:
         self.speaker_task = None
         self.answering = asyncio.Event()
         if self.tts_provider == "inworld":
-            self.speech = InworldSpeech(
+            adapter = InworldNativeSpeech if self.tts_native else InworldSpeech
+            self.speech = adapter(
                 session.app.store, session.inworld_key, self.mark_tts,
                 voice=session.inworld_voice, model=self.tts_model,
                 snapshot=session.inworld_price, max_seconds=session.options.reply_speech_seconds,
@@ -338,7 +348,8 @@ class Speculation:
                 try:
                     return await eleven_replay(
                         session.app.store, session.eleven_key, self.audio, self.mark,
-                        model=self.stt_model, snapshot=session.eleven_price)
+                        model=self.stt_model, snapshot=session.eleven_price,
+                        background_filter=session.eleven_background_filter)
                 except SPEECH_ERRORS as error:
                     if not session.stt_openai_fallback or not can_fallback(error):
                         raise
@@ -394,19 +405,26 @@ class Speculation:
             self.answering.set()
 
     async def answer(self):
-        chunker = SentenceChunker()
+        # Both providers get the same link/citation filter. Only supported, opted-in Inworld
+        # models get incremental text; manual Inworld and OpenAI retain the exact old chunker.
+        chunker = None if self.tts_native else SentenceChunker()
         text_filter = SpeechText()
         segments = asyncio.Queue()
         self.speaker_task = asyncio.create_task(self.speak(segments))
         fed = []
         first = monotonic()
 
+        def enqueue(text, *, done=False):
+            parts = (([text] if text else []) if chunker is None else
+                     chunker.feed(text) + (chunker.flush() if done else []))
+            for part in parts:
+                segments.put_nowait(part)
+
         async def on_delta(text):
             if not fed:
                 self.mark("agent_first_text", ms=round((monotonic() - first) * 1000))
             fed.append(text)
-            for segment in chunker.feed(text_filter.feed(text)):
-                segments.put_nowait(segment)
+            enqueue(text_filter.feed(text))
 
         self.mark("agent_started")
         self.agent_task = asyncio.create_task(self.session.answer(self.turn, on_delta))
@@ -436,19 +454,27 @@ class Speculation:
                 if script:
                     segments.put_nowait(script)
             else:
-                for segment in chunker.feed(text_filter.flush()) + chunker.flush():
-                    segments.put_nowait(segment)
+                enqueue(text_filter.flush(), done=True)
                 if turn.result != streamed:
                     # An error replaced a partially streamed answer; say what happened.
+                    if self.tts_native:
+                        result = (Notice(" " + result, result.sample) if turn.notice
+                                  else " " + result)
                     segments.put_nowait(result)
         finally:
             segments.put_nowait(None)  # The speaker always ends, so the client always gets an end.
         await self.speaker_task
 
     async def speak(self, segments):
+        ended = False
         try:
             await self.opening
-            while (segment := await segments.get()) is not None:
+            while True:
+                segment = (await self.speech.next_segment(segments) if self.tts_native
+                           else await segments.get())
+                if segment is None:
+                    ended = True
+                    break
                 if not self.spoken_text:
                     self.note_synthesis_start()
                 self.spoken_text.append(segment)
@@ -477,10 +503,14 @@ class Speculation:
                           reason=getattr(error, "code", None), target="openai")
             await self.speech.close()
             self.tts_provider, self.tts_model = "openai", self.session.tts_model
-            rest = self.spoken_text[-1:] if self.spoken_text else []
-            while (segment := await segments.get()) is not None:
+            # Native may already have submitted many text fragments without emitting PCM.
+            # Preserve ALL of them, verbatim, on fallback rather than only the last fragment.
+            rest = list(self.spoken_text) if self.tts_native else self.spoken_text[-1:]
+            if getattr(error, "code", None) == "notice_translation":
+                rest = self.spoken_text[-1:]
+            while not ended and (segment := await segments.get()) is not None:
                 rest.append(segment)
-            script = " ".join(rest)
+            script = ("" if self.tts_native else " ").join(rest)
             if rest and all(isinstance(part, Notice) for part in rest):
                 script = Notice(script, rest[0].sample)
             if not self.spoken_text:
@@ -643,7 +673,9 @@ class VoiceSession(VoiceConversation):
         self.upload_stt_model = settings["upload_stt_model"]
         self.tts_model = settings["tts_model"]
         self.stt_provider = settings["stt_provider"]
+        self.eleven_background_filter = eleven_background_enabled(settings)
         self.tts_provider = settings["tts_provider"]
+        self.inworld_native_streaming = inworld_native_enabled(settings)
         self.stt_openai_fallback = settings["stt_openai_fallback"]
         self.tts_openai_fallback = settings["tts_openai_fallback"]
         self.eleven_price = (app.store.speech_tariff("elevenlabs", "stt",
@@ -737,7 +769,7 @@ class VoiceSession(VoiceConversation):
         if self.stt_provider == "elevenlabs":
             self.stt = ElevenTranscriber(
                 self.app.store, self.eleven_key, self.mark, model=self.active_stt_model,
-                snapshot=self.eleven_price,
+                snapshot=self.eleven_price, background_filter=self.eleven_background_filter,
             )
         else:
             def stt_mark(event, **fields):
@@ -1057,7 +1089,11 @@ class VoiceSession(VoiceConversation):
         end = self.timeline.get("speech_end")
         values = {"stt": speculation.stt_mode, "speculations": speculation.generation,
                   "stt_provider": speculation.stt_provider, "stt_model": speculation.stt_model,
-                  "tts_provider": speculation.tts_provider, "tts_model": speculation.tts_model}
+                  "stt_background_filter": (self.eleven_background_filter
+                                            and speculation.stt_provider == "elevenlabs"),
+                  "tts_provider": speculation.tts_provider, "tts_model": speculation.tts_model,
+                  "tts_strategy": ("sentence_boundary" if speculation.tts_native else "manual")
+                  if speculation.tts_provider == "inworld" else "openai"}
         for event in ("tentative_endpoint", "stt_final", "agent_first_text", "agent_finished",
                       "tts_first_audio", "confirmed", "first_audio_sent", "audio_sent"):
             if end is not None and event in self.timeline:

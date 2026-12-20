@@ -467,3 +467,29 @@ test("web search location shows the fields of the chosen source and saves them",
   await vm.runInContext("refreshStatus().then(showSearchLocation)", context);
   assert.equal(preview.textContent, "Home coordinates are available.");
 });
+
+
+test("model capability flags are unchecked by default and serialize booleans", () => {
+  function element() {
+    return {
+      children: [], listeners: new Map(), checked: false,
+      append(...children) { this.children.push(...children); },
+      addEventListener(name, callback) { this.listeners.set(name, callback); },
+    };
+  }
+  const context = vm.createContext({ document: { createElement: element } });
+  vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);
+  const flag = {key: "inworld_native_streaming", label: "Native sentence streaming", kind: "flag"};
+  context.flag = flag;
+  const row = vm.runInContext("modelDraft[flag.key] = false; buildModelField(flag);", context);
+  const input = row.children[1];
+  assert.equal(input.type, "checkbox");
+  assert.equal(input.checked, false);
+  assert.notEqual(input.required, true);
+  input.checked = true;
+  input.listeners.get("input")();
+  assert.equal(vm.runInContext("modelSettingsBody().inworld_native_streaming", context), true);
+  input.checked = false;
+  input.listeners.get("input")();
+  assert.equal(vm.runInContext("modelSettingsBody().inworld_native_streaming", context), false);
+});
