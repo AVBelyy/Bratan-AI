@@ -30,11 +30,6 @@ globals:
     type: bool
     restore_value: true
     initial_value: "false"
-  # Whether "stop" is on for listening and preparing the answer, as opposed to a reply or a
-  # ringing timer, which the stock firmware turns it on and off for itself.
-  - id: stop_on_while_listening
-    type: bool
-    initial_value: "false"
 
 api:
   on_client_connected:
@@ -82,9 +77,6 @@ light:
             for (int pixel = 0; pixel < bratan::VoiceRing::LEDS; ++pixel)
               it[pixel] = color * static_cast<uint8_t>(levels[pixel] * 255.0f + 0.5f);
 
-# The stock firmware hears "stop" only while it speaks or a timer rings. Here "stop" also ends
-# a conversation while the device listens and while it prepares the answer, from a second after
-# listening starts, when the wake chime and the wake phrase are over.
 script:
   # Keep the stock dispatch and its priority for buttons, timers and errors. Use one effect
   # throughout a conversation so its angular position survives voice phase changes.
@@ -132,26 +124,6 @@ script:
             light.is_on: led_ring
           then:
             - light.turn_on: led_ring
-  - id: listen_for_stop
-    mode: restart
-    then:
-      - delay: 1s
-      - if:
-          condition:
-            voice_assistant.is_running:
-          then:
-            - lambda: id(stop_on_while_listening) = true;
-            - micro_wake_word.enable_model: stop
-  - id: stop_listening_for_stop
-    then:
-      - script.stop: listen_for_stop
-      - if:
-          condition:
-            # A reply or a ringing timer that turned "stop" on keeps it.
-            lambda: return id(stop_on_while_listening) && !id(timer_ringing).state;
-          then:
-            - micro_wake_word.disable_model: stop
-      - lambda: id(stop_on_while_listening) = false;
 
 voice_assistant:
   # When Bratan asks for the wake word audio, the device sends this much from before each
@@ -171,26 +143,13 @@ voice_assistant:
               id: play_sound
               priority: true
               sound_file: "wake_word_triggered_sound"
-  on_listening:
-    - script.execute: listen_for_stop
   on_stt_vad_end:
     - lambda: id(bratan_reply_synthesizing) = false;
-  # A reply hands "stop" to the stock reply script, which turns it on a second into the reply.
-  # A model that is turned on ignores its first second, so "stop" works from about two seconds
-  # into a reply. Left on from listening, it stopped replies within their first second.
+  # Intent progress without an audio URL while thinking: Bratan started synthesizing the reply.
   on_intent_progress:
-    - if:
-        condition:
-          lambda: return !x.empty();  # a streamed Assist reply started playing
-        then:
-          - script.execute: stop_listening_for_stop
     - lambda: |-
         if (x.empty() && id(voice_assistant_phase) == ${voice_assist_thinking_phase_id})
           id(bratan_reply_synthesizing) = true;
-  on_tts_start:
-    - script.execute: stop_listening_for_stop
-  on_end:
-    - script.execute: stop_listening_for_stop
 
 # The stock update entity would install Nabu Casa's build, which has no Bratan wake word.
 # Rebuild from a newer release tag instead.

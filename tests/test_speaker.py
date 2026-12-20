@@ -968,7 +968,31 @@ def test_stop_command_matches_only_a_turn_that_says_a_stop_word():
         assert not command.match(text), text
 
 
-def test_saying_stop_ends_the_conversation_without_a_turn(tmp_path):
+def test_stop_words_end_the_call_at_the_short_pause(tmp_path, caplog, monkeypatch):
+    async def scenario():
+        async with enforced_call(tmp_path, monkeypatch, ["Стоп."], stop_words="stop,стоп") as call:
+            socket = call.socket
+            socket.speak(quiet_blocks=TENTATIVE_QUIET)
+            await wait_for(lambda: call.transcribers[0].commits)
+            socket.speak(voice_blocks=0, quiet_blocks=2)  # the pause goes on
+            assert (await socket.event("closed"))["reason"] == "stopped"
+            await call.task
+            assert "processing" not in socket.kinds() and not socket.audio
+            assert not call.runtime.journal.list("dashboard-admin")  # nothing saved
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    # The agent never got the words, and the pause did not have to confirm the turn.
+    assert not voice_lines(caplog, "agent_started") and not voice_lines(caplog, "confirmed")
+    [cancelled] = voice_lines(caplog, "speculation_cancelled")
+    assert cancelled.endswith(" reason=stop_command stage=transcribed")
+    [summary] = voice_lines(caplog, "turn_summary")
+    assert " outcome=stop_command endpoint=tentative " in summary and " speech_max=0.90 " in summary
+    [closed] = voice_lines(caplog, "closed")
+    assert " reason=stopped outcomes=stop_command " in closed
+
+
+def test_stop_words_transcribed_after_the_pause_still_end_the_call(tmp_path, caplog):
     async def scenario():
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
@@ -977,6 +1001,14 @@ def test_saying_stop_ends_the_conversation_without_a_turn(tmp_path):
             socket = SpeakerSocket()
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, spoken = services(["Стоп."])
+            transcribed = asyncio.Event()
+            commit = Transcriber.commit
+
+            async def slow_commit(self):
+                await transcribed.wait()
+                return await commit(self)
+
+            Transcriber.commit = slow_commit
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
                 patch("bratan_ai.voice_session.SpeechStream", Speech),
@@ -986,12 +1018,44 @@ def test_saying_stop_ends_the_conversation_without_a_turn(tmp_path):
                 await socket.event("ready")
                 await wait_for(lambda: transcribers and transcribers[0].available)
                 socket.speak()
+                await wait_for(lambda: voice_lines(caplog, "confirmed"))
+                transcribed.set()
                 assert (await socket.event("closed"))["reason"] == "stopped"
                 await call
-            assert "reply" not in socket.kinds() and not socket.audio
+            assert "processing" not in socket.kinds() and not socket.audio
             assert not runtime.journal.list("dashboard-admin")  # nothing saved
 
-    asyncio.run(scenario())
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert not voice_lines(caplog, "agent_started")
+    [summary] = voice_lines(caplog, "turn_summary")
+    assert " outcome=stop_command endpoint=confirmed " in summary
+
+
+# The user goes on before the pause ends: at once, or after a sound that the speech check does
+# not take for speech until the words that follow it.
+@pytest.mark.parametrize("start", [b"", NOISE * 3 + QUIET * 2], ids=["speech", "unclear_start"])
+def test_speech_after_stop_words_goes_on_to_a_request(tmp_path, caplog, monkeypatch, start):
+    async def scenario():
+        async with enforced_call(tmp_path, monkeypatch, ["Стоп."], stop_words="stop,стоп") as call:
+            socket = call.socket
+            call.upload.return_value = "Стоп, сколько градусов?"
+            socket.speak(quiet_blocks=TENTATIVE_QUIET)
+            await wait_for(lambda: call.transcribers[0].commits)
+            if start:
+                socket.put(pcm=start)
+            socket.speak()
+            await socket.event("audio_end")
+            socket.put(command="stop")
+            await call.task
+            assert requests(call.runtime) == ["Стоп, сколько градусов?"]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    [cancelled] = voice_lines(caplog, "speculation_cancelled")
+    assert cancelled.endswith(" reason=speech_resumed stage=transcribed")
+    [summary] = voice_lines(caplog, "turn_summary")
+    assert " outcome=answered " in summary
 
 
 def test_the_wake_sound_neither_starts_a_turn_nor_sets_the_background():
@@ -1173,14 +1237,14 @@ class VoiceOnly:
 
 
 @contextlib.asynccontextmanager
-async def enforced_call(tmp_path, monkeypatch, transcripts):
+async def enforced_call(tmp_path, monkeypatch, transcripts, **settings):
     """A speaker call with the speech check enforced, ready for speech."""
     monkeypatch.setattr(speech_check, "IDLE", [VoiceOnly()])
     app = session_app(tmp_path)
     async with app.router.lifespan_context(app):
         runtime = app.state.runtime
         runtime.options = replace(runtime.options, turn_check_speech="enforce")
-        configure(runtime, save_household_voice=1)
+        configure(runtime, save_household_voice=1, **settings)
         socket = SpeakerSocket()
         speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
         Transcriber, Speech, transcribers, spoken = services(transcripts)

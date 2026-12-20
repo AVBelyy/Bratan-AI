@@ -334,8 +334,8 @@ class Speculation:
                 self.transcribed.set()
             self.mark("stt_final", mode=self.stt_mode, chars=len(self.transcript),
                       ms=round((monotonic() - started) * 1000), usable=bool(self.transcript))
-            if not self.transcript:
-                return
+            if not self.transcript or session.only_stop_words(self.transcript):
+                return  # Stop words end the call: there is nothing to answer.
             self.turn = session.begin(VoiceTurn(text=self.transcript))
             if self.turn.tools is not None:
                 self.turn.tools.on_write_wait = lambda tool: self.mark("write_gate_wait", tool=tool)
@@ -447,7 +447,8 @@ class Speculation:
     async def cancel(self, reason: str):
         """Abandon uncommitted work: nothing has been persisted and no write has run."""
         stage = ("transcribing" if not self.transcribed.is_set()
-                 else "answering" if self.agent_task and not self.agent_task.done()
+                 else "transcribed" if self.agent_task is None
+                 else "answering" if not self.agent_task.done()
                  else "speaking")
         self.abandoned = reason
         self.mark("speculation_cancelled", reason=reason, stage=stage)
@@ -640,7 +641,8 @@ class VoiceSession(VoiceConversation):
         self.stt_opening = asyncio.create_task(self.stt.open())
 
     async def capture_turn(self, key):
-        """Listen until a confirmed end of speech with words; returns its speculation."""
+        """Listen until a confirmed end of speech with words; returns its speculation. Stop
+        words end the call instead."""
         await self.ensure_transcriber(key)
         if self.check:
             self.check.start()
@@ -673,6 +675,10 @@ class VoiceSession(VoiceConversation):
                             if (speculation := await self.confirm(utterance)) is not None:
                                 return speculation
                             utterance = Utterance(self)  # Sound without words: listen on.
+                    # Audio keeps coming through the pause, so stop words end the call once
+                    # their transcript is in, without waiting for the pause to confirm the turn.
+                    if self.stop_heard(utterance):
+                        await self.end_on_stop_words(utterance, "tentative")
                 await utterance.stream()
         finally:
             if pending := utterance.pending:
@@ -739,7 +745,8 @@ class VoiceSession(VoiceConversation):
         self.check.decide(pending.note, "vetoed", waited)
 
     async def confirm(self, utterance):
-        """A confirmed end of speech: its speculation if it heard words, or None."""
+        """A confirmed end of speech: its speculation if it heard words, or None. Stop words
+        that the pause did not end the call on yet end it now."""
         detector = utterance.detector
         self.mark("confirmed", gen=utterance.generation, pause_ms=self.pause_ms)
         # A pause that went on through sounds the check overlooked can outlast the setting.
@@ -749,10 +756,7 @@ class VoiceSession(VoiceConversation):
         # "processing" closes a speaker's microphone, so it waits for a usable transcript. Sound
         # without words keeps listening on the same stream.
         await speculation.transcribed.wait()
-        if self.check:
-            self.turn_stats.update(self.check.stats(
-                utterance.sample("onset") - LEAD_IN_BLOCKS * MIC_BLOCK // 2,
-                utterance.sample("confirmed")))
+        self.note_speech_stats(utterance, "confirmed")
         if speculation.transcript is None:
             # Re-raise the transcription error from the speculation.
             await asyncio.gather(speculation.task)
@@ -761,6 +765,8 @@ class VoiceSession(VoiceConversation):
             await speculation.cancel("no_speech")
             self.end_turn("no_speech", **speculation.stats)
             return None
+        if self.only_stop_words(speculation.transcript):
+            await self.end_on_stop_words(utterance, "confirmed")
         self.phase = "processing"
         await self.send("processing")
         await speculation.prepared.wait()
@@ -768,6 +774,35 @@ class VoiceSession(VoiceConversation):
             await asyncio.gather(speculation.task)  # Raises the failure.
         utterance.speculation = None
         return speculation
+
+    def note_speech_stats(self, utterance, end):
+        """The speech check's view of the request, from its lead-in to its `end` event."""
+        if self.check:
+            self.turn_stats.update(self.check.stats(
+                utterance.sample("onset") - LEAD_IN_BLOCKS * MIC_BLOCK // 2,
+                utterance.sample(end)))
+
+    def only_stop_words(self, transcript) -> bool:
+        """Whether a transcript says nothing but the home's stop words."""
+        return bool(self.stop_command and transcript and self.stop_command.match(transcript))
+
+    def stop_heard(self, utterance) -> bool:
+        """Whether the pause going on follows only stop words: the user is quiet, and no
+        resumption of speech awaits the speech check."""
+        speculation = utterance.speculation
+        return (speculation is not None and speculation.transcribed.is_set()
+                and utterance.pending is None and not utterance.detector.loud_run
+                and self.only_stop_words(speculation.transcript))
+
+    async def end_on_stop_words(self, utterance, endpoint):
+        """Stop words end the call, like a speaker's own stop word. Nothing was saved or
+        changed: the agent never got them."""
+        speculation, utterance.speculation = utterance.speculation, None
+        await speculation.cancel("stop_command")
+        if endpoint == "tentative":
+            self.note_speech_stats(utterance, endpoint)
+        self.end_turn("stop_command", endpoint=endpoint, **speculation.stats)
+        raise EndCall("stopped")
 
     def note_speech(self, kind, utterance):
         """Give the speech check a start ("onset") or resumption ("resume") of speech heard now;
@@ -962,11 +997,7 @@ class VoiceSession(VoiceConversation):
                 # starts, such as a reply still being spoken, keep its tab.
                 async with charged_to(self.turn_spending()):
                     speculation = await self.capture_turn(key)
-                    if self.stop_command and self.stop_command.match(speculation.transcript):
-                        await speculation.cancel("stop_command")  # Nothing was saved or changed.
-                        self.end_turn("stop_command", **speculation.stats)
-                        raise EndCall("stopped")
-                    elif not await self.respond(speculation):
+                    if not await self.respond(speculation):
                         return
         finally:
             if self.previous_answer is not None:

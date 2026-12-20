@@ -33,7 +33,7 @@ The integration needs Home Assistant 2026.12 or newer.
    ```
 
    With a publicly trusted certificate, leave out `ca_file` and use the certificate's host name in `url`.
-5. Restart Home Assistant. Say the wake word, ask a question, and ask a follow-up when the listening light comes back. Say "stop" to end the conversation.
+5. Restart Home Assistant. Say the wake word, ask a question, and ask a follow-up when the listening light comes back. Say "stop" during a reply to end the conversation.
 
 The speaker must be able to reach Home Assistant's internal URL, because it fetches replies from there.
 
@@ -62,7 +62,7 @@ The integration uses private parts of Home Assistant's ESPHome integration, all 
 
 ## During a conversation
 
-After each reply, the device reopens its microphone for a follow-up; if it hasn't within 1.5 seconds, the integration reopens it. The device's stop word ends the conversation, during a reply or while it listens (Voice PE needs the [Bratan firmware](#voice-pe-firmware-with-a-bratan-wake-word) to hear it while listening). A reply cut short by the button or a player error also ends it. See [voice conversations](../docs/live.md) for how turns work and how to read the logs.
+After each reply, the device reopens its microphone for a follow-up; if it hasn't within 1.5 seconds, the integration reopens it. The device's stop word ends the conversation. A reply cut short by the button or a player error also ends it. See [voice conversations](../docs/live.md) for how turns work and how to read the logs.
 
 Home Assistant streams each reply as 24 kHz FLAC while Bratan is still synthesizing it, and starts the player once `prime_ms` of audio is buffered. Players that don't declare FLAC announcements get the finished reply as a WAV file instead.
 
@@ -102,7 +102,6 @@ satellite/voice_pe/build.sh path/to/model.json --upload home-assistant-voice-abc
 The firmware keeps the device's name, Wi-Fi and encryption key, so the device stays paired. Compared with the stock firmware, it:
 
 - makes your model the active wake word on its first connection after flashing. Later choices in Home Assistant stick, and **Wake word sensitivity** applies to the stock models only.
-- hears "stop" while listening and while the answer is prepared, as well as from about two seconds into a reply.
 - carries the LED ring's rotation through the voice phases. A clockwise arc grows during synthesis and closes as the reply starts. The ring uses the listening brightness setting and runs independently of audio.
 - keeps two seconds of wake word audio instead of 1.5.
 - plays the wake sound when Bratan accepts the word, unless **Wake sound** is off.

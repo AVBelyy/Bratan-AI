@@ -26,9 +26,9 @@ time, so a wake on another speaker during a call is ignored.
    side effects. At the next pause, the fallback transcription model transcribes the whole
    request again as one recording. OpenAI bills each such upload.
 6. After the reply, the microphone reopens for a follow-up, with no wake word needed. **Stop
-   reply** in the dashboard stops the reply and listens again. A speaker's own stop word, or a
-   turn that says only one of the **Stop words**, ends the conversation. An answer that is still
-   running then finishes and is saved.
+   reply** in the dashboard stops the reply and listens again. A speaker's stop word during a
+   reply, or **Stop words** alone after 0.6 seconds of quiet, end the conversation. An answer
+   still running then finishes and is saved.
 
 The pause is a trade-off: a shorter one answers complete requests sooner, but cuts off people
 who pause to think.
