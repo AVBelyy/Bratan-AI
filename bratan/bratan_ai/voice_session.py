@@ -339,12 +339,19 @@ class Speculation:
                     self.live = False
         if self.stt_provider == "elevenlabs":
             # Resumed speech must be transcribed as a whole, not appended to a committed
-            # fragment. Use a fresh ElevenLabs stream, or OpenAI if the primary failed.
+            # fragment. A locally cancelled manual commit invalidates the old socket, but
+            # does not indicate a provider outage. Replay on a fresh ElevenLabs stream.
+            failure = session.stt.failure if session.stt is not None else None
+            if session.stt is not None:
+                # The old stream will receive no more audio in this utterance. Account for it
+                # before reserving the replay or fallback, rather than holding both budgets.
+                session.stt.settle()
             if not self.live and (not session.stt_openai_fallback
-                                  or session.stt is None or session.stt.failure is None):
+                                  or failure in (None, "commit_cancelled")):
                 self.stt_mode = "eleven_replay"
                 self.mark("stt_commit", mode=self.stt_mode, provider=self.stt_provider,
-                          model=self.stt_model, audio_ms=len(self.audio) * 500 // MIC_RATE)
+                          model=self.stt_model, audio_ms=len(self.audio) * 500 // MIC_RATE,
+                          reason=failure or "buffered_audio")
                 try:
                     return await eleven_replay(
                         session.app.store, session.eleven_key, self.audio, self.mark,
@@ -353,12 +360,13 @@ class Speculation:
                 except SPEECH_ERRORS as error:
                     if not session.stt_openai_fallback or not can_fallback(error):
                         raise
-                    self.mark("stt_fallback", reason=type(error).__name__,
+                    failure = type(error).__name__
+                    self.mark("stt_fallback", reason=failure,
                               provider=self.stt_provider, model=self.stt_model)
             if not session.stt_openai_fallback:
                 raise AppError("ElevenLabs transcription is unavailable.", 502)
             self.mark("stt_provider_fallback", source="elevenlabs", target="openai",
-                      model=session.upload_stt_model)
+                      model=session.upload_stt_model, reason=failure or "live_failed")
             self.stt_mode = "upload_after_live_failure" if self.stt_mode != "upload" else "upload"
         self.stt_provider, self.stt_model = "openai", session.upload_stt_model
         audio_ms = len(self.audio) * 500 // MIC_RATE

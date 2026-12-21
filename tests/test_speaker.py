@@ -1,6 +1,7 @@
 """Voice turns: speculative answers, confirmation, streamed replies and local stop behavior."""
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -495,6 +496,132 @@ def test_resumed_speech_abandons_speculation_and_transcribes_the_whole_turn(tmp_
     [summary] = [line for line in lines if "event=turn_summary" in line]
     uploaded_ms = int(summary.split("uploaded_ms=")[1].split()[0])
     assert "uploads=1 " in summary and uploaded_ms > 0 and "speech_rms=1000 " in summary
+
+
+@pytest.mark.parametrize("household", [False, True], ids=["dashboard", "speaker"])
+@pytest.mark.parametrize("initial, replay_fails, fallback", [
+    ("pending", False, True),
+    ("completed", False, True),
+    ("pending", True, True),
+    ("pending", False, False),
+    ("pending", True, False),
+])
+def test_eleven_resumed_speech_replays_whole_request(
+    tmp_path, caplog, household, initial, replay_fails, fallback,
+):
+    """A cancelled manual commit must not count as a provider outage."""
+    from test_speech_providers import RealtimeSocket
+
+    first_text = "Запомни код"
+    full_text = "Запомни код от гаража"
+
+    async def scenario():
+        def respond_first(event):
+            if event.get("commit") and initial == "completed":
+                return [{"message_type": "committed_transcript", "text": first_text}]
+            return []
+
+        def respond_replay(event):
+            if not event.get("commit"):
+                return []
+            if replay_fails:
+                return [{"message_type": "transcriber_error"}]
+            return [{"message_type": "committed_transcript", "text": full_text}]
+
+        upstreams = [RealtimeSocket(respond_first), RealtimeSocket(respond_replay)]
+        for upstream in upstreams:
+            upstream.events.put_nowait(json.dumps({"message_type": "session_started"}))
+        urls = []
+
+        async def connect(url, **kwargs):
+            upstream = upstreams[len(urls)]
+            if urls and initial == "pending":
+                # The first commit can still arrive after its waiter was cancelled.
+                upstreams[0].events.put_nowait(json.dumps({
+                    "message_type": "committed_transcript", "text": first_text,
+                }))
+            urls.append(url)
+            return upstream
+
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1, stt_provider="elevenlabs",
+                      stt_openai_fallback=int(fallback), eleven_background_filter=1)
+            runtime.store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
+            runtime.store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
+            model = SlowModel(remember=True)
+            runtime.provider = model
+            socket = SpeakerSocket()
+            user = HOUSEHOLD if household else "dashboard-admin"
+            thread = None if household else runtime.journal.create(user)["id"]
+            session = VoiceSession(socket, runtime, user, household=household, thread_id=thread)
+            _, Speech, _, spoken = services([])
+            upload = AsyncMock(return_value=full_text)
+            with (
+                patch("bratan_ai.speech_providers.connect", connect),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", upload),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                try:
+                    await socket.event("ready")
+                    await wait_for(lambda: session.stt.available)
+                    socket.speak(quiet_blocks=TENTATIVE_QUIET + 5)
+                    await wait_for(lambda: any(e["commit"] for e in upstreams[0].sent))
+                    if initial == "completed":
+                        await wait_for(lambda: model.requests == [first_text])
+                    socket.speak(voice_blocks=6, quiet_blocks=PAUSE_QUIET)
+                    if replay_fails and not fallback:
+                        await socket.event("error")
+                    else:
+                        await wait_for(lambda: full_text in model.requests)
+                        assert not runtime.knowledge.view("dashboard-admin")["memories"]
+                        model.release.set()
+                        await socket.event("audio_end")
+                finally:
+                    socket.put(command="stop")
+                    await call
+
+            assert len(urls) == 2, "The whole utterance must be retried with ElevenLabs first"
+            assert all("filter_background_audio=true" in url for url in urls)
+            replayed = b"".join(base64.b64decode(event["audio_base_64"])
+                                 for event in upstreams[1].sent)
+            assert replayed.count(VOICE) == 10  # Both parts, not just the resumed speech.
+            assert upload.await_count == int(replay_fails and fallback)
+            assert runtime.store.usage()["unsettled"] == 0
+            assert all(upstream.closed for upstream in upstreams)
+            memories = runtime.knowledge.view("dashboard-admin")["memories"]
+            if replay_fails and not fallback:
+                assert not model.requests and not spoken and not memories
+                if thread:
+                    assert not runtime.journal.page(thread, user)["turns"]
+                else:
+                    assert not runtime.journal.list(user)
+                return
+            if replay_fails:
+                assert upload.await_args.args[2] == replayed
+            assert model.requests == ([first_text, full_text] if initial == "completed"
+                                      else [full_text])
+            assert spoken == ["Запомнил."]
+            assert [memory["body"] for memory in memories] == [full_text]
+            page = runtime.journal.page(session.thread_id, user)
+            assert [turn["user_text"] for turn in page["turns"]] == [full_text]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    lines = [r.getMessage() for r in caplog.records]
+    [replay] = [line for line in lines
+                if "event=stt_commit" in line and "mode=eleven_replay" in line]
+    assert f"reason={'commit_cancelled' if initial == 'pending' else 'buffered_audio'}" in replay
+    assert len([line for line in lines if "event=stt_provider_fallback" in line]) == int(
+        replay_fails and fallback)
+    if not replay_fails or fallback:
+        [summary] = [line for line in lines if "event=turn_summary" in line]
+        assert f"side=app-{'speaker' if household else 'dashboard'}" in summary
+        assert f"stt_provider={'openai' if replay_fails else 'elevenlabs'}" in summary
+        assert f"uploads={int(replay_fails)} " in summary
 
 
 def test_an_upload_abandoned_by_resumed_speech_logs_what_it_heard(tmp_path, caplog):
