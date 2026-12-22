@@ -13,6 +13,10 @@ Create a Google Cloud project with billing enabled, enable **Maps Experience age
 - `$home` resolves through the existing **Settings → Location** configuration. Explicit places
   use the user's words and do not attach the default location. Manual location without an
   exact landmark cannot establish a home walking limit. No private-context override is exposed.
+  Place queries use the user's exact words for the place and search criteria; relative
+  location and walking limits belong in the separate arguments, not in the text query.
+  `needs_public_query` means the local privacy validator rejected a generated word before
+  contacting Google; the model can correct the query and retry.
 - A walking limit verifies each candidate with `computeRoutes` in parallel; missing, failed or
   over-budget routes are unverified. The original summary indices and source links stay paired.
 - Weather selects only `WEATHER`, in metric units; multiple dates/hours run in parallel. A
@@ -29,7 +33,10 @@ Google requires the selected LLM not to cache, store or improve itself using Map
 ([official setup and requirements](https://developers.google.com/maps/ai/maps-experience-agent-tools),
 [service terms](https://cloud.google.com/maps-platform/terms/maps-service-terms)). Bratan does
 not persist raw Maps responses, coordinates, content tokens or routing tokens in its journal,
-debug traces or cache; source links accompany the model's grounded answer. It uses explicit
+debug traces or cache; source links accompany the model's grounded answer. Debug tool results
+retain local validation/provider errors, attempted request counts, timings and aggregate
+result diagnostics (candidate count, walking-check outcomes, weather lookup counts), not
+Google summaries, URLs, distances, durations or weather measurements. It uses explicit
 prefix caching before tool output only and rejects implicit-cache fallback for a request
 containing Maps data. The administrator must verify the LLM provider's own retention and
 cache behavior before enabling **LLM data handling verified**. `store: false` alone is not

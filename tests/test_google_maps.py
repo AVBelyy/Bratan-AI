@@ -12,6 +12,7 @@ from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.demo import DemoHome, DemoProvider
 from bratan_ai.errors import AppError
 from bratan_ai.google_maps import GoogleMaps, MapsTurn, validate_places, validate_weather
+from bratan_ai.journal import Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import DebugFrame, ModelResult
 from bratan_ai.search_location import SearchLocation
@@ -313,18 +314,92 @@ def test_maps_tool_result_never_enters_journal_or_debug_trace(tmp_path):
         store = Store(tmp_path)
         store.replace_maps_key(KEY)
         store.save_settings(maps_llm_verified=1)
+        journal = Journal(store)
+        thread = journal.create("household")["id"]
+        turn, messages = journal.start(thread, "household", "text", "coffee near Tokyo", "test")
         tools = HomeTools(DemoHome(), store, "household", request_text="coffee near Tokyo")
         events = [
             event
             async for event in reply(
-                Model(), tools, [{"role": "user", "content": "coffee near Tokyo"}], debug=True
+                Model(), tools, messages, debug=True
             )
         ]
         assert "PRIVATE_MAPS_RESULT" not in str(events) and not tools.observations
         assert "omitted Google Maps data" in str(events)
         assert "https://maps.google.com/example" in str(events)
+        for kind, event in events:
+            if kind == "debug":
+                journal.append_trace(turn, event)
+        saved = journal.trace(thread, turn, "household")
+        assert "PRIVATE_MAPS_RESULT" not in str(saved)
+        assert SOURCE["url"] not in str(saved)
+        assert "contentToken" not in str(saved) and "retrievalToken" not in str(saved)
+        frame = next(f for f in saved if f["label"] == "Home Assistant tool results")
+        projection = json.loads(frame["data"][0]["output"])
+        assert projection["status"] == "ok" and projection["error"] is None
+        assert projection["data"]["place_count"] == 3
+        assert projection["data"]["summary_present"] is True
 
     asyncio.run(scenario())
+
+
+def test_maps_rejected_paraphrase_preserves_error_and_allows_retry(tmp_path, monkeypatch):
+    async def scenario():
+        user = ("А какие есть кофейни сейчас в радиусе пяти минут ходьбы от меня, "
+                "которые еще работают?")
+        store = Store(tmp_path)
+        store.replace_maps_key(KEY)
+        store.save_settings(maps_llm_verified=1)
+        tools = HomeTools(DemoHome(), store, "household", request_text=user)
+        fixture = FixtureMaps()
+        tools.maps = MapsTurn(fixture, 10)
+        monkeypatch.setattr(tools, "maps_home_location", AsyncMock(return_value=HOME_FIXTURE))
+        rejected = await tools.run("search_places", {
+            **SEARCH, "query": "кофейни открыты сейчас в радиусе пяти минут ходьбы",
+            "limit": 10, "max_walk_minutes": 5,
+        })
+        assert rejected["status"] == "needs_public_query" and rejected["data"] is None
+        assert "открыты" in rejected["error"]
+        assert google_maps.trace_result("search_places", rejected) == rejected
+        assert "открыты" not in str(google_maps.trace_result(
+            "search_places", rejected, after_maps=True
+        ))
+        assert tools.debug_frames[-1]["data"]["attempted_requests"] == 0
+        assert not fixture.requests and not tools.has_maps_result
+        assert "search_places" in tools.allowed()
+        corrected = await tools.run("search_places", {
+            **SEARCH, "query": "кофейни которые еще работают", "max_walk_minutes": 5,
+        })
+        assert corrected["status"] == "partial"
+        assert fixture.requests[0][1]["textQuery"] == "кофейни которые еще работают"
+        assert tools.debug_frames[-1]["data"]["attempted_requests"] == 4
+        projected = google_maps.trace_result("search_places", corrected)
+        assert projected["data"]["walking_checks"] == {
+            "within_limit": 0, "outside_limit": 2, "unverified": 1,
+        }
+        assert "duration_s" not in str(projected) and "PRIVATE_MAPS_RESULT" not in str(projected)
+
+    asyncio.run(scenario())
+
+
+def test_maps_trace_empty_and_weather_partial_diagnostics():
+    empty = google_maps.result("no_results", {"places": [], "summary": "", "warnings": []})
+    assert google_maps.trace_result("search_places", empty)["data"]["place_count"] == 0
+    weather = google_maps.result("partial", {"timezone": "Asia/Tokyo", "results": [
+        {"requested": {"day": 0, "hour": 1}, "error": None,
+         "weather": {"temperature_c": 42, "source": SOURCE}},
+        {"requested": {"day": 1, "hour": 2}, "error": "Google Maps timed out."},
+    ]})
+    trace = google_maps.trace_result("lookup_weather", weather)
+    assert trace["data"] == {
+        "lookup_count": 2, "successful_count": 1, "timezone_resolved": True,
+        "failed_lookups": [weather["data"]["results"][1]],
+    }
+    assert "Asia/Tokyo" not in str(trace) and SOURCE["url"] not in str(trace)
+    assert "temperature_c" not in str(trace)
+    # The generic dispatcher can reject a disabled, malformed or over-limit call before Maps.
+    assert google_maps.trace_result("search_places", {"error": "Invalid tool arguments."})[
+        "error"] == "Invalid tool arguments."
 
 
 def test_maps_worker_cancellation_does_not_release_slot_early(tmp_path, monkeypatch):

@@ -99,11 +99,14 @@ MAPS_TOOLS = (
     Tool(
         function(
             "search_places",
-            "Find places, businesses and their details. Use the user's public words. near: '$home' "
-            "for implicit local requests, an explicit nearby anchor, or null if query specifies "
-            "the location. limit: null for default (1-10). extended_details only for qualitative "
-            "or specialized details. max_walk_minutes: null unless a walking limit is requested; "
-            "requires near. Cite sources.",
+            "Find places and businesses. Query: select the user's public words exactly as written "
+            "or spoken in their messages (no synonyms, translations, new words or respelling). "
+            "Keep place type/name and relevant criteria like opening hours. Put relative location "
+            "and walking-time constraints in near and max_walk_minutes ONLY, not in query. "
+            "near: '$home' for implicit local requests, an explicit user-spelled anchor, or null "
+            "if query specifies the location. limit: null for default (1-10). extended_details "
+            "only for qualitative or specialized details. max_walk_minutes: null unless a "
+            "walking limit is requested; requires near. Cite sources.",
             {
                 "query": STRING,
                 "near": NULL_STRING,
@@ -129,7 +132,8 @@ MAPS_TOOLS = (
             "Get current, hourly or daily weather. location: '$home' for local requests, otherwise "
             "a user-provided place. times: day is YYYY-MM-DD or an integer offset from the "
             "location's today (0=today); hour is 0-23 or null for the whole day. Both null means "
-            "now. Use public locations. Cite sources.",
+            "now. Use only location words exactly as written in the user's messages; no synonyms, "
+            "translations or respelling. Cite sources.",
             {"location": STRING, "times": {"type": "array", "items": WHEN}},
         ),
         requires=("google_maps",),
@@ -149,6 +153,42 @@ def result(status, data=None, error=None):
     return {"status": status, "error": error, "data": data}
 
 
+def trace_result(name, value, *, after_maps=False):
+    """Persist operational diagnostics, never the Maps Content passed to the model.
+
+    Errors are authored by our adapter/dispatcher, not the Google response body.
+    Use an explicit allowlist for aggregate metadata; new provider data is omitted by default.
+    """
+    trace = {"status": value.get("status"), "error": value.get("error")}
+    if after_maps and trace["status"] == "needs_public_query":
+        # Rejected words could themselves have come from a preceding Maps response.
+        trace["error"] = "Query contained words not present in the user's messages."
+    data = value.get("data")
+    if data is None:
+        return {**trace, "data": None}
+    diagnostics = {}
+    if name == "search_places":
+        places = data["places"]
+        checks = [p["reachability"] for p in places if p["reachability"] is not None]
+        diagnostics = {
+            "place_count": len(places),
+            "summary_present": bool(data["summary"]),
+            "walking_checks": {status: sum(c["status"] == status for c in checks)
+                               for status in ("within_limit", "outside_limit", "unverified")},
+        }
+    elif name == "lookup_weather":
+        rows = data["results"]
+        diagnostics = {
+            "lookup_count": len(rows),
+            "successful_count": sum("weather" in row for row in rows),
+            "timezone_resolved": bool(data["timezone"]),
+            "failed_lookups": [{"requested": row["requested"], "error": row["error"]}
+                               for row in rows if row["error"] is not None],
+        }
+    return {**trace, "data": diagnostics,
+            "content": "[omitted Google Maps data: provider retention restrictions]"}
+
+
 def public_text(value, messages, *, optional=False, home=False):
     if value is None and optional:
         return None
@@ -160,7 +200,7 @@ def public_text(value, messages, *, optional=False, home=False):
     if unsaid := unsaid_words(value, *messages):
         raise AppError(
             "Use only the user's own public words, spelled as in their messages. "
-            "Replace these words: " + ", ".join(unsaid),
+            "Retry with these words removed or replaced by their exact words: " + ", ".join(unsaid),
             code="needs_public_query",
         )
     return value
