@@ -43,10 +43,10 @@ Then come the parts that change: a pending action that waits for a missing targe
 time zone, upcoming reminders, the speaker's room, the conversation with its recent results, and
 a confirmation card that is waiting for an answer.
 
-Each catalog row gives an entity's handle, name, type, room, device, device class, unit and what
-it can do, and, when they exist, its aliases, note, model, integration, dashboards, select options,
-group members and camera power switch. Rows carry no live states. In a large home, the catalog
-says that it is incomplete and how many entities it holds, and the model browses the rest with
+Each catalog row gives an entity's handle, name, type, room, device, device class, unit, actions
+and any aliases, note, dashboards, select options, group members and camera power switch. Model
+and integration appear once per device; read-only diagnostic entities get a short row. Rows carry
+no live states. A large home's catalog says it is incomplete; the model browses the rest with
 `find_entities`. Memories over the budget are read in pages with `read_knowledge`. Memories are
 data, not permission to act.
 
@@ -57,7 +57,7 @@ have to convert times from UTC.
 
 | Tool | What it does |
 | --- | --- |
-| `find_entities` | Browse the full catalog with literal filters (text, room, type, class, device), including entities not exposed to Assist |
+| `find_entities` | Search the full catalog by words, room, type, class or device, including entities not exposed to Assist |
 | `read_home` | Fresh, timestamped readings of exact entities, or a summary of exposed entities through [MCP](#home-assistant-mcp) |
 | `control_home` | Run one plan of up to 8 changes, on at most 32 devices after expanding groups |
 | `request_camera` | Ask for one new camera frame, through the [consent check](consent.md) or a confirmation card |

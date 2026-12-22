@@ -108,6 +108,9 @@ SETTINGS = {
     # The most tokens one model call may produce, reasoning included.
     "max_output_tokens": Setting("number", 800, "Choose a reply limit from 100 to 16,000 tokens.",
                                  100, 16_000),
+    # OpenAI keeps the agent's cached prompt 30 minutes after its last use; longer renews it.
+    "prompt_cache_minutes": Setting(
+        "number", 30, "Choose how long to keep the prompt cache: 30 to 720 minutes.", 30, 720, 5),
     # Existing installations inherit the text model until this separate route is saved.
     "web_search_model": Setting("model", "inherit", "Enter a web search model ID."),
     "web_search_effort": Setting("choice", "inherit", "Choose a web search reasoning effort.",

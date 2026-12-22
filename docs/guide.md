@@ -20,7 +20,7 @@ through [MCP](#home-assistant-mcp), raw history in [history analysis](history.md
 1. Start the app and open its **Web UI** (administrators only). **Devices → Inventory** fills in
    by itself, even before you add an OpenAI key.
 2. In **Settings → Models & keys**, save your OpenAI API key. The same page picks the models, reasoning
-   effort and reply limit. For speech, choose the STT and TTS providers independently:
+   effort, reply limit and prompt cache time. For speech, choose the STT and TTS providers independently:
    - ElevenLabs STT: create a restricted API key with Speech to Text access, save it in the
      ElevenLabs key panel and choose ElevenLabs with model ID `scribe_v3_live`.
    - Inworld TTS: in Manage → API Keys, create a Standard key (no Voice or Router write

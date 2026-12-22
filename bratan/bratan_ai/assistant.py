@@ -12,6 +12,7 @@ from .consent import ConsentEvaluator, entity_scope, proposal_plan
 from .context import catalog_context, entity_handle, entity_summary, local_reading
 from .controls import PERCENT, SIMPLE, action_label, capabilities, control_domain, desired_value
 from .entities import Entity
+from .entity_search import rank
 from .errors import AppError
 from .google_maps import HOME, MAPS_NAMES, MapsTurn, trace_result, validate_places, validate_weather
 from .google_maps import result as maps_result
@@ -356,8 +357,9 @@ class HomeTools:
         offset = 0 if arguments.get("offset") is None else arguments["offset"]
         if type(offset) is not int or offset < 0:
             raise AppError("Choose a nonnegative page offset.")
-        matches = []
-        for entity in await self.catalog():
+        catalog = await self.catalog()
+        candidates = []
+        for entity in catalog:
             if area and area not in {
                 entity.area.casefold(),
                 entity.area_id.casefold(),
@@ -372,25 +374,21 @@ class HomeTools:
                 entity.integration.casefold(),
             }:
                 continue
-            text = " ".join(
-                [
-                    entity.id,
-                    entity.name,
-                    entity.device,
-                    entity.note,
-                    *entity.aliases,
-                    *entity.dashboard,
-                ]
-            ).casefold()
-            if query and query not in text:
-                continue
-            matches.append(entity)
-        matches.sort(key=lambda e: (e.area, e.domain, e.name, e.id))
+            candidates.append(entity)
+        candidates.sort(key=lambda e: (e.area, e.domain, e.name, e.id))
+        how, matches = rank(candidates, catalog, query)
+        if how == "none" and not (area or kind or measurement or device):
+            matches = []  # Without filters, nothing but the whole home would be left to list.
         end = offset + 12
         return {
-            "matches": [entity_summary(e) for e in matches[offset:end]],
+            "matches": [
+                {**entity_summary(entity), "matched_words": hits} if how in ("all", "some")
+                else entity_summary(entity)
+                for entity, hits in matches[offset:end]
+            ],
             "total": len(matches),
             "next_offset": end if end < len(matches) else None,
+            "query_match": how,
         }
 
     async def exact(self, handle):

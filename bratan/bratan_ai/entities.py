@@ -56,6 +56,7 @@ class Entity:
     values: tuple = ()
     members_truncated: bool = False
     camera_power: str = ""
+    category: str = ""  # Home Assistant's entity_category: diagnostic, config or none.
 
     @property
     def domain(self) -> str:
@@ -153,6 +154,7 @@ def entity_from_state(
         area_aliases=strings(area.get("aliases"), 20),
         actions=tuple(actions) if not registry.get("entity_category") else (),
         device_id=registry.get("device_id") or "",
+        category=str(registry.get("entity_category") or "")[:24],
         values=reading_attributes(attributes),
         members_truncated=len(attributes.get("entity_id") or []) > 100,
     )

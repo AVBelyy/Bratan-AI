@@ -12,6 +12,7 @@ from urllib3.exceptions import ProtocolError
 from .context import time_zone
 from .errors import AppError
 from .google_maps import MAPS_NAMES, GoogleMaps
+from .prompt_cache import CacheKeeper
 from .store import CALL_HOLD, IMAGE_CALL_HOLD, Store
 from .web_search import (
     WEB_SEARCH_INSTRUCTIONS,
@@ -178,6 +179,8 @@ class OpenAIProvider:
         self.store = store
         self.maps = GoogleMaps(store)
         self.uncached_models = set()  # Models that rejected explicit prompt-cache options.
+        self.cache = CacheKeeper(self.renew_cache,
+                                 lambda: self.store.settings()["prompt_cache_minutes"])
 
     def warm(self):
         """Open a pooled connection to OpenAI in the background before the agent needs it."""
@@ -394,6 +397,7 @@ class OpenAIProvider:
                     # OpenAI prices the model that answered, which may be a dated snapshot.
                     self._settle_text(receipt, usage, response.get("model") or model)
                     settled = True
+                    self.cache.note(body)
                 if kind == "response.completed":
                     if debug:
                         yield DebugFrame("OpenAI Responses output", response["output"])
@@ -413,6 +417,31 @@ class OpenAIProvider:
             raise
         finally:
             events.stop()
+
+    async def renew_cache(self, body: dict) -> None:
+        """Send one prompt-cache renewal; what OpenAI reports is charged to no conversation."""
+        key, model = self.store.require_key(), body["model"]
+        receipt = self.store.reserve(CALL_HOLD, model=model)
+        events = EventStream(self._events(key, body))
+        started = False
+        try:
+            while (event := await events.next()) is not None:
+                started = True
+                if event.get("type") in {"response.completed", "response.incomplete",
+                                         "response.failed"}:
+                    response = event["response"]
+                    if usage := response.get("usage"):
+                        self._settle_text(receipt, usage, response.get("model") or model)
+                        receipt = None
+                    return
+                if event.get("type") == "error":
+                    raise AppError("OpenAI stopped the response.", 502)
+        finally:
+            events.stop()
+            if receipt is not None:
+                # OpenAI charges nothing for a request it refused before generation.
+                size = len(json.dumps(body, ensure_ascii=False).encode()) if started else 0
+                self.store.settle(receipt, size // 4, 0, 0, 0, model, estimated=started)
 
     @staticmethod
     def _events(key: str, body: dict):

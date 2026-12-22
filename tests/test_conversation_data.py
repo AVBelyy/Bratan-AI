@@ -198,14 +198,15 @@ def test_partial_search_never_authorizes_a_device_change(tmp_path):
         tools = HomeTools(Home(light), Store(tmp_path), "reader",
                           request_text="Turn on the missing lamp")
         results = await tools.run("find_entities", {"query": "missing lamp"})
-        assert results["total"] == 0
+        assert results["query_match"] == "some"
+        assert results["matches"][0]["matched_words"] == ["lamp"]
         results = await tools.run("find_entities", {"query": "lamp"})
         match = results["matches"][0]
         assert "action_candidate" not in results
         proposal = {"handle": match["handle"], "state": "on"}
         assert "error" in await tools.run("propose_on_off", proposal)
         exact = await tools.run("find_entities", {"query": "missing lamp", "action": "on"})
-        assert exact["total"] == 0
+        assert exact["query_match"] == "some"
         assert "action_candidate" not in exact
 
     run(scenario())

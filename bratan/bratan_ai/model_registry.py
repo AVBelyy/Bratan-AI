@@ -31,7 +31,8 @@ ROUTES = {
     "llm": {
         "label": "Text LLM", "selector": None,
         "adapters": {
-            "openai": {"model": "model", "fields": ["effort", "max_output_tokens"]},
+            "openai": {"model": "model",
+                       "fields": ["effort", "max_output_tokens", "prompt_cache_minutes"]},
         },
     },
     "tts": {
@@ -71,6 +72,11 @@ FIELDS = {
     ),
     "web_search_effort": ("Reasoning effort", "Independent of the primary Text LLM."),
     "web_search_max_output_tokens": ("Output limit (tokens)", "Includes reasoning tokens."),
+    "prompt_cache_minutes": (
+        "Keep prompt cache (minutes)",
+        "OpenAI keeps it 30 minutes after a request. Longer re-reads it with a small request "
+        "every 25 minutes after the last one.",
+    ),
 }
 
 

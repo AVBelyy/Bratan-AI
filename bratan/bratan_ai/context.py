@@ -64,53 +64,79 @@ def entity_summary(entity):
     }
 
 
+SECONDARY_NOTE = (
+    "Diagnostic and configuration entities (HA entity_category), read-only: read them by "
+    "handle; find_entities returns full metadata."
+)
+
+
+def secondary(entity) -> bool:
+    """A read-only diagnostic or configuration entity nobody annotated: a short catalog row."""
+    return bool(entity.category) and not (capabilities(entity) or entity.aliases or entity.note)
+
+
 def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
-    """Pack metadata without states, keyword ranking or silently omitted rows."""
+    """Pack metadata without states, keyword ranking or silently omitted rows. A device's model
+    and integration appear once, and read-only diagnostic and configuration entities get a
+    short row: find_entities returns their full metadata."""
     by_id = {entity.id: entity_handle(entity) for entity in entities}
     room_names = {row["name"]: set(row.get("aliases") or ()) for row in rooms}
     for entity in entities:
         if entity.area:
             room_names.setdefault(entity.area, set()).update(entity.area_aliases)
-    rows, used = [], 0
+    pairs = {}
+    for entity in entities:
+        if entity.device and (entity.model or entity.integration):
+            pairs.setdefault(entity.device, set()).add((entity.model, entity.integration))
+    # Devices are listed by name: one whose entities disagree keeps the details on each row.
+    devices = {name: list(next(iter(found))) for name, found in sorted(pairs.items())
+               if len(found) == 1}
+    rows, short, used = [], [], 0
     ordered = sorted(entities, key=lambda e: (e.area.casefold(), e.domain, e.name.casefold(), e.id))
     for entity in ordered:
-        # Fixed columns avoid repeating a dozen field names for every entity.
-        row = [
-            entity_handle(entity),
-            entity.name,
-            entity.domain,
-            entity.area,
-            entity.device,
-            entity.device_class,
-            entity.unit,
-            capabilities(entity),
-        ]
-        extra = {
-            key: value
-            for key, value in {
-                "aliases": list(entity.aliases),
-                "note": entity.note,
-                "model": entity.model,
-                "integration": entity.integration,
-                "dashboard": list(entity.dashboard),
-                "options": list(entity.options),
-                # Home Assistant reports group members in no fixed order.
-                "members": sorted(by_id.get(key, key) for key in entity.members),
-                "power_handle": identity_handle(entity.camera_power)
-                if entity.camera_power
-                else None,
-            }.items()
-            if value
-        }
-        if extra:
-            row.append(extra)
+        brief = secondary(entity)
+        if brief:
+            row = [entity_handle(entity), entity.name, entity.device, entity.device_class]
+        else:
+            # Fixed columns avoid repeating a dozen field names for every entity.
+            row = [
+                entity_handle(entity),
+                entity.name,
+                entity.domain,
+                entity.area,
+                entity.device,
+                entity.device_class,
+                entity.unit,
+                capabilities(entity),
+            ]
+            listed = entity.device in devices
+            extra = {
+                key: value
+                for key, value in {
+                    "aliases": list(entity.aliases),
+                    "note": entity.note,
+                    "model": "" if listed else entity.model,
+                    "integration": "" if listed else entity.integration,
+                    "dashboard": list(entity.dashboard),
+                    "options": list(entity.options),
+                    # Home Assistant reports group members in no fixed order.
+                    "members": sorted(by_id.get(key, key) for key in entity.members),
+                    "power_handle": identity_handle(entity.camera_power)
+                    if entity.camera_power
+                    else None,
+                }.items()
+                if value
+            }
+            if extra:
+                row.append(extra)
         size = len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()) + 1
         if used + size > budget:
             break
-        rows.append(row)
+        (short if brief else rows).append(row)
         used += size
     by_identity = {entity.identity: entity_handle(entity) for entity in entities}
-    return {
+    included = len(rows) + len(short)
+    data = {
         "rooms": [
             {"name": name, "aliases": sorted(aliases)}
             for name, aliases in sorted(room_names.items())
@@ -127,12 +153,11 @@ def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
             "actions",
             "details?",
         ],
-        "entities": rows,
         "total": len(entities),
-        "included": len(rows),
-        "complete": len(rows) == len(entities),
+        "included": included,
+        "complete": included == len(entities),
         "continuation": None
-        if len(rows) == len(entities)
+        if included == len(entities)
         else "Use find_entities by room/type or offset.",
         "defaults": {
             kind: by_identity[identity]
@@ -140,3 +165,13 @@ def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
             if identity in by_identity
         },
     }
+    used_devices = {row[4] for row in rows} | {row[2] for row in short}
+    if listed_devices := {name: pair for name, pair in devices.items() if name in used_devices}:
+        data["devices_columns"] = ["model", "integration"]
+        data["devices"] = listed_devices
+    data["entities"] = rows
+    if short:
+        data["secondary_columns"] = ["handle", "name", "device", "device_class"]
+        data["secondary"] = short
+        data["secondary_note"] = SECONDARY_NOTE
+    return data

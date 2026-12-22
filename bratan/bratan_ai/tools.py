@@ -18,6 +18,7 @@ FOUND_ENTITIES = object_schema({
     "matches": {"type": "array", "items": {"type": "object"}},
     "total": {"type": "integer"},
     "next_offset": {"type": ["integer", "null"]},
+    "query_match": {"type": ["string", "null"], "enum": ["all", "some", "none", None]},
 })
 SAVED_MEMORY = object_schema({"status": STRING, "memory_id": STRING})
 ERROR = object_schema({"error": STRING})
@@ -26,10 +27,13 @@ CORE_TOOLS = (
     Tool(
         function(
             "find_entities",
-            "Browse the full registry catalog, including unexposed entities. "
-            "Filters are literal metadata, not natural language. Use null filters to browse; "
-            "the model resolves translations and aliases from the catalog. This never "
-            "authorizes actions.",
+            "Browse the full registry catalog, including unexposed entities, with full "
+            "metadata. Filters are literal metadata, not natural language. The query is "
+            "words as the catalog spells them, matched in names, aliases, rooms, devices, "
+            "types, device classes and notes. Results rank by matched_words; query_match "
+            "says whether the first result matched all words, some, or none (only the "
+            "filters apply). Use null filters to browse; the model resolves translations "
+            "and aliases from the catalog. This never authorizes actions.",
             {
                 "query": NULL_STRING,
                 "room": NULL_STRING,
