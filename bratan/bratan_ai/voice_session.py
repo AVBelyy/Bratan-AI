@@ -1403,8 +1403,8 @@ class VoiceSession(VoiceConversation):
             except Exception as error:
                 reason = speculation.abandoned or type(error).__name__
                 self.speech_failed("stt", speculation, reason)
-                self.end_turn("stt_failed", reason=reason, loop_lag_ms=self.lag.take(),
-                              **self.turn_timing(speculation), **speculation.stats)
+                self.end_turn("stt_failed", reason=reason, **self.turn_timing(speculation),
+                              **speculation.stats)
                 raise
         if not speculation.transcript:
             utterance.speculation = None
@@ -1638,6 +1638,8 @@ class VoiceSession(VoiceConversation):
         return summary
 
     def end_turn(self, outcome, **fields):
+        if "loop_lag_ms" not in fields:
+            fields["loop_lag_ms"] = self.lag.take()
         self.outcomes.append(outcome)
         self.mark("turn_summary", outcome=outcome, **fields)
 

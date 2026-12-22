@@ -456,6 +456,7 @@ def test_speech_connection_logs_actual_upgrade_response_or_timeout(tmp_path, rej
     if reject:
         assert events["tts_upgrade_response"]["status"] == 503
         assert events["tts_upgrade_response"]["request_id"] == "req_fixture"
+        assert "edge_id" not in events["tts_upgrade_response"]  # The server sent no such header.
         assert events["tts_connect_failed"]["stage"] == "upgrade"
     else:
         assert "tts_upgrade_response" not in events

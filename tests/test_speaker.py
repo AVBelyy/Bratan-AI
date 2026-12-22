@@ -1314,6 +1314,7 @@ def test_stop_words_end_the_call_at_the_short_pause(tmp_path, caplog, monkeypatc
     assert cancelled.endswith(" reason=stop_command stage=transcribed")
     [summary] = voice_lines(caplog, "turn_summary")
     assert " outcome=stop_command endpoint=tentative " in summary and " speech_max=0.90 " in summary
+    assert " loop_lag_ms=" in summary
     [closed] = voice_lines(caplog, "closed")
     assert " reason=stopped outcomes=stop_command " in closed
 

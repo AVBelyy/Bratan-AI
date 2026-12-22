@@ -79,8 +79,9 @@ class StagedConnection(ClientConnection):
                 values = headers.get_all(name)
                 return diagnostic_token(values[0]) if len(values) == 1 else None
 
+            ids = {"request_id": header("x-request-id"), "edge_id": header("cf-ray")}
             self.observe("upgrade_response", status=self.response.status_code,
-                         request_id=header("x-request-id"), edge_id=header("cf-ray"))
+                         **{name: value for name, value in ids.items() if value})
 
 
 class ConnectStages:
