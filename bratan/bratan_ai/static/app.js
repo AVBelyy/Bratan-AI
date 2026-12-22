@@ -75,11 +75,13 @@ const settingInputs = {
   "live-idle": ["live_idle_seconds", 1],
   "live-max": ["live_max_seconds", 60],
   "limit-amount": ["daily", 1e6],
+  "maps-request-limit": ["maps_request_limit", 1],
 };
 
 function applySettingLimits(limits) {
   for (const [id, [name, scale]] of Object.entries(settingInputs)) {
     const range = limits[name];
+    if (!range) continue;  // Older backend/status fixtures may not advertise new controls.
     el(id).min = range.min / scale;
     el(id).max = range.max / scale;
   }
@@ -105,6 +107,19 @@ async function refreshStatus() {
     el(name + "-change").textContent = saved ? "Change key" : "Add key";
     el(name + "-clear").hidden = !saved;
   }
+  const mapsSaved = configuration.has_maps_key;
+  el("google-maps-key-panel").hidden = demo;
+  el("google-maps-key-status").textContent = mapsSaved ? "API key configured." : "No API key configured.";
+  el("google-maps-key-change").textContent = mapsSaved ? "Change key" : "Add key";
+  el("google-maps-key-clear").hidden = !mapsSaved;
+  el("maps-request-limit").value = configuration.settings.maps_request_limit;
+  el("maps-llm-verified").checked = configuration.settings.maps_llm_verified;
+  el("google-maps-usage").replaceChildren(...Object.entries(configuration.maps_usage || {}).map(([sku, meter]) => {
+    const line = document.createElement("p");
+    line.className = "muted";
+    line.textContent = `${sku}: ${meter.calls.toLocaleString()} / ${meter.free.toLocaleString()} free requests this month · $${(meter.rate / 1000).toFixed(2)} / 1,000 thereafter`;
+    return line;
+  }));
   showPrices(configuration.costs);
   syncComposer();
 }
@@ -691,7 +706,7 @@ saveSettingsForm("search-location", () => Object.fromEntries(
   Object.entries(searchLocationFields).map(([name, id]) => [name, el(id).value.trim()]),
 ), showSearchLocation);
 // Closing a key form forgets what was typed in it. Leaving Settings → Providers closes both.
-function closeKeyForm(names = ["key", "admin-key", "elevenlabs-key", "inworld-key"]) {
+function closeKeyForm(names = ["key", "admin-key", "elevenlabs-key", "inworld-key", "google-maps-key"]) {
   for (const name of names) {
     el(name).value = "";
     el(name + "-form").hidden = true;
@@ -739,6 +754,11 @@ function keyForm(name, section, label, checking = "", endpoint = name) {
 keyForm("key", "secrets", "Key");
 keyForm("elevenlabs-key", "secrets", "ElevenLabs key", "", "speech-key/elevenlabs");
 keyForm("inworld-key", "secrets", "Inworld key", "", "speech-key/inworld");
+keyForm("google-maps-key", "secrets", "Google Maps key", "", "maps-key");
+saveSettingsForm("maps-settings", () => ({
+  maps_request_limit: Number(el("maps-request-limit").value),
+  maps_llm_verified: el("maps-llm-verified").checked,
+}));
 // OpenAI checks the Admin key before it is saved: it must read the organization's charges.
 keyForm("admin-key", "costs", "Admin key", "Checking the key with OpenAI…");
 

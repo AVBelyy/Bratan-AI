@@ -4,6 +4,7 @@ The home, memory, camera and conversation tools are declared here; setup, remind
 history declare their own. HomeTools (assistant.py) runs each with its method of the same name.
 """
 
+from .google_maps import MAPS_TOOLS
 from .history import HISTORY_TOOLS
 from .reminders import REMINDER_TOOLS
 from .setup import SETUP_TOOLS
@@ -126,7 +127,8 @@ CORE_TOOLS = (
 
 REGISTRY = {
     tool.name: tool
-    for tool in (*CORE_TOOLS, *REMINDER_TOOLS, *HISTORY_TOOLS, WEB_SEARCH_TOOL, *SETUP_TOOLS)
+    for tool in (*CORE_TOOLS, *REMINDER_TOOLS, *HISTORY_TOOLS, WEB_SEARCH_TOOL,
+                 *SETUP_TOOLS, *MAPS_TOOLS)
 }
 TOOLS = [tool.definition for tool in REGISTRY.values()]
 WRITE_TOOLS = names(REGISTRY.values(), writes=True)

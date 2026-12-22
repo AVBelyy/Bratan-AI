@@ -398,6 +398,35 @@
           <p class="muted">Enter your model tariff in Models. <a href="https://inworld.ai/pricing" target="_blank" rel="noopener noreferrer">Official pricing ↗</a></p>
           <div id="inworld-price-list"></div>
         </article>
+        <article class="panel provider-card">
+          <h3>Google Maps</h3>
+          <p class="muted">Place search, walking-time verification and weather.</p>
+          <div id="google-maps-key-panel">
+            <div class="heading-row">
+              <p id="google-maps-key-status"></p>
+              <button type="button" id="google-maps-key-change">Add key</button>
+            </div>
+            <form id="google-maps-key-form" autocomplete="off" hidden>
+              <label for="google-maps-key">New Google Maps API key</label>
+              <input id="google-maps-key" type="password" autocomplete="new-password" spellcheck="false" required>
+              <div class="button-row">
+                <button type="submit" class="primary">Save key</button>
+                <button type="button" id="google-maps-key-cancel">Cancel</button>
+                <button type="button" id="google-maps-key-clear">Remove key</button>
+              </div>
+            </form>
+          </div>
+          <form id="maps-settings-form">
+            <label class="setting-row"><span>LLM data handling verified <small>Enable only after confirming your LLM provider does not store or cache Google Maps Content. <a href="https://developers.google.com/maps/ai/maps-experience-agent-tools" target="_blank" rel="noopener noreferrer">Google requirements ↗</a>. Changing the text model resets this setting.</small></span><input id="maps-llm-verified" type="checkbox"></label>
+            <div class="setting-row">
+              <label for="maps-request-limit">Maximum requests per turn <small>Includes route checks and individual forecast times.</small></label>
+              <input id="maps-request-limit" type="number" step="1" required>
+            </div>
+            <div class="button-row"><button type="submit">Save</button><p id="maps-settings-status" class="status" role="status"></p></div>
+          </form>
+          <div id="google-maps-usage"></div>
+          <p class="muted">Estimated from Bratan requests only; other projects sharing your Google Cloud billing account may consume free requests. Monthly allowances reset at midnight Pacific. <a href="https://developers.google.com/maps/billing-and-pricing/pricing" target="_blank" rel="noopener noreferrer">Official pricing ↗</a></p>
+        </article>
         <p id="secrets-status" class="status" role="status"></p>
 
       </section>
@@ -414,7 +443,7 @@
           </div>
           <div id="web-search-location-fields" hidden>
             <div id="web-search-home-fields" hidden>
-              <p class="muted">Local searches send OpenAI the Home zone coordinates and the area found for them. Bratan finds the city and neighborhood with the public Photon geocoder (photon.komoot.io), sending it the Home zone rounded to about 100 m.</p>
+              <p class="muted">Local searches send the Home zone coordinates to the selected public lookup provider (OpenAI or Google Maps). Bratan finds the city and neighborhood with the public Photon geocoder (photon.komoot.io), sending it the Home zone rounded to about 100 m.</p>
               <div class="setting-row">
                 <label for="web-search-home-landmark">Public landmark <small>Optional: an intersection or public place near home.</small></label>
                 <input id="web-search-home-landmark" type="text" maxlength="120" autocomplete="off">

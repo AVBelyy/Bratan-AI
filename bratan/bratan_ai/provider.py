@@ -11,6 +11,7 @@ from urllib3.exceptions import ProtocolError
 
 from .context import time_zone
 from .errors import AppError
+from .google_maps import MAPS_NAMES, GoogleMaps
 from .store import CALL_HOLD, IMAGE_CALL_HOLD, Store
 from .web_search import (
     WEB_SEARCH_INSTRUCTIONS,
@@ -175,6 +176,7 @@ class EventStream:
 class OpenAIProvider:
     def __init__(self, store: Store):
         self.store = store
+        self.maps = GoogleMaps(store)
         self.uncached_models = set()  # Models that rejected explicit prompt-cache options.
 
     def warm(self):
@@ -328,6 +330,20 @@ class OpenAIProvider:
             body["prompt_cache_options"] = {"mode": "explicit"}
         else:
             body["input"] = without_cache_hints(body["input"])
+        # Maps results may only be sent after the administrator verifies the provider's
+        # retention policy. Explicit caching stops at the stable prefix before tool output;
+        # never retry a Maps-result request using implicit caching.
+        maps_calls = {item.get("call_id") for item in items
+                      if item.get("type") == "function_call" and item.get("name") in MAPS_NAMES}
+        maps_content = any(item.get("type") == "function_call_output"
+                           and item.get("call_id") in maps_calls
+                           and json.loads(item.get("output", "{}")).get("data") is not None
+                           for item in items)
+        if maps_content and (not settings["maps_llm_verified"] or
+                             "prompt_cache_options" not in body):
+            raise AppError("Maps results require a verified LLM and explicit prefix caching.", 403)
+        if maps_content:
+            debug = False
         size = len(json.dumps(body, ensure_ascii=False).encode())
         has_image = any(
             isinstance(item.get("content"), list)
@@ -348,6 +364,14 @@ class OpenAIProvider:
                 # This model has no explicit prompt caching: send the same context without it.
                 self.uncached_models.add(model)
                 events.stop()
+                if maps_content:
+                    # The provider rejected this request before generation. Do not leave a
+                    # one-cent reservation outstanding or resend the raw Maps output.
+                    self.store.settle(receipt, 0, 0, model=model, estimated=True)
+                    settled = True
+                    raise AppError("The LLM does not support explicit prefix caching for Maps.",
+                                   403) from None
+
                 body = {key: value for key, value in body.items() if key != "prompt_cache_options"}
                 body["input"] = without_cache_hints(body["input"])
                 if debug:

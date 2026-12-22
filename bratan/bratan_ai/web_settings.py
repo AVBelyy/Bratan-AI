@@ -34,6 +34,8 @@ async def overview(request: Request) -> Response:
         "model_registry": model_registry(),
         "web_search_location": location.preview() if location else None,
         "has_key": app.store.has_key(),
+        "has_maps_key": app.store.has_maps_key(),
+        "maps_usage": app.store.maps_usage(),
         "speech_keys": {provider: app.store.has_speech_key(provider)
                         for provider in app.store.speech_vaults},
         "usage": app.store.usage(),
@@ -138,6 +140,8 @@ async def settings(request: Request) -> Response:
             if (provider and provider != "openai" and provider != prior[field]
                     and not app.store.has_speech_key(provider)):
                 raise AppError(f"Add the {provider} API key before selecting this provider.")
+    if "model" in changed and changed["model"] != prior["model"]:
+        changed["maps_llm_verified"] = 0
     app.store.save_settings(**changed)
     # Old clients can still edit tariffs; record them against the selected model only.
     current = app.store.settings()
@@ -181,6 +185,20 @@ async def speech_key(request: Request) -> Response:
     else:
         raise AppError("Enter an API key.")
     return JSONResponse({"has_key": app.store.has_speech_key(provider)})
+
+
+async def maps_key(request: Request) -> Response:
+    app = runtime(request)
+    if app.demo:
+        raise AppError("The demo does not accept credentials.", 403)
+    body = await json_body(request)
+    if body.get("clear") is True:
+        app.store.clear_maps_key()
+    elif isinstance(key := body.get("key"), str):
+        app.store.replace_maps_key(key.strip())
+    else:
+        raise AppError("Enter a Google Maps API key.")
+    return JSONResponse({"has_key": app.store.has_maps_key()})
 
 
 async def admin_key(request: Request) -> Response:

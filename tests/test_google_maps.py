@@ -1,0 +1,411 @@
+"""Maps contracts, privacy, metering, timezone resolution and shared agent permissions."""
+
+import asyncio
+import json
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+import requests
+from bratan_ai import google_maps
+from bratan_ai.assistant import HomeTools, reply
+from bratan_ai.demo import DemoHome, DemoProvider
+from bratan_ai.errors import AppError
+from bratan_ai.google_maps import GoogleMaps, MapsTurn, validate_places, validate_weather
+from bratan_ai.knowledge import Knowledge
+from bratan_ai.provider import DebugFrame, ModelResult
+from bratan_ai.search_location import SearchLocation
+from bratan_ai.store import Store
+from test_app import HTTP
+from test_speaker import session_app
+
+KEY = "fixture-not-a-real-google-key"
+ESSENTIALS = "Maps Grounding Essentials"
+PRO = "Maps Grounding Pro"
+SOURCE = {"title": "Google Maps", "url": "https://maps.google.com/example"}
+HOME_FIXTURE = SearchLocation(
+    {"timezone": "America/New_York", "country": "US"}, coordinates=(40.0, -73.0)
+)
+SEARCH = {
+    "query": "coffee",
+    "near": "$home",
+    "limit": None,
+    "extended_details": False,
+    "max_walk_minutes": 10,
+}
+
+
+def fixture_places():
+    return {
+        "summary": "PRIVATE_MAPS_RESULT [0] [1] [2]",
+        "contentToken": "hidden",
+        "places": [
+            {
+                "id": str(i),
+                "attribution": SOURCE,
+                "googleMapsLinks": {"placeUrl": SOURCE["url"]},
+                "location": {"latitude": 40, "longitude": -73},
+            }
+            for i in range(3)
+        ],
+    }
+
+
+class FixtureMaps:
+    def __init__(self):
+        self.requests = []
+
+    async def call(self, method, body, sku):
+        self.requests.append((method, body, sku))
+        await asyncio.sleep(0)
+        if method == "searchText":
+            return fixture_places()
+        if method == "computeRoutes":
+            val = body["destination"]["placeId"]
+            if val == "2":
+                raise AppError("Route unavailable", 502)
+            return {
+                "routes": [
+                    {
+                        "duration": "600s" if val == "0" else "600.1s",
+                        "distanceMeters": 800,
+                        "attribution": SOURCE,
+                        "retrievalToken": "hidden",
+                    }
+                ]
+            }
+        if method == "lookupWeather":
+            if "date" in body and body.get("hour") is None:
+                weather = {
+                    "date": body["date"],
+                    "maxTemperature": {"degrees": 7, "unit": "CELSIUS"},
+                }
+            else:
+                weather = {
+                    "dateTime": "2026-12-22T00:00:00Z",
+                    "temperature": {"degrees": 0, "unit": "CELSIUS"},
+                    "relativeHumidity": 0,
+                    "precipitation": {"probability": {"percent": 0}},
+                }
+            return {"weather": {**weather, "attribution": SOURCE}, "timeZone": "Asia/Tokyo"}
+        raise AssertionError(method)
+
+
+def test_places_strict_walking_limit_preserves_summary_order_and_sources():
+    async def scenario():
+        client = FixtureMaps()
+        turn = MapsTurn(client, 10)
+        value = await turn.places(validate_places(SEARCH, ["coffee near me"]), HOME_FIXTURE)
+        assert value["status"] == "partial"
+        assert value["data"]["summary"] == fixture_places()["summary"]
+        assert [p["index"] for p in value["data"]["places"]] == [0, 1, 2]
+        assert [p["reachability"]["status"] for p in value["data"]["places"]] == [
+            "within_limit",
+            "outside_limit",
+            "unverified",
+        ]
+        assert value["data"]["places"][1]["reachability"]["duration_s"] == 600.1
+        assert client.requests[0] == (
+            "searchText",
+            {
+                "textQuery": "coffee",
+                "pageSize": 5,
+                "includeExtendedDetails": False,
+                "locationBias": {"circle": {"center": {"latitude": 40.0, "longitude": -73.0}}},
+                "regionCode": "US",
+            },
+            ESSENTIALS,
+        )
+        assert len(client.requests) == 4
+        assert "retrievalToken" not in str(value) and "contentToken" not in str(value)
+        assert "latitude" not in str(value) and "placeId" not in str(value)
+        assert all(req[2] == ESSENTIALS for req in client.requests)
+        client.requests.clear()
+        value = await MapsTurn(client, 2).places(
+            validate_places({**SEARCH, "limit": 8}, ["coffee"]), HOME_FIXTURE
+        )
+        assert client.requests[0][2] == PRO
+        assert len(client.requests) == 2 and value["status"] == "partial"
+
+    asyncio.run(scenario())
+
+
+def test_public_location_and_query_validations():
+    with pytest.raises(AppError, match="private"):
+        validate_places({**SEARCH, "query": "coffee private"}, ["coffee"])
+    with pytest.raises(AppError, match="coordinates|origin"):
+        validate_places({**SEARCH, "near": None}, ["coffee"])
+    with pytest.raises(AppError, match="between"):
+        validate_places({**SEARCH, "limit": 11}, ["coffee"])
+    with pytest.raises(AppError, match="Tokyo"):
+        validate_weather({"location": "Tokyo", "times": [{"day": 0, "hour": None}]}, ["weather"])
+    with pytest.raises(AppError, match="requires a date"):
+        validate_weather({"location": "$home", "times": [{"day": None, "hour": 3}]}, ["weather"])
+    with pytest.raises(AppError, match="valid calendar"):
+        validate_weather(
+            {"location": "$home", "times": [{"day": "2026-02-30", "hour": 3}]}, ["weather"]
+        )
+
+
+def test_weather_uses_destination_local_date_and_reuses_current_lookup(monkeypatch):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 21, 20, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(google_maps, "datetime", FixedDateTime)
+
+    async def scenario():
+        client = FixtureMaps()
+        args = validate_weather(
+            {
+                "location": "Tokyo",
+                "times": [
+                    {"day": None, "hour": None},
+                    {"day": 0, "hour": None},
+                    {"day": 1, "hour": 0},
+                    {"day": 0, "hour": None},
+                ],
+            },
+            ["weather in Tokyo"],
+        )
+        data = await MapsTurn(client, 10).weather(args, None)
+        assert data["status"] == "ok" and data["data"]["timezone"] == "Asia/Tokyo"
+        assert len(client.requests) == 3  # one current/time-zone lookup, reused; two forecasts
+        assert "date" not in client.requests[0][1]
+        assert client.requests[1][1]["date"] == {"year": 2026, "month": 12, "day": 22}
+        assert client.requests[2][1]["hour"] == 0
+        assert client.requests[2][1]["date"]["day"] == 23
+        assert all(body["capabilities"] == ["WEATHER"] for _, body, _ in client.requests)
+        now = data["data"]["results"][0]["weather"]
+        assert now["temperature_c"] == 0 and now["humidity_pct"] == 0
+        assert now["time"] == "2026-12-22T09:00:00+09:00"
+        assert now["source"] == SOURCE
+        client.requests.clear()
+        await MapsTurn(client, 10).weather(("$home", [(0, None)]), HOME_FIXTURE)
+        assert len(client.requests) == 1  # no remote timezone preflight for configured home
+
+    asyncio.run(scenario())
+
+
+def test_maps_availability_privacy_voice_gate_and_no_observations(tmp_path, monkeypatch):
+    async def scenario():
+        store, home = Store(tmp_path), DemoHome()
+        knowledge = Knowledge(store)
+        tools = HomeTools(
+            home, store, "household", knowledge=knowledge, request_text="coffee near me"
+        )
+        fixture = FixtureMaps()
+        tools.maps = MapsTurn(fixture, 10)
+        assert not google_maps.MAPS_NAMES & {d["name"] for d in tools.definitions()}
+        store.replace_maps_key(KEY)
+        assert not google_maps.MAPS_NAMES & tools.available()  # verification is independent of key
+        store.save_settings(maps_llm_verified=1)
+        assert google_maps.MAPS_NAMES <= tools.available()
+        knowledge.set_tool("lookup_weather", False)
+        assert "lookup_weather" not in tools.allowed()
+        assert "lookup_weather" not in {d["name"] for d in tools.definitions()}
+        result = await tools.run("search_places", SEARCH)
+        assert result["status"] == "needs_location" and not fixture.requests
+        monkeypatch.setattr(tools, "maps_home_location", AsyncMock(return_value=HOME_FIXTURE))
+        tools.write_gate = asyncio.Event()
+        task = asyncio.create_task(tools.run("search_places", SEARCH))
+        await asyncio.sleep(0)
+        assert not task.done() and not fixture.requests
+        tools.write_gate.set()
+        assert (await task)["status"] == "partial"
+        assert not tools.observations and "search_places" not in tools.allowed()
+        assert "control_home" not in tools.allowed()
+        store.clear_maps_key()
+        assert not google_maps.MAPS_NAMES & {d["name"] for d in tools.definitions()}
+
+    asyncio.run(scenario())
+
+
+def test_google_maps_transport_receipts_and_errors(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.replace_maps_key(KEY)
+    response = Mock(status_code=200)
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    response.iter_content.return_value = [json.dumps(fixture_places()).encode()]
+    transport = Mock()
+    transport.post.return_value = response
+    monkeypatch.setattr(google_maps.HTTP, "session", transport, raising=False)
+    client = GoogleMaps(store)
+    body = {"textQuery": "coffee"}
+    assert client._post("searchText", body, ESSENTIALS) == fixture_places()
+    assert transport.post.call_args.args == ("https://mapstools.googleapis.com/v1:searchText",)
+    assert transport.post.call_args.kwargs["headers"] == {"X-Goog-Api-Key": KEY}
+    assert transport.post.call_args.kwargs["allow_redirects"] is False
+    transport.post.side_effect = requests.Timeout("possibly private details")
+    with pytest.raises(AppError, match="timed out") as error:
+        client._post("lookupWeather", {}, ESSENTIALS)
+    assert "possibly private" not in str(error.value)
+    assert store.maps_usage()[ESSENTIALS]["calls"] == 2
+    with store.connect() as db:
+        rows = db.execute("SELECT * FROM usage").fetchall()
+        assert len(rows) == 2 and all(row["settled"] and row["micro_usd"] == 0 for row in rows)
+        assert "PRIVATE_MAPS_RESULT" not in str([dict(row) for row in rows])
+
+
+def test_maps_sku_free_quota_and_cap(tmp_path, monkeypatch):
+    import bratan_ai.store as store_module
+
+    monkeypatch.setattr(store_module, "MAPS_RATES", {ESSENTIALS: (1, 7000), PRO: (1, 14000)})
+    store = Store(tmp_path)
+    for sku in (ESSENTIALS, PRO, ESSENTIALS):
+        store.settle_maps_call(store.reserve_maps_call(sku))
+    assert store.usage()["monthly"] == 7000
+    assert store.maps_usage()[ESSENTIALS]["calls"] == 2
+    assert store.maps_usage()[PRO]["calls"] == 1
+    store.save_settings(daily=7000)
+    with pytest.raises(AppError, match="spending cap"):
+        store.reserve_maps_call(PRO)
+    assert store.maps_usage()[PRO]["calls"] == 1
+    assert Store._maps_month(datetime(2026, 12, 1, 7, tzinfo=UTC)) == "2026-11-01T07:00:00+00:00"
+
+
+def test_maps_key_endpoint_no_plaintext_and_model_change_resets_verification(tmp_path):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            client = HTTP(app)
+            status, _ = await client.post("/api/maps-key", {"key": KEY})
+            assert status == 403  # demo refuses credentials
+            app.state.runtime.demo = False  # test production handler without external HA
+            status, raw = await client.post("/api/maps-key", {"key": KEY})
+            assert status == 200 and json.loads(raw)["has_key"]
+            status, raw = await client.request("/api/status")
+            assert status == 200 and KEY not in raw.decode()
+            assert json.loads(raw)["has_maps_key"]
+            store = app.state.runtime.store
+            assert store.maps_key() == KEY and store.maps_vault.exists()
+            status, raw = await client.post("/api/settings", {"maps_llm_verified": True})
+            assert status == 200 and json.loads(raw)["settings"]["maps_llm_verified"]
+            status, raw = await client.post("/api/settings", {"model": "other-model"})
+            assert status == 200 and not json.loads(raw)["settings"]["maps_llm_verified"]
+            status, raw = await client.post("/api/maps-key", {"clear": True})
+            assert status == 200 and not json.loads(raw)["has_key"]
+
+    asyncio.run(scenario())
+
+
+def test_maps_tool_result_never_enters_journal_or_debug_trace(tmp_path):
+    class Model:
+        maps = FixtureMaps()
+
+        async def stream(self, context, allowed, *, definitions, debug=False):
+            if not any(item.get("type") == "function_call_output" for item in context):
+                assert "search_places" in allowed
+                yield DemoProvider.call(
+                    "search_places", {**SEARCH, "near": "Tokyo", "max_walk_minutes": None}
+                )
+                return
+            assert "PRIVATE_MAPS_RESULT" in str(context) and not debug
+            assert "control_home" not in allowed
+            if debug:
+                yield DebugFrame("Should never be saved", context)
+            yield "Google Maps: coffee [source](https://maps.google.com/example)"
+            yield ModelResult([])
+
+    async def scenario():
+        store = Store(tmp_path)
+        store.replace_maps_key(KEY)
+        store.save_settings(maps_llm_verified=1)
+        tools = HomeTools(DemoHome(), store, "household", request_text="coffee near Tokyo")
+        events = [
+            event
+            async for event in reply(
+                Model(), tools, [{"role": "user", "content": "coffee near Tokyo"}], debug=True
+            )
+        ]
+        assert "PRIVATE_MAPS_RESULT" not in str(events) and not tools.observations
+        assert "omitted Google Maps data" in str(events)
+        assert "https://maps.google.com/example" in str(events)
+
+    asyncio.run(scenario())
+
+
+def test_maps_worker_cancellation_does_not_release_slot_early(tmp_path, monkeypatch):
+    import threading
+
+    async def scenario():
+        client = GoogleMaps(Store(tmp_path))
+        client.slots = asyncio.Semaphore(1)
+        started, release = threading.Event(), threading.Event()
+        dispatched = []
+
+        def worker(method, body, sku):
+            dispatched.append(method)
+            if method == "searchText":
+                started.set()
+                assert release.wait(2)
+            return {}
+
+        monkeypatch.setattr(client, "_post", worker)
+        first = asyncio.create_task(client.call("searchText", {}))
+        assert await asyncio.to_thread(started.wait, 2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        second = asyncio.create_task(client.call("lookupWeather", {}))
+        try:
+            await asyncio.sleep(0.01)
+            assert dispatched == ["searchText"] and not second.done()
+        finally:
+            release.set()
+        assert await asyncio.wait_for(second, 2) == {}
+        assert dispatched == ["searchText", "lookupWeather"]
+
+    asyncio.run(scenario())
+
+
+def test_maps_result_requires_verified_llm_and_explicit_prefix_no_retry(tmp_path, monkeypatch):
+    from bratan_ai.provider import CacheOptionsRejected, OpenAIProvider
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-key")
+    store = Store(tmp_path)
+    provider = OpenAIProvider(store)
+    calls = [
+        {"type": "function_call", "name": "search_places", "call_id": "a", "arguments": "{}"},
+        {
+            "type": "function_call_output",
+            "call_id": "a",
+            "output": json.dumps({"data": {"summary": "fixture"}}),
+        },
+    ]
+    prefix = [
+        {
+            "role": "developer",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": "stable prefix",
+                    "prompt_cache_breakpoint": {"mode": "explicit"},
+                }
+            ],
+        }
+    ]
+    sent = []
+
+    def rejected(key, body):
+        sent.append(body)
+        raise CacheOptionsRejected
+        yield  # pragma: no cover - make a generator without sending any events
+
+    monkeypatch.setattr(provider, "_events", rejected)
+
+    async def run(items):
+        return [event async for event in provider.stream(items, definitions=[], debug=True)]
+
+    with pytest.raises(AppError, match="verified LLM"):
+        asyncio.run(run([*prefix, *calls]))
+    store.save_settings(maps_llm_verified=1)
+    with pytest.raises(AppError, match="explicit prefix"):
+        asyncio.run(run(calls))
+    assert not sent
+    with pytest.raises(AppError, match="does not support explicit"):
+        asyncio.run(run([*prefix, *calls]))
+    assert len(sent) == 1 and sent[0]["prompt_cache_options"] == {"mode": "explicit"}
+    assert store.usage()["unsettled"] == 0

@@ -44,9 +44,10 @@ function spendingLines(summary = {}) {
     { label: "STT", amount: sum("transcription_reported", "transcription_estimated") },
     { label: "Text LLM", amount: sum("text_reported", "text_estimated") },
     { label: "web_search", amount: sum("web_search_reported") },
+    { label: "Google Maps (estimated)", amount: sum("maps_estimated") },
     { label: "Reserved", reserved: true,
       amount: sum("live_reserved", "speech_reserved", "text_reserved", "transcription_reserved",
-        "web_search_reserved") },
+        "web_search_reserved", "maps_reserved") },
     { label: "web_search · awaiting OpenAI price", reserved: true, pending: true,
       amount: sum("web_search_unpriced") },
     { label: "Awaiting OpenAI prices", reserved: true, pending: true, amount: sum("unpriced") },
@@ -57,8 +58,8 @@ function spendingLines(summary = {}) {
 const usageModelPalette = ["#1685ad", "#8664c5", "#c67917", "#258968", "#7c8433", "#a86642", "#626cc7"];
 const usageModelColors = new Map();
 
-const usageProviderLabels = {openai: "OpenAI", elevenlabs: "ElevenLabs", inworld: "Inworld"};
-const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", audio_llm: "Audio LLM"};
+const usageProviderLabels = {openai: "OpenAI", elevenlabs: "ElevenLabs", inworld: "Inworld", google_maps: "Google Maps"};
+const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", audio_llm: "Audio LLM", maps: "Google Maps"};
 let usageGroup = "model";
 let usageModelCollisions = new Set();
 
@@ -525,7 +526,10 @@ function loadUsage() {
       const synced = costs?.synced;
       el("spending-prices").textContent = "OpenAI costs use its reported prices" +
         (synced ? ", read " + usageTime.format(new Date(synced)) + " UTC" : "") +
-        ". ElevenLabs uses observed rates; Inworld uses manual tariffs. Holds are excluded from charts.";
+        ". ElevenLabs uses observed rates; Inworld uses manual tariffs." +
+        ((metered_receipts || receipts).some((row) => row[6] === "google_maps")
+          ? " Google Maps costs are estimated from local requests." : "") +
+        " Holds are excluded from charts.";
       const asOf = Date.parse(as_of);
       const dated = (metered_receipts || receipts).map(([created, ...values]) => [Date.parse(created), ...values]);
       const identities = new Map();

@@ -7,10 +7,19 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext, suppres
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from .errors import AppError
 from .prompts import TEXT_PROMPT
-from .rates import SOURCE_ORDER, SPEECH_METERS, component_for, dated_alias, price_row, valid_rate
+from .rates import (
+    MAPS_RATES,
+    SOURCE_ORDER,
+    SPEECH_METERS,
+    component_for,
+    dated_alias,
+    price_row,
+    valid_rate,
+)
 from .schema import migrate
 from .settings import DEFAULT_MODELS, SETTINGS
 from .vault import Vault
@@ -30,6 +39,7 @@ CATEGORY = """CASE
     WHEN settled = 0 AND billing = 'voice-reserved' THEN 'live_reserved'
     WHEN settled = 0 AND billing = 'speech-reserved' THEN 'speech_reserved'
     WHEN settled = 0 AND billing = 'transcription-reserved' THEN 'transcription_reserved'
+    WHEN settled = 0 AND billing = 'google-maps' THEN 'maps_reserved'
     WHEN settled = 0 AND billing = 'web-search' THEN 'web_search_reserved'
     WHEN settled = 0 THEN 'text_reserved'
     WHEN price_source IS NULL AND billing = 'web-search' THEN 'web_search_unpriced'
@@ -40,6 +50,7 @@ CATEGORY = """CASE
     WHEN billing = 'transcription' THEN 'transcription_reported'
     WHEN billing = 'transcription-estimate' THEN 'transcription_estimated'
     WHEN billing = 'text-estimate' THEN 'text_estimated'
+    WHEN billing = 'google-maps' THEN 'maps_estimated'
     WHEN billing = 'web-search' THEN 'web_search_reported'
     WHEN voice_seconds IS NOT NULL THEN 'live_reported'
     ELSE 'text_reported'
@@ -115,6 +126,7 @@ class Store:
             "elevenlabs": Vault(directory, "elevenlabs", prefix="", label="an ElevenLabs API key"),
             "inworld": Vault(directory, "inworld", prefix="", label="an Inworld API key"),
         }
+        self.maps_vault = Vault(directory, "google-maps", prefix="", label="a Google Maps API key")
         # Read-only access to the organization's Costs API, the source of every price.
         self.admin_vault = Vault(directory, "openai-admin", prefix="sk-admin-",
                                  label="an OpenAI Admin key")
@@ -258,6 +270,20 @@ class Store:
     def clear_speech_key(self, provider: str) -> None:
         self.speech_vaults[provider].clear()
         self._changed(f"{provider}_key")
+
+    def maps_key(self) -> str:
+        return self._cached("maps_key", self.maps_vault.read)
+
+    def has_maps_key(self) -> bool:
+        return self.maps_vault.exists()
+
+    def replace_maps_key(self, key: str) -> None:
+        self.maps_vault.save(key)
+        self._changed("maps_key")
+
+    def clear_maps_key(self) -> None:
+        self.maps_vault.clear()
+        self._changed("maps_key")
 
     def read_admin_key(self) -> str:
         return self.admin_vault.read()
@@ -524,12 +550,31 @@ class Store:
     def reserve_together(self, *holds: tuple) -> list[int]:
         """Reserve all the components of one API request or leave no outstanding hold."""
         now = datetime.now(UTC)
-        amount = sum(hold[0] for hold in holds)
         caps = self._values()
         tab = SPENDING.get()
         # The tab's lock outlasts the commit, so assign() updates only receipts that exist.
         with tab.lock if tab else nullcontext(), self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            # Google resets per-SKU allowances at midnight Pacific, not Bratan's UTC month.
+            # Count locally reserved/dispatched requests (including uncertain failures) atomically.
+            # Other projects on the same billing account are not visible to Bratan.
+            if any(hold[1] == "google-maps" for hold in holds):
+                counts = {}
+                adjusted = []
+                month = self._maps_month(now)
+                for hold in holds:
+                    if hold[1] == "google-maps":
+                        sku = hold[3]
+                        free, rate = MAPS_RATES[sku]
+                        if sku not in counts:
+                            counts[sku] = db.execute("SELECT COUNT(*) FROM usage WHERE "
+                                "provider='google_maps' AND model=? AND created>=?", (sku, month)
+                            ).fetchone()[0]
+                        hold = (0 if counts[sku] < free else rate, *hold[1:])
+                        counts[sku] += 1
+                    adjusted.append(hold)
+                holds = tuple(adjusted)
+            amount = sum(hold[0] for hold in holds)
             for name, (start, end) in (("daily", self._day(now)), ("monthly", self._month(now))):
                 if self._total(db, start, end) + amount > SETTINGS[name].load(caps.get(name)):
                     raise AppError(f"The {name} spending cap was reached.", 429,
@@ -548,6 +593,29 @@ class Store:
             if tab and tab.waits():
                 tab.waiting.extend(receipts)
         return receipts
+
+    @staticmethod
+    def _maps_month(now: datetime) -> str:
+        return now.astimezone(ZoneInfo("America/Los_Angeles")).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(UTC).isoformat()
+
+    def reserve_maps_call(self, sku: str) -> int:
+        return self.reserve(0, billing="google-maps", provider="google_maps", model=sku,
+                            component="maps")
+
+    def settle_maps_call(self, receipt: int) -> None:
+        with self.connect() as db:
+            db.execute("""UPDATE usage SET settled=1, quantities='[{"calls":1}]',
+                price_source='google_maps_estimate' WHERE id=? AND billing='google-maps'
+                AND settled=0""", (receipt,))
+
+    def maps_usage(self) -> dict:
+        month = self._maps_month(datetime.now(UTC))
+        with self.connect() as db:
+            counts = dict(db.execute("""SELECT model, COUNT(*) FROM usage
+                WHERE provider='google_maps' AND created>=? GROUP BY model""", (month,)))
+        return {sku: {"calls": counts.get(sku, 0), "free": free, "rate": rate}
+                for sku, (free, rate) in MAPS_RATES.items()}
 
     def grow_reservation(self, receipt: int, amount: int) -> None:
         """Increase an unsettled call's hold before sending more metered input.
