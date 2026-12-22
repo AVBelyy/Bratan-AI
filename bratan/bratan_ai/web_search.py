@@ -3,6 +3,7 @@
 from urllib.parse import urlsplit
 
 from .errors import AppError
+from .markup import without_markup
 from .toolkit import STRING, Tool, function, object_schema
 
 # Cap hosted tool calls in one public lookup. The home agent gets one lookup per turn.
@@ -57,7 +58,7 @@ def public_result(output: list[dict]) -> dict:
         for part in message.get("content", []):
             if part.get("type") != "output_text":
                 continue
-            answers.append(part.get("text", ""))
+            answers.append(without_markup(part.get("text", "")))
             for citation in part.get("annotations", []):
                 if citation.get("type") != "url_citation" or len(sources) >= 8:
                     continue

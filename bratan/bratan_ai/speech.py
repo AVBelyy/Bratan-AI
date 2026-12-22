@@ -19,6 +19,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .errors import AppError
+from .markup import without_markup
 from .options import Options
 from .provider import post_openai
 from .store import CALL_HOLD, DEFAULT_MODELS
@@ -208,7 +209,7 @@ SPOKEN = re.compile(r"[^\W_]")  # A letter or a digit, in any script.
 
 def speech_text(text: str) -> str:
     """Keep meaningful link labels and leave source-only citations and URLs to the transcript."""
-    text = LINK_CITATIONS.sub("", text)
+    text = LINK_CITATIONS.sub("", without_markup(text))
     text = MARKDOWN_LINK.sub(r"\1", text)
     text = UNFINISHED_LINK.sub("", text)
     text = BARE_URL.sub(lambda match: match[0][len(match[0].rstrip(".,!?;:…")):], text)

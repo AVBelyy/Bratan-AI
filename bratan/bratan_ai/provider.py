@@ -12,6 +12,7 @@ from urllib3.exceptions import ProtocolError
 from .context import time_zone
 from .errors import AppError
 from .google_maps import MAPS_NAMES, GoogleMaps
+from .markup import CitationFilter, without_markup
 from .prompt_cache import CacheKeeper
 from .store import CALL_HOLD, IMAGE_CALL_HOLD, Store
 from .web_search import (
@@ -37,6 +38,16 @@ pool_used = pool_warmed = 0.0
 @dataclass(frozen=True)
 class ModelResult:
     output: list[dict]
+
+
+def readable(output: list[dict]) -> list[dict]:
+    """The output with the model's citation markup replaced in its message text, as streamed."""
+    for item in output:
+        if item.get("type") == "message":
+            for part in item.get("content") or []:
+                if part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                    part["text"] = without_markup(part["text"])
+    return output
 
 
 @dataclass(frozen=True)
@@ -359,6 +370,7 @@ class OpenAIProvider:
         if debug:
             yield DebugFrame("OpenAI Responses request", body)
         events = EventStream(self._events(key, body))
+        citations = CitationFilter()
         settled = False
         try:
             try:
@@ -384,7 +396,8 @@ class OpenAIProvider:
             while event is not None:
                 kind = event.get("type")
                 if kind == "response.output_text.delta":
-                    yield event["delta"]
+                    if text := citations.feed(event["delta"]):
+                        yield text
                     event = await events.next()
                     continue
                 if kind not in {"response.completed", "response.incomplete", "response.failed"}:
@@ -399,9 +412,11 @@ class OpenAIProvider:
                     settled = True
                     self.cache.note(body)
                 if kind == "response.completed":
+                    if text := citations.flush():
+                        yield text
                     if debug:
                         yield DebugFrame("OpenAI Responses output", response["output"])
-                    yield ModelResult(response["output"])
+                    yield ModelResult(readable(response["output"]))
                     return
                 if kind == "response.incomplete":
                     raise AppError("The response hit its output limit: raise the reply limit in "
