@@ -19,6 +19,7 @@ from .options import Options
 from .provider import OpenAIProvider
 from .reminders import Reminders
 from .satellite import Satellites
+from .speech_providers import ProviderHealth
 from .store import Store
 
 SUPERVISOR_PEER = "172.30.32.2"  # Home Assistant ingress reaches the app from this address.
@@ -70,6 +71,7 @@ class Runtime:
     costs: Costs | None = None
     options: Options = Options()
     history_worker: ComputeWorker = field(default_factory=ComputeWorker)
+    speech_health: ProviderHealth = field(default_factory=ProviderHealth)
 
 
 def runtime(request: Request) -> Runtime:

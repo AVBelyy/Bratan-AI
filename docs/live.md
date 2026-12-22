@@ -24,9 +24,8 @@ time, so a wake on another speaker during a call is ignored.
    words, Bratan keeps listening. Otherwise it closes the microphone, saves your words in the
    chat, lets the waiting work run, and streams the reply while it is still being synthesized.
 5. If you start speaking again before the pause ends, Bratan drops the speculative answer without
-   side effects. At the next pause, the fallback transcription model transcribes the whole
-   request again as a whole, using a fresh ElevenLabs session when available or the configured
-   OpenAI upload fallback. Each sent request costs money, including abandoned work.
+   side effects. The whole request is transcribed again, on a fresh ElevenLabs stream or by
+   OpenAI's upload model. Each sent request costs money, including abandoned work.
 6. After the reply, the microphone reopens for a follow-up, with no wake word needed. **Stop
    reply** in the dashboard stops the reply and listens again. A speaker's stop word during a
    reply, or **Stop words** alone after 0.6 seconds of quiet, end the conversation. An answer
@@ -35,11 +34,11 @@ time, so a wake on another speaker during a call is ignored.
 The pause is a trade-off: a shorter one answers complete requests sooner, but cuts off people
 who pause to think.
 
-If the selected STT is unavailable, the OpenAI upload fallback transcribes the buffered request
-when enabled. Inworld generates 24 kHz PCM with a continuous context and sentence flushes. If it
-fails before any reply audio and fallback is enabled, Bratan retries via OpenAI. Once audio was
-generated it does not retry the reply, to avoid repetition. Local notices use OpenAI's ability
-to translate into the request's language when fallback is enabled and no audio has started.
+With fallback enabled, a slow or failed ElevenLabs request also goes to OpenAI's upload model,
+and the first transcript wins. If Inworld fails before reply audio, OpenAI says the reply as it
+is written; once audio has started, nothing is retried. OpenAI also says local notices, in the
+request's language. A refused key, model or voice, or a missing tariff, pauses the provider for
+10 minutes or until its settings change; **Settings → Models & keys** shows why.
 
 ## Settings and limits
 
@@ -98,11 +97,10 @@ speaker call without an `answered` or `stopped` turn led to no request: counted 
 these point to false wakes.
 
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
-the background (`floor`); `stt_fallback`, `tts_fallback` and `tts_failed_midstream`;
-`write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
-ElevenLabs adds connection time, first partial, commit-to-final time and audio duration/cost
-(`stt_usage`). Inworld adds context creation, first PCM and per-segment finish times, audio
-duration, processed characters, cost, cancellations and provider error codes (`tts_usage`).
+the background (`floor`); `stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_fallback`,
+`provider_blocked` and `tts_failed_midstream`; `write_gate_wait tool=<name>`; and
+`waiting_for_previous_answer`. ElevenLabs and Inworld add connection, first-result and finish
+times, audio, usage and cost (`stt_usage`, `tts_usage`).
 
 The speech check runs Silero VAD on the microphone audio. Enforced, a sound without speech
 neither starts a turn, except the first after a wake word, nor resumes one (`speech_vetoed`).

@@ -432,6 +432,7 @@ dialog::backdrop { background: #0008; }
 .model-rate-edit label { display: grid; gap: .25rem; font-size: .8rem; color: var(--muted); }
 .model-rate-edit input { width: 8rem; }
 .model-rate a { font-size: .8rem; display: inline-block; margin-top: .4rem; }
+.model-health { margin: .4rem 0; padding: .45rem .6rem; border-left: 3px solid var(--review-line); background: var(--review); font-size: .85rem; overflow-wrap: anywhere; }
 .model-fallback { border-top: 1px solid var(--line); padding-top: .7rem; margin-top: .35rem; }
 .model-fallback summary { cursor: pointer; }
 .provider-card .heading-row p { margin: .4rem 0; }

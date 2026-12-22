@@ -2,6 +2,7 @@
 
 let modelDraft = {};
 let modelPriceControls = [];
+const modelSuggestions = {};  // Each suggestion route's values, loaded once they are found.
 const sourceLabels = {
   openai_costs: "Costs API", eleven_usage: "Observed analytics",
   manual: "Manual tariff", legacy_configured: "Previous configured tariff",
@@ -46,8 +47,21 @@ function effectiveModel(key) {
   return model === "inherit" && key === "web_search_model" ? modelDraft.model?.trim() : model;
 }
 
+function suggestModelValues(path, list) {
+  modelSuggestions[path] ??= api(path).then((response) => response.json())
+    .then((data) => data.values || []).catch(() => []);
+  modelSuggestions[path].then((values) => {
+    if (!values.length) delete modelSuggestions[path];  // Try again once a key is saved.
+    list.replaceChildren(...values.map(({ id, label }) => {
+      const entry = option(id, label);
+      entry.label = label;
+      return entry;
+    }));
+  });
+}
+
 function buildModelField(field) {
-  const { key, label, help, kind, choices, min, max, step } = field;
+  const { key, label, help, kind, choices, min, max, step, suggest } = field;
   const row = modelNode("div", "", "setting-row");
   const caption = modelNode("label", label);
   caption.htmlFor = "model-" + key;
@@ -77,7 +91,25 @@ function buildModelField(field) {
   });
   input.addEventListener("change", updateModelPrices);
   row.append(caption, input);
+  if (suggest) {
+    const list = modelNode("datalist");
+    list.id = input.id + "-values";
+    input.setAttribute("list", list.id);
+    row.append(list);
+    suggestModelValues(suggest, list);
+  }
   return row;
+}
+
+// A provider paused after it refused its key, account, model, voice or tariff.
+function modelHealthText(health, route) {
+  const clock = (seconds) => new Date(seconds * 1000).toLocaleTimeString([], {
+    hour: "2-digit", minute: "2-digit",
+  });
+  const fallback = route.fallback && configuration.settings[route.fallback.enabled];
+  return "Error at " + clock(health.at) + ": " + (health.message || health.code) +
+    (fallback ? " Calls use the OpenAI fallback until " + clock(health.until) +
+      " or until these settings change." : "");
 }
 
 function rateText(provider, model, rates) {
@@ -188,7 +220,10 @@ function renderModelCards() {
       renderModelCards();
     });
     row.append(label, select);
-    card.append(row, ...adapter.fields.map(buildModelField), rateControls(component, provider, adapter));
+    card.append(row);
+    const health = configuration.speech_health?.[provider];
+    if (health) card.append(modelNode("p", modelHealthText(health, route), "model-health"));
+    card.append(...adapter.fields.map(buildModelField), rateControls(component, provider, adapter));
     const fallback = route.fallback;
     if (fallback && !fallback.hide_for?.includes(provider)) {
       const always = fallback.always_for?.includes(provider);

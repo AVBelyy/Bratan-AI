@@ -33,8 +33,8 @@ from .speech import (
     Notice,
     SpeechStream,
     SpeechText,
+    speech_parts,
     speech_text,
-    stream_reply,
     transcribe,
 )
 from .speech_check import DECIDE_MS, Note, SpeechCheck
@@ -43,8 +43,8 @@ from .speech_providers import (
     InworldNativeSpeech,
     InworldSpeech,
     can_fallback,
-    eleven_background_enabled,
     eleven_replay,
+    eleven_request_timeout,
     inworld_native_enabled,
 )
 from .store import NO_KEY, charged_to
@@ -68,6 +68,13 @@ REPLY_CHUNK = 48_000
 SYNTHESIS_TIMEOUT = 45
 FOLLOW_UP_TIMEOUT = 7
 SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
+# An ElevenLabs request still without a transcript after this share of its own timeout gets an
+# OpenAI upload beside it, and the first transcript wins.
+HEDGE = 0.8
+# All of an ElevenLabs transcription, fallback included, ends this long after the tentative end:
+# 4 s, and 0.2 s more for each second of the request (an upload of 20.6 s took 4.5 s).
+STT_DEADLINE = 4
+STT_DEADLINE_PER_SECOND = 0.2
 
 
 @dataclass(frozen=True)
@@ -279,8 +286,15 @@ class Speculation:
         self.stt_mode = "live" if live else "upload"
         self.stt_provider = session.stt_provider
         self.stt_model = session.active_stt_model
+        self.hedge = None  # An upload begun beside a slow ElevenLabs request.
         self.tts_provider = session.tts_provider
         self.tts_model = session.active_tts_model
+        if (self.tts_provider == "inworld" and session.tts_openai_fallback
+                and (blocked := session.health.blocked("inworld"))):
+            # Its key, voice, model or tariff was refused: OpenAI says the reply as it streams.
+            self.mark("tts_provider_skipped", provider="inworld", model=self.tts_model,
+                      reason=blocked["code"], target="openai")
+            self.tts_provider, self.tts_model = "openai", session.tts_model
         self.tts_native = self.tts_provider == "inworld" and session.inworld_native_streaming
         self.transcribed = asyncio.Event()
         self.prepared = asyncio.Event()
@@ -298,6 +312,7 @@ class Speculation:
                 session.app.store, session.inworld_key, self.mark_tts,
                 voice=session.inworld_voice, model=self.tts_model,
                 snapshot=session.inworld_price, max_seconds=session.options.reply_speech_seconds,
+                health=session.health,
             )
         else:
             self.speech = SpeechStream(session.app.store, key, self.mark_tts, session.reply_voice,
@@ -322,11 +337,34 @@ class Speculation:
             raise
 
     async def transcribe(self) -> str:
+        """The request's transcript. ElevenLabs requests keep to their own ceilings, get an upload
+        beside them when slow, and end with all fallbacks at one deadline; OpenAI keeps its own
+        timeouts."""
+        if self.stt_provider != "elevenlabs":
+            return await self.transcribe_once()
+        deadline = asyncio.timeout(STT_DEADLINE + STT_DEADLINE_PER_SECOND * self.seconds)
+        try:
+            async with deadline:
+                return await self.transcribe_once()
+        except TimeoutError as error:
+            if not deadline.expired():
+                raise
+            self.abandoned = "stt_deadline"  # An upload that answers later is logged, unused.
+            self.mark("stt_deadline", provider=self.stt_provider, model=self.stt_model)
+            raise AppError("The voice service could not transcribe the request.", 504) from error
+
+    @property
+    def seconds(self) -> float:
+        return len(self.audio) / (MIC_RATE * 2)
+
+    async def transcribe_once(self) -> str:
         session = self.session
         if self.live:
             self.mark("stt_commit", mode="live", audio_ms=len(self.audio) * 500 // MIC_RATE,
                       provider=self.stt_provider, model=self.stt_model)
             try:
+                if self.stt_provider == "elevenlabs":
+                    return await self.hedged(session.stt.commit(), session.stt.commit_timeout())
                 return await session.stt.commit()
             except AppError as error:
                 if not can_fallback(error):
@@ -343,26 +381,30 @@ class Speculation:
             # does not indicate a provider outage. Replay on a fresh ElevenLabs stream.
             stt = session.stt
             failure = stt.failure if stt is not None else None
+            blocked = session.eleven_blocked()
             # A session stream that has heard no request, such as the one resumed speech began,
             # is the fresh stream a replay needs, and is open sooner than a new one.
-            fresh = stt is not None and failure is None and not stt.requests
+            fresh = stt is not None and failure is None and not stt.requests and not blocked
             if stt is not None and not fresh:
                 # The old stream will receive no more audio in this utterance. Account for it
                 # before reserving the replay or fallback, rather than holding both budgets.
                 stt.settle()
-            if not self.live and (not session.stt_openai_fallback
-                                  or failure in (None, "commit_cancelled")):
+            if not blocked and not self.live and (not session.stt_openai_fallback
+                                                  or failure in (None, "commit_cancelled")):
                 self.stt_mode = "eleven_replay"
                 self.mark("stt_commit", mode=self.stt_mode, provider=self.stt_provider,
                           model=self.stt_model, audio_ms=len(self.audio) * 500 // MIC_RATE,
                           reason=failure or ("fresh_stream" if fresh else "buffered_audio"))
                 try:
                     if fresh:
-                        return await self.replay_on(stt)
-                    return await eleven_replay(
+                        opening = session.stt_opening is not None and not session.stt_opening.done()
+                        return await self.hedged(self.replay_on(stt), eleven_request_timeout(
+                            self.seconds, connecting=opening))
+                    return await self.hedged(eleven_replay(
                         session.app.store, session.eleven_key, self.audio, self.mark,
                         model=self.stt_model, snapshot=session.eleven_price,
-                        background_filter=session.eleven_background_filter)
+                        health=session.health,
+                    ), eleven_request_timeout(self.seconds, connecting=True))
                 except SPEECH_ERRORS as error:
                     if not session.stt_openai_fallback or not can_fallback(error):
                         raise
@@ -372,21 +414,57 @@ class Speculation:
             if not session.stt_openai_fallback:
                 raise AppError("ElevenLabs transcription is unavailable.", 502)
             self.mark("stt_provider_fallback", source="elevenlabs", target="openai",
-                      model=session.upload_stt_model, reason=failure or "live_failed")
+                      model=session.upload_stt_model,
+                      reason=f"blocked:{blocked['code']}" if blocked else failure or "live_failed")
             self.stt_mode = "upload_after_live_failure" if self.stt_mode != "upload" else "upload"
         self.stt_provider, self.stt_model = "openai", session.upload_stt_model
+        # An upload begun beside the failed request has its answer, or its failure.
+        return await asyncio.shield(self.hedge or self.upload())
+
+    def upload(self) -> asyncio.Future:
+        """The whole request to OpenAI's upload model. A sent upload runs to the end and OpenAI
+        bills it, even when resumed speech abandons this speculation first. What it heard then is
+        logged, not used."""
+        session = self.session
         audio_ms = len(self.audio) * 500 // MIC_RATE
         self.mark("stt_commit", mode="upload", audio_ms=audio_ms,
-                  provider=self.stt_provider, model=self.stt_model)
+                  provider="openai", model=session.upload_stt_model)
         self.stats["uploads"] += 1
         self.stats["uploaded_ms"] += audio_ms
-        # A sent upload runs to the end and OpenAI bills it, even when resumed speech abandons
-        # this speculation first. What it heard then is logged, not used.
         started = monotonic()
         upload = asyncio.ensure_future(transcribe(
             session.app.store, self.key, self.audio, MIC_RATE, model=session.upload_stt_model))
         upload.add_done_callback(lambda done: self.heard_late(done, started))
-        return await asyncio.shield(upload)
+        return upload
+
+    async def hedged(self, request, timeout: float) -> str:
+        """An ElevenLabs request's transcript. With the fallback on, a request still unanswered
+        after HEDGE of its timeout gets an upload beside it: the first transcript wins, and the
+        other's failure waits for the one left."""
+        primary = asyncio.ensure_future(request)
+        try:
+            if not self.session.stt_openai_fallback:
+                return await primary
+            done, _ = await asyncio.wait({primary}, timeout=HEDGE * timeout)
+            if done:
+                return primary.result()
+            self.mark("stt_hedge", provider=self.stt_provider, model=self.stt_model,
+                      after_ms=round(HEDGE * timeout * 1000))
+            self.hedge = self.upload()
+            done, _ = await asyncio.wait({primary, self.hedge},
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if primary in done and primary.exception() is None:
+                return primary.result()  # The upload still runs to its end, unused.
+            if self.hedge in done and self.hedge.exception() is not None:
+                return await primary
+            transcript = await asyncio.shield(self.hedge)
+            self.stt_provider, self.stt_model = "openai", self.session.upload_stt_model
+            self.stt_mode = "upload_after_live_failure"
+            return transcript
+        finally:
+            if not primary.done():
+                primary.cancel()
+                await asyncio.gather(primary, return_exceptions=True)
 
     async def replay_on(self, stt):
         """The whole request on the session's stream that has heard none of it, once open."""
@@ -398,7 +476,11 @@ class Speculation:
             # It is the stream a replay would open: its failure is the replay's.
             raise AppError("ElevenLabs transcription is unavailable.", 502)
         await stt.begin()
-        await stt.append(self.audio)
+        try:
+            await stt.append(self.audio)
+        except asyncio.CancelledError:
+            stt.fail("request_cancelled")  # Part of a request reached it: it takes no other.
+            raise
         return await stt.commit()
 
     def heard_late(self, upload, started):
@@ -535,21 +617,8 @@ class Speculation:
             rest = list(self.spoken_text) if self.tts_native else self.spoken_text[-1:]
             if getattr(error, "code", None) == "notice_translation":
                 rest = self.spoken_text[-1:]
-            while not ended and (segment := await segments.get()) is not None:
-                rest.append(segment)
-            script = ("" if self.tts_native else " ").join(rest)
-            if rest and all(isinstance(part, Notice) for part in rest):
-                script = Notice(script, rest[0].sample)
-            if not self.spoken_text:
-                self.note_synthesis_start()
             try:
-                def retry_mark(event, **fields):
-                    self.mark_tts(event, attempt="retry", **fields)
-
-                await stream_reply(self.session.app.store, self.key, script, self.emit,
-                                   self.session.reply_voice, model=self.session.tts_model,
-                                   max_seconds=self.session.options.reply_speech_seconds,
-                                   mark=retry_mark)
+                await self.speak_fallback(rest, None if ended else segments)
             except SPEECH_ERRORS as fallback:
                 self.speech_failure = (
                     str(fallback) if isinstance(fallback, AppError)
@@ -559,6 +628,43 @@ class Speculation:
         finally:
             await self.speech.close()
             self.pcm.put_nowait(None)
+
+    async def speak_fallback(self, rest, segments):
+        """OpenAI says the parts the primary provider left unsaid, then the rest of the reply as
+        it streams in, without waiting for its end. Native fragments are put into sentences
+        again; the app's notices stay whole, said in the listener's language."""
+        def retry_mark(event, **fields):
+            self.mark_tts(event, attempt="retry", **fields)
+
+        chunker = SentenceChunker() if self.tts_native else None
+        self.speech = SpeechStream(self.session.app.store, self.key, retry_mark,
+                                   self.session.reply_voice, model=self.session.tts_model,
+                                   max_seconds=self.session.options.reply_speech_seconds)
+        await self.speech.open()  # While the agent is still writing.
+
+        async def say(pieces):
+            for piece in pieces:
+                for script in speech_parts(piece):
+                    if isinstance(piece, Notice):
+                        script = Notice(script, piece.sample)
+                    await self.speech.speak(script, self.emit)
+
+        async def add(part):
+            if chunker is None:
+                await say([part])
+            elif isinstance(part, Notice):
+                await say([*chunker.flush(), part])
+            else:
+                await say(chunker.feed(part))
+
+        for part in rest:
+            await add(part)
+        while segments is not None and (segment := await segments.get()) is not None:
+            if not self.spoken_text:
+                self.note_synthesis_start()
+            self.spoken_text.append(segment)
+            await add(segment)
+        await say(chunker.flush() if chunker is not None else [])
 
     def note_synthesis_start(self):
         # Queue the marker with this speculation's audio. An abandoned attempt never advances
@@ -710,8 +816,8 @@ class VoiceSession(VoiceConversation):
         self.upload_stt_model = settings["upload_stt_model"]
         self.tts_model = settings["tts_model"]
         self.stt_provider = settings["stt_provider"]
-        self.eleven_background_filter = eleven_background_enabled(settings)
         self.tts_provider = settings["tts_provider"]
+        self.health = app.speech_health
         self.inworld_native_streaming = inworld_native_enabled(settings)
         self.stt_openai_fallback = settings["stt_openai_fallback"]
         self.tts_openai_fallback = settings["tts_openai_fallback"]
@@ -805,6 +911,11 @@ class VoiceSession(VoiceConversation):
         if self.stt is not None:
             await self.stt.close()  # Already failed: closing does not wait for the server.
         if self.stt_provider == "elevenlabs":
+            if blocked := self.eleven_blocked():
+                # Its key, account or model was refused: requests are uploaded instead.
+                self.mark("stt_provider_skipped", provider="elevenlabs",
+                          model=self.active_stt_model, reason=blocked["code"], target="openai")
+                return
             self.stt = self.eleven_transcriber()
         else:
             def stt_mark(event, **fields):
@@ -815,15 +926,19 @@ class VoiceSession(VoiceConversation):
     def eleven_transcriber(self):
         return ElevenTranscriber(
             self.app.store, self.eleven_key, self.mark, model=self.active_stt_model,
-            snapshot=self.eleven_price, background_filter=self.eleven_background_filter,
+            snapshot=self.eleven_price, health=self.health,
         )
+
+    def eleven_blocked(self) -> dict | None:
+        """The ElevenLabs error that keeps calls on the OpenAI fallback for now, if any."""
+        return self.health.blocked("elevenlabs") if self.stt_openai_fallback else None
 
     def restart_transcriber(self) -> bool:
         """ElevenLabs cannot clear a stream, so resumed speech goes on to one that has heard none
         of the request: the session's stream if unused, else a fresh one, usually open by the
         next endpoint. Returns whether there is one."""
         old = self.stt
-        if self.stt_provider != "elevenlabs" or old is None:
+        if self.stt_provider != "elevenlabs" or old is None or self.eleven_blocked():
             return False
         if old.failure is None and not old.requests:
             return True
@@ -1148,8 +1263,6 @@ class VoiceSession(VoiceConversation):
         end = self.timeline.get("speech_end")
         values = {"stt": speculation.stt_mode, "speculations": speculation.generation,
                   "stt_provider": speculation.stt_provider, "stt_model": speculation.stt_model,
-                  "stt_background_filter": (self.eleven_background_filter
-                                            and speculation.stt_provider == "elevenlabs"),
                   "tts_provider": speculation.tts_provider, "tts_model": speculation.tts_model,
                   "tts_strategy": ("sentence_boundary" if speculation.tts_native else "manual")
                   if speculation.tts_provider == "inworld" else "openai"}

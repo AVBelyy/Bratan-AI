@@ -1,0 +1,193 @@
+"""Choosing an external speech model, voice or tariff, and the pause after a refused one."""
+
+import asyncio
+import json
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from bratan_ai.runtime import SUPERVISOR_PEER
+from bratan_ai.web import create_app
+from test_app import HTTP
+
+ADMIN = ((b"x-remote-user-id", b"fixture-admin"), (b"x-bratan-request", b"1"))
+
+
+class Admin(HTTP):
+    async def post(self, path, payload):
+        return await self.request(path, payload, ADMIN)
+
+    async def get(self, path):
+        return await self.request(path, headers=ADMIN[:1])
+
+
+def scenario(tmp_path, test, *, demo=False):
+    """Run test(http, runtime) against an app whose only user is an administrator."""
+    async def run():
+        app = create_app(tmp_path, demo=True) if demo else create_app(tmp_path, "fixture")
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+
+            async def is_admin(user):
+                return user == "fixture-admin"
+
+            runtime.home.is_admin = is_admin
+            runtime.store.replace_speech_key("inworld", "fixture-inworld-" + "b" * 24)
+            runtime.store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
+            await test(Admin(app, SUPERVISOR_PEER) if not demo else Admin(app), runtime)
+
+    asyncio.run(run())
+
+
+FLASH = {"tts_provider": "inworld", "inworld_tts_model": "inworld-tts-2-flash"}
+
+
+def test_a_model_without_a_tariff_cannot_be_selected(tmp_path):
+    """Dec 22, 09:09: inworld-tts-2-flash was saved without a tariff, and every reply went to
+    the OpenAI fallback."""
+    async def test(http, runtime):
+        check = AsyncMock(return_value=None)
+        with patch("bratan_ai.web_settings.check_inworld", check):
+            status, body = await http.post("/api/settings", FLASH)
+            assert status == 400
+            assert json.loads(body)["error"] == (
+                "Set a tariff for inworld-tts-2-flash in this card before selecting it.")
+            check.assert_not_called()
+            assert runtime.store.settings()["tts_provider"] == "openai"
+
+            runtime.store.manual_price("inworld", "tts", "inworld-tts-2-flash", 15_000_000)
+            assert (await http.post("/api/settings", FLASH))[0] == 200
+        check.assert_awaited_once_with("fixture-inworld-" + "b" * 24, "inworld-tts-2-flash", "Lev")
+        assert runtime.store.settings()["inworld_tts_model"] == "inworld-tts-2-flash"
+
+    scenario(tmp_path, test)
+
+
+@pytest.mark.parametrize(("change", "check", "reason"), [
+    ({"inworld_voice": "Lev2"}, "check_inworld", "Unknown voice: Lev2 not found!"),
+    ({"stt_provider": "elevenlabs", "eleven_stt_model": "scribe_v9"}, "check_eleven",
+     "The model_id 'scribe_v9' is invalid."),
+], ids=["inworld_voice", "eleven_model"])
+def test_a_refused_model_or_voice_is_not_saved(tmp_path, change, check, reason):
+    async def test(http, runtime):
+        runtime.store.manual_price("inworld", "tts", "inworld-tts-2", 20_000_000)
+        runtime.store.manual_price("elevenlabs", "stt", "scribe_v9", 220_000)
+        runtime.store.save_settings(tts_provider="inworld")
+        before = runtime.store.settings()
+        with patch(f"bratan_ai.web_settings.{check}", AsyncMock(return_value=reason)):
+            status, body = await http.post("/api/settings", change)
+        assert status == 400
+        provider = "Inworld" if check == "check_inworld" else "ElevenLabs"
+        assert json.loads(body)["error"] == f"{provider} refused these settings: {reason}"
+        assert runtime.store.settings() == before
+
+    scenario(tmp_path, test)
+
+
+def test_unchanged_speech_settings_and_a_plan_change_are_not_checked(tmp_path):
+    """Tariffs are entered for the plan in use, so a plan change is never refused."""
+    async def test(http, runtime):
+        runtime.store.manual_price("inworld", "tts", "inworld-tts-2", 20_000_000)
+        runtime.store.save_settings(tts_provider="inworld")
+        runtime.speech_health.block("inworld", "no_tariff", "Set a price.")
+        with (
+            patch("bratan_ai.web_settings.check_inworld", AsyncMock()) as check,
+            patch("bratan_ai.web_settings.check_eleven", AsyncMock()) as eleven,
+        ):
+            assert (await http.post("/api/settings", {"tts_provider": "inworld",
+                                                      "inworld_native_streaming": True,
+                                                      "live_pause_ms": 1800}))[0] == 200
+            assert runtime.speech_health.blocked("inworld") is not None
+            assert (await http.post("/api/settings", {"inworld_plan": "creator"}))[0] == 200
+        check.assert_not_called()
+        eleven.assert_not_called()
+        assert runtime.speech_health.blocked("inworld") is None  # A new plan gets a new try.
+
+    scenario(tmp_path, test)
+
+
+def test_an_older_dashboard_may_send_the_tariff_with_its_model(tmp_path):
+    async def test(http, runtime):
+        with patch("bratan_ai.web_settings.check_inworld", AsyncMock(return_value=None)):
+            assert (await http.post("/api/settings",
+                                    {**FLASH, "inworld_tts_rate": "15.00"}))[0] == 200
+        tariff = runtime.store.speech_tariff("inworld", "tts", "inworld-tts-2-flash")
+        assert tariff["source"] == "manual" and tariff["micro_usd"] == 15
+
+    scenario(tmp_path, test)
+
+
+def test_new_settings_keys_and_tariffs_end_a_pause(tmp_path):
+    async def test(http, runtime):
+        runtime.store.manual_price("inworld", "tts", "inworld-tts-2", 20_000_000)
+        runtime.store.save_settings(tts_provider="inworld")
+        health = runtime.speech_health
+
+        health.block("inworld", "not_found", "Unknown voice: Lev2 not found!")
+        status, body = await http.get("/api/status")
+        assert json.loads(body)["speech_health"]["inworld"]["message"] == (
+            "Unknown voice: Lev2 not found!")
+        with patch("bratan_ai.web_settings.check_inworld", AsyncMock(return_value=None)):
+            assert (await http.post("/api/settings", {"inworld_voice": "Dmitry"}))[0] == 200
+        assert health.blocked("inworld") is None
+
+        health.block("inworld", "closed", "Check the API key.")
+        assert (await http.post("/api/speech-key/inworld",
+                                {"key": "fixture-inworld-" + "c" * 24}))[0] == 200
+        assert health.blocked("inworld") is None
+
+        health.block("inworld", "no_tariff", "Set a price.")
+        assert (await http.post("/api/provider-prices/inworld", {
+            "component": "tts", "model": "inworld-tts-2", "amount": "15.00"}))[0] == 200
+        assert health.blocked("inworld") is None
+
+    scenario(tmp_path, test)
+
+
+def test_the_only_tariff_of_the_selected_model_cannot_be_cleared(tmp_path):
+    async def test(http, runtime):
+        runtime.store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
+        runtime.store.manual_price("elevenlabs", "stt", "scribe_v2_realtime", 280_000)
+        runtime.store.save_settings(stt_provider="elevenlabs")
+        clear = {"component": "stt", "clear": True}
+        status, body = await http.post("/api/provider-prices/elevenlabs",
+                                       {**clear, "model": "scribe_v3_live"})
+        assert status == 400
+        assert json.loads(body)["error"] == (
+            "There is no automatic rate for scribe_v3_live yet: keep this tariff.")
+        assert (await http.post("/api/provider-prices/elevenlabs",
+                                {**clear, "model": "scribe_v2_realtime"}))[0] == 200
+        assert runtime.store.speech_tariff("elevenlabs", "stt", "scribe_v2_realtime") is None
+
+    scenario(tmp_path, test)
+
+
+def test_inworld_voices_are_suggested_for_the_saved_key(tmp_path):
+    voices = [{"id": "Timofey", "name": "Timofey", "languages": ["ru"]},
+              {"id": "custom__1", "name": "My voice", "languages": []}]
+
+    async def test(http, runtime):
+        with patch("bratan_ai.web_settings.inworld_voices", return_value=voices) as listed:
+            status, body = await http.get("/api/speech-voices/inworld")
+            assert status == 200
+            assert json.loads(body)["values"] == [
+                {"id": "Timofey", "label": "Timofey · ru"},
+                {"id": "custom__1", "label": "My voice"}]
+            listed.assert_called_once_with("fixture-inworld-" + "b" * 24)
+            assert (await http.get("/api/speech-voices/elevenlabs"))[0] == 404
+
+    scenario(tmp_path, test)
+
+
+def test_demo_mode_checks_no_provider(tmp_path):
+    async def test(http, runtime):
+        with (
+            patch("bratan_ai.web_settings.check_inworld", AsyncMock()) as check,
+            patch("bratan_ai.web_settings.inworld_voices") as listed,
+        ):
+            assert (await http.post("/api/settings", FLASH))[0] == 200
+            status, body = await http.get("/api/speech-voices/inworld")
+        check.assert_not_called()
+        listed.assert_not_called()
+        assert json.loads(body)["values"] == []
+
+    scenario(tmp_path, test, demo=True)

@@ -493,3 +493,53 @@ test("model capability flags are unchecked by default and serialize booleans", (
   input.listeners.get("input")();
   assert.equal(vm.runInContext("modelSettingsBody().inworld_native_streaming", context), false);
 });
+
+
+test("the Inworld voice field suggests the voices of the saved key", async () => {
+  function element(tag) {
+    return {
+      tag, children: [], listeners: new Map(), attributes: {},
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      setAttribute(name, value) { this.attributes[name] = value; },
+      addEventListener(name, callback) { this.listeners.set(name, callback); },
+    };
+  }
+  const requested = [];
+  const context = vm.createContext({
+    document: { createElement: element },
+    option(value, label) { return Object.assign(element("option"), { value, textContent: label }); },
+    api: async (path) => {
+      requested.push(path);
+      return { json: async () => ({ values: [{ id: "Timofey", label: "Timofey · ru" }] }) };
+    },
+  });
+  vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);
+  context.field = { key: "inworld_voice", label: "Voice", kind: "model",
+    suggest: "speech-voices/inworld" };
+  const first = vm.runInContext("buildModelField(field)", context);
+  const second = vm.runInContext("buildModelField(field)", context);
+  await new Promise((done) => setTimeout(done, 0));
+  const [, input, list] = first.children;
+  assert.equal(input.attributes.list, list.id);
+  assert.equal(list.tag, "datalist");
+  assert.deepEqual(list.children.map(({ value, label }) => [value, label]),
+    [["Timofey", "Timofey · ru"]]);
+  assert.equal(second.children[2].children.length, 1);
+  assert.deepEqual(requested, ["speech-voices/inworld"]);  // Loaded once.
+});
+
+
+test("a paused speech provider says why and until when", () => {
+  const context = vm.createContext({ document: { createElement: () => ({}) } });
+  vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);
+  context.health = { code: "not_found", message: "Unknown voice: Lev2 not found!",
+    at: 1797926400, until: 1797927000 };
+  context.route = { fallback: { enabled: "tts_openai_fallback" } };
+  context.configuration = { settings: { tts_openai_fallback: true } };
+  assert.match(vm.runInContext("modelHealthText(health, route)", context),
+    /^Error at .+: Unknown voice: Lev2 not found! Calls use the OpenAI fallback until .+ or until these settings change\.$/);
+  context.configuration.settings.tts_openai_fallback = false;
+  assert.match(vm.runInContext("modelHealthText(health, route)", context),
+    /^Error at .+: Unknown voice: Lev2 not found!$/);
+});

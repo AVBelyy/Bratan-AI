@@ -21,8 +21,7 @@ ROUTES = {
         "label": "Speech recognition (STT)", "selector": "stt_provider",
         "adapters": {
             "openai": {"model": "live_stt_model"},
-            "elevenlabs": {"model": "eleven_stt_model", "meter": "seconds",
-                           "fields": ["eleven_background_filter"]},
+            "elevenlabs": {"model": "eleven_stt_model", "meter": "seconds"},
         },
         "fallback": {
             "provider": "openai", "model": "upload_stt_model", "enabled": "stt_openai_fallback",
@@ -66,10 +65,6 @@ FIELDS = {
     "max_output_tokens": ("Reply limit (tokens)", "Includes reasoning tokens."),
     "reply_voice": ("Voice ID", "OpenAI voice name."),
     "inworld_voice": ("Voice ID", "Case-sensitive Inworld voice ID."),
-    "eleven_background_filter": (
-        "Background speech filtering",
-        "Reduce nearby conversations and noise on Scribe Live. May suppress quiet speech.",
-    ),
     "inworld_native_streaming": (
         "Native sentence streaming",
         "TTS-2 / TTS-2 Flash detect sentence boundaries; other models use manual chunking.",
@@ -79,12 +74,16 @@ FIELDS = {
 }
 
 
+# Fields whose values the provider can list: the dashboard route that suggests them.
+SUGGESTIONS = {"inworld_voice": "speech-voices/inworld"}
+
+
 def field(name: str) -> dict:
     setting = SETTINGS[name]
     label, help_text = FIELDS.get(name, ("Model ID", ""))
     return {"key": name, "label": label, "help": help_text, "kind": setting.kind,
             "choices": setting.choices, "min": setting.minimum, "max": setting.maximum,
-            "step": setting.step}
+            "step": setting.step, "suggest": SUGGESTIONS.get(name)}
 
 
 def model_registry() -> dict:

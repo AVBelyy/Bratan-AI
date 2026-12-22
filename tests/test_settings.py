@@ -13,13 +13,15 @@ def test_every_setting_default_is_one_its_own_checks_accept():
         assert setting.load(str(stored)) == setting.default, name
 
 
-def test_speech_flags_default_off_and_roundtrip(tmp_path):
+def test_speech_flag_defaults_off_and_roundtrips(tmp_path):
     import asyncio
     import json
 
     from bratan_ai.store import Store
     from bratan_ai.web import create_app
     from test_app import HTTP
+
+    flag = "inworld_native_streaming"
 
     async def scenario():
         app = create_app(tmp_path, demo=True)
@@ -28,18 +30,18 @@ def test_speech_flags_default_off_and_roundtrip(tmp_path):
             status, body = await http.request("/api/status")
             assert status == 200
             data = json.loads(body)
-            flags = ("inworld_native_streaming", "eleven_background_filter")
-            assert all(data["settings"][flag] is False for flag in flags)
+            assert data["settings"][flag] is False
             routes = data["model_registry"]["routes"]
-            for route, provider, key in [("tts", "inworld", flags[0]),
-                                          ("stt", "elevenlabs", flags[1])]:
-                fields = routes[route]["adapters"][provider]["fields"]
-                assert any(f["key"] == key and f["kind"] == "flag" for f in fields)
-                assert all(f["key"] != key for f in routes[route]["adapters"]["openai"]["fields"])
-            status, body = await http.post("/api/settings", dict.fromkeys(flags, True))
+            fields = routes["tts"]["adapters"]["inworld"]["fields"]
+            assert any(f["key"] == flag and f["kind"] == "flag" for f in fields)
+            assert all(f["key"] != flag for f in routes["tts"]["adapters"]["openai"]["fields"])
+            # The background speech filter is gone: it erased quiet speech (Dec 22).
+            assert [f["key"] for f in routes["stt"]["adapters"]["elevenlabs"]["fields"]] == [
+                "eleven_stt_model"]
+            status, body = await http.post("/api/settings", {flag: True})
             assert status == 200
-            assert all(json.loads(body)["settings"][flag] is True for flag in flags)
-            assert (await http.post("/api/settings", {flags[0]: "true"}))[0] == 400
-        assert all(Store(tmp_path).settings()[flag] is True for flag in flags)
+            assert json.loads(body)["settings"][flag] is True
+            assert (await http.post("/api/settings", {flag: "true"}))[0] == 400
+        assert Store(tmp_path).settings()[flag] is True
 
     asyncio.run(scenario())

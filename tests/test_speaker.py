@@ -195,6 +195,32 @@ def services(transcripts, spoken=None, *, commit_error=None, speak_error=None):
     return Transcriber, Speech, transcribers, spoken
 
 
+def with_retry(Speech, retried):
+    """SpeechStream for one speculation: its first connection is Speech; the OpenAI connection
+    a failure falls back to speaks every part it gets."""
+    made = []
+
+    class Retry:
+        def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds):
+            self.mark = mark
+
+        async def open(self):
+            self.mark("tts_connect_start")
+
+        async def speak(self, script, emit):
+            retried.append(script)
+            await emit(b"cd" * len(script))
+            return 2 * len(script)
+
+        async def close(self):
+            pass
+
+    def connect(*args, **kwargs):
+        made.append((Retry if made else Speech)(*args, **kwargs))
+        return made[-1]
+    return connect
+
+
 async def wait_for(predicate, timeout=2):
     async with asyncio.timeout(timeout):
         while not predicate():
@@ -549,7 +575,7 @@ def test_eleven_resumed_speech_replays_whole_request(
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
             configure(runtime, save_household_voice=1, stt_provider="elevenlabs",
-                      stt_openai_fallback=int(fallback), eleven_background_filter=1)
+                      stt_openai_fallback=int(fallback))
             runtime.store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
             runtime.store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
             model = SlowModel(remember=True)
@@ -587,7 +613,6 @@ def test_eleven_resumed_speech_replays_whole_request(
                     await call
 
             assert len(urls) == 2, "The whole utterance must be retried with ElevenLabs first"
-            assert all("filter_background_audio=true" in url for url in urls)
             replayed = b"".join(base64.b64decode(event["audio_base_64"])
                                  for event in upstreams[1].sent)
             assert replayed.count(VOICE) == 10  # Both parts, not just the resumed speech.
@@ -944,16 +969,9 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
             socket = SpeakerSocket()
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, _ = services(["Привет"], speak_error=fail)
-
-            async def full_reply(_store, _key, text, emit, _voice=None, *,
-                                 model, max_seconds, mark):
-                mark("tts_connect_start")
-                await emit(b"cd" * len(text))
-
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.stream_reply", full_reply),
+                patch("bratan_ai.voice_session.SpeechStream", with_retry(Speech, [])),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -998,16 +1016,9 @@ def test_a_failed_turn_speaks_its_notice_in_the_language_of_the_request(tmp_path
             Transcriber, Speech, transcribers, spoken = services(
                 ["Какая завтра погода?"], speak_error=fail if speech_fails else None)
             fallback = []
-
-            async def full_reply(_store, _key, text, emit, _voice=None, *,
-                                 model, max_seconds, mark):
-                fallback.append(text)
-                await emit(b"cd" * len(text))
-
             with (
                 patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
-                patch("bratan_ai.voice_session.stream_reply", full_reply),
+                patch("bratan_ai.voice_session.SpeechStream", with_retry(Speech, fallback)),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -1706,3 +1717,257 @@ def test_speech_that_follows_noise_in_one_sound_starts_the_turn(tmp_path, caplog
     assert started.endswith(" check=kept check_ms=180")
     [closed] = voice_lines(caplog, "closed")
     assert " outcomes=answered,answered " in closed and closed.endswith(" speech_vetoed=0")
+
+
+def eleven_session(runtime, **settings):
+    configure(runtime, save_household_voice=1, stt_provider="elevenlabs", **settings)
+    runtime.store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
+    runtime.store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
+
+
+def inworld_session(runtime, **settings):
+    configure(runtime, save_household_voice=1, tts_provider="inworld", **settings)
+    runtime.store.replace_speech_key("inworld", "fixture-inworld-" + "b" * 24)
+    runtime.store.manual_price("inworld", "tts", "inworld-tts-2", 20_000_000)
+
+
+def connected(socket):
+    async def connect(*args, **kwargs):
+        return socket
+    return connect
+
+
+def eleven_upstream(answer_after=None, text="Привет"):
+    """An ElevenLabs stream that answers commits after answer_after seconds, or never."""
+    from test_speech_providers import RealtimeSocket
+
+    def respond(event):
+        if event.get("commit") and answer_after is not None:
+            asyncio.get_running_loop().call_later(answer_after, upstream.events.put_nowait,
+                                                  json.dumps({"message_type":
+                                                              "committed_transcript",
+                                                              "text": text}))
+        return []
+
+    upstream = RealtimeSocket(respond)
+    upstream.events.put_nowait(json.dumps({"message_type": "session_started"}))
+    return upstream
+
+
+def logged(caplog, event, **fields):
+    return [r.getMessage() for r in caplog.records
+            if f"event={event}" in r.getMessage()
+            and all(f"{key}={value}" in r.getMessage() for key, value in fields.items())]
+
+
+def test_a_paused_elevenlabs_sends_requests_straight_to_the_upload_model(tmp_path, caplog):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            eleven_session(runtime)
+            runtime.speech_health.block("elevenlabs", "auth_error", "You must be authenticated.")
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            _, Speech, _, spoken = services([])
+            upload = AsyncMock(return_value="Привет")
+            connect = AsyncMock(side_effect=AssertionError("ElevenLabs is paused"))
+            with (
+                patch("bratan_ai.speech_providers.connect", connect),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", upload),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                await socket.event("ready")
+                socket.speak()
+                assert (await socket.event("input"))["text"] == "Привет"
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            connect.assert_not_called()
+            assert upload.await_count == 1 and spoken == [DEMO_REPLY]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert logged(caplog, "stt_provider_skipped", reason="auth_error")
+    assert logged(caplog, "stt_provider_fallback", reason="blocked:auth_error")
+
+
+@pytest.mark.parametrize("winner", ["upload", "elevenlabs"])
+def test_a_slow_elevenlabs_commit_gets_an_upload_beside_it(tmp_path, caplog, winner):
+    """With HEDGE = 0.1 the upload starts 0.1 s into a 1 s commit timeout. ElevenLabs answers
+    never, or at 0.3 s while the upload takes 2 s: the first transcript wins."""
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            eleven_session(runtime)
+            upstream = eleven_upstream(0.3 if winner == "elevenlabs" else None,
+                                       text="Привет от ElevenLabs")
+
+            async def transcribe(*args, **kwargs):
+                if winner == "elevenlabs":
+                    await asyncio.sleep(2)
+                return "Привет от OpenAI"
+
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            _, Speech, _, _ = services([])
+            upload = AsyncMock(side_effect=transcribe)
+            with (
+                patch("bratan_ai.speech_providers.connect", connected(upstream)),
+                patch("bratan_ai.speech_providers.ELEVEN_COMMIT_TIMEOUT", 1.0),
+                patch("bratan_ai.voice_session.HEDGE", 0.1),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", upload),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                await socket.event("ready")
+                await wait_for(lambda: session.stt is not None and session.stt.available)
+                socket.speak()
+                heard = (await socket.event("input"))["text"]
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            assert heard == ("Привет от OpenAI" if winner == "upload" else "Привет от ElevenLabs")
+            assert upload.await_count == 1
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert logged(caplog, "stt_hedge", provider="elevenlabs")
+    if winner == "upload":
+        assert logged(caplog, "stt_final", mode="upload_after_live_failure", provider="openai")
+    else:
+        assert logged(caplog, "stt_final", mode="live", provider="elevenlabs")
+
+
+def test_a_transcription_that_never_ends_fails_at_its_deadline(tmp_path, caplog):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            eleven_session(runtime)
+
+            async def hang(*args, **kwargs):
+                await asyncio.Event().wait()
+
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            _, Speech, _, spoken = services([])
+            with (
+                patch("bratan_ai.speech_providers.connect", connected(eleven_upstream())),
+                patch("bratan_ai.speech_providers.ELEVEN_COMMIT_TIMEOUT", 1.0),
+                patch("bratan_ai.voice_session.HEDGE", 0.1),
+                patch("bratan_ai.voice_session.STT_DEADLINE", 0.3),
+                patch("bratan_ai.voice_session.STT_DEADLINE_PER_SECOND", 0),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", AsyncMock(side_effect=hang)),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                await socket.event("ready")
+                await wait_for(lambda: session.stt is not None and session.stt.available)
+                socket.speak()
+                assert await socket.event("error") == (
+                    "The voice service could not transcribe the request.")
+                socket.put(command="stop")
+                await call
+            assert not spoken
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert logged(caplog, "stt_hedge") and logged(caplog, "stt_deadline", provider="elevenlabs")
+
+
+def test_a_paused_inworld_says_replies_with_openai(tmp_path, caplog):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            inworld_session(runtime)
+            runtime.speech_health.block("inworld", "not_found", "Unknown voice: Lev2 not found!")
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, spoken = services(["Привет"])
+            connect = AsyncMock(side_effect=AssertionError("Inworld is paused"))
+            with (
+                patch("bratan_ai.speech_providers.connect", connect),
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            connect.assert_not_called()
+            assert spoken == [DEMO_REPLY]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert logged(caplog, "tts_provider_skipped", reason="not_found", target="openai")
+    assert not logged(caplog, "tts_fallback")
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["manual", "native"])
+def test_the_tts_fallback_connects_while_the_agent_is_still_writing(tmp_path, caplog, native):
+    """Dec 22, 09:09: the OpenAI fallback connected only after the whole reply was written."""
+    from test_speech_providers import refusing
+
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            inworld_session(runtime, inworld_native_streaming=int(native))
+            model = SlowModel()
+            runtime.provider = model
+            opened, retried = [], []
+
+            class Fallback:
+                def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds):
+                    self.mark = mark
+
+                async def open(self):
+                    opened.append(answered.is_set())
+                    self.mark("tts_connect_start")
+
+                async def speak(self, script, emit):
+                    retried.append(script)
+                    await emit(b"cd" * len(script))
+                    return 2 * len(script)
+
+                async def close(self):
+                    pass
+
+            answered = model.release
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, _, transcribers, _ = services(["Привет"])
+            with (
+                patch("bratan_ai.speech_providers.connect", refusing(OSError("unreachable"))),
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Fallback),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                await wait_for(lambda: opened)
+                model.release.set()
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            assert opened == [False]  # Before the agent had finished.
+            assert retried == ["Ответ на: Привет"]
+            assert socket.audio == [b"cd" * len("Ответ на: Привет")]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert logged(caplog, "tts_fallback", target="openai")
+    assert logged(caplog, "tts_connect_start", attempt="retry", provider="openai")

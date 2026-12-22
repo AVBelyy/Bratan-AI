@@ -8,11 +8,12 @@ from starlette.responses import JSONResponse, Response
 
 from .costs import CostsError, check_key
 from .errors import AppError
-from .model_registry import ROUTES, model_registry
+from .model_registry import PROVIDERS, ROUTES, model_registry
 from .rates import SPEECH_METERS
 from .runtime import Runtime, json_body, runtime
 from .settings import CHECKED, EFFORTS, SETTINGS, bounds
 from .speech import check_voice
+from .speech_providers import check_eleven, check_inworld, inworld_voices
 from .store import NO_KEY
 from .streaming import check_languages
 
@@ -22,6 +23,15 @@ SEARCH_LOCATION = frozenset(f"web_search_{field}" for field in (
     "location", "city", "region", "country", "landmark",
     "home_landmark", "home_city", "home_region",
 ))
+# Tariff settings older dashboards still send with the model they price.
+LEGACY_RATES = {"elevenlabs": "eleven_stt_rate", "inworld": "inworld_tts_rate"}
+# Each external speech adapter's check of its key, model and voice. Nothing is synthesized or
+# transcribed, so it costs nothing.
+SPEECH_CHECKS = {
+    "elevenlabs": lambda key, values: check_eleven(key, values["eleven_stt_model"]),
+    "inworld": lambda key, values: check_inworld(key, values["inworld_tts_model"],
+                                                 values["inworld_voice"]),
+}
 
 
 async def overview(request: Request) -> Response:
@@ -38,10 +48,42 @@ async def overview(request: Request) -> Response:
         "maps_usage": app.store.maps_usage(),
         "speech_keys": {provider: app.store.has_speech_key(provider)
                         for provider in app.store.speech_vaults},
+        "speech_health": app.speech_health.view(),
         "usage": app.store.usage(),
         "costs": costs_view(app),
         "wake_clips": app.satellites.clips.count() if app.satellites.clips else 0,
     })
+
+
+def speech_routes(values) -> dict:
+    """Each route's selected external speech adapter: (provider, the setting IDs its check
+    covers: the selector, the model and its other values, flags aside)."""
+    selected = {}
+    for component, route in ROUTES.items():
+        provider = values.get(route["selector"]) if route["selector"] else None
+        if provider in SPEECH_CHECKS:
+            adapter = route["adapters"][provider]
+            selected[component] = provider, {
+                key for key in (route["selector"], adapter["model"], *adapter.get("fields", []))
+                if SETTINGS[key].kind != "flag"}
+    return selected
+
+
+async def check_speech_routes(app: Runtime, prior: dict, changed: dict) -> None:
+    """A newly chosen ElevenLabs or Inworld model, or Inworld voice, must have a tariff and be
+    accepted by the provider: otherwise every call would go to the fallback. A change of the
+    Inworld plan alone is not checked: tariffs are entered for the plan in use."""
+    proposed = {**prior, **changed}
+    for component, (provider, keys) in speech_routes(proposed).items():
+        if all(proposed[key] == prior[key] for key in keys):
+            continue
+        model = proposed[ROUTES[component]["adapters"][provider]["model"]]
+        plan = proposed["inworld_plan"] if provider == "inworld" else None
+        if (LEGACY_RATES[provider] not in changed
+                and app.store.speech_tariff(provider, component, model, plan=plan) is None):
+            raise AppError(f"Set a tariff for {model} in this card before selecting it.")
+        if reason := await SPEECH_CHECKS[provider](app.store.speech_key(provider), proposed):
+            raise AppError(f"{PROVIDERS[provider]['label']} refused these settings: {reason}")
 
 
 def costs_view(app: Runtime) -> dict:
@@ -140,17 +182,24 @@ async def settings(request: Request) -> Response:
             if (provider and provider != "openai" and provider != prior[field]
                     and not app.store.has_speech_key(provider)):
                 raise AppError(f"Add the {provider} API key before selecting this provider.")
+    if not app.demo:
+        await check_speech_routes(app, prior, changed)
     if "model" in changed and changed["model"] != prior["model"]:
         changed["maps_llm_verified"] = 0
     app.store.save_settings(**changed)
+    for provider, keys in speech_routes({**prior, **changed}).values():
+        if provider == "inworld":
+            keys = {*keys, "inworld_plan"}  # Its tariffs belong to a plan.
+        if any(changed.get(key, prior[key]) != prior[key] for key in keys):
+            app.speech_health.clear(provider)  # The settings it refused have changed.
     # Old clients can still edit tariffs; record them against the selected model only.
     current = app.store.settings()
-    for provider, component, model_key, rate_key in (
-        ("elevenlabs", "stt", "eleven_stt_model", "eleven_stt_rate"),
-        ("inworld", "tts", "inworld_tts_model", "inworld_tts_rate"),
+    for provider, component, model_key in (
+        ("elevenlabs", "stt", "eleven_stt_model"), ("inworld", "tts", "inworld_tts_model"),
     ):
-        if rate_key in changed:
-            app.store.manual_price(provider, component, current[model_key], changed[rate_key])
+        if LEGACY_RATES[provider] in changed:
+            app.store.manual_price(provider, component, current[model_key],
+                                   changed[LEGACY_RATES[provider]])
     if update_location:
         await app.home.search_location.resolve(app.store)
     return await overview(request)
@@ -184,7 +233,22 @@ async def speech_key(request: Request) -> Response:
         app.store.replace_speech_key(provider, key.strip())
     else:
         raise AppError("Enter an API key.")
+    app.speech_health.clear(provider)
     return JSONResponse({"has_key": app.store.has_speech_key(provider)})
+
+
+async def speech_voices(request: Request) -> Response:
+    """The voices the saved Inworld key may use, as suggestions for the voice field."""
+    app = runtime(request)
+    if request.path_params["provider"] != "inworld":
+        raise AppError("This provider has no voice list.", 404)
+    if app.demo or not app.store.has_speech_key("inworld"):
+        return JSONResponse({"values": []})
+    voices = await asyncio.to_thread(inworld_voices, app.store.speech_key("inworld"))
+    return JSONResponse({"values": [
+        {"id": voice["id"], "label": " · ".join(filter(None, (voice["name"],
+                                                              ", ".join(voice["languages"]))))}
+        for voice in voices]})
 
 
 async def maps_key(request: Request) -> Response:
@@ -244,5 +308,12 @@ async def provider_prices(request: Request) -> Response:
         amount = None if body.get("clear") is True else SETTINGS[rate_key].check(body.get("amount"))
         if amount is None and provider == "inworld":
             raise AppError("Inworld needs an explicit model tariff.")
+        current = app.store.settings()
+        in_use = (current[ROUTES[component]["selector"]] == provider
+                  and current[ROUTES[component]["adapters"][provider]["model"]] == model)
+        sources = {row["source"] for row in app.store.rate_rows(provider, component, model)}
+        if amount is None and in_use and sources == {"manual"}:
+            raise AppError(f"There is no automatic rate for {model} yet: keep this tariff.")
         app.store.manual_price(provider, component, model, amount)
+        app.speech_health.clear(provider)
     return JSONResponse(costs_view(app))

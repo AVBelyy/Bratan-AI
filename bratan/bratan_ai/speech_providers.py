@@ -3,19 +3,20 @@
 import asyncio
 import base64
 import json
+import time
 from datetime import UTC, datetime
 from math import ceil
 from time import monotonic
 from urllib.parse import urlencode
 from uuid import uuid4
 
+import requests
 from websockets.asyncio.client import connect
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosedOK, InvalidStatus, WebSocketException
 
 from .errors import AppError
 from .rates import SPEECH_METERS, price_row
 from .speech import (
-    CONNECT_TIMEOUT,
     LOGGER,
     SEGMENT_TIMEOUT,
     SPEECH_RATE,
@@ -25,18 +26,32 @@ from .speech import (
     speech_parts,
 )
 from .store import CALL_HOLD
-from .streaming import COMMIT_TIMEOUT, Resampler
+from .streaming import Resampler
 
 ELEVEN_SOCKET = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
 INWORLD_SOCKET = "wss://api.inworld.ai/tts/v1/voice:streamBidirectional"
+INWORLD_VOICES = "https://api.inworld.ai/tts/v1/voices"
 # Only models documented to accept the native strategy. Free-form model IDs retain manual mode.
 INWORLD_SENTENCE_MODELS = frozenset({"inworld-tts-2", "inworld-tts-2-flash"})
-ELEVEN_BACKGROUND_MODELS = frozenset({"scribe_v3_live", "scribe_v2_realtime"})
 ELEVEN_RATE = 16000
 ELEVEN_CHUNK = 3200  # 100 ms of mono PCM16.
 # A backlog (a catch-up or a whole buffered request) goes in 1 s chunks: a 5 s request is
 # transcribed ~130 ms sooner than in 100 ms chunks (Dec 22 measurement).
 ELEVEN_BURST = 32000
+# Each provider's own ceilings, about three times the slowest seen in production on Dec 19–22:
+# ElevenLabs connected within 493 ms and answered live commits within 318 ms, Inworld connected
+# within 577 ms. A commit after a backlog also waits for that audio: a replay of 17 s took 2.2 s.
+ELEVEN_CONNECT_TIMEOUT = 1.5
+ELEVEN_COMMIT_TIMEOUT = 1.5
+ELEVEN_BACKLOG_TIMEOUT = 0.15  # Seconds more per second of backlog.
+INWORLD_CONNECT_TIMEOUT = 2
+# Errors that recur on every request until the key, the account or the settings change.
+ELEVEN_ACCOUNT_ERRORS = frozenset({"auth_error", "quota_exceeded", "unaccepted_terms"})
+INWORLD_REFUSALS = {3: "invalid_argument", 5: "not_found", 7: "permission_denied",
+                    16: "unauthenticated"}
+BLOCK_SECONDS = 600
+# Inworld takes square brackets for steering tags and drops the words in them (Dec 22).
+INWORLD_BRACKETS = str.maketrans("[]", "()")
 SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
 
 
@@ -63,26 +78,62 @@ def priced(snapshot, quantity):
     return ceil(quantity * snapshot["micro_usd"]) if snapshot is not None else None
 
 
-def eleven_background_enabled(settings):
-    return (settings.get("stt_provider") == "elevenlabs"
-            and settings.get("eleven_background_filter", False)
-            and settings.get("eleven_stt_model") in ELEVEN_BACKGROUND_MODELS)
+def provider_message(value) -> str:
+    """A provider's error text for Settings, on one line. Logs keep to codes."""
+    return " ".join(value.split())[:300] if isinstance(value, str) else ""
+
+
+def eleven_request_timeout(backlog_seconds, *, connecting=False):
+    """The longest an ElevenLabs request may take: connecting, then a commit after a backlog."""
+    return (ELEVEN_CONNECT_TIMEOUT * connecting + ELEVEN_COMMIT_TIMEOUT
+            + ELEVEN_BACKLOG_TIMEOUT * backlog_seconds)
+
+
+class ProviderHealth:
+    """Account and configuration errors (a refused key, no quota, an unknown model or voice, no
+    tariff) recur on every request. After one, calls skip the provider for BLOCK_SECONDS, or until
+    its settings change, and use the OpenAI fallback. Settings shows the error."""
+
+    def __init__(self):
+        self.errors: dict[str, dict] = {}
+
+    def block(self, provider, code, message):
+        now = time.time()
+        self.errors[provider] = {"code": code, "message": provider_message(message),
+                                 "at": now, "until": now + BLOCK_SECONDS}
+        LOGGER.warning("speech provider=%s event=provider_blocked code=%s seconds=%d",
+                       provider, code, BLOCK_SECONDS)
+
+    def blocked(self, provider) -> dict | None:
+        entry = self.errors.get(provider)
+        if entry is not None and entry["until"] <= time.time():
+            del self.errors[provider]
+            return None
+        return entry
+
+    def clear(self, provider):
+        if self.errors.pop(provider, None) is not None:
+            LOGGER.info("speech provider=%s event=provider_unblocked", provider)
+
+    def view(self) -> dict:
+        return {provider: entry for provider in list(self.errors)
+                if (entry := self.blocked(provider)) is not None}
 
 
 class ElevenTranscriber:
     """One manual-commit STT connection per call; never commit an abandoned buffer twice."""
 
     def __init__(self, store, key, mark, *, model, tariff=None, snapshot=None, rate=16000,
-                 background_filter=False):
-        self.store, self.key, self.mark = store, key, mark
+                 health=None):
+        self.store, self.key, self.mark, self.health = store, key, mark, health
         self.model, self.rate = model, rate
-        self.background_filter = bool(background_filter and model in ELEVEN_BACKGROUND_MODELS)
         self.snapshot = tariff_snapshot(store, "elevenlabs", "stt", model, tariff, snapshot)
         self.tariff = self.snapshot["micro_usd"] * 3600 if self.snapshot else None
         self.socket = self.reader = self.failure = self.receipt = self.pending = None
         self.resampler = Resampler(rate, ELEVEN_RATE) if rate != ELEVEN_RATE else None
         self.buffer = bytearray()
         self.streamed_bytes = 0
+        self.backlog = 0  # Bytes of this request sent faster than real time.
         self.dirty = False
         self.requests = 0  # Requests begun on this stream.
         self.first_partial = False
@@ -93,8 +144,7 @@ class ElevenTranscriber:
         return self.socket is not None and self.reader is not None and self.failure is None
 
     def log(self, event, **fields):
-        self.mark(event, provider="elevenlabs", model=self.model,
-                  background_filter=self.background_filter, **fields)
+        self.mark(event, provider="elevenlabs", model=self.model, **fields)
 
     def fail(self, reason):
         if self.failure is None:
@@ -104,31 +154,48 @@ class ElevenTranscriber:
             self.pending.set_exception(AppError("ElevenLabs transcription is unavailable.", 502))
             self.pending.exception()
 
+    def refuse(self, code, message, status=400):
+        """A key, account or settings error: calls skip ElevenLabs for a while."""
+        if self.health is not None:
+            self.health.block("elevenlabs", code, message)
+        raise AppError(message, status)
+
     async def open(self):
         started = monotonic()
-        self.log("stt_connect_start")
+        self.log("stt_connect_start", timeout_ms=round(ELEVEN_CONNECT_TIMEOUT * 1000))
         try:
             if self.snapshot is None:
-                raise AppError("Set a price for this ElevenLabs model in Settings → Models.", 400)
+                self.refuse("no_tariff", f"Set a price for {self.model} in Settings → Models.")
             if not self.key:
-                raise AppError("Add an ElevenLabs API key in Settings.", 400)
+                self.refuse("no_key", "Add an ElevenLabs API key in Settings.")
             query = {"model_id": self.model, "audio_format": "pcm_16000",
                      "commit_strategy": "manual"}
             if self.model.startswith("scribe_v3"):
                 query["multilang_mode"] = "true"
-            if self.background_filter:
-                query["filter_background_audio"] = "true"
-            async with asyncio.timeout(CONNECT_TIMEOUT):
-                self.socket = await connect(
-                    ELEVEN_SOCKET + "?" + urlencode(query),
-                    additional_headers={"xi-api-key": self.key}, proxy=None,
-                    open_timeout=CONNECT_TIMEOUT, close_timeout=0.2, max_size=1024 * 1024,
-                )
+            async with asyncio.timeout(ELEVEN_CONNECT_TIMEOUT):
+                try:
+                    self.socket = await connect(
+                        ELEVEN_SOCKET + "?" + urlencode(query),
+                        additional_headers={"xi-api-key": self.key}, proxy=None,
+                        open_timeout=ELEVEN_CONNECT_TIMEOUT, close_timeout=0.2,
+                        max_size=1024 * 1024,
+                    )
+                except InvalidStatus as error:
+                    status = error.response.status_code
+                    if status in (400, 401, 403):
+                        self.refuse(f"http_{status}",
+                                    f"ElevenLabs refused the connection (HTTP {status}).", 502)
+                    raise
                 event = json.loads(await self.socket.recv())
-                if event.get("message_type") != "session_started":
-                    self.log("stt_provider_error",
-                             code=diagnostic_token(event.get("message_type")))
+                kind = diagnostic_token(event.get("message_type"))
+                if kind != "session_started":
+                    self.log("stt_provider_error", code=kind)
+                    if kind in ELEVEN_ACCOUNT_ERRORS or kind == "invalid_request":
+                        self.refuse(kind, provider_message(event.get("error"))
+                                    or "ElevenLabs refused the transcription session.", 502)
                     raise AppError("ElevenLabs refused the transcription session.", 502)
+            if self.health is not None:
+                self.health.clear("elevenlabs")
             self.reader = asyncio.create_task(self.read())
             self.log("stt_opened", connect_ms=ms(started),
                      session_id=diagnostic_token(event.get("session_id")))
@@ -162,6 +229,8 @@ class ElevenTranscriber:
                                   "resource_exhausted", "unaccepted_terms",
                                   "session_time_limit_exceeded", "queue_overflow"}):
                     self.log("stt_provider_error", code=diagnostic_token(kind))
+                    if kind in ELEVEN_ACCOUNT_ERRORS and self.health is not None:
+                        self.health.block("elevenlabs", kind, event.get("error"))
                     self.fail(diagnostic_token(kind) or "provider_error")
                     return
             self.fail("closed")
@@ -177,7 +246,7 @@ class ElevenTranscriber:
             return
         self.requests += 1
         self.buffer.clear()
-        self.streamed_bytes = 0
+        self.streamed_bytes = self.backlog = 0
         self.first_partial = False
         self.started, self.commit_at = monotonic(), None
         if self.resampler is not None:
@@ -210,7 +279,12 @@ class ElevenTranscriber:
             size = min(len(self.buffer) - len(self.buffer) % ELEVEN_CHUNK, ELEVEN_BURST)
             chunk = bytes(self.buffer[:size])
             del self.buffer[:size]
+            if size > ELEVEN_CHUNK:
+                self.backlog += size
             await self.send(chunk)
+
+    def commit_timeout(self):
+        return eleven_request_timeout(self.backlog / (ELEVEN_RATE * 2))
 
     async def commit(self):
         if not self.available:
@@ -222,7 +296,7 @@ class ElevenTranscriber:
             pcm = bytes(self.buffer)
             self.buffer.clear()
             await self.send(pcm, commit=True)
-            async with asyncio.timeout(COMMIT_TIMEOUT):
+            async with asyncio.timeout(self.commit_timeout()):
                 return await self.pending
         except TimeoutError as error:
             self.fail("commit_timeout")
@@ -262,10 +336,10 @@ class ElevenTranscriber:
 
 
 async def eleven_replay(store, key, audio, mark, *, model, tariff=None, snapshot=None,
-                        background_filter=False):
+                        health=None):
     """A whole buffered request after speech resumes or a live connection fails."""
     stt = ElevenTranscriber(store, key, mark, model=model, tariff=tariff, snapshot=snapshot,
-                            background_filter=background_filter)
+                            health=health)
     try:
         await stt.open()
         if not stt.available:
@@ -277,12 +351,87 @@ async def eleven_replay(store, key, audio, mark, *, model, tariff=None, snapshot
         await stt.close()
 
 
+async def check_eleven(key, model) -> str | None:
+    """ElevenLabs' reason it refuses a session with this model or key, or None when it starts
+    one. No audio is sent, so it costs nothing."""
+    query = {"model_id": model, "audio_format": "pcm_16000", "commit_strategy": "manual"}
+    if model.startswith("scribe_v3"):
+        query["multilang_mode"] = "true"
+    try:
+        async with asyncio.timeout(10), connect(
+            ELEVEN_SOCKET + "?" + urlencode(query), additional_headers={"xi-api-key": key},
+            proxy=None, open_timeout=5, close_timeout=0.2,
+        ) as socket:
+            event = json.loads(await socket.recv())
+    except InvalidStatus as error:
+        return f"HTTP {error.response.status_code}"
+    except (OSError, TimeoutError, ValueError, WebSocketException) as error:
+        raise AppError("ElevenLabs could not be reached to check the model.", 502) from error
+    if event.get("message_type") == "session_started":
+        return None
+    return (provider_message(event.get("error")) or diagnostic_token(event.get("message_type"))
+            or "ElevenLabs refused the session.")
+
+
+async def check_inworld(key, model, voice) -> str | None:
+    """Inworld's reason it cannot speak with this model, voice or key, or None when it creates a
+    speech context with them. No text is sent, so it costs nothing."""
+    try:
+        async with asyncio.timeout(10), connect(
+            INWORLD_SOCKET, additional_headers={"Authorization": "Basic " + key},
+            proxy=None, open_timeout=5, close_timeout=0.2,
+        ) as socket:
+            try:
+                await socket.send(json.dumps({"contextId": "check", "create": {
+                    "voiceId": voice, "modelId": model,
+                    "audioConfig": {"audioEncoding": "PCM", "sampleRateHertz": SPEECH_RATE},
+                }}))
+                event = json.loads(await socket.recv())
+            except ConnectionClosedOK as error:
+                if refused_key(error):
+                    return "Inworld closed the connection. Check the API key."
+                raise
+            result = event.get("result") or {}
+            if "contextCreated" in result:
+                await socket.send(json.dumps({"contextId": "check", "closeContext": {}}))
+                return None
+    except InvalidStatus as error:
+        return f"HTTP {error.response.status_code}"
+    except (OSError, TimeoutError, ValueError, WebSocketException) as error:
+        raise AppError("Inworld could not be reached to check the voice.", 502) from error
+    status = result.get("status") or {}
+    return provider_message(status.get("message")) or f"Inworld status {status.get('code')}."
+
+
+def refused_key(error: ConnectionClosedOK) -> bool:
+    """Inworld accepts the connection of an invalid key, then closes it normally (Dec 22)."""
+    return error.rcvd is not None and error.rcvd.code == 1000
+
+
+def inworld_voices(key) -> list[dict]:
+    """The voices this Inworld key may use, for the voice field's suggestions."""
+    try:
+        response = requests.get(INWORLD_VOICES, headers={"Authorization": "Basic " + key},
+                                timeout=(4, 8))
+        response.raise_for_status()
+        voices = response.json().get("voices")
+    except (requests.RequestException, ValueError, AttributeError) as error:
+        raise AppError("Inworld's voices could not be loaded.", 502) from error
+    return [{"id": voice["voiceId"], "name": str(voice.get("displayName") or voice["voiceId"]),
+             "languages": [code for code in voice.get("languages") or [] if isinstance(code, str)]}
+            for voice in voices or [] if isinstance(voice, dict)
+            and isinstance(voice.get("voiceId"), str)]
+
+
 class InworldSpeech:
     """Bidirectional TTS using one context per reply and flushes at sentence boundaries."""
 
+    strategy_name = "manual"
+
     def __init__(self, store, key, mark=None, *, model, voice, max_seconds,
-                 tariff=None, snapshot=None):
+                 tariff=None, snapshot=None, health=None):
         self.store, self.key, self.model, self.voice = store, key, model, voice
+        self.health = health
         self.snapshot = tariff_snapshot(store, "inworld", "tts", model, tariff, snapshot)
         self.tariff = self.snapshot["micro_usd"] * 1e6 if self.snapshot else None
         self.mark = mark or self.log
@@ -290,7 +439,8 @@ class InworldSpeech:
         self.socket = None
         self.segments = self.total = 0
         self.max_bytes = SPEECH_RATE * 2 * max_seconds
-        self.finished = False
+        self.finished = self.created = False
+        self.unspoken = False  # Text without a letter or digit was skipped.
 
     def log(self, event, **fields):
         LOGGER.info("speech id=%s event=%s%s", self.id, event,
@@ -299,6 +449,12 @@ class InworldSpeech:
     def note(self, event, **fields):
         self.mark(event, provider="inworld", model=self.model, **fields)
 
+    def refuse(self, code, message, status=400):
+        """A key, account or settings error: calls skip Inworld for a while."""
+        if self.health is not None:
+            self.health.block("inworld", code, message)
+        raise AppError(message, status)
+
     async def send(self, event):
         await self.socket.send(json.dumps({"contextId": self.id, **event}))
 
@@ -306,23 +462,43 @@ class InworldSpeech:
         return {"autoMode": False}
 
     async def open(self):
+        """Connect and create the reply's context, before its text exists. A refused key, voice
+        or model fails here, while the fallback can still say the whole reply."""
         started = monotonic()
-        self.note("tts_connect_start", timeout_ms=CONNECT_TIMEOUT * 1000)
+        self.note("tts_connect_start", timeout_ms=INWORLD_CONNECT_TIMEOUT * 1000)
         try:
             if self.snapshot is None:
-                raise AppError("Set a price for this Inworld model in Settings → Models.", 400)
+                self.refuse("no_tariff", f"Set a price for {self.model} in Settings → Models.")
             if not self.key:
-                raise AppError("Add an Inworld API key in Settings.", 400)
-            self.socket = await connect(
-                INWORLD_SOCKET, additional_headers={"Authorization": "Basic " + self.key},
-                proxy=None, open_timeout=CONNECT_TIMEOUT, close_timeout=0.15,
-                max_size=1024 * 1024,
-            )
-            await self.send({"create": {
-                "voiceId": self.voice, "modelId": self.model, **self.strategy(),
-                "audioConfig": {"audioEncoding": "PCM", "sampleRateHertz": SPEECH_RATE},
-            }})
-            self.note("tts_opened", connect_ms=ms(started), context_id=self.id)
+                self.refuse("no_key", "Add an Inworld API key in Settings.")
+            async with asyncio.timeout(INWORLD_CONNECT_TIMEOUT):
+                try:
+                    self.socket = await connect(
+                        INWORLD_SOCKET, additional_headers={"Authorization": "Basic " + self.key},
+                        proxy=None, open_timeout=INWORLD_CONNECT_TIMEOUT, close_timeout=0.15,
+                        max_size=1024 * 1024,
+                    )
+                except InvalidStatus as error:
+                    status = error.response.status_code
+                    if status in (400, 401, 403):
+                        self.refuse(f"http_{status}",
+                                    f"Inworld refused the connection (HTTP {status}).", 502)
+                    raise
+                try:
+                    await self.send({"create": {
+                        "voiceId": self.voice, "modelId": self.model, **self.strategy(),
+                        "audioConfig": {"audioEncoding": "PCM", "sampleRateHertz": SPEECH_RATE},
+                    }})
+                    self.note("tts_opened", connect_ms=ms(started), context_id=self.id)
+                    created = await self.result()
+                except ConnectionClosedOK as error:
+                    if refused_key(error):
+                        self.refuse("closed", "Inworld closed the connection without creating "
+                                    "the speech context. Check the API key.", 502)
+                    raise
+                if "contextCreated" not in created:
+                    raise AppError("Inworld did not create the speech context.", 502)
+            self.note("tts_context_created", context_id=self.id, strategy=self.strategy_name)
         except (Exception, asyncio.CancelledError) as error:
             self.note("tts_connect_cancelled" if isinstance(error, asyncio.CancelledError)
                       else "tts_connect_failed", connect_ms=ms(started), **error_fields(error))
@@ -333,20 +509,30 @@ class InworldSpeech:
         result = event.get("result") or {}
         status = result.get("status") or {}
         if "error" in event or status.get("code", 0):
-            self.note("tts_provider_error", code=status.get("code") or "provider_error")
+            code = status.get("code") or "provider_error"
+            self.note("tts_provider_error", code=code)
+            if not self.created and code in INWORLD_REFUSALS:
+                self.refuse(INWORLD_REFUSALS[code], provider_message(status.get("message"))
+                            or "Inworld refused the speech context.", 502)
             raise AppError("Inworld rejected the speech request.", 502)
         if result.get("contextId") not in (None, self.id):
             raise AppError("Inworld sent an unexpected context.", 502)
+        if "contextCreated" in result:
+            self.created = True
+            if self.health is not None:
+                self.health.clear("inworld")
         return result
 
     async def speak(self, script, emit):
-        if self.segments and not SPOKEN.search(script):
+        if not SPOKEN.search(script):
+            # Inworld says nothing for it: without audio, a reply's first part would fail.
+            self.unspoken = True
             self.note("tts_segment_skipped", chars=len(script))
             return 0
         self.segments += 1
         number = self.segments
         # Space keeps words separate across flushes in one context.
-        text = str(script) + " "
+        text = str(script).translate(INWORLD_BRACKETS) + " "
         submitted_chars = len(text.encode("utf-16-le")) // 2
         receipt = self.store.reserve(
             max(CALL_HOLD, priced(self.snapshot, submitted_chars) or 0), billing="speech-reserved",
@@ -363,8 +549,6 @@ class InworldSpeech:
             async with asyncio.timeout(SEGMENT_TIMEOUT):
                 while True:
                     result = await self.result()
-                    if "contextCreated" in result:
-                        self.note("tts_context_created", context_id=self.id)
                     chunk = result.get("audioChunk") or {}
                     usage = chunk.get("usage") or {}
                     count = usage.get("processedCharactersCount")
@@ -409,9 +593,15 @@ class InworldSpeech:
                   audio_ms=pcm * 500 // SPEECH_RATE, ms=ms(started))
         return pcm
 
+    def check_spoken(self):
+        if self.unspoken and not self.segments:
+            # The fallback may still say something for it; Inworld would return no audio.
+            raise AppError("The reply has nothing Inworld can say.", 502, code="unspeakable")
+
     async def finish(self):
         if self.socket is None or self.finished:
             return
+        self.check_spoken()
         started = monotonic()
         # Audio was fully delivered by the flush. Do not extend playback latency waiting
         # indefinitely for a bookkeeping acknowledgement.
@@ -454,6 +644,8 @@ class InworldNativeSpeech(InworldSpeech):
     Cancel never flushes pending text. One reservation covers all dispatched characters.
     """
 
+    strategy_name = "sentence_boundary"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.reader = None
@@ -461,20 +653,11 @@ class InworldNativeSpeech(InworldSpeech):
         self.hold = self.submitted = self.used = 0
         self.reported = self.closing = self.cancelled = self.context_closed = False
         self.started = None
+        self.held = ""  # The reply's start while it has no letter or digit.
         self.close_lock = asyncio.Lock()
 
     def strategy(self):
         return {"autoMode": True, "autoModeStrategy": "SENTENCE_BOUNDARY"}
-
-    async def open(self):
-        await super().open()
-        # The manual path reads this acknowledgement on its first flush. Confirm it now so
-        # an unsupported strategy fails before accepting any text (and can use the fallback).
-        async with asyncio.timeout(CONNECT_TIMEOUT):
-            result = await self.result()
-        if "contextCreated" not in result:
-            raise AppError("Inworld did not create the speech context.", 502)
-        self.note("tts_context_created", context_id=self.id, strategy="sentence_boundary")
 
     def reserve_text(self, chars):
         total = self.submitted + chars
@@ -495,13 +678,22 @@ class InworldNativeSpeech(InworldSpeech):
         if self.reader is not None and self.reader.done():
             self.reader.result()
             raise AppError("Inworld speech context closed early.", 502)
-        chars = len(str(script).encode("utf-16-le")) // 2
+        text = str(script).translate(INWORLD_BRACKETS)
+        if self.reader is None:
+            # Inworld says nothing for text without a letter or digit, so a reply's start waits
+            # for its first word: a reply with none goes to the fallback instead.
+            text = self.held + text
+            if not SPOKEN.search(text):
+                self.held = text
+                return 0
+            self.held = ""
+        chars = len(text.encode("utf-16-le")) // 2
         self.reserve_text(chars)
         if self.reader is None:
             self.started = monotonic()
             self.reader = asyncio.create_task(self.receive(emit))
             self.note("tts_native_started", strategy="sentence_boundary")
-        await self.send({"sendText": {"text": str(script)}})
+        await self.send({"sendText": {"text": text}})
         return 0
 
     async def next_segment(self, queue):
@@ -549,6 +741,10 @@ class InworldNativeSpeech(InworldSpeech):
                 if not (self.closing or self.cancelled):
                     raise AppError("Inworld speech context closed early.", 502)
                 return
+
+    def check_spoken(self):
+        if self.held:
+            raise AppError("The reply has nothing Inworld can say.", 502, code="unspeakable")
 
     async def finish(self):
         if self.socket is None or self.finished:

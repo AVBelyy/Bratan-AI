@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -10,15 +11,24 @@ import pytest
 from bratan_ai.errors import AppError
 from bratan_ai.journal import Journal
 from bratan_ai.speech_providers import (
+    BLOCK_SECONDS,
     ElevenTranscriber,
     InworldNativeSpeech,
     InworldSpeech,
+    ProviderHealth,
     can_fallback,
+    check_eleven,
+    check_inworld,
+    eleven_request_timeout,
     inworld_native_enabled,
 )
 from bratan_ai.store import SpendingTab, Store, charged_to
 from bratan_ai.voice_session import Speculation
 from test_streaming import Socket, connected
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosedOK, InvalidStatus
+from websockets.frames import Close
+from websockets.http11 import Response
 
 
 class RealtimeSocket(Socket):
@@ -334,9 +344,25 @@ def test_native_fallback_retains_all_fragments_after_end_of_text():
         segments = asyncio.Queue()
         for part in ("Да, ", "свет ", "выключен.", None):
             segments.put_nowait(part)
-        with patch("bratan_ai.voice_session.stream_reply", new_callable=AsyncMock) as fallback:
+        retried = []
+
+        class Retry:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def open(self):
+                pass
+
+            async def speak(self, script, emit):
+                retried.append(script)
+                return 0
+
+            async def close(self):
+                pass
+
+        with patch("bratan_ai.voice_session.SpeechStream", Retry):
             await asyncio.wait_for(spec.speak(segments), 1)
-            assert fallback.await_args.args[2] == "Да, свет выключен."
+        assert retried == ["Да, свет выключен."]  # Every fragment, in sentences again.
         assert spec.tts_provider == "openai"
         assert await spec.pcm.get() is None
 
@@ -353,34 +379,6 @@ def test_native_fallback_retains_all_fragments_after_end_of_text():
 def test_native_capability_is_provider_and_model_scoped(provider, model, flag, expected):
     assert inworld_native_enabled({"tts_provider": provider, "inworld_tts_model": model,
                                    "inworld_native_streaming": flag}) is expected
-
-
-@pytest.mark.parametrize(("model", "flag", "expected"), [
-    ("scribe_v3_live", True, True),
-    ("scribe_v3_live", False, False),
-    ("scribe_v2_realtime", True, True),
-    ("other-model", True, False),
-])
-def test_eleven_background_filter_is_optional_and_logged(tmp_path, model, flag, expected):
-    async def scenario():
-        store = Store(tmp_path)
-        socket = eleven_socket()
-        marks, urls = [], []
-
-        async def connect(url, **kwargs):
-            urls.append(url)
-            return socket
-
-        stt = ElevenTranscriber(store, "fixture", lambda e, **f: marks.append((e, f)),
-                                model=model, tariff=220_000, background_filter=flag)
-        with patch("bratan_ai.speech_providers.connect", connect):
-            await stt.open()
-            assert stt.available
-            await stt.close()
-        assert ("filter_background_audio=true" in urls[0]) is expected
-        assert all(fields["background_filter"] is expected for _, fields in marks)
-
-    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("native", [True, False])
@@ -411,5 +409,334 @@ def test_streamed_answer_routes_filtered_text_with_or_without_chunker(native):
         await spec.answer()
         assert consumed == (["Да. ", "Свет ", "выключен."] if native else
                             ["Да. Свет выключен."])
+
+    asyncio.run(scenario())
+
+
+def refusing(error):
+    async def connect(*args, **kwargs):
+        raise error
+    return connect
+
+
+def greeting(event):
+    """A socket whose server first sends this event."""
+    socket = RealtimeSocket()
+    socket.events.put_nowait(json.dumps(event))
+    return socket
+
+
+def http_error(status):
+    return InvalidStatus(Response(status, "Refused", Headers()))
+
+
+def test_provider_health_pauses_a_provider_until_it_expires_or_is_cleared():
+    health = ProviderHealth()
+    with patch("bratan_ai.speech_providers.time") as clock:
+        clock.time.return_value = 1_000.0
+        health.block("inworld", "not_found", "Unknown voice:\n  Lev2 not found!")
+        assert health.blocked("inworld")["message"] == "Unknown voice: Lev2 not found!"
+        assert health.blocked("elevenlabs") is None
+        clock.time.return_value = 1_000.0 + BLOCK_SECONDS - 1
+        assert health.view()["inworld"]["code"] == "not_found"
+        clock.time.return_value = 1_000.0 + BLOCK_SECONDS
+        assert health.blocked("inworld") is None and health.view() == {}
+    health.block("elevenlabs", "auth_error", "You must be authenticated.")
+    health.clear("elevenlabs")
+    assert health.view() == {}
+
+
+@pytest.mark.parametrize(("connect", "code"), [
+    (lambda: refusing(http_error(401)), "http_401"),
+    (lambda: connected(greeting({"message_type": "auth_error",
+                                 "error": "You must be authenticated to use this endpoint."})),
+     "auth_error"),
+    (lambda: connected(greeting({"message_type": "invalid_request",
+                                 "error": "The model_id 'scribe_v9' is invalid."})),
+     "invalid_request"),
+    (lambda: connected(greeting({"message_type": "rate_limited"})), None),
+    (lambda: refusing(http_error(503)), None),
+    (lambda: refusing(OSError("unreachable")), None),
+], ids=["http_401", "auth_error", "invalid_request", "rate_limited", "http_503", "network"])
+def test_eleven_key_and_model_refusals_pause_elevenlabs(tmp_path, connect, code):
+    """Only errors that recur on every request pause the provider; outages do not."""
+    async def scenario():
+        health = ProviderHealth()
+        marks = []
+        stt = ElevenTranscriber(Store(tmp_path), "fixture", lambda e, **f: marks.append((e, f)),
+                                model="scribe_v3_live", tariff=220_000, health=health)
+        with patch("bratan_ai.speech_providers.connect", connect()):
+            await stt.open()
+        await stt.close()
+        assert not stt.available and stt.failure.startswith("connect:")
+        assert (health.blocked("elevenlabs") or {}).get("code") == code
+        assert all("error" not in fields or fields["error"] != fields.get("message")
+                   for _, fields in marks)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("key", "model", "code"), [
+    ("", "scribe_v3_live", "no_key"), ("fixture", "scribe_unpriced", "no_tariff"),
+])
+def test_eleven_without_a_key_or_tariff_pauses_elevenlabs(tmp_path, key, model, code):
+    async def scenario():
+        health = ProviderHealth()
+        store = Store(tmp_path)
+        store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
+        stt = ElevenTranscriber(store, key, lambda e, **f: None, model=model, health=health)
+        await stt.open()
+        assert not stt.available
+        assert health.blocked("elevenlabs")["code"] == code
+
+    asyncio.run(scenario())
+
+
+def test_eleven_session_start_clears_a_pause_and_account_errors_pause_it_again(tmp_path):
+    async def scenario():
+        health = ProviderHealth()
+        health.block("elevenlabs", "auth_error", "You must be authenticated.")
+        sockets = [eleven_socket(), eleven_socket()]
+        stts = []
+        for socket in sockets:
+            stt = ElevenTranscriber(Store(tmp_path), "fixture", lambda e, **f: None,
+                                    model="scribe_v3_live", tariff=220_000, health=health)
+            with patch("bratan_ai.speech_providers.connect", connected(socket)):
+                await stt.open()
+            assert stt.available and health.blocked("elevenlabs") is None
+            stts.append(stt)
+        sockets[0].events.put_nowait(json.dumps({"message_type": "commit_throttled",
+                                                 "error": "Commit too short."}))
+        await asyncio.wait_for(stts[0].reader, 1)
+        assert stts[0].failure == "commit_throttled" and health.blocked("elevenlabs") is None
+        sockets[1].events.put_nowait(json.dumps({"message_type": "quota_exceeded",
+                                                 "error": "Quota exceeded."}))
+        await asyncio.wait_for(stts[1].reader, 1)
+        assert health.blocked("elevenlabs")["code"] == "quota_exceeded"
+        for stt in stts:
+            await stt.close()
+
+    asyncio.run(scenario())
+
+
+def test_eleven_commit_waits_longer_after_a_backlog(tmp_path):
+    assert eleven_request_timeout(0) == 1.5
+    assert eleven_request_timeout(10) == 3.0
+    assert eleven_request_timeout(10, connecting=True) == 4.5
+
+    async def scenario():
+        stt = ElevenTranscriber(Store(tmp_path), "fixture", lambda e, **f: None,
+                                model="scribe_v3_live", tariff=220_000)
+        with patch("bratan_ai.speech_providers.connect", connected(eleven_socket())):
+            await stt.open()
+            await stt.begin()
+            await stt.append(bytes(640))  # Live audio adds nothing.
+            assert stt.commit_timeout() == 1.5
+            await stt.append(bytes(80_000))  # 2.5 s caught up at once
+            assert stt.commit_timeout() == pytest.approx(1.5 + 0.15 * 2.5)
+            assert await stt.commit() == "Привет, hello"
+            await stt.begin()  # The next request starts without one.
+            assert stt.available and stt.commit_timeout() == 1.5
+            await stt.close()
+
+    asyncio.run(scenario())
+
+
+class ClosingSocket(RealtimeSocket):
+    """Inworld's answer to an invalid key: the connection opens, then closes normally."""
+
+    def __init__(self, code):
+        super().__init__()
+        self.code = code
+
+    async def send(self, raw):
+        raise ConnectionClosedOK(Close(self.code, ""), Close(self.code, ""), True)
+
+
+def inworld_refusal(code, message):
+    def respond(event):
+        if "create" in event:
+            return [{"result": {"status": {"code": code, "message": message}}}]
+        return []
+    return RealtimeSocket(respond)
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["manual", "native"])
+@pytest.mark.parametrize(("socket", "code", "message"), [
+    (lambda: inworld_refusal(5, "Unknown voice: Lev2 not found!"), "not_found",
+     "Unknown voice: Lev2 not found!"),
+    (lambda: inworld_refusal(3, "model_id: inworld-tts-9 is not supported."), "invalid_argument",
+     "model_id: inworld-tts-9 is not supported."),
+    (lambda: ClosingSocket(1000), "closed", "Check the API key"),
+    (lambda: ClosingSocket(1001), None, None),
+    (lambda: inworld_refusal(14, "Unavailable."), None, None),
+], ids=["voice", "model", "key", "going_away", "unavailable"])
+def test_inworld_refusals_at_open_pause_inworld(tmp_path, native, socket, code, message):
+    async def scenario():
+        health = ProviderHealth()
+        adapter = InworldNativeSpeech if native else InworldSpeech
+        speech = adapter(Store(tmp_path), "fixture", model="inworld-tts-2", voice="Lev2",
+                         tariff=20_000_000, max_seconds=10, health=health)
+        with patch("bratan_ai.speech_providers.connect", connected(socket())):
+            with pytest.raises((AppError, ConnectionClosedOK)) as failed:
+                await speech.open()
+            await speech.close()
+        assert can_fallback(failed.value)
+        assert (health.blocked("inworld") or {}).get("code") == code
+        if message:
+            assert message in str(failed.value)
+
+    asyncio.run(scenario())
+
+
+def test_inworld_pauses_only_for_refusals_before_its_context_exists(tmp_path):
+    async def scenario():
+        health = ProviderHealth()
+        health.block("inworld", "not_found", "Unknown voice")
+        replies = iter([[], [{"result": {"status": {"code": 3, "message": "Text too long."}}}]])
+
+        def respond(event):
+            if "create" in event:
+                return [{"result": {"contextId": event["contextId"], "contextCreated": {}}}]
+            return next(replies) if "flushContext" in event else []
+
+        speech = InworldSpeech(Store(tmp_path), "fixture", model="inworld-tts-2", voice="Lev",
+                               tariff=20_000_000, max_seconds=10, health=health)
+        with patch("bratan_ai.speech_providers.connect", connected(RealtimeSocket(respond))):
+            await speech.open()
+            assert health.blocked("inworld") is None  # Its context was created.
+            next(replies)
+            with pytest.raises(AppError):
+                await speech.speak("Привет", AsyncMock())
+            await speech.close()
+        assert health.blocked("inworld") is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("model", "code"), [("inworld-unpriced", "no_tariff"),
+                                             ("inworld-tts-2", "no_key")])
+def test_inworld_without_a_tariff_or_key_pauses_inworld(tmp_path, model, code):
+    async def scenario():
+        health = ProviderHealth()
+        store = Store(tmp_path)
+        store.manual_price("inworld", "tts", "inworld-tts-2", 20_000_000)
+        speech = InworldSpeech(store, "" if code == "no_key" else "fixture", model=model,
+                               voice="Lev", max_seconds=10, health=health)
+        with pytest.raises(AppError):
+            await speech.open()
+        assert health.blocked("inworld")["code"] == code
+
+    asyncio.run(scenario())
+
+
+def test_inworld_says_bracketed_words_and_skips_text_it_cannot_say(tmp_path):
+    """Inworld drops words in square brackets (steering tags) and returns no audio for text
+    without a letter or digit (Dec 22)."""
+    async def scenario():
+        socket = inworld_socket()
+        speech = InworldSpeech(Store(tmp_path), "fixture", model="inworld-tts-2", voice="Lev",
+                               tariff=20_000_000, max_seconds=10)
+        output = AsyncMock()
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await speech.open()
+            assert await speech.speak("👍", output) == 0
+            assert await speech.speak("Свет [в гостиной] выключен.", output) > 0
+            assert await speech.speak("…", output) == 0
+            await speech.finish()
+            await speech.close()
+        assert [e["sendText"]["text"] for e in socket.sent if "sendText" in e] == [
+            "Свет (в гостиной) выключен. "]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["manual", "native"])
+def test_a_reply_inworld_cannot_say_goes_to_the_fallback(tmp_path, native):
+    async def scenario():
+        socket = native_socket() if native else inworld_socket()
+        adapter = InworldNativeSpeech if native else InworldSpeech
+        speech = adapter(Store(tmp_path), "fixture", model="inworld-tts-2", voice="Lev",
+                         tariff=20_000_000, max_seconds=10)
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await speech.open()
+            await speech.speak("👍", AsyncMock())
+            with pytest.raises(AppError) as unspeakable:
+                await speech.finish()
+            await speech.close()
+        assert unspeakable.value.code == "unspeakable" and can_fallback(unspeakable.value)
+        assert [list(e)[1] for e in socket.sent] == ["create"]
+
+    asyncio.run(scenario())
+
+
+def test_native_holds_a_start_it_cannot_say_until_its_first_word(tmp_path):
+    async def scenario():
+        socket = native_socket()
+        speech = InworldNativeSpeech(Store(tmp_path), "fixture", model="inworld-tts-2",
+                                     voice="Lev", tariff=20_000_000, max_seconds=10)
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await speech.open()
+            await speech.speak("— ", AsyncMock())
+            assert [list(e)[1] for e in socket.sent] == ["create"]
+            await speech.speak("[Да]. ", AsyncMock())
+            await speech.speak("Свет выключен.", AsyncMock())
+            await speech.finish()
+            await speech.close()
+        assert [e["sendText"]["text"] for e in socket.sent if "sendText" in e] == [
+            "— (Да). ", "Свет выключен."]
+
+    asyncio.run(scenario())
+
+
+def checked(socket=None, error=None):
+    """connect() used as a context manager, as the settings checks use it."""
+    @asynccontextmanager
+    async def connect(*args, **kwargs):
+        if error is not None:
+            raise error
+        yield socket
+    return connect
+
+
+@pytest.mark.parametrize(("connect", "reason"), [
+    (lambda: checked(inworld_socket()), None),
+    (lambda: checked(inworld_refusal(5, "Unknown voice: Lev2 not found!")),
+     "Unknown voice: Lev2 not found!"),
+    (lambda: checked(ClosingSocket(1000)), "Inworld closed the connection. Check the API key."),
+    (lambda: checked(error=http_error(401)), "HTTP 401"),
+], ids=["accepted", "voice", "key", "http"])
+def test_check_inworld_creates_a_context_without_text(connect, reason):
+    async def scenario():
+        with patch("bratan_ai.speech_providers.connect", connect()):
+            assert await check_inworld("fixture", "inworld-tts-2", "Lev2") == reason
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("connect", "reason"), [
+    (lambda: checked(eleven_socket()), None),
+    (lambda: checked(greeting({"message_type": "invalid_request",
+                               "error": "The model_id 'scribe_v9' is invalid."})),
+     "The model_id 'scribe_v9' is invalid."),
+    (lambda: checked(error=http_error(403)), "HTTP 403"),
+], ids=["accepted", "model", "http"])
+def test_check_eleven_starts_a_session_without_audio(connect, reason):
+    async def scenario():
+        with patch("bratan_ai.speech_providers.connect", connect()):
+            assert await check_eleven("fixture", "scribe_v9") == reason
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("check", [
+    lambda: check_eleven("fixture", "scribe_v3_live"),
+    lambda: check_inworld("fixture", "inworld-tts-2", "Lev"),
+], ids=["elevenlabs", "inworld"])
+def test_an_unreachable_provider_check_is_an_error_not_a_refusal(check):
+    async def scenario():
+        with patch("bratan_ai.speech_providers.connect", checked(error=OSError("unreachable"))):
+            with pytest.raises(AppError, match="could not be reached"):
+                await check()
 
     asyncio.run(scenario())
