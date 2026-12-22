@@ -226,7 +226,10 @@ def test_large_installations_do_not_expand_the_control_schema_without_bound(tmp_
     asyncio.run(scenario())
 
 
-def test_every_round_lists_the_same_tools_and_allows_what_the_turn_permits(tmp_path):
+@pytest.mark.parametrize("disable_during_turn", [False, True])
+def test_every_round_lists_the_same_tools_and_allows_what_the_turn_permits(
+    tmp_path, disable_during_turn
+):
     """A stable tool list keeps the cached prompt prefix; tool_choice narrows what can run."""
     async def scenario():
         store = Store(tmp_path)
@@ -236,6 +239,7 @@ def test_every_round_lists_the_same_tools_and_allows_what_the_turn_permits(tmp_p
         home = Home()
         home.item = lamp
         rounds = []
+        knowledge = Knowledge(store)
 
         class Provider:
             async def stream(self, context, allowed, **kwargs):
@@ -247,15 +251,26 @@ def test_every_round_lists_the_same_tools_and_allows_what_the_turn_permits(tmp_p
                     yield ModelResult([])
 
         # The first turn of a voice conversation has no thread yet.
-        tools = HomeTools(home, store, "household", knowledge=Knowledge(store), journal=journal)
-        tools.run = AsyncMock(side_effect=lambda *_: setattr(tools, "action_issued", True) or {})
+        tools = HomeTools(home, store, "household", knowledge=knowledge, journal=journal)
+
+        async def run(*_):
+            tools.action_issued = True
+            if disable_during_turn:
+                knowledge.set_tool("read_home", False)
+            return {}
+
+        tools.run = run
         events = [event async for event in reply(Provider(), tools,
                                                  [{"role": "user", "content": "Turn on the lamp"}])]
         assert events == []
         (first_list, first_allowed), (second_list, second_allowed) = rounds
-        assert first_list == second_list and "recall_context" in first_list
+        expected = [name for name in first_list
+                    if not (disable_during_turn and name == "read_home")]
+        assert second_list == expected and "recall_context" in first_list
+        assert ("read_home" in second_allowed) != disable_during_turn
         assert "recall_context" not in first_allowed
         assert "control_home" in first_allowed and "control_home" not in second_allowed
-        assert not {"find_home_setup", "create_reminder"} & set(first_list)
+        assert {"find_home_setup", "create_reminder"} <= set(first_list)
+        assert not {"find_home_setup", "create_reminder"} & first_allowed
 
     asyncio.run(scenario())

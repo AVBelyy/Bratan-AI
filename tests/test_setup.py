@@ -1,16 +1,19 @@
 import asyncio
 import copy
 import json
+import time
 from unittest.mock import AsyncMock
 
 import pytest
-from bratan_ai.assistant import HomeTools, reply
+from bratan_ai.assistant import HomeTools, reply, turn_context
 from bratan_ai.consent import ConsentEvaluator
 from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant
+from bratan_ai.journal import HOUSEHOLD
+from bratan_ai.knowledge import Knowledge
 from bratan_ai.mcp import ADMIN_READS, ADMIN_WRITES, HomeSetupMCP, SetupMCPClient
 from bratan_ai.provider import ModelResult
-from bratan_ai.setup import SETUP_TOOLS
+from bratan_ai.setup import SETUP_TOOLS, SETUP_WRITES
 from bratan_ai.store import Store
 from bratan_ai.toolkit import names
 from bratan_ai.voice import VoiceConversation
@@ -293,6 +296,113 @@ def test_setup_does_not_guess_or_replay_writes(tmp_path, failure):
     asyncio.run(scenario())
 
 
+def test_shared_prefix_does_not_grant_disabled_tools(tmp_path):
+    async def scenario():
+        store, home = Store(tmp_path), HomeFixture()
+        home._services = {"light": {"turn_on": {}, "turn_off": {}}}
+        home.publish_inventory()
+        knowledge = Knowledge(store)
+        knowledge.save("Use metric units.", "admin", "requested")
+        admin = HomeTools(home, store, "admin", admin_setup=True, knowledge=knowledge)
+        speaker = HomeTools(home, store, HOUSEHOLD, household_setup=True, knowledge=knowledge)
+        bare = HomeTools(home, store, "other", knowledge=knowledge)
+        prefixes = []
+        for tools in (admin, speaker, bare):
+            context = await turn_context(object(), tools, [{"role": "user", "content": "Hi"}])
+            end = next(i for i, item in enumerate(context) if isinstance(item["content"], list)
+                       and "prompt_cache_breakpoint" in item["content"][0])
+            prefixes.append((tools.definitions(), context[:end + 1]))
+        assert prefixes[0] == prefixes[1] == prefixes[2]
+        assert len(prefixes[0][0]) == 17
+        definitions = {tool["name"]: tool for tool in prefixes[0][0]}
+        control_items = definitions["control_home"]["parameters"]["properties"]["changes"][
+            "items"]["properties"]["targets"]["items"]
+        read_items = definitions["read_home"]["parameters"]["properties"]["targets"]["items"]
+        assert "enum" in control_items
+        assert "enum" not in read_items  # sensor handles are not limited to controllable entities
+        assert names(SETUP_TOOLS) <= speaker.allowed()
+        assert not names(SETUP_TOOLS) & bare.allowed()
+        disabled = {"update_device_setup", "read_home", "web_search"}
+        for name in disabled:
+            knowledge.set_tool(name, False)
+        expected = [tool for tool in prefixes[0][0] if tool["name"] not in disabled]
+        for tools in (admin, speaker, bare):
+            assert tools.definitions() == expected
+            assert not disabled & tools.allowed()
+            assert "error" in await tools.run("update_device_setup", {"device": "глазок"})
+        for name in disabled:
+            knowledge.set_tool(name, True)
+        assert speaker.definitions() == prefixes[0][0]
+        for tool in prefixes[0][0]:
+            knowledge.set_tool(tool["name"], False)
+        assert not speaker.definitions() and not speaker.allowed()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", ["approved", "declined", "changed", "expired", "disabled",
+                                  "disabled_during_check",
+                                  "other_session", "wrong_actor", "concurrent"])
+def test_speaker_setup_confirmation_is_scoped_and_once(tmp_path, case):
+    async def scenario():
+        home, store = HomeFixture(), Store(tmp_path)
+        home.is_admin.return_value = False
+        args = {"device": "глазок", "room": "зал"}
+        first = HomeTools(home, store, HOUSEHOLD, household_setup=True,
+                          request_text="Перенеси глазок в зал")
+        judge = Judge()
+        first.consent = ConsentEvaluator(judge, first.user, first.request_text)
+        result = await first.run("update_device_setup", args)
+        assert result["status"] == "waiting_for_user_confirmation"
+        assert not judge.plans and not home.setup_mcp.writes
+        assert not SETUP_WRITES & first.allowed()
+        assert "error" in await first.run("update_device_setup", args)
+        pending = first.next_setup_confirmation
+        assert pending is not None
+        if case == "expired":
+            pending.expires = time.monotonic() - 1
+        if case == "changed":
+            home._devices["fixture-camera"]["name_by_user"] = "Changed"
+        knowledge = Knowledge(store)
+        actor = "other" if case == "wrong_actor" else HOUSEHOLD
+        second = HomeTools(home, store, actor, household_setup=True,
+                           request_text="Да, разрешаю", knowledge=knowledge)
+        second.pending_setup = None if case == "other_session" else pending
+        if case == "disabled":
+            knowledge.set_tool("update_device_setup", False)
+        judge = Judge(allow=case != "declined")
+        if case == "concurrent":
+            judge.during_check = lambda: home._devices["fixture-camera"].update(
+                name_by_user="Changed")
+        elif case == "disabled_during_check":
+            judge.during_check = lambda: knowledge.set_tool("update_device_setup", False)
+        second.consent = ConsentEvaluator(judge, second.user, second.request_text)
+        if case == "concurrent":
+            with pytest.raises(AppError, match="settings changed"):
+                await second.run("update_device_setup", args)
+        elif case == "disabled_during_check":
+            with pytest.raises(AppError, match="no longer enabled"):
+                await second.run("update_device_setup", args)
+        else:
+            outcome = await second.run("update_device_setup", args)
+            if case == "approved":
+                assert outcome["status"] == "verified"
+                assert len(home.setup_mcp.writes) == 1
+                assert "error" in await second.run("update_device_setup", args)
+                assert not pending.matches("update_device_setup", pending.change)
+                assert outcome["authorization"]["actor"] == HOUSEHOLD
+            elif case in {"disabled", "wrong_actor"}:
+                assert "error" in outcome
+            elif case == "declined":
+                assert outcome["status"] == "not_authorized"
+            else:
+                assert outcome["status"] == "waiting_for_user_confirmation"
+        if case != "approved":
+            assert not home.setup_mcp.writes
+
+    asyncio.run(scenario())
+
+
 class DiagnosticModel:
     async def stream(self, items, allowed, **kwargs):
         outputs = [
@@ -419,5 +529,42 @@ def test_chat_and_dashboard_voice_use_the_same_automation_tools(tmp_path):
             turn = await spoken_turn(session, messages[-1]["content"])
             assert turn.result == "Не прошло условие."
             assert len(home.setup_mcp.calls) == 4
+
+    asyncio.run(scenario())
+
+
+def test_paired_voice_session_confirms_setup_on_next_utterance(tmp_path):
+    class SetupModel(Judge):
+        async def stream(self, items, allowed, **kwargs):
+            if allowed == {"record_consent"}:
+                async for result in super().stream(items, allowed, **kwargs):
+                    yield result
+                return
+            outputs = [
+                json.loads(item["output"]) for item in items
+                if item.get("type") == "function_call_output"
+            ]
+            if outputs:
+                yield outputs[-1]["status"]
+                yield ModelResult([])
+            else:
+                yield model_call("update_device_setup", {"device": "глазок", "room": "зал"})
+
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            home, judge = HomeFixture(), SetupModel()
+            home.is_admin.return_value = False
+            runtime.home, runtime.provider = home, judge
+            session = VoiceConversation(browser(), runtime, HOUSEHOLD, household=True)
+            first = await spoken_turn(session, "Перенеси глазок в зал")
+            assert first.result == "waiting_for_user_confirmation"
+            assert session.pending_setup and not home.setup_mcp.writes
+            second = await spoken_turn(session, "Да, разрешаю")
+            assert second.result == "verified"
+            assert len(home.setup_mcp.writes) == 1
+            assert session.pending_setup is None
+            assert len(judge.plans) == 1
 
     asyncio.run(scenario())

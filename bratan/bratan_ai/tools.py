@@ -126,7 +126,7 @@ CORE_TOOLS = (
 
 REGISTRY = {
     tool.name: tool
-    for tool in (*SETUP_TOOLS, *CORE_TOOLS, *REMINDER_TOOLS, *HISTORY_TOOLS, WEB_SEARCH_TOOL)
+    for tool in (*CORE_TOOLS, *REMINDER_TOOLS, *HISTORY_TOOLS, WEB_SEARCH_TOOL, *SETUP_TOOLS)
 }
 TOOLS = [tool.definition for tool in REGISTRY.values()]
 WRITE_TOOLS = names(REGISTRY.values(), writes=True)

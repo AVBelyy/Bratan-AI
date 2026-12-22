@@ -305,8 +305,8 @@ class OpenAIProvider:
             "model": model,
             "input": [{"role": "system", "content": settings["text_prompt"]
                        if system_prompt is None else system_prompt}, *items],
-            # Tools start the cached prompt prefix, so every round sends the same list and
-            # tool_choice says which of them this round may call.
+            # Enabled tools start the cached prefix; between settings changes the list
+            # stays stable, while tool_choice says which tools this round may call.
             "tools": definitions,
             "tool_choice": tool_choice(definitions, allowed),
             "parallel_tool_calls": settings["parallel_tools"],

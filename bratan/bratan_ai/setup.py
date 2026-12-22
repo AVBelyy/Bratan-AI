@@ -2,11 +2,13 @@
 
 import json
 import re
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 
 from .context import entity_handle, local_reading
 from .errors import AppError
+from .journal import HOUSEHOLD
 from .toolkit import NULL_STRING, OFFSET, STRING, Tool, enum, function, names
 
 SETUP_TOOLS = (
@@ -153,10 +155,37 @@ class SetupChange:
     plan: dict
 
 
+@dataclass
+class SetupConfirmation:
+    """A one-turn, session-local request to confirm one exact setup change."""
+
+    tool: str
+    arguments: dict
+    change: SetupChange
+    request: str
+    expires: float
+    claimed_request_id: str | None = None
+
+    def matches(self, tool, change):
+        return (self.claimed_request_id is None and time.monotonic() < self.expires
+                and self.tool == tool and self.change == change)
+
+    def claim(self, tool, change, request_id):
+        if not self.matches(tool, change):
+            raise AppError("Setup confirmation expired or changed. Ask again.", 409)
+        self.claimed_request_id = request_id
+
+    def context(self):
+        return {"tool": self.tool, "arguments": self.arguments, "plan": self.change.plan}
+
+
 class HomeSetup:
-    def __init__(self, home):
+    def __init__(self, home, *, household=False):
         self.home = home
         self.mcp = home.setup_mcp
+        # Only the authenticated paired-speaker transport sets this flag. It authorizes
+        # household requests, not arbitrary unauthenticated or non-admin dashboard users.
+        self.household = household
 
     async def find(self, arguments, entities):
         kind = arguments.get("kind")
@@ -316,9 +345,10 @@ class HomeSetup:
             ):
                 raise AppError("That name already identifies another room.", 409)
 
-    async def execute(self, change, tool, arguments, user, grant, request_id):
+    async def execute(self, change, tool, arguments, user, grant, request_id, *,
+                      confirmation=None, permission_check=None):
         async with self.home.setup_lock:
-            if not await self.home.is_admin(user):
+            if not (self.household and user == HOUSEHOLD) and not await self.home.is_admin(user):
                 raise AppError("A Home Assistant administrator is required.", 403)
             await self.home.refresh(force=True)
             current = await self.prepare(tool, arguments, await self.home.catalog())
@@ -326,6 +356,14 @@ class HomeSetup:
                 raise AppError(
                     "Home Assistant settings changed. Check the target and ask again.", 409
                 )
+            if self.household and user == HOUSEHOLD and (
+                confirmation is None or confirmation.claimed_request_id != request_id
+                or confirmation.tool != tool or confirmation.change != change
+                or time.monotonic() >= confirmation.expires
+            ):
+                raise AppError("Speaker setup confirmation expired or changed. Ask again.", 409)
+            if permission_check is not None and not permission_check():
+                raise AppError("This setup tool is no longer enabled.", 403)
             authorization = grant.consume(user, request_id, {"actions": [change.plan]})
             try:
                 result = await self.mcp.call(change.tool, change.arguments)

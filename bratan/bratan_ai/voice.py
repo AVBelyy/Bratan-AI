@@ -88,6 +88,7 @@ class VoiceConversation:
         self.speaker_entity = speaker_entity
         self.pending_review_id = None
         self.pending_review_text = ""
+        self.pending_setup = None
         self.history = deque(maxlen=100)
         self.history_results = {}
         self.history_evidence = deque(maxlen=2)
@@ -133,9 +134,11 @@ class VoiceConversation:
             history_memory=self.history_results,
             history_worker=getattr(self.app, "history_worker", None),
             admin_setup=not self.household,
+            household_setup=self.household,
             speaker_entity=self.speaker_entity,
             reminders=getattr(self.app, "reminders", None),
         )
+        tools.pending_setup = self.pending_setup
         tools.write_gate = turn.gate
         if not turn.saved and self.pending_review_id:
             tools.pending_review = self.app.journal.pending_receipt(
@@ -239,6 +242,9 @@ class VoiceConversation:
     async def finish(self, turn: SpokenTurn) -> None:
         """Save the completed (or interrupted) answer and report it to the client."""
         tools = turn.tools
+        # A setup proposal never escapes this voice session or survives an interrupted
+        # response. It is valid only on the next confirmed utterance.
+        self.pending_setup = tools.next_setup_confirmation if tools and turn.complete else None
         if tools and tools.proposal is not None and turn.complete:
             try:
                 review = self.app.journal.add_review(tools.proposal, turn.turn_id)

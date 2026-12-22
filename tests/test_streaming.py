@@ -459,6 +459,7 @@ def test_agent_requests_cache_the_stable_prefix_explicitly(tmp_path):
     store = Store(tmp_path)
     knowledge = Knowledge(store)
     knowledge.save("Prefer metric units.", "reader", "requested")
+    knowledge.set_tool("request_camera", False)
     captured = {}
 
     def events(key, body):
@@ -478,6 +479,7 @@ def test_agent_requests_cache_the_stable_prefix_explicitly(tmp_path):
 
     asyncio.run(scenario())
     assert captured["prompt_cache_options"] == {"mode": "explicit"}
+    assert "request_camera" not in {tool["name"] for tool in captured["tools"]}
     marked = [item for item in captured["input"] if isinstance(item.get("content"), list)
               and any("prompt_cache_breakpoint" in part for part in item["content"])]
     assert len(marked) == 1
@@ -487,7 +489,8 @@ def test_agent_requests_cache_the_stable_prefix_explicitly(tmp_path):
     assert "Привет" in later  # the conversation follows the cached prefix
     # Every static rule, history analysis included, is in the cached prefix.
     assert captured["input"][1] == {"role": "developer", "content": prompts.AGENT_RULES}
-    assert "analyze_history" not in later
+    assert "analyze_history" in later  # explicit restriction, not the tool's instructions
+    assert "Unavailable tools:" in later
     # Requests without a breakpoint keep the default caching behavior.
     plain = {}
 

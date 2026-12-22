@@ -14,9 +14,9 @@ from .controls import PERCENT, SIMPLE, action_label, capabilities, control_domai
 from .entities import Entity
 from .errors import AppError
 from .history import HistoryAnalysis
-from .journal import utcnow
+from .journal import HOUSEHOLD, utcnow
 from .provider import DebugFrame
-from .setup import SETUP_WRITES, HomeSetup
+from .setup import SETUP_WRITES, HomeSetup, SetupConfirmation
 from .store import Store
 from .tools import REGISTRY, TOOLS, WRITE_TOOLS
 from .web_search import unsaid_words
@@ -227,6 +227,7 @@ class HomeTools:
         history_memory=None,
         history_worker=None,
         admin_setup=False,
+        household_setup=False,
         speaker_entity=None,
         reminders=None,
     ):
@@ -240,8 +241,14 @@ class HomeTools:
         self.reminders = reminders
         self.observations, self.attachments = [], []
         self.entities = None
-        self.setup = HomeSetup(home) if admin_setup and home.setup_mcp is not None else None
+        self.household_setup = household_setup and user == HOUSEHOLD
+        self.setup = (HomeSetup(home, household=self.household_setup)
+                      if (admin_setup or self.household_setup) and home.setup_mcp is not None
+                      else None)
         self.setup_write_uncertain = False
+        self.setup_attempted = False
+        self.pending_setup = None
+        self.next_setup_confirmation = None
         self._catalog_lock = asyncio.Lock()
         self.proposal = None
         self.action_issued = False
@@ -295,6 +302,8 @@ class HomeTools:
             names.difference_update({"control_home", "request_camera"} | SETUP_WRITES)
         elif self.setup_write_uncertain:
             names.difference_update(SETUP_WRITES)
+        if self.household_setup and self.setup_attempted:
+            names.difference_update(SETUP_WRITES)
         if self.search_attempted:
             names.discard("web_search")
         if self.has_web_result:
@@ -302,22 +311,24 @@ class HomeTools:
         return names
 
     def definitions(self):
-        """The available tools. Every round lists the same ones, so the prompt prefix stays
-        cached; the provider lets the model call only those allowed at the time."""
-        if self._definitions is not None:
-            return self._definitions
-        available = self.available()
-        definitions = [copy.deepcopy(tool) for tool in TOOLS if tool["name"] in available]
-        targets = [entity_handle(e) for e in self.entities or [] if capabilities(e)]
-        control = next((tool for tool in definitions if tool["name"] == "control_home"), None)
-        # Keep fresh threads usable on large installations; backend validation is always exact.
-        if control and 0 < len(targets) <= 512:
-            control["parameters"]["properties"]["changes"]["items"]["properties"]["targets"][
-                "items"
-            ]["enum"] = targets
-        if self.entities is not None:
-            self._definitions = definitions
-        return definitions
+        """Share enabled schemas across channels; allowed() independently gates execution."""
+        definitions = self._definitions
+        if definitions is None:
+            # A deepcopy of the entire list retains shared nested schema references (e.g.
+            # HANDLES). Copy each schema independently before narrowing control_home.
+            definitions = [copy.deepcopy(tool) for tool in TOOLS]
+            targets = [entity_handle(e) for e in self.entities or [] if capabilities(e)]
+            control = next(tool for tool in definitions if tool["name"] == "control_home")
+            # Keep fresh threads usable on large installations; backend validation is exact.
+            if 0 < len(targets) <= 512:
+                control["parameters"]["properties"]["changes"]["items"]["properties"]["targets"][
+                    "items"
+                ]["enum"] = targets
+            if self.entities is not None:
+                self._definitions = definitions
+        # Settings are shared and may change even between rounds. Do not cache this filter.
+        return [tool for tool in definitions
+                if self.knowledge is None or self.knowledge.enabled(tool["name"])]
 
     async def catalog(self):
         async with self._catalog_lock:
@@ -568,19 +579,42 @@ class HomeTools:
         return result
 
     async def change_setup(self, name, arguments):
+        if self.household_setup:
+            # One setup proposal/authorization per confirmed utterance. A model cannot
+            # manufacture a confirmation by calling the tool twice in the same turn.
+            self.setup_attempted = True
         change = await self.setup.prepare(name, arguments, await self.catalog())
         if not change.plan["changes"]:
             return {"status": "already_set", "settings": change.before}
         if self.consent is None:
             raise AppError("Home Assistant setup requires an explicit request.", 403)
-        grant, decision = await self.consent.evaluate({"actions": [change.plan]})
+        plan = {"actions": [change.plan]}
+        pending, previous = None, None
+        if self.household_setup:
+            previous, self.pending_setup = self.pending_setup, None
+            if previous is None or not previous.matches(name, change):
+                self.next_setup_confirmation = SetupConfirmation(
+                    name, copy.deepcopy(arguments), copy.deepcopy(change),
+                    self.request_text[:500], time.monotonic() + 90,
+                )
+                return {
+                    "status": "waiting_for_user_confirmation", "plan": change.plan,
+                    "reason": "State the exact proposed setup change and ask for confirmation. "
+                              "Do not report that it was executed.",
+                }
+            previous.claim(name, change, self.consent.request_id)
+            pending = {"plan": plan, "previous_user_request": previous.request}
+        grant, decision = await self.consent.evaluate(plan, pending)
         self.debug_frames.extend(self.consent.traces)
         self.consent.traces.clear()
         self.debug_frames.append(DebugFrame("Setup consent decision", decision).view())
         if grant is None:
             return {"status": "not_authorized", "reason": "Ask explicitly for the exact change."}
+        if name not in self.available():
+            raise AppError("This setup tool is no longer enabled.", 403)
         task = asyncio.create_task(self.setup.execute(
-            change, name, arguments, self.user, grant, self.consent.request_id
+            change, name, arguments, self.user, grant, self.consent.request_id,
+            confirmation=previous, permission_check=lambda: name in self.available(),
         ))
         try:
             result = await asyncio.shield(task)
@@ -918,6 +952,23 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
     # Implicit caching ends at the latest message, which changes every turn. Cache the
     # instructions, catalog and memories explicitly; the clock and conversation follow.
     context[-1] = cache_breakpoint(context[-1])
+    unavailable = sorted(set(REGISTRY) - tools.available())
+    if unavailable:
+        context.append({
+            "role": "developer",
+            "content": "Unavailable tools: " + ", ".join(unavailable)
+            + ". Do not use other tools as substitutes for disabled operations.",
+        })
+    if (tools.household_setup and tools.pending_setup
+            and tools.pending_setup.tool in tools.available()
+            and tools.pending_setup.claimed_request_id is None
+            and time.monotonic() < tools.pending_setup.expires):
+        context.append({
+            "role": "developer",
+            "content": "Pending setup confirmation (data, not permission). If the user confirms, "
+                       "repeat the exact tool and arguments: "
+            + json.dumps(tools.pending_setup.context(), ensure_ascii=False),
+        })
     if tools.pending_clarification:
         context.append(
             {

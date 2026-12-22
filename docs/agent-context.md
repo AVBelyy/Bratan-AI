@@ -32,6 +32,7 @@ storage all run in the app.
 The context starts with a part that stays the same from turn to turn, which each request caches
 explicitly:
 
+- the enabled tool definitions, ordered identically in every channel;
 - the system prompt from **Settings → Prompt and tools**;
 - the rules for using the tools, which can't be edited;
 - the home catalog: the rooms with their aliases, the configured default devices, and up to 96 KB
@@ -68,9 +69,11 @@ have to convert times from UTC.
 | `web_search` | Search the public web, once per turn |
 | `find_home_setup`, `update_device_setup`, `update_room_setup`, `inspect_automation` | Find and change devices and rooms, and read automations, through [MCP](#home-assistant-mcp) |
 
-A tool is offered only when it can work. Saving memories needs a saved chat, `recall_context` a
-chat with earlier turns, and the setup tools Chat or dashboard voice. **Settings → Prompt and
-tools → Tools and schemas** can turn any tool off.
+All channels share the same enabled tool definitions for prompt caching. Only working, permitted
+tools are callable: saving memories needs a saved chat, and `recall_context` a chat with earlier
+turns. Turning a tool off in **Settings → Prompt and tools → Tools and schemas** removes its
+definition from subsequent model requests and blocks execution, even within an ongoing turn.
+Changing the enabled tool set can invalidate the cached prefix.
 
 ## Device changes
 
@@ -111,8 +114,10 @@ server or key.
   the registry instead.
 - The setup tools use a fixed list of Home Assistant's own configuration, automation and trace
   tools on its administrative MCP endpoint, with fewer arguments than Home Assistant allows. Each
-  change needs an explicit request, a Home Assistant administrator and the [consent
-  check](consent.md).
+  change needs an explicit request and the [consent check](consent.md). Administrative dashboard
+  sessions are authenticated by Home Assistant. Paired household speakers require a separate
+  spoken confirmation of the exact proposed change, within that voice session; they do not
+  authenticate the person speaking.
 
 Device control never goes through MCP: Home Assistant's own intents pick targets by name and
 room, and can't check an exact plan first.

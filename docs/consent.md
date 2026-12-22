@@ -31,6 +31,11 @@ what it approved, not that it understood you.
 "Yes, go ahead" can approve only the single confirmation card from your previous turn in the same
 chat, within its 90 seconds. Earlier requests never count as new consent.
 
+On a paired household speaker, a setup write first proposes the exact change and asks for a
+separate spoken confirmation. The next utterance in the same voice session must authorize that
+unchanged plan within 90 seconds. A changed target or configuration requires a new proposal;
+an interrupted response or unrelated turn clears it. This verifies consent, not speaker identity.
+
 ## Cameras
 
 Looking through a camera and switching it on are separate actions, each with its own permission.
