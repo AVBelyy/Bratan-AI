@@ -319,13 +319,6 @@ class Journal:
                                  for row in rows[:12]],
                 "next_offset": offset + 12 if len(rows) > 12 else None}
 
-    def requests(self, thread_id: str, user: str, text: str) -> list[str]:
-        """The user's earlier messages that the context for text replays, oldest first."""
-        with self.store.connect() as db:
-            self.access(db, thread_id, user)
-            turns = self._turns(db, thread_id, reserved=len(text.encode()))
-        return [turn["user_text"] for turn in reversed(turns)]
-
     @staticmethod
     def _turns(db, thread_id, *, reserved=0):
         """The latest finished turns that fit in the context, newest first."""

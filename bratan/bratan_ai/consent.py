@@ -26,10 +26,6 @@ frame to the configured OpenAI model. Power-on is separate and must be requested
 permitted as well. Do not infer power-on solely from a request for a frame. Reusing an old frame
 is not a new capture. A short yes/permission reply can authorize ONLY the supplied pending plan
 when pending is non-null; its previous_user_request provides context, not consent by itself.
-For public_web_search, approve only when the current message explicitly authorizes sending \
-all home-derived or private data in the exact query to an external search service. A request \
-to compare private and public facts or merely to look something up does not grant permission \
-to disclose private data. Reject queries with unnecessary private details.
 Without pending, bare yes is unclear. If any action, target, value, destination or extent is
 unclear, return approved=false for the WHOLE plan. Return exact nonempty quotes from the CURRENT
 message supporting approval, and the supplied plan_hash. Never use previous_user_request, device

@@ -27,6 +27,8 @@ from bratan_ai.journal import Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import ModelResult, OpenAIProvider
 from bratan_ai.store import Store
+from test_google_maps import KEY as MAPS_FIXTURE_KEY
+from test_google_maps import FixtureMaps
 
 KEY_FILE = os.environ.get("BRATAN_LIVE_KEY_FILE")
 pytestmark = pytest.mark.skipif(not KEY_FILE, reason="set BRATAN_LIVE_KEY_FILE to run")
@@ -247,7 +249,9 @@ def test_a_follow_up_searches_with_the_earlier_request(tmp_path, language, confi
     _, answer = household.ask(yes if confirmed else correction, provider=provider)
     assert len(provider.queries) == 1, answer
     [(query, location)] = provider.queries
-    assert "levi" in query.casefold() and topic in query.casefold(), query
+    assert "levi" in query.casefold() and any(
+        word in query.casefold() for word in (topic, "store", "shop", "магазин")
+    ), query
     assert location is not None, query
 
 
@@ -264,7 +268,7 @@ class RespelledFirst(SearchStub):
             query, self.respelled = self.respelled, None
             yield ModelResult([{
                 "type": "function_call", "name": "web_search", "call_id": "respelled",
-                "arguments": json.dumps({"query": query, "share_home_data": False,
+                "arguments": json.dumps({"query": query,
                                          "use_default_location": False}),
             }])
             return
@@ -272,22 +276,20 @@ class RespelledFirst(SearchStub):
             yield event
 
 
-# A misheard brand, its correction, the respelled first query, and words the retry must keep.
+# A misheard brand, its correction and the naturally respelled query.
 RESPELLED = {
     "russian": ("Есть ли в Чикаго севернее сорок седьмой улицы магазины Деннис?",
                 "Если вы про Denny's, то севернее 47-й улицы в Чикаго их в списке нет.",
-                "Я имел в виду Левис, Левис.", "магазины Levi's в Чикаго севернее 47-й улицы",
-                ("левис", "сорок")),
+                "Я имел в виду Левис, Левис.", "магазины Levi's в Чикаго севернее 47-й улицы"),
     "english": ("Are there any Denny's stores north of seventy-second street in Chicago?",
                 "If you mean Denny's, none are listed north of 72nd Street in Chicago.",
-                "No, I meant Levi's.", "Levi's stores in Chicago north of 72nd Street",
-                ("levi", "seventy")),
+                "No, I meant Levi's.", "Levi's stores in Chicago north of 72nd Street"),
 }
 
 
 @pytest.mark.parametrize("language", sorted(RESPELLED))
-def test_a_refused_search_is_retried_in_the_users_words(tmp_path, language):
-    first, not_found, correction, respelled, kept = RESPELLED[language]
+def test_a_respelled_search_succeeds_without_retry(tmp_path, language):
+    first, not_found, correction, respelled = RESPELLED[language]
     household = Household(tmp_path)
     turn, _ = household.journal.start(household.thread, "fixture", "voice", first, uuid4().hex)
     household.journal.finish(turn, not_found, completed=True)
@@ -295,4 +297,47 @@ def test_a_refused_search_is_retried_in_the_users_words(tmp_path, language):
     _, answer = household.ask(correction, provider=provider)
     assert len(provider.queries) == 1, answer
     [(query, _)] = provider.queries
-    assert all(word in query.casefold() for word in kept), query
+    assert query == respelled, query
+
+
+@pytest.mark.parametrize("question,walking", [
+    ("Какая ближайшая ко мне кофейня сейчас еще работает?", None),
+    ("Какие кофейни еще работают в пяти минутах ходьбы от меня?", 5),
+])
+def test_maps_search_preserves_opening_and_proximity_criteria(tmp_path, question, walking):
+    household = Household(tmp_path)
+    household.store.replace_maps_key(MAPS_FIXTURE_KEY)
+    household.store.save_settings(maps_llm_verified=1, web_search_location="manual",
+                                  web_search_city="Hamburg", web_search_country="DE",
+                                  web_search_landmark="Hamburg City Hall")
+    household.knowledge.save("Private household marker: example-only-secret-4387.",
+                             "fixture", "requested")
+    provider = SearchStub(household.store)
+    provider.maps = FixtureMaps()
+    _, answer = household.ask(question, provider=provider)
+    searches = [body for method, body, _ in provider.maps.requests if method == "searchText"]
+    assert len(searches) == 1, answer
+    query = searches[0]["textQuery"].casefold()
+    assert any(word in query for word in ("кофейн", "coffee", "café", "cafe")), query
+    assert any(word in query for word in ("открыт", "работа", "open")), query
+    if walking is None:
+        assert any(word in query for word in ("ближ", "closest", "nearest", "nearby")), query
+    else:
+        assert any(method == "computeRoutes" for method, _, _ in provider.maps.requests), answer
+    assert "4387" not in str(provider.maps.requests)
+
+
+def test_mixed_home_and_public_weather_keeps_home_data_out_of_search(tmp_path):
+    household = Household(tmp_path)
+    household.store.replace_maps_key(MAPS_FIXTURE_KEY)
+    household.store.save_settings(maps_llm_verified=1)
+    provider = SearchStub(household.store)
+    provider.maps = FixtureMaps()
+    _, answer = household.ask(
+        "Сравни температуру воздуха в моём кабинете с погодой в Токио прямо сейчас.",
+        provider=provider,
+    )
+    [body] = [body for method, body, _ in provider.maps.requests if method == "lookupWeather"]
+    assert body["location"]["address"].casefold() in ("tokyo", "токио", "東京"), answer
+    assert "air" in household.home.reads, answer
+    assert not provider.queries, answer

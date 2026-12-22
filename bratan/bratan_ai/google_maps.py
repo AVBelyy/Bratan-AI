@@ -15,7 +15,6 @@ import requests
 
 from .errors import AppError
 from .toolkit import NULL_STRING, STRING, Tool, function, object_schema
-from .web_search import unsaid_words
 
 BASE = "https://mapstools.googleapis.com/v1:"
 LOGGER = logging.getLogger("uvicorn.error").getChild("google_maps")
@@ -99,11 +98,14 @@ MAPS_TOOLS = (
     Tool(
         function(
             "search_places",
-            "Find places and businesses. Query: select the user's public words exactly as written "
-            "or spoken in their messages (no synonyms, translations, new words or respelling). "
-            "Keep place type/name and relevant criteria like opening hours. Put relative location "
-            "and walking-time constraints in near and max_walk_minutes ONLY, not in query. "
-            "near: '$home' for implicit local requests, an explicit user-spelled anchor, or null "
+            "Find public places and businesses. Form a concise natural search query; rephrase, "
+            "translate and correct spelling as appropriate. Keep the place type/name and criteria "
+            "such as open now or specific amenities. For a nearest/closest request, explicitly "
+            "include the closest-place criterion in query even when near is set: near identifies "
+            "the origin, not distance ranking. Do not include private home data, memories or "
+            "unrelated conversation details. Put the origin in near and hard walking limits in "
+            "max_walk_minutes, not in query. "
+            "near: '$home' for implicit local requests, an explicit public anchor, or null "
             "if query specifies the location. limit: null for default (1-10). extended_details "
             "only for qualitative or specialized details. max_walk_minutes: null unless a "
             "walking limit is requested; requires near. Cite sources.",
@@ -132,8 +134,9 @@ MAPS_TOOLS = (
             "Get current, hourly or daily weather. location: '$home' for local requests, otherwise "
             "a user-provided place. times: day is YYYY-MM-DD or an integer offset from the "
             "location's today (0=today); hour is 0-23 or null for the whole day. Both null means "
-            "now. Use only location words exactly as written in the user's messages; no synonyms, "
-            "translations or respelling. Cite sources.",
+            "now. Use a public location relevant to the request; translations and spelling "
+            "corrections are allowed. Do not include private home or conversation data in the "
+            "location; use '$home' for the configured default location. Cite sources.",
             {"location": STRING, "times": {"type": "array", "items": WHEN}},
         ),
         requires=("google_maps",),
@@ -153,16 +156,13 @@ def result(status, data=None, error=None):
     return {"status": status, "error": error, "data": data}
 
 
-def trace_result(name, value, *, after_maps=False):
+def trace_result(name, value):
     """Persist operational diagnostics, never the Maps Content passed to the model.
 
     Errors are authored by our adapter/dispatcher, not the Google response body.
     Use an explicit allowlist for aggregate metadata; new provider data is omitted by default.
     """
     trace = {"status": value.get("status"), "error": value.get("error")}
-    if after_maps and trace["status"] == "needs_public_query":
-        # Rejected words could themselves have come from a preceding Maps response.
-        trace["error"] = "Query contained words not present in the user's messages."
     data = value.get("data")
     if data is None:
         return {**trace, "data": None}
@@ -189,7 +189,7 @@ def trace_result(name, value, *, after_maps=False):
             "content": "[omitted Google Maps data: provider retention restrictions]"}
 
 
-def public_text(value, messages, *, optional=False, home=False):
+def search_text(value, *, optional=False, home=False):
     if value is None and optional:
         return None
     if not isinstance(value, str) or not 1 <= len(value.strip()) <= 400:
@@ -197,12 +197,8 @@ def public_text(value, messages, *, optional=False, home=False):
     value = value.strip()
     if home and value == HOME:
         return value
-    if unsaid := unsaid_words(value, *messages):
-        raise AppError(
-            "Use only the user's own public words, spelled as in their messages. "
-            "Retry with these words removed or replaced by their exact words: " + ", ".join(unsaid),
-            code="needs_public_query",
-        )
+    if not any(character.isalnum() for character in value):
+        raise AppError("Choose a short public place or search query.")
     return value
 
 
@@ -214,9 +210,9 @@ def integer(value, low, high, *, optional=True):
     return value
 
 
-def validate_places(args, messages):
-    query = public_text(args.get("query"), messages)
-    near = public_text(args.get("near"), messages, optional=True, home=True)
+def validate_places(args):
+    query = search_text(args.get("query"))
+    near = search_text(args.get("near"), optional=True, home=True)
     limit = integer(args.get("limit"), 1, 10) or 5
     walking = integer(args.get("max_walk_minutes"), 1, 1440)
     extended = args.get("extended_details")
@@ -225,8 +221,8 @@ def validate_places(args, messages):
     return query, near, limit, extended, walking
 
 
-def validate_weather(args, messages):
-    location = public_text(args.get("location"), messages, home=True)
+def validate_weather(args):
+    location = search_text(args.get("location"), home=True)
     times = args.get("times")
     if not isinstance(times, list) or not 1 <= len(times) <= 24:
         raise AppError("Choose 1–24 current, daily or hourly weather lookups.")

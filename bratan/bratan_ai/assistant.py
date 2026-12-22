@@ -21,7 +21,6 @@ from .provider import DebugFrame
 from .setup import SETUP_WRITES, HomeSetup, SetupConfirmation
 from .store import Store
 from .tools import REGISTRY, TOOLS, WRITE_TOOLS
-from .web_search import unsaid_words
 
 
 @dataclass(frozen=True)
@@ -222,7 +221,6 @@ class HomeTools:
         *,
         knowledge=None,
         request_text: str = "",
-        earlier_requests=(),
         allow_memory: bool = True,
         journal=None,
         thread_id=None,
@@ -236,8 +234,6 @@ class HomeTools:
         self.home, self.store, self.user = home, store, user
         self.knowledge = knowledge
         self.request_text, self.allow_memory = request_text, allow_memory
-        # An unsaved conversation's earlier user messages; a saved thread's are in the journal.
-        self.earlier_requests = tuple(earlier_requests)
         self.journal, self.thread_id = journal, thread_id
         self.speaker_entity = speaker_entity
         self.reminders = reminders
@@ -735,39 +731,15 @@ class HomeTools:
 
     async def web_search(self, arguments):
         raw_query = arguments.get("query")
-        share_home_data = arguments.get("share_home_data")
         use_default_location = arguments.get("use_default_location", False)
         if (not isinstance(raw_query, str) or not 1 <= len(raw_query.strip()) <= 400
-                or type(share_home_data) is not bool or type(use_default_location) is not bool):
+                or not any(character.isalnum() for character in raw_query)
+                or type(use_default_location) is not bool):
             raise AppError("Choose a short public search query.")
         query = raw_query.strip()
-        # Ordinary searches use only the words the user said in this conversation, and so cannot
-        # add values from the HA catalog, tool output, memories or replies. Models reorder words
-        # and join a follow-up with the topic of the user's earlier messages.
-        if not share_home_data and (unsaid := unsaid_words(query, *self.user_messages())):
-            # Naming the words lets the model swap in the user's own, such as a brand or a number
-            # it respelled, rather than give up.
-            return {"status": "needs_public_query", "unsaid_words": unsaid,
-                    "reason": "No message of the user contains these query words. Call "
-                              "web_search again now, before replying, with each replaced by the "
-                              "user's own word for it, spelled as in their messages, such as a "
-                              "name or number as they wrote it. Ask the user only if none of "
-                              "their messages has a public topic."}
+        # The model may reformulate public queries; search privacy relies on its instructions,
+        # not lexical matching or a separate consent-evaluation call.
         self.search_attempted = True
-        if share_home_data:
-            if self.consent is None:
-                raise AppError("Web searches with private data require explicit consent.", 403)
-            plan = {"actions": [{"operation": "public_web_search", "query": query,
-                                 "destination": "external web search"}]}
-            grant, decision = await self.consent.evaluate(plan)
-            self.debug_frames.extend(self.consent.traces)
-            self.consent.traces.clear()
-            self.debug_frames.append(DebugFrame("Web query consent decision", decision).view())
-            if grant is None:
-                return {"status": "not_authorized",
-                        "reason": "The current request must explicitly authorize sharing the "
-                                  "specific data with an external search service."}
-            grant.consume(self.user, self.consent.request_id, plan)
         if "web_search" not in self.available():
             return {"error": "Web search is disabled."}
         location = None
@@ -776,7 +748,8 @@ class HomeTools:
             if location is None:
                 return {"status": "needs_public_location",
                         "reason": "Ask the user for a city or public landmark for this search."}
-        trace = {"query": query}
+        trace = ({"content": "[omitted after Google Maps lookup]"}
+                 if self.has_maps_result else {"query": query})
         if location is not None:
             trace["location"] = location.preview()
         self.debug_frames.append(DebugFrame("Public web search input", trace).view())
@@ -813,10 +786,10 @@ class HomeTools:
 
     async def _maps_dispatch(self, name, arguments):
         if name == "search_places":
-            parsed = validate_places(arguments, self.user_messages())
+            parsed = validate_places(arguments)
             anchor = parsed[1]
         else:
-            parsed = validate_weather(arguments, self.user_messages())
+            parsed = validate_weather(arguments)
             anchor = parsed[0]
         location = await self.maps_home_location() if anchor == HOME else None
         if anchor == HOME and location is None:
@@ -835,15 +808,6 @@ class HomeTools:
 
     async def lookup_weather(self, arguments):
         return await self._maps_call("lookup_weather", arguments)
-
-    def user_messages(self) -> list[str]:
-        """What the user said in this conversation, oldest first: the earlier messages its
-        context replays, then the current one. Replies, tool output and the saved observations
-        replayed beside them are not the user's words."""
-        earlier = self.earlier_requests
-        if self.journal is not None and self.thread_id:
-            earlier = self.journal.requests(self.thread_id, self.user, self.request_text)
-        return [*earlier, self.request_text]
 
     async def find_home_setup(self, arguments):
         return await self.setup.find(arguments, await self.catalog())
@@ -1154,8 +1118,9 @@ async def reply(
     for round_number in range(6):
         result = None
         allowed = tools.allowed() if round_number < 5 else set()
+        after_maps = tools.has_maps_result
         async for event in provider.stream(
-            context, allowed, debug=debug and not tools.has_maps_result,
+            context, allowed, debug=debug and not after_maps,
             definitions=tools.definitions()
         ):
             if isinstance(event, str):
@@ -1192,14 +1157,18 @@ async def reply(
             # the adapter's errors and operational diagnostics, not the provider data.
             private_calls = {call["call_id"]: call["name"] for call in calls
                              if call["name"] in MAPS_NAMES}
+            private_web_calls = {call["call_id"] for call in calls
+                                 if after_maps and call["name"] == "web_search"}
             trace = []
             for item in returned:
                 if item["call_id"] in private_calls:
                     item = {**item, "output": json.dumps(trace_result(
                         private_calls[item["call_id"]],
                         outputs.get(item["call_id"], {"error": "Tool batch limit reached."}),
-                        after_maps=tools.has_maps_result,
                     ), ensure_ascii=False)}
+                elif item["call_id"] in private_web_calls:
+                    # The provider's answer may repeat Maps-derived terms from the query.
+                    item = {**item, "output": "[omitted after Google Maps lookup]"}
                 trace.append(item)
             yield "debug", DebugFrame("Home Assistant tool results", trace).view()
         tools.debug_frames.clear()

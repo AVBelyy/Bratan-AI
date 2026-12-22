@@ -10,13 +10,13 @@ Create a Google Cloud project with billing enabled, enable **Maps Experience age
 (`mapstools.googleapis.com`), and restrict a dedicated API key to that API. Save it under
 **Settings → Providers → Google Maps**. For test-only use Google also offers a Maps Demo Key.
 
-- `$home` resolves through the existing **Settings → Location** configuration. Explicit places
-  use the user's words and do not attach the default location. Manual location without an
-  exact landmark cannot establish a home walking limit. No private-context override is exposed.
-  Place queries use the user's exact words for the place and search criteria; relative
-  location and walking limits belong in the separate arguments, not in the text query.
-  `needs_public_query` means the local privacy validator rejected a generated word before
-  contacting Google; the model can correct the query and retry.
+- `$home` resolves through the existing **Settings → Location** configuration. Explicit public
+  places do not attach the default location. Manual location without an exact landmark cannot
+  establish a home walking limit. The model may rephrase, translate and correct spelling in
+  search queries and place names, preserving criteria such as closest and open now. Origins
+  and hard walking limits belong in separate arguments. Privacy is enforced by model
+  instructions rather than a word-matching filter: the model must not include private home
+  data in free-text queries, and no private-context override is exposed for Maps.
 - A walking limit verifies each candidate with `computeRoutes` in parallel; missing, failed or
   over-budget routes are unverified. The original summary indices and source links stay paired.
 - Weather selects only `WEATHER`, in metric units; multiple dates/hours run in parallel. A
@@ -36,7 +36,9 @@ not persist raw Maps responses, coordinates, content tokens or routing tokens in
 debug traces or cache; source links accompany the model's grounded answer. Debug tool results
 retain local validation/provider errors, attempted request counts, timings and aggregate
 result diagnostics (candidate count, walking-check outcomes, weather lookup counts), not
-Google summaries, URLs, distances, durations or weather measurements. It uses explicit
+Google summaries, URLs, distances, durations or weather measurements. The model is instructed
+not to forward raw Maps Content to other search services; follow-on web search input and
+output diagnostics are omitted to avoid persisting model-generated copies of Maps data. It uses explicit
 prefix caching before tool output only and rejects implicit-cache fallback for a request
 containing Maps data. The administrator must verify the LLM provider's own retention and
 cache behavior before enabling **LLM data handling verified**. `store: false` alone is not

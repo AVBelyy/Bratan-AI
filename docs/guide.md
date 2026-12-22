@@ -81,7 +81,10 @@ edits the system prompt and turns tools on or off.
 ## Web search
 
 When its home tools can't answer, Bratan can search the web through OpenAI, once per turn. The
-query uses only your words in the conversation, unless you explicitly ask to share home details.
+agent can rephrase, translate and correct the query. It is instructed to keep private context
+out of public searches; this is a model instruction, not a guaranteed data-loss prevention
+filter. Intentional disclosure requires explicit permission in the current user request;
+the search agent applies that rule without a separate consent-evaluation call.
 After a search, the turn can't change anything.
 
 In **Settings → Models & keys**, **Web search output limit** sets the token budget for the search,

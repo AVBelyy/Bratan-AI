@@ -45,7 +45,7 @@ class SearchModel(OpenAIProvider):
             assert "Private household marker" in str(items)
             if "web_search" in allowed:
                 yield DemoProvider.call("web_search", {"query": "Any public releases today?",
-                                                        "share_home_data": False})
+                                                        "use_default_location": False})
                 return
         else:
             assert "control_home" not in allowed
@@ -140,32 +140,46 @@ def test_search_isolated_costs_thread_and_usage_and_respects_settings(
     asyncio.run(scenario())
 
 
-def test_search_waits_for_voice_commit_and_rejects_ungrounded_data(tmp_path):
+def test_search_waits_for_voice_commit_without_consent_evaluation(tmp_path):
     async def scenario():
         tools = HomeTools(DemoHome(), Store(tmp_path), "household",
-                          request_text="Check public weather in New York")
+                          request_text="Какая погода в Нью-Йорке?")
         tools.search = AsyncMock(return_value={"answer": "Public answer"})
         tools.consent = AsyncMock()
-        tools.consent.evaluate.return_value = None, {"approved": False}
-        tools.consent.traces = []
+        definition = next(d for d in tools.definitions() if d["name"] == "web_search")
+        assert set(definition["parameters"]["properties"]) == {"query", "use_default_location"}
+        assert set(definition["parameters"]["required"]) == {"query", "use_default_location"}
         tools.write_gate = asyncio.Event()
-        task = asyncio.create_task(tools.run("web_search", {"query": "weather in New York",
-                                                            "share_home_data": False}))
+        task = asyncio.create_task(tools.run("web_search", {
+            "query": "weather in New York", "use_default_location": False,
+        }))
         await asyncio.sleep(0)
         assert not task.done()
         tools.search.assert_not_awaited()
         tools.write_gate.set()
         assert await task == {"answer": "Public answer"}
         tools.search.assert_awaited_once_with("weather in New York", location=None)
+        tools.consent.evaluate.assert_not_awaited()
         assert "web_search" not in tools.allowed() and "control_home" not in tools.allowed()
 
-        tools.search_attempted = tools.has_web_result = False
-        ungrounded = {"query": "weather compared with a household reading of 17.325 C"}
-        result = await tools.run("web_search", {**ungrounded, "share_home_data": False})
-        assert result["status"] == "needs_public_query"
-        result = await tools.run("web_search", {**ungrounded, "share_home_data": True})
-        assert result["status"] == "not_authorized"
-        tools.search.assert_awaited_once()
+    asyncio.run(scenario())
+
+
+def test_explicitly_authorized_private_search_uses_same_path(tmp_path):
+    async def scenario():
+        tools = HomeTools(DemoHome(), Store(tmp_path), "household", request_text=(
+            "You may send the household reading of 17.325 C to a web search."
+        ))
+        # The search is a local stub. The caller sees no extra authorization parameter
+        # and the model alone is responsible for obeying the current-user privacy instruction.
+        tools.search = AsyncMock(return_value={"answer": "Comparison"})
+        tools.consent = AsyncMock()
+        query = "Compare an indoor temperature of 17.325 C with public guidelines"
+        assert await tools.run("web_search", {"query": query, "use_default_location": False}) == {
+            "answer": "Comparison",
+        }
+        tools.consent.evaluate.assert_not_awaited()
+        tools.search.assert_awaited_once_with(query, location=None)
 
     asyncio.run(scenario())
 
@@ -233,7 +247,7 @@ def test_location_modes_through_settings_and_chat(tmp_path, monkeypatch):
                 user = next(item for item in reversed(items) if item.get("role") == "user")
                 query = user["content"]
                 yield DemoProvider.call("web_search", {
-                    "query": query, "share_home_data": False,
+                    "query": query,
                     "use_default_location": query.endswith("?"),
                 })
             else:
@@ -436,7 +450,7 @@ def test_local_search_without_a_location_asks_for_a_place(tmp_path):
             store.save_settings(web_search_location=mode)
             tools = HomeTools(DemoHome(), store, "household", request_text="Weather near me?")
             tools.search = AsyncMock()
-            arguments = {"query": "Weather near me?", "share_home_data": False,
+            arguments = {"query": "Weather near me?",
                          "use_default_location": True}
             result = await tools.run("web_search", arguments)
             assert result["status"] == "needs_public_location"
@@ -512,7 +526,9 @@ def test_incomplete_search_reports_why_and_charges_usage(tmp_path, monkeypatch, 
     class Incomplete(SearchModel):
         async def stream(self, items, allowed=None, *, definitions, debug=False):
             if "web_search" in allowed:
-                yield DemoProvider.call("web_search", {"query": query, "share_home_data": False})
+                yield DemoProvider.call("web_search", {
+                    "query": query, "use_default_location": False,
+                })
                 return
             [result] = [item for item in items if item.get("type") == "function_call_output"]
             assert json.loads(result["output"]) == {
@@ -548,29 +564,26 @@ def test_incomplete_search_reports_why_and_charges_usage(tmp_path, monkeypatch, 
     assert breakdown["text_reported"] > 0 and breakdown["web_search_unpriced"] == 10_000
 
 
-def test_query_may_reorder_the_users_words_but_add_none(tmp_path):
-    request = ("Какие сейчас еще открыты кофейни в пяти минутах ходьбы от меня? "
-               "Если не найдешь, то в десяти минутах от меня.")
+def test_query_may_rephrase_translate_and_keep_search_budget(tmp_path):
+    request = "Какие кофейни сейчас ещё работают в пяти минутах ходьбы от меня?"
 
     async def scenario():
-        store = Store(tmp_path)
-        tools = HomeTools(DemoHome(), store, "household", request_text=request)
+        tools = HomeTools(DemoHome(), Store(tmp_path), "household", request_text=request)
         tools.search = AsyncMock(return_value={"answer": "Public answer"})
-        # A model reordered this request: its words are all the user's own.
-        reordered = ("Кофейни открыты сейчас в пяти минутах ходьбы от меня? Если не найдешь, "
-                     "то в десяти минутах от меня.")
-        added = "Кофейни открыты сейчас рядом с вокзалом"
-        result = await tools.run("web_search", {"query": added, "share_home_data": False,
+        for query in ("", "?!", "x" * 401):
+            with pytest.raises(AppError, match="short public search query"):
+                await tools.run("web_search", {"query": query, "use_default_location": False})
+        tools.search.assert_not_awaited()
+        query = "Coffee shops open now within a 5-minute walk"
+        result = await tools.run("web_search", {"query": query,
                                                 "use_default_location": False})
-        assert result["status"] == "needs_public_query"
-        reason = result["reason"].casefold()
-        assert "location" not in reason and "call web_search again" in reason
-        assert "web_search" in tools.allowed()
-        for query in ("?!", reordered):
-            result = await tools.run("web_search", {"query": query, "share_home_data": False,
-                                                    "use_default_location": False})
         assert result == {"answer": "Public answer"}
-        tools.search.assert_awaited_once_with(reordered, location=None)
+        tools.search.assert_awaited_once_with(query, location=None)
+        assert "web_search" not in tools.allowed()
+        await tools.run("web_search", {
+            "query": "Another public query", "use_default_location": False,
+        })
+        tools.search.assert_awaited_once()
 
     asyncio.run(scenario())
 
@@ -579,61 +592,44 @@ def test_query_may_reorder_the_users_words_but_add_none(tmp_path):
 MISHEARD = "Какие магазины Rewe есть около вокзала?"
 NOT_FOUND = "Магазинов REWE рядом с вокзалом не нашёл."
 CORRECTION = "Ты меня не так услышал, я сказал Levi's."
-JOINED = "магазины Levi's около вокзала"
+JOINED = "Levi's clothing stores near the railway station"
 
 
-def test_a_follow_up_may_search_with_the_users_earlier_words(tmp_path):
-    """The query may join the user's words from every message the thread's context replays, but
-    take none from replies, the saved observations replayed beside them, or another thread."""
+def test_saved_follow_up_may_search_with_rephrased_context(tmp_path):
     store = Store(tmp_path)
     journal = Journal(store)
-    thread, other = journal.create(HOUSEHOLD)["id"], journal.create(HOUSEHOLD)["id"]
-    observation = {"source": "read_home", "data": {"result": {"zone": "Pinewood Lane"}}}
-    for request_id, (where, text, answer) in enumerate([
-        (thread, MISHEARD, NOT_FOUND), (other, "Где ближайший универмаг?", "Не знаю."),
-        (thread, CORRECTION, "Levi's около вокзала?"),
+    thread = journal.create(HOUSEHOLD)["id"]
+    for request_id, (text, answer) in enumerate([
+        (MISHEARD, NOT_FOUND), (CORRECTION, "Levi's около вокзала?"),
     ]):
-        turn, _ = journal.start(where, HOUSEHOLD, "voice", text, str(request_id))
-        journal.finish(turn, answer, completed=True, observations=[observation])
+        turn, _ = journal.start(thread, HOUSEHOLD, "voice", text, str(request_id))
+        journal.finish(turn, answer, completed=True)
     confirmation = "Да, всё верно."
     _, context = journal.start(thread, HOUSEHOLD, "voice", confirmation, "current")
-    # The model gets the saved observation as a user message, but it holds no words of the user.
-    assert any("Pinewood" in str(m["content"]) for m in context if m["role"] == "user")
 
     async def scenario():
         tools = HomeTools(DemoHome(), store, HOUSEHOLD, request_text=confirmation,
                           journal=journal, thread_id=thread)
-        assert tools.user_messages() == [MISHEARD, CORRECTION, confirmation]
-        tools.search = AsyncMock(return_value={"answer": "Public answer"})
-        refused = {}
-        for query in ("Levi's рядом с вокзалом", "магазины Levi's Pinewood",
-                      "магазины Levi's универмаг", JOINED):
-            result = await tools.run("web_search", {"query": query, "share_home_data": False,
-                                                    "use_default_location": False})
-            refused[query] = result.get("unsaid_words")
-        assert result == {"answer": "Public answer"}
-        tools.search.assert_awaited_once_with(JOINED, location=None)
-        # The refusal names the words to replace, so the model can use the user's own.
-        assert refused == {"Levi's рядом с вокзалом": ["рядом", "с", "вокзалом"],
-                           "магазины Levi's Pinewood": ["Pinewood"],
-                           "магазины Levi's универмаг": ["универмаг"], JOINED: None}
+        model = CorrectedSearch()
+        events = [event async for event in agent_reply(model, tools, context)]
+        assert events and model.searched == [JOINED]
 
     asyncio.run(scenario())
 
 
 class CorrectedSearch:
-    """On the correction, searches with the words of its own reply, then with the user's."""
+    """Restates the public topic and correction as a new search query in one call."""
 
     def __init__(self):
         self.searched = []
 
     async def stream(self, items, allowed=None, *, definitions, debug=False):
         outputs = [item for item in items if item.get("type") == "function_call_output"]
-        if any(item.get("content") == CORRECTION for item in items) and len(outputs) < 2:
-            query = ("Levi's рядом с вокзалом", JOINED)[len(outputs)]
+        if any(item.get("content") == CORRECTION for item in items) and not outputs:
+            query = JOINED
             yield ModelResult([{
                 "type": "function_call", "name": "web_search", "call_id": f"search{len(outputs)}",
-                "arguments": json.dumps({"query": query, "share_home_data": False,
+                "arguments": json.dumps({"query": query,
                                          "use_default_location": False}),
             }])
             return
@@ -645,7 +641,7 @@ class CorrectedSearch:
         return {"answer": "Public answer", "sources": []}
 
 
-def test_unsaved_chats_and_calls_search_with_the_users_earlier_words(tmp_path):
+def test_unsaved_chats_and_calls_search_with_rephrased_context(tmp_path):
     async def scenario():
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
@@ -667,22 +663,16 @@ def test_unsaved_chats_and_calls_search_with_the_users_earlier_words(tmp_path):
     asyncio.run(scenario())
 
 
-def test_a_refusal_names_the_words_the_user_spelled_otherwise(tmp_path):
-    """Speech recognition writes a brand in the user's script and a number in words; a query that
-    respells them is refused with exactly those words, once each, as the query wrote them."""
+def test_web_search_allows_respelled_brand_and_numbers(tmp_path):
     request = "Есть ли севернее сорок седьмой улицы магазины Левис, Левис?"
+    query = "Levi's stores north of 47th Street"
 
     async def scenario():
         tools = HomeTools(DemoHome(), Store(tmp_path), "household", request_text=request)
         tools.search = AsyncMock(return_value={"answer": "Public answer"})
-        result = await tools.run("web_search", {
-            "query": "Levi's stores, Levi's севернее 47-й улицы", "share_home_data": False,
-            "use_default_location": False})
-        assert result["status"] == "needs_public_query"
-        assert result["unsaid_words"] == ["Levi", "s", "stores", "47", "й"]
-        result = await tools.run("web_search", {"query": "?!", "share_home_data": False,
-                                                "use_default_location": False})
-        assert result["unsaid_words"] == ["?!"]
-        tools.search.assert_not_awaited()
+        assert await tools.run("web_search", {
+            "query": query,
+            "use_default_location": False}) == {"answer": "Public answer"}
+        tools.search.assert_awaited_once_with(query, location=None)
 
     asyncio.run(scenario())

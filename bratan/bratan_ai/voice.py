@@ -127,7 +127,6 @@ class VoiceConversation:
             self.user,
             knowledge=self.app.knowledge,
             request_text=text,
-            earlier_requests=[m["content"] for m in self.history if m["role"] == "user"],
             allow_memory=turn.saved,
             journal=self.app.journal,
             thread_id=turn.thread_id,

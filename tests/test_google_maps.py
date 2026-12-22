@@ -96,7 +96,7 @@ def test_places_strict_walking_limit_preserves_summary_order_and_sources():
     async def scenario():
         client = FixtureMaps()
         turn = MapsTurn(client, 10)
-        value = await turn.places(validate_places(SEARCH, ["coffee near me"]), HOME_FIXTURE)
+        value = await turn.places(validate_places(SEARCH), HOME_FIXTURE)
         assert value["status"] == "partial"
         assert value["data"]["summary"] == fixture_places()["summary"]
         assert [p["index"] for p in value["data"]["places"]] == [0, 1, 2]
@@ -123,7 +123,7 @@ def test_places_strict_walking_limit_preserves_summary_order_and_sources():
         assert all(req[2] == ESSENTIALS for req in client.requests)
         client.requests.clear()
         value = await MapsTurn(client, 2).places(
-            validate_places({**SEARCH, "limit": 8}, ["coffee"]), HOME_FIXTURE
+            validate_places({**SEARCH, "limit": 8}), HOME_FIXTURE
         )
         assert client.requests[0][2] == PRO
         assert len(client.requests) == 2 and value["status"] == "partial"
@@ -132,20 +132,25 @@ def test_places_strict_walking_limit_preserves_summary_order_and_sources():
 
 
 def test_public_location_and_query_validations():
-    with pytest.raises(AppError, match="private"):
-        validate_places({**SEARCH, "query": "coffee private"}, ["coffee"])
+    assert validate_places({**SEARCH, "query": "Cafés ouverts", "near": "Tour Eiffel"}) == (
+        "Cafés ouverts", "Tour Eiffel", 5, False, 10,
+    )
+    assert validate_weather({"location": "Tokyo", "times": [{"day": 0, "hour": None}]}) == (
+        "Tokyo", [(0, None)],
+    )
+    for query in (None, "", "?!", "x" * 401):
+        with pytest.raises(AppError, match="short public"):
+            validate_places({**SEARCH, "query": query})
     with pytest.raises(AppError, match="coordinates|origin"):
-        validate_places({**SEARCH, "near": None}, ["coffee"])
+        validate_places({**SEARCH, "near": None})
     with pytest.raises(AppError, match="between"):
-        validate_places({**SEARCH, "limit": 11}, ["coffee"])
-    with pytest.raises(AppError, match="Tokyo"):
-        validate_weather({"location": "Tokyo", "times": [{"day": 0, "hour": None}]}, ["weather"])
+        validate_places({**SEARCH, "limit": 11})
+    with pytest.raises(AppError, match="short public"):
+        validate_weather({"location": "  ", "times": [{"day": 0, "hour": None}]})
     with pytest.raises(AppError, match="requires a date"):
-        validate_weather({"location": "$home", "times": [{"day": None, "hour": 3}]}, ["weather"])
+        validate_weather({"location": "$home", "times": [{"day": None, "hour": 3}]})
     with pytest.raises(AppError, match="valid calendar"):
-        validate_weather(
-            {"location": "$home", "times": [{"day": "2026-02-30", "hour": 3}]}, ["weather"]
-        )
+        validate_weather({"location": "$home", "times": [{"day": "2026-02-30", "hour": 3}]})
 
 
 def test_weather_uses_destination_local_date_and_reuses_current_lookup(monkeypatch):
@@ -168,7 +173,6 @@ def test_weather_uses_destination_local_date_and_reuses_current_lookup(monkeypat
                     {"day": 0, "hour": None},
                 ],
             },
-            ["weather in Tokyo"],
         )
         data = await MapsTurn(client, 10).weather(args, None)
         assert data["status"] == "ok" and data["data"]["timezone"] == "Asia/Tokyo"
@@ -343,7 +347,49 @@ def test_maps_tool_result_never_enters_journal_or_debug_trace(tmp_path):
     asyncio.run(scenario())
 
 
-def test_maps_rejected_paraphrase_preserves_error_and_allows_retry(tmp_path, monkeypatch):
+def test_web_search_after_maps_does_not_persist_maps_derived_query_or_reply(tmp_path):
+    class Model:
+        maps = FixtureMaps()
+
+        async def stream(self, context, allowed, *, definitions, debug=False):
+            outputs = [item for item in context if item.get("type") == "function_call_output"]
+            if not outputs:
+                yield DemoProvider.call(
+                    "search_places", {**SEARCH, "near": "Tokyo", "max_walk_minutes": None}
+                )
+            elif len(outputs) == 1:
+                assert not debug and "web_search" in allowed
+                # Simulate a model disobeying the instruction not to forward raw Maps content.
+                # The hosted search below is a local stub, never an external provider call.
+                yield DemoProvider.call("web_search", {
+                    "query": "PRIVATE_MAPS_RESULT",
+                    "use_default_location": False,
+                })
+            else:
+                assert "PRIVATE_MAPS_RESULT" in str(context) and not debug
+                yield "A public answer."
+                yield ModelResult([])
+
+        async def search_web(self, query, *, location=None):
+            assert query == "PRIVATE_MAPS_RESULT"
+            return {"answer": query, "sources": []}
+
+    async def scenario():
+        store = Store(tmp_path)
+        store.replace_maps_key(KEY)
+        store.save_settings(maps_llm_verified=1)
+        tools = HomeTools(DemoHome(), store, "household", request_text="Coffee near Tokyo")
+        events = [event async for event in reply(
+            Model(), tools, [{"role": "user", "content": "Coffee near Tokyo"}], debug=True
+        )]
+        assert "PRIVATE_MAPS_RESULT" not in str(events)
+        assert "omitted after Google Maps lookup" in str(events)
+        assert not tools.observations
+
+    asyncio.run(scenario())
+
+
+def test_maps_paraphrase_passes_on_first_attempt_preserving_diagnostics(tmp_path, monkeypatch):
     async def scenario():
         user = ("А какие есть кофейни сейчас в радиусе пяти минут ходьбы от меня, "
                 "которые еще работают?")
@@ -354,30 +400,38 @@ def test_maps_rejected_paraphrase_preserves_error_and_allows_retry(tmp_path, mon
         fixture = FixtureMaps()
         tools.maps = MapsTurn(fixture, 10)
         monkeypatch.setattr(tools, "maps_home_location", AsyncMock(return_value=HOME_FIXTURE))
-        rejected = await tools.run("search_places", {
-            **SEARCH, "query": "кофейни открыты сейчас в радиусе пяти минут ходьбы",
-            "limit": 10, "max_walk_minutes": 5,
+        query = "ближайшие кофейни открытые сейчас"
+        value = await tools.run("search_places", {
+            **SEARCH, "query": query, "max_walk_minutes": 5,
         })
-        assert rejected["status"] == "needs_public_query" and rejected["data"] is None
-        assert "открыты" in rejected["error"]
-        assert google_maps.trace_result("search_places", rejected) == rejected
-        assert "открыты" not in str(google_maps.trace_result(
-            "search_places", rejected, after_maps=True
-        ))
-        assert tools.debug_frames[-1]["data"]["attempted_requests"] == 0
-        assert not fixture.requests and not tools.has_maps_result
-        assert "search_places" in tools.allowed()
-        corrected = await tools.run("search_places", {
-            **SEARCH, "query": "кофейни которые еще работают", "max_walk_minutes": 5,
-        })
-        assert corrected["status"] == "partial"
-        assert fixture.requests[0][1]["textQuery"] == "кофейни которые еще работают"
+        assert value["status"] == "partial"
+        assert fixture.requests[0][1]["textQuery"] == query
+        assert len(fixture.requests) == 4
         assert tools.debug_frames[-1]["data"]["attempted_requests"] == 4
-        projected = google_maps.trace_result("search_places", corrected)
+        assert tools.has_maps_result and "search_places" not in tools.allowed()
+        projected = google_maps.trace_result("search_places", value)
         assert projected["data"]["walking_checks"] == {
             "within_limit": 0, "outside_limit": 2, "unverified": 1,
         }
         assert "duration_s" not in str(projected) and "PRIVATE_MAPS_RESULT" not in str(projected)
+
+    asyncio.run(scenario())
+
+
+def test_weather_allows_translated_explicit_anchor(tmp_path):
+    async def scenario():
+        store = Store(tmp_path)
+        store.replace_maps_key(KEY)
+        store.save_settings(maps_llm_verified=1)
+        tools = HomeTools(DemoHome(), store, "household", request_text="Какая погода в Токио?")
+        fixture = FixtureMaps()
+        tools.maps = MapsTurn(fixture, 10)
+        value = await tools.run("lookup_weather", {
+            "location": "Tokyo", "times": [{"day": None, "hour": None}],
+        })
+        assert value["status"] == "ok"
+        assert len(fixture.requests) == 1
+        assert fixture.requests[0][1]["location"] == {"address": "Tokyo"}
 
     asyncio.run(scenario())
 
