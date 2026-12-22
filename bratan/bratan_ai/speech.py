@@ -7,7 +7,6 @@ import json
 import logging
 import re
 import wave
-from functools import partial
 from math import ceil
 from textwrap import wrap
 from time import monotonic
@@ -15,9 +14,10 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 import requests
-from websockets.asyncio.client import ClientConnection, connect
+from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
+from .diagnostics import ConnectStages, connection_stats, diagnostic_token
 from .errors import AppError
 from .markup import without_markup
 from .options import Options
@@ -265,12 +265,6 @@ def speech_request(script: str) -> tuple[str, str]:
     return SPEECH_INSTRUCTIONS, script
 
 
-def diagnostic_token(value):
-    """Only short protocol identifiers/codes, never headers, messages or content verbatim."""
-    return (value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,100}", value)
-            and not value.startswith(("sk-", "Bearer")) else None)
-
-
 def error_fields(error):
     fields = {"error": type(error).__name__}
     if error.__cause__ is not None:
@@ -281,32 +275,6 @@ def error_fields(error):
         fields["received_close_code"] = error.rcvd.code if error.rcvd else None
         fields["sent_close_code"] = error.sent.code if error.sent else None
     return fields
-
-
-class SpeechConnection(ClientConnection):
-    """Observe the existing transport/upgrade without another DNS lookup or connection."""
-
-    def __init__(self, *args, observe, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.observe = observe
-
-    def connection_made(self, transport):
-        super().connection_made(transport)
-        # For wss://, asyncio calls this only after TCP and TLS have succeeded.
-        self.observe("transport_ready")
-
-    def process_event(self, event):
-        handshake = self.response is None
-        super().process_event(event)
-        if handshake:
-            headers = self.response.headers
-
-            def header(name):
-                values = headers.get_all(name)
-                return diagnostic_token(values[0]) if len(values) == 1 else None
-
-            self.observe("upgrade_response", status=self.response.status_code,
-                         request_id=header("x-request-id"), edge_id=header("cf-ray"))
 
 
 class SpeechStream:
@@ -330,31 +298,26 @@ class SpeechStream:
                     "".join(f" {key}={value}" for key, value in fields.items()))
 
     async def open(self) -> None:
-        started = monotonic()
-        stage = "dns_tcp_tls"
+        stages = ConnectStages(self.mark, "tts")
         self.mark("tts_connect_start", model=diagnostic_token(self.model),
                   timeout_ms=CONNECT_TIMEOUT * 1000)
-
-        def observe(event, **fields):
-            nonlocal stage
-            stage = "upgrade" if event == "transport_ready" else "upgrade_response"
-            self.mark(f"tts_{event}", connect_ms=round((monotonic() - started) * 1000), **fields)
-
+        url = speech_socket(self.model)
         try:
-            self.socket = await connect(
-                speech_socket(self.model),
-                additional_headers={"Authorization": f"Bearer {self.key}"},
-                # The reply and usage are final at response.done. Keep the close
-                # handshake from delaying delivery of otherwise complete audio.
-                proxy=None, open_timeout=CONNECT_TIMEOUT, close_timeout=0.15, max_size=512 * 1024,
-                create_connection=partial(SpeechConnection, observe=observe),
-            )
+            async with asyncio.timeout(CONNECT_TIMEOUT):
+                await stages.dial(url)
+                self.socket = await connect(
+                    url, additional_headers={"Authorization": f"Bearer {self.key}"},
+                    # The reply and usage are final at response.done. Keep the close
+                    # handshake from delaying delivery of otherwise complete audio.
+                    proxy=None, open_timeout=CONNECT_TIMEOUT, close_timeout=0.15,
+                    max_size=512 * 1024, **stages.options(),
+                )
         except (Exception, asyncio.CancelledError) as error:
             self.mark("tts_connect_cancelled" if isinstance(error, asyncio.CancelledError)
-                      else "tts_connect_failed", stage=stage,
-                      connect_ms=round((monotonic() - started) * 1000), **error_fields(error))
+                      else "tts_connect_failed", connect_ms=stages.ms(), **stages.failed(),
+                      **error_fields(error))
             raise
-        self.mark("tts_opened", connect_ms=round((monotonic() - started) * 1000))
+        self.mark("tts_opened", connect_ms=stages.ms())
 
     async def speak(self, script: str, emit) -> int:
         """Synthesize one segment, forwarding PCM through emit; returns the PCM byte count."""
@@ -451,7 +414,7 @@ class SpeechStream:
                       last_event=diagnostic_token(last_event), response_id=response_id,
                       close_code=getattr(self.socket, "close_code", None),
                       audio_ms=pcm * 500 // SPEECH_RATE, ms=round((monotonic() - started) * 1000),
-                      **error_fields(error))
+                      **error_fields(error), **connection_stats(self.socket))
             raise
         finally:
             # Without OpenAI's report, count the script as text tokens (at most one a byte, with
@@ -470,6 +433,7 @@ class SpeechStream:
     async def close(self) -> None:
         if self.socket is not None:
             started = monotonic()
+            stats = connection_stats(self.socket)  # The healthy line to compare a failure with.
             try:
                 await self.socket.close()
             except (OSError, WebSocketException) as error:
@@ -477,7 +441,7 @@ class SpeechStream:
                           **error_fields(error))
             else:
                 self.mark("tts_closed", ms=round((monotonic() - started) * 1000),
-                          close_code=getattr(self.socket, "close_code", None))
+                          close_code=getattr(self.socket, "close_code", None), **stats)
 
 
 TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions"
@@ -494,8 +458,20 @@ def transcription_prompt(languages=()) -> str:
     return f"A spoken request to a multilingual home assistant.{prior} {TRANSCRIPTION_RULES}"
 
 
+class Transcript(str):
+    """An upload's transcript, with the cost recorded for its request in micro-USD (None when
+    unpriced)."""
+
+    micro_usd: int | None
+
+    def __new__(cls, text: str, micro_usd: int | None):
+        transcript = super().__new__(cls, text)
+        transcript.micro_usd = micro_usd
+        return transcript
+
+
 async def transcribe(store, key: str, pcm: bytes, rate: int,
-                     *, model: str = DEFAULT_MODELS["upload_stt_model"]) -> str:
+                     *, model: str = DEFAULT_MODELS["upload_stt_model"]) -> Transcript:
     """Upload a completed, bounded utterance using duration-based transcription."""
     return await asyncio.to_thread(_transcribe, store, key, pcm, rate, model)
 
@@ -529,8 +505,8 @@ def _transcribe(store, key, pcm, rate, model):
         transcript = body.get("text") if isinstance(body, dict) else None
         if not isinstance(transcript, str) or len(transcript) > 6000:
             raise AppError("The transcription service returned an invalid result.", 502)
-        return transcript.strip()
     except (requests.RequestException, ValueError) as error:
         raise AppError("The voice service could not transcribe the request.", 502) from error
     finally:
-        store.settle_transcription(receipt, model, used, estimated=not reported)
+        cost = store.settle_transcription(receipt, model, used, estimated=not reported)
+    return Transcript(transcript.strip(), cost)

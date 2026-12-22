@@ -18,7 +18,7 @@ from .google_maps import HOME, MAPS_NAMES, MapsTurn, trace_result, validate_plac
 from .google_maps import result as maps_result
 from .history import HistoryAnalysis
 from .journal import HOUSEHOLD, utcnow
-from .provider import DebugFrame
+from .provider import DebugFrame, RoundClock, RoundTiming
 from .setup import SETUP_WRITES, HomeSetup, SetupConfirmation
 from .store import Store
 from .tools import REGISTRY, TOOLS, WRITE_TOOLS
@@ -1125,6 +1125,12 @@ async def reply(
                 yield "delta", event
             elif isinstance(event, DebugFrame):
                 yield "debug", event.view()
+            elif isinstance(event, RoundTiming):
+                if debug:  # Timings hold no content, so rounds after a Maps result keep them.
+                    yield "debug", DebugFrame("OpenAI round timing", {
+                        "round": round_number + 1, "summary": [RoundClock.summary(event.data)],
+                        **event.data,
+                    }).view()
             else:
                 result = event
         if result is None:

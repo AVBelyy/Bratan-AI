@@ -1,0 +1,95 @@
+"""Connection stages, TCP statistics, event-loop lag and failed calls for the logs."""
+
+import asyncio
+import socket
+import struct
+import time
+from unittest.mock import patch
+
+import pytest
+from bratan_ai.diagnostics import CallFailures, ConnectStages, LoopLag, tcp_fields, tcp_stats
+
+
+def test_tcp_statistics_are_read_from_linux_tcp_info():
+    values = [0] * 24
+    values[0] = 1_204_000  # rto, µs
+    values[4], values[6], values[11] = 3, 1, 1500  # unacked, lost, last data received (ms)
+    values[15], values[16], values[23] = 412_500, 90_250, 7  # rtt, rttvar (µs), total retrans
+    raw = bytes([1, 0, 0, 0, 0, 0, 0, 0]) + struct.pack("=24I", *values)
+    assert tcp_fields(raw) == {
+        "tcp_state": "established", "tcp_rtt_ms": 412.5, "tcp_rttvar_ms": 90.2,
+        "tcp_rto_ms": 1204, "tcp_retrans": 7, "tcp_lost": 1, "tcp_unacked": 3,
+        "tcp_idle_ms": 1500,
+    }
+    assert tcp_fields(raw[:50]) == {}
+
+
+def test_a_closed_or_missing_socket_has_no_statistics():
+    sock = socket.socket()
+    sock.close()
+    assert tcp_stats(sock) == {} and tcp_stats(None) == {}
+
+
+def test_dialing_marks_the_dns_lookup_and_the_tcp_connection(monkeypatch):
+    monkeypatch.undo()  # The real dial, against a local server.
+
+    async def scenario():
+        server = await asyncio.start_server(lambda reader, writer: writer.close(), "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        marks = []
+        stages = ConnectStages(lambda event, **fields: marks.append((event, fields)), "stt")
+        sock = await stages.dial(f"ws://127.0.0.1:{port}/socket")
+        try:
+            assert [event for event, _ in marks] == ["stt_dns", "stt_tcp"]
+            assert marks[0][1]["addresses"] >= 1 and marks[1][1]["family"] == 4
+            assert stages.stage == "tls" and stages.sock is sock
+        finally:
+            sock.close()
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(scenario())
+
+
+def test_a_refused_connection_fails_in_its_tcp_stage(monkeypatch):
+    monkeypatch.undo()
+
+    async def scenario():
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()  # Nothing listens there now.
+        stages = ConnectStages(lambda event, **fields: None, "tts")
+        with pytest.raises(OSError):
+            await stages.dial(f"wss://127.0.0.1:{port}/")
+        assert stages.failed()["stage"] == "tcp"
+
+    asyncio.run(scenario())
+
+
+def test_the_loop_lag_is_the_longest_delay_of_a_short_timer():
+    async def scenario():
+        lag = LoopLag()
+        lag.start()
+        await asyncio.sleep(0.12)
+        time.sleep(0.2)  # The loop is blocked.
+        await asyncio.sleep(0.12)
+        peak = lag.take()
+        await lag.stop()
+        return peak, lag.take()
+
+    peak, after = asyncio.run(scenario())
+    assert 120 <= peak < 400 and after == 0
+
+
+def test_failed_calls_are_kept_for_a_day_newest_first():
+    failures = CallFailures()
+    now = time.time()
+    with patch("bratan_ai.diagnostics.time.time", return_value=now - 25 * 3600):
+        failures.add("stt", call_id="old", side="speaker", reason="stt_deadline", summary="")
+    for number in range(6):
+        failures.add("stt", call_id=str(number), side="dashboard", reason="stt_deadline",
+                     summary="STT: ElevenLabs live")
+    view = failures.view()
+    assert [entry["call_id"] for entry in view["stt"]] == ["5", "4", "3", "2", "1"]
+    assert "tts" not in view

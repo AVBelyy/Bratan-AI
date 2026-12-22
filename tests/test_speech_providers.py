@@ -740,3 +740,41 @@ def test_an_unreachable_provider_check_is_an_error_not_a_refusal(check):
                 await check()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("bounded", [True, False])
+def test_an_eleven_commit_beyond_its_timeout_is_used_only_without_a_ceiling(tmp_path, bounded):
+    """With an upload beside it, a request has no ceiling of its own: a late transcript still
+    counts. With one, the transcript that comes after it is logged as unused."""
+    async def scenario():
+        socket = RealtimeSocket(lambda event: [])
+        socket.events.put_nowait(json.dumps({"message_type": "session_started"}))
+        marks = []
+        stt = ElevenTranscriber(Store(tmp_path), "fixture", lambda e, **f: marks.append((e, f)),
+                                model="scribe_v3_live", tariff=220_000)
+        with (patch("bratan_ai.speech_providers.connect", connected(socket)),
+              patch("bratan_ai.speech_providers.ELEVEN_COMMIT_TIMEOUT", 0.05)):
+            await stt.open()
+            await stt.begin()
+            await stt.append(bytes(3200))
+            loop = asyncio.get_running_loop()
+            loop.call_later(0.15, socket.events.put_nowait, json.dumps(
+                {"message_type": "committed_transcript", "text": "Привет"}))
+            if bounded:
+                with pytest.raises(AppError):
+                    await stt.commit()
+                await asyncio.sleep(0.2)
+                result = None
+            else:
+                result = await stt.commit(bounded=False)
+            await stt.close()
+        return result, marks
+
+    result, marks = asyncio.run(scenario())
+    late = [fields for event, fields in marks if event == "stt_late_result"]
+    if bounded:
+        assert result is None and late[0]["used"] is False
+        assert late[0]["given_up"] == "commit_timeout" and late[0]["chars"] == 6
+        assert not any(event == "stt_live_result" for event, _ in marks)
+    else:
+        assert result == "Привет" and not late

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import threading
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from time import monotonic
@@ -10,6 +11,7 @@ import requests
 from urllib3.exceptions import ProtocolError
 
 from .context import time_zone
+from .diagnostics import diagnostic_token
 from .errors import AppError
 from .google_maps import MAPS_NAMES, GoogleMaps
 from .markup import CitationFilter, without_markup
@@ -33,11 +35,81 @@ HTTP.trust_env = False
 IDLE_SECONDS = 50
 WARM_SECONDS = 20
 pool_used = pool_warmed = 0.0
+# Where each model round's timing line goes: a voice call's own log when it set one, else here.
+ROUND_LOG: ContextVar = ContextVar("round_log", default=None)
+# The first event of a successful response: what its headers said, for the round's timing.
+RESPONSE_HEADERS = "bratan.response_headers"
+ROUND_LOGGER = logging.getLogger("uvicorn.error").getChild("model")
 
 
 @dataclass(frozen=True)
 class ModelResult:
     output: list[dict]
+
+
+@dataclass(frozen=True)
+class RoundTiming:
+    """When one model round's stages ended and what it used, for its trace; no content."""
+
+    data: dict
+
+
+class RoundClock:
+    """One model round's stages, in milliseconds after its request was sent: the response
+    headers (OpenAI's own processing time among them), the first output token, the end."""
+
+    def __init__(self, model):
+        self.model = model
+        self.started = monotonic()
+        self.meta = {}  # From the response's headers event.
+        self.first_token = self.ended = None
+        self.outcome = "pending"
+        self.usage = {}
+
+    def ms(self, at):
+        return None if at is None else round((at - self.started) * 1000)
+
+    def token(self):
+        if self.first_token is None:
+            self.first_token = monotonic()
+
+    def finish(self, outcome, usage=None):
+        if self.ended is None:
+            self.ended, self.outcome = monotonic(), outcome
+        if isinstance(usage, dict):
+            self.usage = {
+                "input_tokens": usage.get("input_tokens"),
+                "cached_tokens": (usage.get("input_tokens_details") or {}).get("cached_tokens"),
+                "output_tokens": usage.get("output_tokens"),
+                "reasoning_tokens": (usage.get("output_tokens_details") or {}).get(
+                    "reasoning_tokens"),
+            }
+
+    def view(self) -> dict:
+        meta = self.meta
+        return {"model": self.model, "outcome": self.outcome, "status": meta.get("status"),
+                "request_id": meta.get("request_id"), "new_connections": meta.get("connections"),
+                "headers_ms": self.ms(meta.get("headers_at")), "server_ms": meta.get("server_ms"),
+                "first_token_ms": self.ms(self.first_token),
+                "done_ms": self.ms(self.ended or monotonic()), **self.usage}
+
+    @staticmethod
+    def summary(view) -> str:
+        """The round's stages on one line, for its trace."""
+        def seconds(ms):
+            return "–" if ms is None else f"{ms / 1000:.2f} s"
+
+        server = f" (OpenAI {seconds(view['server_ms'])})" if view["server_ms"] is not None else ""
+        return (f"headers {seconds(view['headers_ms'])}{server}, first token "
+                f"{seconds(view['first_token_ms'])}, done {seconds(view['done_ms'])}")
+
+    def log(self):
+        fields = self.view()
+        if (mark := ROUND_LOG.get()) is not None:
+            mark("agent_round", **fields)
+        else:
+            ROUND_LOGGER.info("model event=round%s",
+                              "".join(f" {key}={value}" for key, value in fields.items()))
 
 
 def readable(output: list[dict]) -> list[dict]:
@@ -80,13 +152,30 @@ def refresh_pool():
     pool_used = monotonic()
 
 
+def pool_connections(url: str) -> int | None:
+    """How many connections the keep-alive pool has opened so far."""
+    try:
+        pools = HTTP.get_adapter(url).poolmanager.pools
+        return sum(pools[key].num_connections for key in pools.keys())
+    except (AttributeError, KeyError, TypeError):
+        return None
+
+
 def post_openai(url: str, key: str, *, headers=None, **options) -> requests.Response:
-    """POST to OpenAI on the shared keep-alive pool."""
+    """POST to OpenAI on the shared keep-alive pool. The response's new_connections says how
+    many connections the pool opened meanwhile: 0 for a reused one (approximate while other
+    requests run beside it)."""
     refresh_pool()
     for attempt in range(2):
+        opened = pool_connections(url)
         try:
-            return HTTP.post(url, headers={"Authorization": f"Bearer {key}", **(headers or {})},
-                             allow_redirects=False, **options)
+            response = HTTP.post(url, headers={"Authorization": f"Bearer {key}",
+                                               **(headers or {})},
+                                 allow_redirects=False, **options)
+            now = pool_connections(url)
+            response.new_connections = (None if opened is None or now is None
+                                        else max(0, now - opened))
+            return response
         except requests.ConnectionError as error:
             # A pooled connection closed by the server fails before the request reaches it.
             if attempt or not (error.args and isinstance(error.args[0], ProtocolError)):
@@ -369,6 +458,7 @@ class OpenAIProvider:
         receipt = self.store.reserve(IMAGE_CALL_HOLD if has_image else CALL_HOLD, model=model)
         if debug:
             yield DebugFrame("OpenAI Responses request", body)
+        clock = RoundClock(model)
         events = EventStream(self._events(key, body))
         citations = CitationFilter()
         settled = False
@@ -379,6 +469,9 @@ class OpenAIProvider:
                 # This model has no explicit prompt caching: send the same context without it.
                 self.uncached_models.add(model)
                 events.stop()
+                clock.finish("cache_options_rejected")
+                clock.log()
+                clock = RoundClock(model)
                 if maps_content:
                     # The provider rejected this request before generation. Do not leave a
                     # one-cent reservation outstanding or resend the raw Maps output.
@@ -395,22 +488,32 @@ class OpenAIProvider:
                 event = await events.next()
             while event is not None:
                 kind = event.get("type")
+                if kind == RESPONSE_HEADERS:
+                    clock.meta.update(event["meta"])
+                    event = await events.next()
+                    continue
                 if kind == "response.output_text.delta":
+                    clock.token()
                     if text := citations.feed(event["delta"]):
                         yield text
                     event = await events.next()
                     continue
                 if kind not in {"response.completed", "response.incomplete", "response.failed"}:
                     if kind == "error":
+                        clock.finish("error")
                         raise AppError("OpenAI stopped the response.", 502)
+                    if kind == "response.function_call_arguments.delta":
+                        clock.token()
                     event = await events.next()
                     continue
                 response = event["response"]
+                clock.finish(kind.removeprefix("response."), response.get("usage"))
                 if usage := response.get("usage"):
                     # OpenAI prices the model that answered, which may be a dated snapshot.
                     self._settle_text(receipt, usage, response.get("model") or model)
                     settled = True
                     self.cache.note(body)
+                yield RoundTiming(clock.view())
                 if kind == "response.completed":
                     if text := citations.flush():
                         yield text
@@ -422,16 +525,22 @@ class OpenAIProvider:
                     raise AppError("The response hit its output limit: raise the reply limit in "
                                    "Settings → Models, or ask for less.", 502)
                 raise AppError("OpenAI could not complete the response.", 502)
+            clock.finish("ended_early")
             raise AppError("OpenAI ended the connection before completing the response.", 502)
         except (asyncio.CancelledError, GeneratorExit):
+            clock.finish("abandoned")
             if not settled:
                 # Abandoned requests (speculative voice turns) are routine: OpenAI reports nothing
                 # for them, so the prompt they sent is estimated at the uncached rate instead of
                 # keeping the one-cent reservation, and shown as an estimate.
                 self.store.settle(receipt, size // 4, 0, 0, 0, model, estimated=True)
             raise
+        except Exception:
+            clock.finish("failed")
+            raise
         finally:
             events.stop()
+            clock.log()
 
     async def renew_cache(self, body: dict) -> None:
         """Send one prompt-cache renewal; what OpenAI reports is charged to no conversation."""
@@ -460,6 +569,7 @@ class OpenAIProvider:
 
     @staticmethod
     def _events(key: str, body: dict):
+        """The response's events, after a RESPONSE_HEADERS event when it succeeded."""
         try:
             with post_responses(key, body) as response:
                 if (response.status_code == 400 and "prompt_cache_options" in body
@@ -473,6 +583,14 @@ class OpenAIProvider:
                         429: "OpenAI reached a rate, credit, or spend limit.",
                     }.get(response.status_code, "OpenAI rejected the request.")
                     raise AppError(message, 502)
+                headers = getattr(response, "headers", None) or {}
+                server_ms = str(headers.get("openai-processing-ms", ""))
+                yield {"type": RESPONSE_HEADERS, "meta": {
+                    "headers_at": monotonic(), "status": response.status_code,
+                    "server_ms": int(server_ms) if server_ms.isdigit() else None,
+                    "request_id": diagnostic_token(headers.get("x-request-id")),
+                    "connections": getattr(response, "new_connections", None),
+                }}
                 for line in response.iter_lines(chunk_size=128):
                     if line.startswith(b"data: ") and line != b"data: [DONE]":
                         yield json.loads(line[6:])

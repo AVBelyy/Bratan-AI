@@ -49,6 +49,7 @@ async def overview(request: Request) -> Response:
         "speech_keys": {provider: app.store.has_speech_key(provider)
                         for provider in app.store.speech_vaults},
         "speech_health": app.speech_health.view(),
+        "call_failures": app.call_failures.view(),
         "usage": app.store.usage(),
         "costs": costs_view(app),
         "wake_clips": app.satellites.clips.count() if app.satellites.clips else 0,

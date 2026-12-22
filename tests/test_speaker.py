@@ -16,7 +16,7 @@ from bratan_ai import speech_check
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.provider import ModelResult
-from bratan_ai.speech import Notice
+from bratan_ai.speech import Notice, Transcript
 from bratan_ai.voice_session import MAX_REQUEST_BLOCKS, MIC_BLOCK, TurnDetector, VoiceSession
 from bratan_ai.web import create_app
 from starlette.websockets import WebSocketState
@@ -335,11 +335,18 @@ def test_two_household_turns_stream_replies_and_ignore_echo(tmp_path, caplog):
             timing = next(frame for frame in trace if frame["label"] == "Voice turn timing")
             assert timing["data"]["outcome"] == "answered"
             assert timing["data"]["stt"] == "live"
+            # The trace names its call, and the call's log names the thread and the turn.
+            assert timing["data"]["call_id"] == "0123456789abcdef"
+            assert timing["data"]["call_turn"] == 1
+            assert timing["data"]["summary"][0].startswith("STT: OpenAI live, transcript at ")
+            assert type(timing["data"]["loop_lag_ms"]) is int
+            return f"thread_id={threads[0]['id']} turn_id={first_turn}"
 
     with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
-        asyncio.run(scenario())
+        saved_line = asyncio.run(scenario())
     events = [r.getMessage() for r in caplog.records if r.name == "uvicorn.error.voice"]
     assert all("call=0123456789abcdef" in line for line in events)
+    assert any("event=turn_saved" in line and saved_line in line for line in events)
     for number in (1, 2):
         names = [line.split("event=")[1].split()[0] for line in events if f"turn={number} " in line]
         # Speculative steps run concurrently with listening, so only their own order is fixed.
@@ -1875,10 +1882,188 @@ def test_a_transcription_that_never_ends_fails_at_its_deadline(tmp_path, caplog)
                 socket.put(command="stop")
                 await call
             assert not spoken
+            # Settings shows the call: it has no chat.
+            failure, = runtime.call_failures.view()["stt"]
+            assert failure["reason"] == "stt_deadline" and failure["side"] == "speaker"
+            assert failure["summary"].startswith(
+                "STT: ElevenLabs live, no transcript in 0.1 s, OpenAI upload beside it, "
+                "no transcript by its deadline at 0.3 s")
 
     with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
         asyncio.run(scenario())
     assert logged(caplog, "stt_hedge") and logged(caplog, "stt_deadline", provider="elevenlabs")
+    assert logged(caplog, "turn_summary", outcome="stt_failed", reason="stt_deadline")
+
+
+def test_a_late_elevenlabs_transcript_beats_a_slower_upload(tmp_path, caplog):
+    """Dec 22, 12:52: ElevenLabs answered 2.7 s into a commit whose timeout was 1.9 s, and the
+    upload beside it took 9.2 s, so the deadline ended the call. Now the request runs on beside
+    the upload, and the first transcript wins."""
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            eleven_session(runtime)
+            upstream = eleven_upstream(0.6, text="Привет от ElevenLabs")
+
+            async def transcribe(*args, **kwargs):
+                await asyncio.sleep(0.9)
+                return Transcript("Привет от OpenAI", 600)
+
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            _, Speech, _, _ = services([])
+            with (
+                patch("bratan_ai.speech_providers.connect", connected(upstream)),
+                patch("bratan_ai.speech_providers.ELEVEN_COMMIT_TIMEOUT", 0.2),
+                patch("bratan_ai.speech_providers.ELEVEN_BACKLOG_TIMEOUT", 0),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", AsyncMock(side_effect=transcribe)),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                await socket.event("ready")
+                await wait_for(lambda: session.stt is not None and session.stt.available)
+                socket.speak()
+                heard = (await socket.event("input"))["text"]
+                await socket.event("audio_end")
+                await wait_for(lambda: logged(caplog, "stt_hedge_loser"))
+                socket.put(command="stop")
+                await call
+            assert heard == "Привет от ElevenLabs"
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert logged(caplog, "stt_hedge", provider="elevenlabs", after_ms=160)
+    assert logged(caplog, "stt_hedge_result", winner="elevenlabs")
+    assert logged(caplog, "stt_hedge_loser", provider="openai", outcome="discarded",
+                  micro_usd=600)
+    assert logged(caplog, "stt_final", mode="live", provider="elevenlabs")
+    assert not logged(caplog, "stt_unavailable", reason="commit_timeout")
+
+
+def slowly(socket, seconds=None):
+    """A connect() that returns socket after seconds, or never."""
+    async def connect(*args, **kwargs):
+        if seconds is None:
+            await asyncio.Event().wait()
+        await asyncio.sleep(seconds)
+        return socket
+    return connect
+
+
+def test_inworld_has_its_limit_from_the_replys_first_text(tmp_path, caplog):
+    """Dec 22, 12:42: Inworld gave up 2 s into connecting, 12 s before the agent's first text,
+    and OpenAI said the reply. Its limit now starts when there is text to say."""
+    from test_speech_providers import inworld_socket
+
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            inworld_session(runtime)
+            model = SlowModel()
+            runtime.provider = model
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, spoken = services(["Привет"])
+            with (
+                patch("bratan_ai.speech_providers.connect", slowly(inworld_socket(), 0.4)),
+                patch("bratan_ai.speech_providers.INWORLD_CONNECT_TIMEOUT", 0.2),
+                patch("bratan_ai.voice_session.INWORLD_CONNECT_TIMEOUT", 0.2),
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                await wait_for(lambda: logged(caplog, "tts_context_created"))
+                model.release.set()
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            assert not spoken and socket.audio  # Inworld said it.
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert not logged(caplog, "tts_fallback") and not logged(caplog, "tts_hedge")
+
+
+def test_openai_says_the_reply_when_it_connects_before_a_slow_inworld(tmp_path, caplog):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            inworld_session(runtime)
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, spoken = services(["Привет"])
+            with (
+                patch("bratan_ai.speech_providers.connect", slowly(None)),
+                patch("bratan_ai.voice_session.TTS_HEDGE", 0.05),
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            assert " ".join(spoken) == DEMO_REPLY
+            thread, = runtime.journal.list(HOUSEHOLD)
+            turn = runtime.journal.page(thread["id"], HOUSEHOLD)["turns"][0]["id"]
+            trace = runtime.journal.trace(thread["id"], turn, HOUSEHOLD)
+            timing = next(frame for frame in trace if frame["label"] == "Voice turn timing")
+            return timing["data"]["summary"]
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        summary = asyncio.run(scenario())
+    assert logged(caplog, "tts_hedge", provider="inworld", after_ms=50)
+    assert logged(caplog, "tts_hedge_result", winner="openai")
+    assert logged(caplog, "tts_connect_cancelled", provider="inworld")
+    assert summary[1] == ("TTS: Inworld, not connected 0.1 s after the first text → "
+                          "OpenAI beside it, used")
+
+
+def test_without_the_fallback_inworld_gives_up_after_the_first_text(tmp_path, caplog):
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            inworld_session(runtime, tts_openai_fallback=0)
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            Transcriber, Speech, transcribers, spoken = services(["Привет"])
+            with (
+                patch("bratan_ai.speech_providers.connect", slowly(None)),
+                patch("bratan_ai.voice_session.INWORLD_CONNECT_TIMEOUT", 0.2),
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                assert await socket.event("error") == (
+                    "The voice service could not finish the reply.")
+                socket.put(command="stop")
+                await call
+            assert not spoken
+            failure, = runtime.call_failures.view()["tts"]
+            assert failure["reason"] == "no_audio"
+            assert failure["summary"] == ("TTS: Inworld, not connected 0.2 s after the first "
+                                          "text, given up, failed")
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert logged(caplog, "tts_connect_limit", provider="inworld", after_ms=200)
+    assert logged(caplog, "tts_failed", provider="inworld")
 
 
 def test_a_paused_inworld_says_replies_with_openai(tmp_path, caplog):
@@ -2024,3 +2209,37 @@ def test_the_reply_left_playing_starts_no_turn(tmp_path, caplog, speech_blocks):
     with caplog.at_level(logging.INFO):
         asyncio.run(scenario())
     assert "event=reply_echo tail_ms=150 quiet_ms=0 mask_ms=510" in caplog.text
+
+
+def test_the_trace_summary_names_each_attempt_of_each_speech_provider():
+    from bratan_ai.voice_session import speech_summary
+
+    # The call's ElevenLabs stream never connected; Inworld gave up in its TLS handshake.
+    trail = [
+        ("stt_provider_fallback", 0, {"reason": "connect:TimeoutError",
+                                      "connect_error": "TimeoutError", "connect_stage": "tls",
+                                      "connect_ms": 1500}),
+        ("stt_commit", 1, {"mode": "upload", "provider": "openai"}),
+        ("stt_final", 1100, {"mode": "upload", "provider": "openai", "ms": 1100}),
+        ("tts_connect_start", 0, {"attempt": "primary", "provider": "inworld"}),
+        ("tts_connect_failed", 2081, {"attempt": "primary", "provider": "inworld",
+                                      "connect_ms": 2081, "stage": "tls",
+                                      "error": "TimeoutError"}),
+        ("tts_connect_start", 12001, {"attempt": "retry", "provider": "openai"}),
+        ("tts_opened", 15006, {"attempt": "retry", "provider": "openai", "connect_ms": 3006}),
+        ("tts_first_audio", 15500, {"attempt": "retry", "provider": "openai", "ms": 420}),
+    ]
+    assert speech_summary(trail) == [
+        "STT: ElevenLabs not connected (TimeoutError in tls, 1.5 s) → OpenAI upload, "
+        "transcript at 1.1 s",
+        "TTS: Inworld, connect failed (TimeoutError in tls, 2.1 s) → OpenAI, connected in "
+        "3.0 s, first audio in 0.4 s",
+    ]
+    # A live commit that failed, and the upload after it.
+    assert speech_summary([
+        ("stt_commit", 0, {"mode": "live", "provider": "elevenlabs"}),
+        ("stt_fallback", 1860, {"reason": "AppError", "provider": "elevenlabs"}),
+        ("stt_provider_fallback", 1860, {"reason": "closed"}),
+        ("stt_commit", 1861, {"mode": "upload", "provider": "openai"}),
+        ("stt_final", 3000, {"provider": "openai", "ms": 3000}),
+    ]) == ["STT: ElevenLabs live, failed (closed) → OpenAI upload, transcript at 3.0 s"]

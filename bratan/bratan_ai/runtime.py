@@ -9,6 +9,7 @@ from time import monotonic
 from starlette.requests import Request
 
 from .costs import Costs
+from .diagnostics import CallFailures
 from .errors import AppError
 from .history import ComputeWorker
 from .home import HomeAssistant
@@ -72,6 +73,7 @@ class Runtime:
     options: Options = Options()
     history_worker: ComputeWorker = field(default_factory=ComputeWorker)
     speech_health: ProviderHealth = field(default_factory=ProviderHealth)
+    call_failures: CallFailures = field(default_factory=CallFailures)
 
 
 def runtime(request: Request) -> Runtime:

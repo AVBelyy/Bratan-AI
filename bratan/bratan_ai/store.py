@@ -697,8 +697,9 @@ class Store:
     def settle_usage(self, receipt: int, model: str, quantities: dict | list[dict], *,
                      billing: str | None = None, tokens: tuple | None = None,
                      unpriced_hold: int | None = None, provider="openai",
-                     component=None) -> None:
-        """Settle normalized measurements with the correct provider's prices."""
+                     component=None) -> int | None:
+        """Settle normalized measurements with the correct provider's prices; returns the cost
+        in micro-USD, or None when they have no price."""
         options = quantities if isinstance(quantities, list) else [quantities]
         options = [{kind: amount for kind, amount in option.items() if amount}
                    for option in options]
@@ -707,7 +708,7 @@ class Store:
             prior = db.execute("SELECT billing,component FROM usage WHERE id=?",
                                (receipt,)).fetchone()
             if not prior:
-                return
+                return None
             component = component or (component_for(billing) if billing else prior["component"])
             component = component or component_for(prior["billing"])
             # A search-model reservation remains web_search even on an estimated token report.
@@ -725,6 +726,7 @@ class Store:
             """, (model, json.dumps(options), billing, cost, unpriced_hold,
                   None if cost is None else source, provider, component, json.dumps(snapshot),
                   input_tokens, output_tokens, cache_read, cache_write, receipt))
+        return cost
 
     def settle_external(self, receipt: int, provider: str, model: str, quantity: dict,
                         cost: int | None, *, billing: str, snapshot=None) -> None:
@@ -753,10 +755,10 @@ class Store:
             billing="text-estimate" if estimated else None)
 
     def settle_transcription(self, receipt: int, model: str, quantities: dict | list[dict], *,
-                             estimated: bool) -> None:
+                             estimated: bool) -> int | None:
         """Record a transcription. Without OpenAI's report it is its measured audio duration."""
-        self.settle_usage(receipt, model, quantities,
-                          billing="transcription-estimate" if estimated else "transcription")
+        return self.settle_usage(receipt, model, quantities,
+                                 billing="transcription-estimate" if estimated else "transcription")
 
     def settle_speech(self, receipt: int, model: str, quantities: dict | list[dict], *,
                       estimated: bool) -> None:

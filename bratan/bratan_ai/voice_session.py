@@ -27,9 +27,10 @@ from uuid import uuid4
 from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
+from .diagnostics import LoopLag
 from .errors import AppError
 from .options import Options
-from .provider import DebugFrame
+from .provider import ROUND_LOG, DebugFrame
 from .speech import (
     SPEECH_RATE,
     Notice,
@@ -41,6 +42,8 @@ from .speech import (
 )
 from .speech_check import DECIDE_MS, Note, SpeechCheck
 from .speech_providers import (
+    INWORLD_CONNECT_TIMEOUT,
+    INWORLD_OPEN_CEILING,
     ElevenTranscriber,
     InworldNativeSpeech,
     InworldSpeech,
@@ -73,6 +76,9 @@ SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException
 # An ElevenLabs request still without a transcript after this share of its own timeout gets an
 # OpenAI upload beside it, and the first transcript wins.
 HEDGE = 0.8
+# Inworld still connecting this long after the reply's first text gets OpenAI beside it, and the
+# first connection to open says the reply.
+TTS_HEDGE = 0.3
 # All of an ElevenLabs transcription, fallback included, ends this long after the tentative end:
 # 4 s, and 0.2 s more for each second of the request (an upload of 20.6 s took 4.5 s).
 STT_DEADLINE = 4
@@ -157,6 +163,122 @@ def stop_command(words):
     choices = "|".join(r"\W+".join(map(re.escape, word.split()))
                        for word in sorted(words, key=len, reverse=True))
     return re.compile(rf"^\W*(?:{choices})(?:\W*(?:{choices}))*\W*$", re.IGNORECASE)
+
+
+# The speech events a turn's trace summarizes (speech_summary).
+TRAIL_EVENTS = frozenset({
+    "stt_commit", "stt_hedge", "stt_hedge_result", "stt_fallback", "stt_provider_fallback",
+    "stt_connect_failed", "stt_deadline", "stt_final",
+    "tts_provider_skipped", "tts_connect_start", "tts_opened", "tts_context_created",
+    "tts_connect_failed", "tts_connect_cancelled", "tts_connect_limit", "tts_hedge",
+    "tts_hedge_result", "tts_segment_failed", "tts_first_audio", "tts_failed",
+    "tts_failed_midstream",
+})
+PROVIDER_NAMES = {"elevenlabs": "ElevenLabs", "openai": "OpenAI", "inworld": "Inworld"}
+STT_MODES = {"live": "live", "eleven_replay": "replay", "upload": "upload"}
+
+
+def seconds(ms) -> str:
+    return f"{ms / 1000:.1f} s" if isinstance(ms, int | float) else "?"
+
+
+def speech_summary(trail) -> list[str]:
+    """A line for each of the turn's speech components: the providers it tried, in order, and how
+    each attempt went, as "TTS: Inworld, connect failed (TimeoutError in tls, 2.0 s) → OpenAI,
+    connected in 3.0 s, first audio in 0.4 s"."""
+    stt, tts, tts_steps = [], [], {}
+
+    def failure(fields):
+        return (f"{fields.get('error')} in {fields.get('stage')}, "
+                f"{seconds(fields.get('connect_ms'))}")
+
+    def tts_step(fields, text=None):
+        """The step of the attempt an event belongs to, begun with text if it is new."""
+        attempt = fields.get("attempt") or (tts[-1][0] if tts else "primary")
+        if attempt not in tts_steps:
+            name = PROVIDER_NAMES.get(fields.get("provider"), fields.get("provider"))
+            tts_steps[attempt] = [text or name]
+            tts.append((attempt, tts_steps[attempt]))
+        return tts_steps[attempt]
+
+    hedging = False
+    for event, at, fields in trail:
+        name = PROVIDER_NAMES.get(fields.get("provider"), fields.get("provider"))
+        if event == "stt_commit":
+            if not (hedging and fields.get("mode") == "upload"):
+                stt.append([f"{name} {STT_MODES.get(fields.get('mode'), fields.get('mode'))}"])
+        elif event == "stt_hedge":
+            hedging = True
+            if not stt:
+                stt.append(["ElevenLabs"])
+            stt[-1].append(f"no transcript in {seconds(fields.get('after_ms'))}, "
+                           "OpenAI upload beside it")
+        elif event == "stt_hedge_result":
+            winner = fields.get("winner")
+            if winner == "openai":
+                stt.append(["OpenAI upload answered first"])
+            elif stt:
+                stt[-1].append("ElevenLabs answered first" if winner == "elevenlabs"
+                               else "both failed")
+        elif event == "stt_connect_failed" and stt:
+            stt[-1].append(f"connect failed ({failure(fields)})")
+        elif event == "stt_fallback" and stt:
+            stt[-1].append("failed")
+        elif event == "stt_provider_fallback":
+            reason = str(fields.get("reason") or "")
+            if reason.startswith("blocked:"):
+                stt.append([f"ElevenLabs paused ({reason.removeprefix('blocked:')})"])
+            elif reason.startswith("connect:"):
+                detail = (f"{fields.get('connect_error')} in {fields.get('connect_stage')}, "
+                          f"{seconds(fields.get('connect_ms'))}" if fields.get("connect_stage")
+                          else reason.removeprefix("connect:"))
+                stt.append([f"ElevenLabs not connected ({detail})"])
+            elif stt and stt[-1][-1] == "failed":
+                stt[-1][-1] = f"failed ({reason})"
+            elif reason != "live_failed" or not stt:
+                stt.append([f"ElevenLabs failed ({reason})"])
+        elif event == "stt_deadline" and stt:
+            stt[-1].append(f"no transcript by its deadline at {seconds(at)}")
+        elif event == "stt_final" and stt:
+            stt[-1].append(f"transcript at {seconds(fields.get('ms'))}")
+        elif event == "tts_provider_skipped":
+            tts_step(fields, f"{name} paused ({fields.get('reason')})")
+        elif event == "tts_connect_start":
+            tts_step(fields, f"{name} beside it" if fields.get("attempt") == "hedge" else None)
+        elif event == "tts_hedge":
+            tts_step(fields).append(f"not connected {seconds(fields.get('after_ms'))} after "
+                                    "the first text")
+        elif event == "tts_connect_limit":
+            tts_step(fields).append(f"not connected {seconds(fields.get('after_ms'))} after "
+                                    "the first text, given up")
+        elif event == "tts_hedge_result":
+            winner = fields.get("winner")
+            if winner == "openai":
+                tts_step({"attempt": "hedge"}, "OpenAI beside it").append("used")
+            elif winner == "inworld":
+                tts_step({"attempt": "primary", "provider": "inworld"}).append("used")
+            elif tts:
+                tts[-1][1].append("neither connected")
+        elif (event == "tts_context_created"
+              or event == "tts_opened" and fields.get("provider") == "openai"):
+            tts_step(fields).append(f"connected in {seconds(fields.get('connect_ms'))}")
+        elif event == "tts_connect_failed":
+            tts_step(fields).append(f"connect failed ({failure(fields)})")
+        elif event == "tts_connect_cancelled" and fields.get("attempt") == "hedge":
+            tts_step(fields).append("cancelled")
+        elif event == "tts_segment_failed":
+            tts_step(fields).append(f"failed ({fields.get('error')})")
+        elif event == "tts_first_audio":
+            tts_step(fields).append(f"first audio in {seconds(fields.get('ms'))}")
+        elif event in ("tts_failed", "tts_failed_midstream") and tts:
+            tts_step(fields).append("failed mid-reply" if event == "tts_failed_midstream"
+                                    else "failed")
+    lines = []
+    if stt:
+        lines.append("STT: " + " → ".join(", ".join(step) for step in stt))
+    if tts:
+        lines.append("TTS: " + " → ".join(", ".join(steps) for _, steps in tts))
+    return lines
 
 
 class TurnDetector:
@@ -311,6 +433,10 @@ class Speculation:
         self.session, self.key, self.generation = session, key, generation
         self.audio = audio
         self.live = live
+        self.started = monotonic()
+        self.call_turn = session.turn_number
+        # Its speech events, for the turn trace's summary: (event, ms after it began, fields).
+        self.trail = []
         # Shared by every speculation of the utterance: what it uploaded, for its turn summary.
         self.stats = session.turn_stats
         self.abandoned = None
@@ -319,6 +445,7 @@ class Speculation:
         self.stt_provider = session.stt_provider
         self.stt_model = session.active_stt_model
         self.hedge = None  # An upload begun beside a slow ElevenLabs request.
+        self.hedge_lost = False  # ElevenLabs answered first: the upload's transcript is unused.
         self.tts_provider = session.tts_provider
         self.tts_model = session.active_tts_model
         if (self.tts_provider == "inworld" and session.tts_openai_fallback
@@ -340,11 +467,12 @@ class Speculation:
         self.answering = asyncio.Event()
         if self.tts_provider == "inworld":
             adapter = InworldNativeSpeech if self.tts_native else InworldSpeech
+            # It opens long before the reply's first text, which starts its limit (speak()).
             self.speech = adapter(
                 session.app.store, session.inworld_key, self.mark_tts,
                 voice=session.inworld_voice, model=self.tts_model,
                 snapshot=session.inworld_price, max_seconds=session.options.reply_speech_seconds,
-                health=session.health,
+                health=session.health, connect_timeout=INWORLD_OPEN_CEILING,
             )
         else:
             self.speech = SpeechStream(session.app.store, key, self.mark_tts, session.reply_voice,
@@ -354,6 +482,8 @@ class Speculation:
         self.task = asyncio.create_task(self.run())
 
     def mark(self, event, **fields):
+        if event in TRAIL_EVENTS:
+            self.trail.append((event, round((monotonic() - self.started) * 1000), fields))
         self.session.mark(event, gen=self.generation, **fields)
 
     def mark_tts(self, event, *, attempt="primary", **fields):
@@ -396,7 +526,8 @@ class Speculation:
                       provider=self.stt_provider, model=self.stt_model)
             try:
                 if self.stt_provider == "elevenlabs":
-                    return await self.hedged(session.stt.commit(), session.stt.commit_timeout())
+                    return await self.hedged(session.stt.commit(bounded=self.bounded),
+                                             session.stt.commit_timeout())
                 return await session.stt.commit()
             except AppError as error:
                 if not can_fallback(error):
@@ -435,7 +566,7 @@ class Speculation:
                     return await self.hedged(eleven_replay(
                         session.app.store, session.eleven_key, self.audio, self.mark,
                         model=self.stt_model, snapshot=session.eleven_price,
-                        health=session.health,
+                        health=session.health, bounded=self.bounded,
                     ), eleven_request_timeout(self.seconds, connecting=True))
                 except SPEECH_ERRORS as error:
                     if not session.stt_openai_fallback or not can_fallback(error):
@@ -445,18 +576,26 @@ class Speculation:
                               provider=self.stt_provider, model=self.stt_model)
             if not session.stt_openai_fallback:
                 raise AppError("ElevenLabs transcription is unavailable.", 502)
+            connected = getattr(stt, "connect_failure", None) or {}
             self.mark("stt_provider_fallback", source="elevenlabs", target="openai",
                       model=session.upload_stt_model,
-                      reason=f"blocked:{blocked['code']}" if blocked else failure or "live_failed")
+                      reason=f"blocked:{blocked['code']}" if blocked else failure or "live_failed",
+                      **{f"connect_{key}": value for key, value in connected.items()})
             self.stt_mode = "upload_after_live_failure" if self.stt_mode != "upload" else "upload"
         self.stt_provider, self.stt_model = "openai", session.upload_stt_model
         # An upload begun beside the failed request has its answer, or its failure.
         return await asyncio.shield(self.hedge or self.upload())
 
-    def upload(self) -> asyncio.Future:
+    @property
+    def bounded(self) -> bool:
+        """Whether an ElevenLabs request keeps its own timeout. With the fallback on, a slow one
+        gets an upload beside it instead, and the deadline ends both."""
+        return not self.session.stt_openai_fallback
+
+    def upload(self, *, beside=False) -> asyncio.Future:
         """The whole request to OpenAI's upload model. A sent upload runs to the end and OpenAI
-        bills it, even when resumed speech abandons this speculation first. What it heard then is
-        logged, not used."""
+        bills it, even when resumed speech abandons this speculation first, or ElevenLabs answers
+        before an upload beside it. What it heard then is logged, not used."""
         session = self.session
         audio_ms = len(self.audio) * 500 // MIC_RATE
         self.mark("stt_commit", mode="upload", audio_ms=audio_ms,
@@ -466,14 +605,16 @@ class Speculation:
         started = monotonic()
         upload = asyncio.ensure_future(transcribe(
             session.app.store, self.key, self.audio, MIC_RATE, model=session.upload_stt_model))
-        upload.add_done_callback(lambda done: self.heard_late(done, started))
+        upload.add_done_callback(lambda done: self.heard_late(done, started, beside))
         return upload
 
     async def hedged(self, request, timeout: float) -> str:
         """An ElevenLabs request's transcript. With the fallback on, a request still unanswered
-        after HEDGE of its timeout gets an upload beside it: the first transcript wins, and the
-        other's failure waits for the one left."""
+        after HEDGE of its timeout gets an upload beside it. Neither gives the other up: the
+        first transcript wins, and the deadline ends both."""
         primary = asyncio.ensure_future(request)
+        started = monotonic()
+        winner = None
         try:
             if not self.session.stt_openai_fallback:
                 return await primary
@@ -482,21 +623,30 @@ class Speculation:
                 return primary.result()
             self.mark("stt_hedge", provider=self.stt_provider, model=self.stt_model,
                       after_ms=round(HEDGE * timeout * 1000))
-            self.hedge = self.upload()
-            done, _ = await asyncio.wait({primary, self.hedge},
-                                         return_when=asyncio.FIRST_COMPLETED)
-            if primary in done and primary.exception() is None:
-                return primary.result()  # The upload still runs to its end, unused.
-            if self.hedge in done and self.hedge.exception() is not None:
-                return await primary
-            transcript = await asyncio.shield(self.hedge)
-            self.stt_provider, self.stt_model = "openai", self.session.upload_stt_model
-            self.stt_mode = "upload_after_live_failure"
-            return transcript
+            hedge = self.hedge = self.upload(beside=True)
+            waiting = {primary, hedge}
+            while waiting:
+                done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                if primary in done and primary.exception() is None:
+                    winner, self.hedge_lost = "elevenlabs", True  # The upload runs on, unused.
+                    return primary.result()
+                if hedge in done and hedge.exception() is None:
+                    winner = "openai"
+                    self.stt_provider, self.stt_model = "openai", self.session.upload_stt_model
+                    self.stt_mode = "upload_after_live_failure"
+                    return hedge.result()
+            winner = "none"
+            return primary.result()  # Its failure; the caller then reports the upload's.
         finally:
+            if winner is not None:
+                self.mark("stt_hedge_result", winner=winner,
+                          ms=round((monotonic() - started) * 1000))
             if not primary.done():
                 primary.cancel()
                 await asyncio.gather(primary, return_exceptions=True)
+                if winner == "openai":
+                    self.mark("stt_hedge_loser", provider="elevenlabs", outcome="cancelled",
+                              ms=round((monotonic() - started) * 1000))
 
     async def replay_on(self, stt):
         """The whole request on the session's stream that has heard none of it, once open."""
@@ -513,16 +663,23 @@ class Speculation:
         except asyncio.CancelledError:
             stt.fail("request_cancelled")  # Part of a request reached it: it takes no other.
             raise
-        return await stt.commit()
+        return await stt.commit(bounded=self.bounded)
 
-    def heard_late(self, upload, started):
-        """Log what an upload heard if this speculation was abandoned before it returned."""
+    def heard_late(self, upload, started, beside):
+        """Log an upload that nothing used: the losing side of a hedge, or one this speculation
+        was abandoned before. Its cost is what the usage record holds for it."""
         if upload.cancelled():
             return
         error = upload.exception()  # Retrieved here too: an abandoned upload has no waiter.
-        if self.abandoned is not None and error is None:
-            self.mark("stt_late_result", mode="upload", chars=len(upload.result()),
-                      ms=round((monotonic() - started) * 1000))
+        fields = {} if error else {"chars": len(upload.result())}
+        fields["ms"] = round((monotonic() - started) * 1000)
+        if error is None:
+            fields["micro_usd"] = getattr(upload.result(), "micro_usd", None)
+        if beside and self.hedge_lost:
+            self.mark("stt_hedge_loser", provider="openai",
+                      outcome="failed" if error else "discarded", **fields)
+        elif self.abandoned is not None and error is None:
+            self.mark("stt_late_result", mode="upload", **fields, used=False)
 
     async def run(self):
         session = self.session
@@ -568,7 +725,12 @@ class Speculation:
             enqueue(text_filter.feed(text))
 
         self.mark("agent_started")
-        self.agent_task = asyncio.create_task(self.session.answer(self.turn, on_delta))
+        # The agent's model rounds log their timing as this call's lines.
+        logging_rounds = ROUND_LOG.set(self.mark)
+        try:
+            self.agent_task = asyncio.create_task(self.session.answer(self.turn, on_delta))
+        finally:
+            ROUND_LOG.reset(logging_rounds)
         self.prepared.set()
         self.answering.set()
         try:
@@ -607,50 +769,56 @@ class Speculation:
         await self.speaker_task
 
     async def speak(self, segments):
-        ended = False
+        ended, backup, rest = False, None, []
         try:
-            await self.opening
-            while True:
-                segment = (await self.speech.next_segment(segments) if self.tts_native
-                           else await segments.get())
-                if segment is None:
-                    ended = True
-                    break
-                if not self.spoken_text:
-                    self.note_synthesis_start()
-                self.spoken_text.append(segment)
-                if (self.tts_provider == "inworld" and isinstance(segment, Notice)
-                        and segment.sample and not self.pcm_bytes
-                        and self.session.tts_openai_fallback):
-                    # OpenAI can translate app notices into the listener's language;
-                    # Inworld is a literal renderer, not an instruction-following model.
-                    raise AppError("Local notice requires language-aware rendering.", 502,
-                                   code="notice_translation")
-                await self.speech.speak(segment, self.emit)
-            if self.tts_provider == "inworld":
-                await self.speech.finish()
-        except SPEECH_ERRORS as error:
-            if self.pcm_bytes:
-                self.speech_failure = "midstream"
-                self.mark_tts("tts_failed_midstream", error=type(error).__name__)
-                return
-            if (not can_fallback(error) or (self.tts_provider == "inworld"
-                                            and not self.session.tts_openai_fallback)):
-                self.speech_failure = (str(error) if isinstance(error, AppError)
-                                       else "The voice service could not finish the reply.")
-                self.mark_tts("tts_failed", error=type(error).__name__)
-                return
-            self.mark_tts("tts_fallback", error=type(error).__name__,
-                          reason=getattr(error, "code", None), target="openai")
-            await self.speech.close()
-            self.tts_provider, self.tts_model = "openai", self.session.tts_model
-            # Native may already have submitted many text fragments without emitting PCM.
-            # Preserve ALL of them, verbatim, on fallback rather than only the last fragment.
-            rest = list(self.spoken_text) if self.tts_native else self.spoken_text[-1:]
-            if getattr(error, "code", None) == "notice_translation":
-                rest = self.spoken_text[-1:]
             try:
-                await self.speak_fallback(rest, None if ended else segments)
+                segment = await self.first_text(segments)
+                backup = await self.connected(segment)
+                if backup is not None:
+                    # OpenAI opened before Inworld: it says the reply from its first text on.
+                    self.note_spoken(segment)
+                    rest = [segment]
+                else:
+                    while segment is not None:
+                        self.note_spoken(segment)
+                        if (self.tts_provider == "inworld" and isinstance(segment, Notice)
+                                and segment.sample and not self.pcm_bytes
+                                and self.session.tts_openai_fallback):
+                            # OpenAI can translate app notices into the listener's language;
+                            # Inworld is a literal renderer, not an instruction-following model.
+                            raise AppError("Local notice requires language-aware rendering.",
+                                           502, code="notice_translation")
+                        await self.speech.speak(segment, self.emit)
+                        segment = (await self.speech.next_segment(segments) if self.tts_native
+                                   else await segments.get())
+                    ended = True
+                    if self.tts_provider == "inworld" and self.spoken_text:
+                        await self.speech.finish()
+                    return
+            except SPEECH_ERRORS as error:
+                code = getattr(error, "code", None)
+                if self.pcm_bytes:
+                    self.speech_failure = "midstream"
+                    self.mark_tts("tts_failed_midstream", error=type(error).__name__)
+                    return
+                if (not can_fallback(error) or code == "no_speech_connection"
+                        or (self.tts_provider == "inworld"
+                            and not self.session.tts_openai_fallback)):
+                    self.speech_failure = (str(error) if isinstance(error, AppError)
+                                           else "The voice service could not finish the reply.")
+                    self.mark_tts("tts_failed", error=type(error).__name__)
+                    return
+                self.mark_tts("tts_fallback", error=type(error).__name__, reason=code,
+                              target="openai")
+                await self.speech.close()
+                # Native may already have submitted many text fragments without emitting PCM.
+                # Preserve ALL of them, verbatim, on fallback rather than only the last fragment.
+                rest = list(self.spoken_text) if self.tts_native else self.spoken_text[-1:]
+                if code == "notice_translation":
+                    rest = self.spoken_text[-1:]
+            self.tts_provider, self.tts_model = "openai", self.session.tts_model
+            try:
+                await self.speak_fallback(rest, None if ended else segments, backup)
             except SPEECH_ERRORS as fallback:
                 self.speech_failure = (
                     str(fallback) if isinstance(fallback, AppError)
@@ -658,21 +826,124 @@ class Speculation:
                 )
                 self.mark("tts_failed", error=type(fallback).__name__)
         finally:
+            if not self.opening.done():
+                self.opening.cancel()  # Nothing is left for it to say.
+                await asyncio.gather(self.opening, return_exceptions=True)
             await self.speech.close()
             self.pcm.put_nowait(None)
 
-    async def speak_fallback(self, rest, segments):
+    def note_spoken(self, segment):
+        if not self.spoken_text:
+            self.note_synthesis_start()
+        self.spoken_text.append(segment)
+
+    async def first_text(self, segments):
+        """The reply's first text, or None for a reply without any. A speech connection that
+        fails before it raises at once, so the fallback opens while the agent still writes."""
+        text = asyncio.ensure_future(segments.get())
+        try:
+            await asyncio.wait({text, self.opening}, return_when=asyncio.FIRST_COMPLETED)
+            if not text.done():
+                self.opening.result()  # Its failure; an open connection waits for the text.
+            return await text
+        finally:
+            if not text.done():
+                text.cancel()  # The queue keeps a segment that a cancelled get did not take.
+                await asyncio.gather(text, return_exceptions=True)
+
+    async def connected(self, text):
+        """Wait for the reply's speech connection once its first text is ready. Inworld has
+        INWORLD_CONNECT_TIMEOUT from then to open. With the fallback on, OpenAI opens beside it
+        after TTS_HEDGE, and the first to open says the reply: an open OpenAI stream is returned
+        when it was first, None when the primary connection is ready."""
+        if text is None:
+            return None  # Nothing to say: finish() and close() need no open connection.
+        if self.opening.done() or self.tts_provider != "inworld":
+            await self.opening
+            return None
+        loop = asyncio.get_running_loop()
+        limit = loop.time() + INWORLD_CONNECT_TIMEOUT
+        if self.session.tts_openai_fallback:
+            done, _ = await asyncio.wait({self.opening}, timeout=TTS_HEDGE)
+            if done:
+                self.opening.result()
+                return None
+            return await self.race(limit)
+        done, _ = await asyncio.wait({self.opening}, timeout=INWORLD_CONNECT_TIMEOUT)
+        if not done:
+            await self.give_up_opening()
+            raise TimeoutError("Inworld did not connect after the reply's first text.")
+        self.opening.result()
+        return None
+
+    async def give_up_opening(self):
+        self.opening.cancel()
+        await asyncio.gather(self.opening, return_exceptions=True)
+        self.mark_tts("tts_connect_limit", after_ms=round(INWORLD_CONNECT_TIMEOUT * 1000))
+
+    async def race(self, limit):
+        """Inworld, still connecting, against an OpenAI connection opened beside it now."""
+        self.mark_tts("tts_hedge", after_ms=round(TTS_HEDGE * 1000), target="openai")
+        loop = asyncio.get_running_loop()
+        started = monotonic()
+
+        def hedge_mark(event, **fields):
+            self.mark(event, attempt="hedge", provider="openai", model=self.session.tts_model,
+                      **fields)
+
+        backup = SpeechStream(self.session.app.store, self.key, hedge_mark,
+                              self.session.reply_voice, model=self.session.tts_model,
+                              max_seconds=self.session.options.reply_speech_seconds)
+        opening_backup = asyncio.ensure_future(backup.open())
+        waiting, winner = {self.opening, opening_backup}, None
+        try:
+            while waiting and winner is None:
+                timeout = max(0, limit - loop.time()) if self.opening in waiting else None
+                done, waiting = await asyncio.wait(waiting, timeout=timeout,
+                                                   return_when=asyncio.FIRST_COMPLETED)
+                if not done:  # Inworld's limit passed; OpenAI may still open.
+                    waiting.discard(self.opening)
+                    await self.give_up_opening()
+                # Inworld first when both opened at once: it is the voice the home chose.
+                for task, name in ((self.opening, "inworld"), (opening_backup, "openai")):
+                    if task in done and task.exception() is None:
+                        winner = name
+                        break
+            self.mark_tts("tts_hedge_result", winner=winner or "none",
+                          ms=round((monotonic() - started) * 1000))
+            if winner is None:
+                raise AppError("The voice service could not connect.", 502,
+                               code="no_speech_connection")
+            if winner == "inworld":
+                return None
+            self.tts_provider, self.tts_model = "openai", self.session.tts_model
+            return backup
+        finally:
+            if winner != "openai":
+                opening_backup.cancel()
+                await asyncio.gather(opening_backup, return_exceptions=True)
+                await backup.close()
+            elif not self.opening.done():
+                self.opening.cancel()
+                await asyncio.gather(self.opening, return_exceptions=True)
+
+    async def speak_fallback(self, rest, segments, speech=None):
         """OpenAI says the parts the primary provider left unsaid, then the rest of the reply as
         it streams in, without waiting for its end. Native fragments are put into sentences
-        again; the app's notices stay whole, said in the listener's language."""
+        again; the app's notices stay whole, said in the listener's language. An OpenAI stream
+        that already opened beside the primary one is used as it is."""
         def retry_mark(event, **fields):
             self.mark_tts(event, attempt="retry", **fields)
 
         chunker = SentenceChunker() if self.tts_native else None
-        self.speech = SpeechStream(self.session.app.store, self.key, retry_mark,
-                                   self.session.reply_voice, model=self.session.tts_model,
-                                   max_seconds=self.session.options.reply_speech_seconds)
-        await self.speech.open()  # While the agent is still writing.
+        if speech is not None:
+            await self.speech.close()
+            self.speech = speech
+        else:
+            self.speech = SpeechStream(self.session.app.store, self.key, retry_mark,
+                                       self.session.reply_voice, model=self.session.tts_model,
+                                       max_seconds=self.session.options.reply_speech_seconds)
+            await self.speech.open()  # While the agent is still writing.
 
         async def say(pieces):
             for piece in pieces:
@@ -692,9 +963,7 @@ class Speculation:
         for part in rest:
             await add(part)
         while segments is not None and (segment := await segments.get()) is not None:
-            if not self.spoken_text:
-                self.note_synthesis_start()
-            self.spoken_text.append(segment)
+            self.note_spoken(segment)
             await add(segment)
         await say(chunker.flush() if chunker is not None else [])
 
@@ -907,6 +1176,7 @@ class VoiceSession(VoiceConversation):
         self.ready_at = None
         self.first_onset_ms = None
         self.turn_stats = new_turn_stats()
+        self.lag = LoopLag()
 
     def external_key(self, provider):
         try:
@@ -1128,7 +1398,14 @@ class VoiceSession(VoiceConversation):
         self.note_speech_stats(utterance, "confirmed")
         if speculation.transcript is None:
             # Re-raise the transcription error from the speculation.
-            await asyncio.gather(speculation.task)
+            try:
+                await asyncio.gather(speculation.task)
+            except Exception as error:
+                reason = speculation.abandoned or type(error).__name__
+                self.speech_failed("stt", speculation, reason)
+                self.end_turn("stt_failed", reason=reason, loop_lag_ms=self.lag.take(),
+                              **self.turn_timing(speculation), **speculation.stats)
+                raise
         if not speculation.transcript:
             utterance.speculation = None
             await speculation.cancel("no_speech")
@@ -1210,6 +1487,7 @@ class VoiceSession(VoiceConversation):
         self.turn_number += 1
         self.timeline, self.counts = {}, Counter()
         self.turn_stats = new_turn_stats()
+        self.lag.take()  # Each turn's summary has the largest lag since its speech began.
         self.mark("speech_started", rms=round(detector.onset_level), floor=round(detector.noise),
                   **check)
         if self.first_onset_ms is None and self.ready_at is not None:
@@ -1303,7 +1581,22 @@ class VoiceSession(VoiceConversation):
     async def conclude(self, speculation, finisher, outcome):
         await asyncio.gather(asyncio.shield(finisher), return_exceptions=True)
         timing = self.summarize(speculation, outcome)
-        await self.capture(speculation.turn, DebugFrame("Voice turn timing", timing).view())
+        if outcome == "not_delivered":
+            self.speech_failed("tts", speculation, "no_audio")
+        frame = {"summary": speech_summary(speculation.trail), "call_id": self.call_id,
+                 "call_turn": speculation.call_turn, **timing}
+        await self.capture(speculation.turn, DebugFrame("Voice turn timing", frame).view())
+
+    def speech_failed(self, route, speculation, reason):
+        """A turn that speech left without an answer, for Settings: it has no chat to show it."""
+        failures = getattr(self.app, "call_failures", None)
+        if failures is None:
+            return
+        prefix = route.upper() + ": "
+        summary = next((line for line in speech_summary(speculation.trail)
+                        if line.startswith(prefix)), "")
+        failures.add(route, call_id=self.call_id, reason=reason, summary=summary,
+                     side="speaker" if self.household else "dashboard")
 
     async def save_when_answered(self, speculation):
         turn = speculation.turn
@@ -1317,7 +1610,8 @@ class VoiceSession(VoiceConversation):
                 agent.cancel()
                 await asyncio.gather(agent, return_exceptions=True)
         await self.finish(turn)
-        self.mark("turn_saved", status="complete" if turn.complete else "interrupted")
+        self.mark("turn_saved", status="complete" if turn.complete else "interrupted",
+                  thread_id=turn.thread_id or "none", turn_id=turn.turn_id or "none")
 
     def turn_timing(self, speculation) -> dict:
         """Milestones in milliseconds after the end of the user's speech."""
@@ -1338,8 +1632,8 @@ class VoiceSession(VoiceConversation):
         timing = self.turn_timing(speculation)
         summary = {"outcome": outcome, "ttfu_ms": timing.pop("first_audio_sent_ms", "none"),
                    "cancelled": self.counts["speculation_cancelled"],
-                   "write_waits": self.counts["write_gate_wait"], **speculation.stats,
-                   **timing}
+                   "write_waits": self.counts["write_gate_wait"], "loop_lag_ms": self.lag.take(),
+                   **speculation.stats, **timing}
         self.end_turn(**summary)
         return summary
 
@@ -1432,6 +1726,7 @@ class VoiceSession(VoiceConversation):
             return
         deadline = asyncio.timeout(self.max_seconds)
         warning = asyncio.create_task(self.warn_at_limit())
+        self.lag.start()
         reason = "ended"
         try:
             async with deadline, charged_to(self.spending):
@@ -1457,6 +1752,7 @@ class VoiceSession(VoiceConversation):
             self.mark_closed(reason)
             warning.cancel()
             await asyncio.gather(warning, return_exceptions=True)
+            await self.lag.stop()
             if self.stt_opening is not None and not self.stt_opening.done():
                 self.stt_opening.cancel()
                 await asyncio.gather(self.stt_opening, return_exceptions=True)

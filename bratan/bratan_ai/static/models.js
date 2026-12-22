@@ -112,6 +112,12 @@ function modelHealthText(health, route) {
       " or until these settings change." : "");
 }
 
+// A call this route's speech left without an answer: such calls have no chat to show them in.
+function callFailureText(failure) {
+  const time = new Date(failure.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return "Failed " + failure.side + " call at " + time + ": " + (failure.summary || failure.reason);
+}
+
 function rateText(provider, model, rates) {
   if (!rates.length) return provider === "openai"
     ? "Awaiting reported prices · holds count toward limits"
@@ -223,6 +229,9 @@ function renderModelCards() {
     card.append(row);
     const health = configuration.speech_health?.[provider];
     if (health) card.append(modelNode("p", modelHealthText(health, route), "model-health"));
+    for (const failure of configuration.call_failures?.[component] || []) {
+      card.append(modelNode("p", callFailureText(failure), "model-health"));
+    }
     card.append(...adapter.fields.map(buildModelField), rateControls(component, provider, adapter));
     const fallback = route.fallback;
     if (fallback && !fallback.hide_for?.includes(provider)) {

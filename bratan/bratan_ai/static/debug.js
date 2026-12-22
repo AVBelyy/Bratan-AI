@@ -205,6 +205,9 @@ const BratanDebug = (() => {
         header.append(time);
       }
       card.append(header);
+      // A frame's own one-line summaries, such as which speech providers a turn used.
+      const summary = data && Array.isArray(data.summary) ? data.summary : [];
+      for (const line of summary) if (typeof line === "string") card.append(node("p", "debug-caption", line));
       if (isRequest) {
         const { input, tools, ...settings } = data;
         const delta = requestDelta(previousInput, input);

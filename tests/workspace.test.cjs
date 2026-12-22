@@ -207,6 +207,12 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
     "Awaiting reported prices · holds count toward limits",
     "text input $0.60 · audio output $20.00 per 1M tokens · Costs API (gpt-voice-2026-11-01)",
   ]);
+  // A call that speech left without an answer shows on its route's card in Settings.
+  assert.match(vm.runInContext('callFailureText({at: 1766426400, side: "speaker", ' +
+    'reason: "stt_deadline", summary: "STT: ElevenLabs live, no transcript"})', context),
+    /^Failed speaker call at .+: STT: ElevenLabs live, no transcript$/);
+  assert.match(vm.runInContext('callFailureText({at: 1766426400, side: "dashboard", ' +
+    'reason: "no_audio", summary: ""})', context), /^Failed dashboard call at .+: no_audio$/);
   assert.equal(get("admin-key-status").textContent,
     "Prices read from OpenAI 14 Dec, 19:00 UTC. 1 call waits for its price.");
   assert.deepEqual([get("admin-key-clear").hidden, get("admin-key-panel").hidden], [false, false]);

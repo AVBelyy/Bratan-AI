@@ -5,11 +5,12 @@ import base64
 import json
 from array import array
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from bratan_ai import prompts
 from bratan_ai.assistant import HomeTools, reply
+from bratan_ai.diagnostics import ConnectStages
 from bratan_ai.errors import AppError
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import OpenAIProvider
@@ -395,8 +396,12 @@ def test_speech_stream_raises_when_the_service_rejects_a_segment(tmp_path):
     assert "Private reply text" not in repr(marks)
 
 
-def test_speech_connection_failure_before_transport_is_distinguished(tmp_path):
+def test_speech_connection_failure_before_transport_is_distinguished(tmp_path, monkeypatch):
     marks = []
+
+    async def dialed(self, url):
+        self.observe("dns", addresses=1)
+        self.observe("tcp", family=4)
 
     async def unavailable(*args, **kwargs):
         raise TimeoutError("private error detail")
@@ -406,14 +411,17 @@ def test_speech_connection_failure_before_transport_is_distinguished(tmp_path):
         with patch("bratan_ai.speech.connect", unavailable), pytest.raises(TimeoutError):
             await stream.open()
 
+    monkeypatch.setattr(ConnectStages, "dial", dialed)
     asyncio.run(scenario())
-    assert dict(marks)["tts_connect_failed"]["stage"] == "dns_tcp_tls"
+    assert [event for event, _ in marks][:3] == ["tts_connect_start", "tts_dns", "tts_tcp"]
+    assert dict(marks)["tts_connect_failed"]["stage"] == "tls"
     assert dict(marks)["tts_connect_failed"]["error"] == "TimeoutError"
     assert "private error detail" not in repr(marks)
 
 
 @pytest.mark.parametrize("reject", [True, False])
-def test_speech_connection_logs_actual_upgrade_response_or_timeout(tmp_path, reject):
+def test_speech_connection_logs_actual_upgrade_response_or_timeout(tmp_path, reject, monkeypatch):
+    monkeypatch.undo()  # The real DNS lookup and TCP connection, to a local server.
     marks = []
 
     async def handle(reader, writer):
@@ -444,11 +452,11 @@ def test_speech_connection_logs_actual_upgrade_response_or_timeout(tmp_path, rej
 
     asyncio.run(scenario())
     events = dict(marks)
-    assert "tts_transport_ready" in events
+    assert [event for event, _ in marks][1:4] == ["tts_dns", "tts_tcp", "tts_transport_ready"]
     if reject:
         assert events["tts_upgrade_response"]["status"] == 503
         assert events["tts_upgrade_response"]["request_id"] == "req_fixture"
-        assert events["tts_connect_failed"]["stage"] == "upgrade_response"
+        assert events["tts_connect_failed"]["stage"] == "upgrade"
     else:
         assert "tts_upgrade_response" not in events
         assert events["tts_connect_failed"]["stage"] == "upgrade"
@@ -576,8 +584,9 @@ def test_model_requests_retry_only_a_pooled_connection_the_server_closed(monkeyp
         return PooledResponse()
 
     monkeypatch.setattr(provider.HTTP, "post", post)
-    assert list(OpenAIProvider._events("key", {})) == [
-        {"type": "response.output_text.delta", "delta": "hi"}]
+    headers, *events = OpenAIProvider._events("key", {})
+    assert headers["type"] == provider.RESPONSE_HEADERS and headers["meta"]["status"] == 200
+    assert events == [{"type": "response.output_text.delta", "delta": "hi"}]
     assert attempts == ["Bearer key", "Bearer key"]
 
     attempts.clear()
@@ -641,3 +650,81 @@ def test_a_failed_model_stream_is_raised_on_the_event_loop(tmp_path):
         assert received == ["Част"]
 
     asyncio.run(scenario())
+
+
+class TimedResponse(PooledResponse):
+    headers = {"openai-processing-ms": "310", "x-request-id": "req_fixture123"}
+    new_connections = 1
+
+    def iter_lines(self, chunk_size):
+        yield b'data: {"type": "response.output_text.delta", "delta": "hi"}'
+        yield b'data: ' + json.dumps({"type": "response.completed", "response": {
+            "output": [], "usage": {
+                "input_tokens": 100, "input_tokens_details": {"cached_tokens": 80},
+                "output_tokens": 20, "output_tokens_details": {"reasoning_tokens": 12}}},
+        }).encode()
+
+
+def test_a_model_round_logs_when_each_stage_ended(tmp_path):
+    """The headers (OpenAI's own time among them), the first token and the end, so a slow
+    round shows whether OpenAI or the network took the time."""
+    store = Store(tmp_path)
+    price(store)
+    marks, timings = [], []
+
+    async def scenario():
+        from bratan_ai.provider import ROUND_LOG, RoundTiming
+
+        provider = OpenAIProvider(store)
+        ROUND_LOG.set(lambda event, **fields: marks.append((event, fields)))
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch(
+                "bratan_ai.provider.post_responses", return_value=TimedResponse()):
+            async for event in provider.stream([{"role": "user", "content": "x"}],
+                                               definitions=[]):
+                if isinstance(event, RoundTiming):
+                    timings.append(event.data)
+
+    asyncio.run(scenario())
+    (event, fields), = marks
+    assert event == "agent_round" and timings == [{**fields, "done_ms": timings[0]["done_ms"]}]
+    assert fields["outcome"] == "completed" and fields["status"] == 200
+    assert fields["request_id"] == "req_fixture123" and fields["server_ms"] == 310
+    assert fields["new_connections"] == 1
+    assert 0 <= fields["headers_ms"] <= fields["first_token_ms"] <= fields["done_ms"]
+    assert (fields["input_tokens"], fields["cached_tokens"], fields["output_tokens"],
+            fields["reasoning_tokens"]) == (100, 80, 20, 12)
+
+
+def test_round_timings_reach_the_trace_even_after_a_maps_lookup():
+    """Timings hold no content, so the rounds whose request is kept out of the trace keep them."""
+    from bratan_ai.provider import ModelResult, RoundTiming
+
+    class Provider:
+        async def stream(self, context, allowed, *, debug, definitions):
+            yield RoundTiming({"headers_ms": 400, "server_ms": 300, "first_token_ms": 2100,
+                               "done_ms": 7000})
+            yield ModelResult([])
+
+    class Tools:
+        entities = []
+        has_maps_result = True
+        attachments = []
+        debug_frames = []
+        home = type("Home", (), {"mcp": None})()
+
+        def allowed(self):
+            return set()
+
+        def definitions(self):
+            return []
+
+    async def scenario():
+        with patch("bratan_ai.assistant.turn_context", AsyncMock(return_value=[])):
+            return [value async for kind, value in reply(Provider(), Tools(), [], debug=True)
+                    if kind == "debug"]
+
+    frames = asyncio.run(scenario())
+    timing = next(frame for frame in frames if frame["label"] == "OpenAI round timing")
+    assert timing["data"]["round"] == 1
+    assert timing["data"]["summary"] == [
+        "headers 0.40 s (OpenAI 0.30 s), first token 2.10 s, done 7.00 s"]

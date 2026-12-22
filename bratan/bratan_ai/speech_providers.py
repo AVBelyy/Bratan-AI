@@ -14,6 +14,7 @@ import requests
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosedOK, InvalidStatus, WebSocketException
 
+from .diagnostics import ConnectStages, connection_stats
 from .errors import AppError
 from .rates import SPEECH_METERS, price_row
 from .speech import (
@@ -44,7 +45,10 @@ ELEVEN_BURST = 32000
 ELEVEN_CONNECT_TIMEOUT = 1.5
 ELEVEN_COMMIT_TIMEOUT = 1.5
 ELEVEN_BACKLOG_TIMEOUT = 0.15  # Seconds more per second of backlog.
+# Inworld's limit once the reply's first text is ready. A call opens it at the tentative end of
+# speech, long before that, so there it may take up to INWORLD_OPEN_CEILING.
 INWORLD_CONNECT_TIMEOUT = 2
+INWORLD_OPEN_CEILING = 30
 # Errors that recur on every request until the key, the account or the settings change.
 ELEVEN_ACCOUNT_ERRORS = frozenset({"auth_error", "quota_exceeded", "unaccepted_terms"})
 INWORLD_REFUSALS = {3: "invalid_argument", 5: "not_found", 7: "permission_denied",
@@ -138,6 +142,7 @@ class ElevenTranscriber:
         self.requests = 0  # Requests begun on this stream.
         self.first_partial = False
         self.started = self.commit_at = None
+        self.connect_failure = None  # Where opening the stream failed, for the turn's trace.
 
     @property
     def available(self):
@@ -149,7 +154,7 @@ class ElevenTranscriber:
     def fail(self, reason):
         if self.failure is None:
             self.failure = reason
-            self.log("stt_unavailable", reason=reason)
+            self.log("stt_unavailable", reason=reason, **connection_stats(self.socket))
         if self.pending is not None and not self.pending.done():
             self.pending.set_exception(AppError("ElevenLabs transcription is unavailable.", 502))
             self.pending.exception()
@@ -161,7 +166,7 @@ class ElevenTranscriber:
         raise AppError(message, status)
 
     async def open(self):
-        started = monotonic()
+        stages = ConnectStages(self.log, "stt")
         self.log("stt_connect_start", timeout_ms=round(ELEVEN_CONNECT_TIMEOUT * 1000))
         try:
             if self.snapshot is None:
@@ -172,13 +177,14 @@ class ElevenTranscriber:
                      "commit_strategy": "manual"}
             if self.model.startswith("scribe_v3"):
                 query["multilang_mode"] = "true"
+            url = ELEVEN_SOCKET + "?" + urlencode(query)
             async with asyncio.timeout(ELEVEN_CONNECT_TIMEOUT):
+                await stages.dial(url)
                 try:
                     self.socket = await connect(
-                        ELEVEN_SOCKET + "?" + urlencode(query),
-                        additional_headers={"xi-api-key": self.key}, proxy=None,
+                        url, additional_headers={"xi-api-key": self.key}, proxy=None,
                         open_timeout=ELEVEN_CONNECT_TIMEOUT, close_timeout=0.2,
-                        max_size=1024 * 1024,
+                        max_size=1024 * 1024, **stages.options(),
                     )
                 except InvalidStatus as error:
                     status = error.response.status_code
@@ -197,10 +203,13 @@ class ElevenTranscriber:
             if self.health is not None:
                 self.health.clear("elevenlabs")
             self.reader = asyncio.create_task(self.read())
-            self.log("stt_opened", connect_ms=ms(started),
+            self.log("stt_opened", connect_ms=stages.ms(),
                      session_id=diagnostic_token(event.get("session_id")))
         except SPEECH_ERRORS as error:
-            self.log("stt_connect_failed", connect_ms=ms(started), **error_fields(error))
+            failed = stages.failed()
+            self.connect_failure = {"error": type(error).__name__, "stage": failed["stage"],
+                                    "ms": stages.ms()}
+            self.log("stt_connect_failed", connect_ms=stages.ms(), **failed, **error_fields(error))
             self.fail(f"connect:{type(error).__name__}")
 
     async def read(self):
@@ -217,8 +226,13 @@ class ElevenTranscriber:
                     if not isinstance(transcript, str) or len(transcript) > 6000:
                         self.fail("invalid_transcript")
                         return
-                    self.log("stt_live_result", chars=len(transcript.strip()),
-                             commit_ms=ms(self.commit_at) if self.commit_at is not None else None)
+                    commit_ms = ms(self.commit_at) if self.commit_at is not None else None
+                    if self.failure in ("commit_timeout", "commit_cancelled"):
+                        # The request was given up before its transcript came: it is unused.
+                        self.log("stt_late_result", mode="live", chars=len(transcript.strip()),
+                                 commit_ms=commit_ms, used=False, given_up=self.failure)
+                        return
+                    self.log("stt_live_result", chars=len(transcript.strip()), commit_ms=commit_ms)
                     if self.pending is None or self.pending.done():
                         self.fail("unexpected_commit")
                         return
@@ -286,7 +300,9 @@ class ElevenTranscriber:
     def commit_timeout(self):
         return eleven_request_timeout(self.backlog / (ELEVEN_RATE * 2))
 
-    async def commit(self):
+    async def commit(self, *, bounded=True):
+        """The request's transcript. Unbounded, it waits until the caller gives it up: an OpenAI
+        upload beside a slow request makes its own timeout pointless."""
         if not self.available:
             raise AppError("ElevenLabs transcription is unavailable.", 502)
         self.pending = asyncio.get_running_loop().create_future()
@@ -296,7 +312,7 @@ class ElevenTranscriber:
             pcm = bytes(self.buffer)
             self.buffer.clear()
             await self.send(pcm, commit=True)
-            async with asyncio.timeout(self.commit_timeout()):
+            async with asyncio.timeout(self.commit_timeout() if bounded else None):
                 return await self.pending
         except TimeoutError as error:
             self.fail("commit_timeout")
@@ -322,6 +338,7 @@ class ElevenTranscriber:
 
     async def close(self):
         self.settle()
+        stats = connection_stats(self.socket)  # The healthy line to compare a failure with.
         if self.reader:
             self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)
@@ -332,11 +349,11 @@ class ElevenTranscriber:
             except (OSError, WebSocketException):
                 pass
             self.socket = None
-            self.log("stt_closed")
+            self.log("stt_closed", **stats)
 
 
 async def eleven_replay(store, key, audio, mark, *, model, tariff=None, snapshot=None,
-                        health=None):
+                        health=None, bounded=True):
     """A whole buffered request after speech resumes or a live connection fails."""
     stt = ElevenTranscriber(store, key, mark, model=model, tariff=tariff, snapshot=snapshot,
                             health=health)
@@ -346,7 +363,7 @@ async def eleven_replay(store, key, audio, mark, *, model, tariff=None, snapshot
             raise AppError("ElevenLabs transcription is unavailable.", 502)
         await stt.begin()
         await stt.append(audio)
-        return await stt.commit()
+        return await stt.commit(bounded=bounded)
     finally:
         await stt.close()
 
@@ -429,9 +446,10 @@ class InworldSpeech:
     strategy_name = "manual"
 
     def __init__(self, store, key, mark=None, *, model, voice, max_seconds,
-                 tariff=None, snapshot=None, health=None):
+                 tariff=None, snapshot=None, health=None, connect_timeout=INWORLD_CONNECT_TIMEOUT):
         self.store, self.key, self.model, self.voice = store, key, model, voice
         self.health = health
+        self.connect_timeout = connect_timeout
         self.snapshot = tariff_snapshot(store, "inworld", "tts", model, tariff, snapshot)
         self.tariff = self.snapshot["micro_usd"] * 1e6 if self.snapshot else None
         self.mark = mark or self.log
@@ -464,19 +482,20 @@ class InworldSpeech:
     async def open(self):
         """Connect and create the reply's context, before its text exists. A refused key, voice
         or model fails here, while the fallback can still say the whole reply."""
-        started = monotonic()
-        self.note("tts_connect_start", timeout_ms=INWORLD_CONNECT_TIMEOUT * 1000)
+        stages = ConnectStages(self.note, "tts")
+        self.note("tts_connect_start", timeout_ms=round(self.connect_timeout * 1000))
         try:
             if self.snapshot is None:
                 self.refuse("no_tariff", f"Set a price for {self.model} in Settings → Models.")
             if not self.key:
                 self.refuse("no_key", "Add an Inworld API key in Settings.")
-            async with asyncio.timeout(INWORLD_CONNECT_TIMEOUT):
+            async with asyncio.timeout(self.connect_timeout):
+                await stages.dial(INWORLD_SOCKET)
                 try:
                     self.socket = await connect(
                         INWORLD_SOCKET, additional_headers={"Authorization": "Basic " + self.key},
-                        proxy=None, open_timeout=INWORLD_CONNECT_TIMEOUT, close_timeout=0.15,
-                        max_size=1024 * 1024,
+                        proxy=None, open_timeout=self.connect_timeout, close_timeout=0.15,
+                        max_size=1024 * 1024, **stages.options(),
                     )
                 except InvalidStatus as error:
                     status = error.response.status_code
@@ -489,7 +508,7 @@ class InworldSpeech:
                         "voiceId": self.voice, "modelId": self.model, **self.strategy(),
                         "audioConfig": {"audioEncoding": "PCM", "sampleRateHertz": SPEECH_RATE},
                     }})
-                    self.note("tts_opened", connect_ms=ms(started), context_id=self.id)
+                    self.note("tts_opened", connect_ms=stages.ms(), context_id=self.id)
                     created = await self.result()
                 except ConnectionClosedOK as error:
                     if refused_key(error):
@@ -498,10 +517,12 @@ class InworldSpeech:
                     raise
                 if "contextCreated" not in created:
                     raise AppError("Inworld did not create the speech context.", 502)
-            self.note("tts_context_created", context_id=self.id, strategy=self.strategy_name)
+            self.note("tts_context_created", context_id=self.id, strategy=self.strategy_name,
+                      connect_ms=stages.ms())
         except (Exception, asyncio.CancelledError) as error:
             self.note("tts_connect_cancelled" if isinstance(error, asyncio.CancelledError)
-                      else "tts_connect_failed", connect_ms=ms(started), **error_fields(error))
+                      else "tts_connect_failed", connect_ms=stages.ms(), **stages.failed(),
+                      **error_fields(error))
             raise
 
     async def result(self):
@@ -574,7 +595,8 @@ class InworldSpeech:
         except (Exception, asyncio.CancelledError) as error:
             self.note("tts_segment_cancelled" if isinstance(error, asyncio.CancelledError)
                       else "tts_segment_failed", segment=number, ms=ms(started),
-                      audio_ms=pcm * 500 // SPEECH_RATE, **error_fields(error))
+                      audio_ms=pcm * 500 // SPEECH_RATE, **error_fields(error),
+                      **connection_stats(self.socket))
             raise
         finally:
             # Positive usage is incremental, not cumulative. For an interrupted flush,
@@ -619,6 +641,7 @@ class InworldSpeech:
         if self.socket is None:
             return
         started = monotonic()
+        stats = connection_stats(self.socket)  # The healthy line to compare a failure with.
         try:
             # Closing the transport aborts any outstanding synthesis without requesting more.
             await self.socket.close()
@@ -626,7 +649,7 @@ class InworldSpeech:
             self.note("tts_close_failed", **error_fields(error))
         finally:
             self.socket = None
-            self.note("tts_closed", ms=ms(started), complete=self.finished)
+            self.note("tts_closed", ms=ms(started), complete=self.finished, **stats)
 
 
 def inworld_native_enabled(settings):
