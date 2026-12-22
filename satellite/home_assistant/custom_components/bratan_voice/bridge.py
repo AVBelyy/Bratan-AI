@@ -130,6 +130,8 @@ class BridgeCall:
         self.reply_complete = False
         self.published = None
         self.playing_at = None
+        # When a reply that played to its end stops sounding, if the player reported playing.
+        self.reply_end = None
         # A word the device acted on while the reply played: it stopped the reply there.
         self.reply_word = None
         self.vad_blocked_logged = {}
@@ -251,6 +253,12 @@ class BridgeCall:
         self.phase = "listening"
         self.first_packet = False
         self.mark("microphone_reopened")
+        if self.reply_end is not None:
+            # How much of the reply may still play into the reopened microphone. An app that
+            # does not know this report ignores it.
+            tail = round((self.reply_end - monotonic()) * 1000)
+            self.reply_end = None
+            self.audio.control(json.dumps({"type": "reply_tail", "ms": tail}))
         self.audio.control("listen")
         self.speaker.start()
         return True
@@ -270,6 +278,7 @@ class BridgeCall:
         self.phase = "playing"
         self.published = monotonic()
         self.playing_at = None
+        self.reply_end = None
         self.reply_word = None
         if self.announcing:
             # The device is idle: it plays the reminder unprompted, then opens its microphone.
@@ -343,6 +352,9 @@ class BridgeCall:
             self.follow_up_timer = asyncio.get_running_loop().call_later(
                 NATIVE_FOLLOW_UP_SECONDS, self.end_unless_continued)
         else:
+            # Voice PE reports the end before its last audio has played (by 160–270 ms).
+            if self.playing_at is not None:
+                self.reply_end = self.playing_at + audio_ms / 1000
             self.mark("follow_up_native_wait", played_ms=played_ms, audio_ms=audio_ms)
             self.follow_up_timer = asyncio.get_running_loop().call_later(
                 NATIVE_FOLLOW_UP_SECONDS, self.request_follow_up)

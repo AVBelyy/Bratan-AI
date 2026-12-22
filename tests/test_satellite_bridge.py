@@ -616,3 +616,20 @@ def test_bratan_the_bridge_and_the_reference_client_speak_one_protocol(bridge):
     client = module_from_spec(spec)
     spec.loader.exec_module(client)
     assert bridge.PROTOCOL == client.PROTOCOL == SUBPROTOCOL
+
+
+def test_the_speaker_reports_how_much_reply_was_left_when_it_reopens(bridge, monkeypatch):
+    async def scenario():
+        # The player reported playing 0.3 s after the handover and the end at 3.1 s, while
+        # 3.0 s of audio from 0.3 s on still had 0.2 s to go.
+        call, _ = played(bridge, monkeypatch, audio_ms=3000, seconds=3.1)
+        assert call.resume()
+        assert controls(call) == [
+            "playback_finished", json.dumps({"type": "reply_tail", "ms": 200}), "listen"]
+        # A reply cut short reports nothing.
+        call, _ = played(bridge, monkeypatch, audio_ms=3000, seconds=1.0)
+        call.phase = "follow_up"
+        assert call.resume()
+        assert controls(call) == ["playback_finished", "listen"]
+
+    asyncio.run(scenario())

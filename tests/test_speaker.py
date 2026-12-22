@@ -1971,3 +1971,56 @@ def test_the_tts_fallback_connects_while_the_agent_is_still_writing(tmp_path, ca
         asyncio.run(scenario())
     assert logged(caplog, "tts_fallback", target="openai")
     assert logged(caplog, "tts_connect_start", attempt="retry", provider="openai")
+
+
+def test_the_quiet_end_of_reply_audio_is_measured():
+    from bratan_ai.voice_session import quiet_end_ms
+
+    tone = pack("<2h", 6000, -6000) * 12_000  # 1 s at 24 kHz
+    assert 390 <= quiet_end_ms(tone + b"\0\0" * 9_600) <= 410  # then 400 ms of silence
+    assert quiet_end_ms(tone) == 0
+    assert quiet_end_ms(b"") == 0
+
+
+@pytest.mark.parametrize("speech_blocks", [0, 40])
+def test_the_reply_left_playing_starts_no_turn(tmp_path, caplog, speech_blocks):
+    """The speaker reopened its microphone with 150 ms of the reply still to play: what it hears
+    then is the reply. Speech that goes on past it starts the turn."""
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, save_household_voice=1)
+            socket = SpeakerSocket()
+            speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            speaker.idle_seconds = 0.4
+            Transcriber, Speech, transcribers, spoken = services(["Привет", "Как дела?"])
+            with (
+                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
+                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(speaker.run())
+                await socket.event("ready")
+                await wait_for(lambda: transcribers and transcribers[0].available)
+                socket.speak()
+                await socket.event("audio_end")
+                socket.put(command="playback_finished")
+                socket.put(command=json.dumps({"type": "reply_tail", "ms": 150}))
+                socket.put(command="listen")
+                await wait_for(lambda: speaker.phase == "listening")
+                # The reply's last 300 ms, inside the 510 ms mask (no quiet end in the fixture).
+                for _ in range((15 + speech_blocks) // 5):
+                    socket.put(pcm=VOICE * 5)
+                socket.speak(voice_blocks=0)
+                if speech_blocks:
+                    await socket.event("audio_end")
+                    socket.put(command="stop")
+                assert (await socket.event("closed"))["reason"] == (
+                    "stopped" if speech_blocks else "idle")
+                await call
+            assert len(spoken) == (2 if speech_blocks else 1)
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(scenario())
+    assert "event=reply_echo tail_ms=150 quiet_ms=0 mask_ms=510" in caplog.text

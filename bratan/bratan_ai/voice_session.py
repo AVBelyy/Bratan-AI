@@ -13,9 +13,11 @@ line that lists the outcome of every turn, so wakes that led to no request can b
 """
 
 import asyncio
+import json
 import logging
 import re
 import struct
+from array import array
 from collections import Counter, deque
 from dataclasses import dataclass
 from math import sqrt
@@ -75,6 +77,36 @@ HEDGE = 0.8
 # 4 s, and 0.2 s more for each second of the request (an upload of 20.6 s took 4.5 s).
 STT_DEADLINE = 4
 STT_DEADLINE_PER_SECOND = 0.2
+# A speaker can report the end of a reply before its last audio has played, and reopen its
+# microphone over it. The speaker reports how much of the reply was left; the reply's own quiet
+# end covers part of that. What remains is masked like the wake sound: it starts no turn, but
+# speech that goes on past it keeps its beginning. Measured on Voice PE: sound starts about
+# 240 ms after the player reports playing.
+PLAYBACK_DELAY_MS = 240
+ECHO_MARGIN_MS = 120
+MAX_ECHO_MS = 1000
+QUIET_FRAME = SPEECH_RATE * 2 // 100  # 10 ms of reply PCM
+
+
+def quiet_end_ms(pcm: bytes) -> int:
+    """How long the end of reply audio stays below its speech: under -30 dB of the loudest
+    10 ms of its last 1.5 s."""
+    pcm = pcm[len(pcm) % 2:]
+    frames = [pcm[start:start + QUIET_FRAME] for start in range(0, len(pcm), QUIET_FRAME)]
+    levels = []
+    for frame in frames:
+        samples = array("h", frame[:len(frame) // 2 * 2])
+        levels.append(sqrt(sum(sample * sample for sample in samples) / len(samples))
+                      if samples else 0.0)
+    if not levels:
+        return 0
+    threshold = max(60.0, max(levels) * 0.03)
+    quiet = 0
+    for level in reversed(levels):
+        if level > threshold:
+            break
+        quiet += 1
+    return quiet * 10
 
 
 @dataclass(frozen=True)
@@ -837,6 +869,10 @@ class VoiceSession(VoiceConversation):
         self.active_tts_model = (settings["inworld_tts_model"] if self.tts_provider == "inworld"
                                  else self.tts_model)
         self.wake_sound_ms = wake_sound_ms  # Applies to the first turn of the call only.
+        # The latest reply's quiet end, and how much of it was left to play when the speaker
+        # reopened its microphone (None: not reported).
+        self.reply_quiet_ms = 0
+        self.reply_tail_ms = None
         self.endpointing = endpointing or Endpointing()
         self.idle_seconds = settings["live_idle_seconds"]
         self.max_seconds = settings["live_max_seconds"]
@@ -899,8 +935,30 @@ class VoiceSession(VoiceConversation):
             text = message.get("text")
             if text == "playback_started":
                 self.mark("client_playback_started")
+            elif text and text.startswith("{"):
+                self.note_client(text)
             elif text in events:
                 return text
+
+    def note_client(self, text):
+        """A report from the speaker that answers nothing the call waits for."""
+        try:
+            report = json.loads(text)
+        except ValueError:
+            return
+        if (isinstance(report, dict) and report.get("type") == "reply_tail"
+                and type(report.get("ms")) is int):
+            self.reply_tail_ms = report["ms"]
+
+    def echo_mask_ms(self) -> int:
+        """How long the start of the next turn may still hold the reply's own speech."""
+        tail, self.reply_tail_ms = self.reply_tail_ms, None
+        if tail is None:
+            return 0
+        mask = tail + PLAYBACK_DELAY_MS - self.reply_quiet_ms + ECHO_MARGIN_MS
+        mask = max(0, min(MAX_ECHO_MS, mask))
+        self.mark("reply_echo", tail_ms=tail, quiet_ms=self.reply_quiet_ms, mask_ms=mask)
+        return mask
 
     async def ensure_transcriber(self, key):
         """Keep one live transcription session open per call; replace it after a failure."""
@@ -957,7 +1015,7 @@ class VoiceSession(VoiceConversation):
         await self.ensure_transcriber(key)
         if self.check:
             self.check.start()
-        utterance = Utterance(self, self.wake_sound_ms)
+        utterance = Utterance(self, self.wake_sound_ms or self.echo_mask_ms())
         self.wake_sound_ms = 0
         deadline = asyncio.get_running_loop().time() + self.idle_seconds
         try:
@@ -1167,6 +1225,7 @@ class VoiceSession(VoiceConversation):
         text = "".join(speculation.spoken_text) or speculation.turn.result
         await self.send("reply", text[:500])
         sent = 0
+        end = b""  # The reply's last 1.5 s, for its quiet end.
         while (pcm := await speculation.pcm.get()) is not None:
             if not pcm:
                 await self.send("synthesizing")
@@ -1176,6 +1235,8 @@ class VoiceSession(VoiceConversation):
             for offset in range(0, len(pcm), REPLY_CHUNK):
                 await self.browser.send_bytes(pcm[offset:offset + REPLY_CHUNK])
             sent += len(pcm)
+            end = (end + pcm)[-SPEECH_RATE * 3:]
+        self.reply_quiet_ms = quiet_end_ms(end)
         if not sent:
             await self.send("error", speculation.speech_failure
                             or "The speech service returned no audio.")
@@ -1183,7 +1244,7 @@ class VoiceSession(VoiceConversation):
         await self.send("audio_end")
         self.phase = "waiting_for_player"
         self.mark("audio_sent", pcm_bytes=sent, audio_ms=sent * 500 // SPEECH_RATE,
-                  failure=speculation.speech_failure or "none")
+                  quiet_ms=self.reply_quiet_ms, failure=speculation.speech_failure or "none")
         return True
 
     async def respond(self, speculation):
@@ -1335,6 +1396,7 @@ class VoiceSession(VoiceConversation):
         for offset in range(0, len(audio), REPLY_CHUNK):
             await self.browser.send_bytes(audio[offset:offset + REPLY_CHUNK])
         await self.send("audio_end")
+        self.reply_quiet_ms = quiet_end_ms(audio[-SPEECH_RATE * 3:])
         self.phase = "waiting_for_player"
         try:
             async with asyncio.timeout(len(audio) / (SPEECH_RATE * 2) + 30):
