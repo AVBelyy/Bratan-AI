@@ -341,18 +341,24 @@ class Speculation:
             # Resumed speech must be transcribed as a whole, not appended to a committed
             # fragment. A locally cancelled manual commit invalidates the old socket, but
             # does not indicate a provider outage. Replay on a fresh ElevenLabs stream.
-            failure = session.stt.failure if session.stt is not None else None
-            if session.stt is not None:
+            stt = session.stt
+            failure = stt.failure if stt is not None else None
+            # A session stream that has heard no request, such as the one resumed speech began,
+            # is the fresh stream a replay needs, and is open sooner than a new one.
+            fresh = stt is not None and failure is None and not stt.requests
+            if stt is not None and not fresh:
                 # The old stream will receive no more audio in this utterance. Account for it
                 # before reserving the replay or fallback, rather than holding both budgets.
-                session.stt.settle()
+                stt.settle()
             if not self.live and (not session.stt_openai_fallback
                                   or failure in (None, "commit_cancelled")):
                 self.stt_mode = "eleven_replay"
                 self.mark("stt_commit", mode=self.stt_mode, provider=self.stt_provider,
                           model=self.stt_model, audio_ms=len(self.audio) * 500 // MIC_RATE,
-                          reason=failure or "buffered_audio")
+                          reason=failure or ("fresh_stream" if fresh else "buffered_audio"))
                 try:
+                    if fresh:
+                        return await self.replay_on(stt)
                     return await eleven_replay(
                         session.app.store, session.eleven_key, self.audio, self.mark,
                         model=self.stt_model, snapshot=session.eleven_price,
@@ -381,6 +387,19 @@ class Speculation:
             session.app.store, self.key, self.audio, MIC_RATE, model=session.upload_stt_model))
         upload.add_done_callback(lambda done: self.heard_late(done, started))
         return await asyncio.shield(upload)
+
+    async def replay_on(self, stt):
+        """The whole request on the session's stream that has heard none of it, once open."""
+        opening = self.session.stt_opening
+        if opening is not None and not opening.done():
+            # Shielded: an abandoned speculation must not stop the session's stream opening.
+            await asyncio.gather(asyncio.shield(opening), return_exceptions=True)
+        if not stt.available:
+            # It is the stream a replay would open: its failure is the replay's.
+            raise AppError("ElevenLabs transcription is unavailable.", 502)
+        await stt.begin()
+        await stt.append(self.audio)
+        return await stt.commit()
 
     def heard_late(self, upload, started):
         """Log what an upload heard if this speculation was abandoned before it returned."""
@@ -604,9 +623,11 @@ class Utterance:
         self.fresh = False  # The turn began after its audio was last streamed.
         # A start or resumption of speech that the enforced speech check has yet to decide.
         self.pending: Pending | None = None
-        self.live = False  # Live transcription has begun for this request.
-        self.streamed = 0  # Bytes of its audio sent to live transcription.
-        self.resumed = False  # Speech went on after a tentative endpoint.
+        self.live = False  # Live transcription of its current segment has begun.
+        self.streamed = 0  # Bytes of its audio sent to that transcription.
+        # Tentative endpoints before the session's transcriber began to hear it: a stream that
+        # committed cannot take more of the request, so resumed speech may start a fresh one.
+        self.segment = 0
         # Where its audio starts in the listening stream, for the speech check.
         self.offset = session.check.samples if session.check else 0
 
@@ -619,19 +640,24 @@ class Utterance:
         return (self.offset + self.detector.blocks * (MIC_BLOCK // 2) - at) * 1000 // MIC_RATE
 
     async def stream(self):
-        """Send new speech to live transcription, up to the first tentative endpoint."""
+        """Send new speech to live transcription, up to the next tentative endpoint."""
         session, detector, stt = self.session, self.detector, self.session.stt
-        if (self.heard and not self.live and not self.generation
-                and stt is not None and stt.available):
-            # Speech that began while the session was connecting is sent as a catch-up.
+        current = self.generation == self.segment
+        if self.heard and not self.live and current and stt is not None and stt.available:
+            # Speech that began while the transcriber was connecting is sent as a catch-up:
+            # the whole request so far, when resumed speech started a fresh stream.
             await stt.begin()
             self.live, self.streamed = True, 0
-            if not self.fresh:
+            if self.segment:
+                session.mark("stt_resume_caught_up", gen=self.generation,
+                             audio_ms=len(detector.audio) * 500 // MIC_RATE)
+            elif not self.fresh:
                 session.mark("stt_late_start", audio_ms=len(detector.audio) * 500 // MIC_RATE)
         self.fresh = False
         # The tentative endpoint commits what was said. Later audio has no use there:
-        # a confirmed turn keeps that transcript, a resumed one is uploaded whole.
-        if self.live and not self.resumed and not self.generation and stt.available:
+        # a confirmed turn keeps that transcript; a resumed one goes to a fresh stream or is
+        # transcribed whole.
+        if self.live and current and stt.available:
             await stt.append(bytes(detector.audio[self.streamed:]))
             self.streamed = len(detector.audio)
 
@@ -639,7 +665,7 @@ class Utterance:
         """Begin answering what has been said so far."""
         session = self.session
         self.generation += 1
-        live = self.live and not self.resumed and session.stt.available
+        live = self.live and self.generation == self.segment + 1 and session.stt.available
         session.mark("tentative_endpoint", gen=self.generation, stt="live" if live else "upload")
         session.turn_stats["speech_rms"] = round(self.detector.speech_level)
         self.speculation = Speculation(
@@ -647,13 +673,16 @@ class Utterance:
         )
 
     async def resume(self, **check):
-        """The request goes on: the next speculation transcribes it whole."""
-        self.resumed = True
+        """The request goes on. Where the provider allows, a fresh stream starts now and is caught
+        up with the whole request, so the next tentative endpoint commits it like live speech;
+        otherwise the next speculation transcribes it whole."""
         detector = self.detector
         self.session.mark("speech_resumed", gen=self.generation, rms=round(detector.resume_level),
                           speech_rms=round(detector.speech_level), floor=round(detector.noise),
                           **check)
         await self.cancel("speech_resumed")
+        if self.session.restart_transcriber():
+            self.live, self.streamed, self.segment = False, 0, self.generation
 
     async def cancel(self, reason: str):
         if self.speculation is not None:
@@ -724,6 +753,7 @@ class VoiceSession(VoiceConversation):
         self.phase = "connect"
         self.stt = None
         self.stt_opening = None
+        self.retired_stt: set[asyncio.Task] = set()  # Replaced streams that are still closing.
         self.previous_answer = None
         # The room's background level carries over from one turn to the next.
         self.levels = deque(maxlen=FLOOR_BLOCKS)
@@ -775,15 +805,36 @@ class VoiceSession(VoiceConversation):
         if self.stt is not None:
             await self.stt.close()  # Already failed: closing does not wait for the server.
         if self.stt_provider == "elevenlabs":
-            self.stt = ElevenTranscriber(
-                self.app.store, self.eleven_key, self.mark, model=self.active_stt_model,
-                snapshot=self.eleven_price, background_filter=self.eleven_background_filter,
-            )
+            self.stt = self.eleven_transcriber()
         else:
             def stt_mark(event, **fields):
                 self.mark(event, provider="openai", model=self.live_stt_model, **fields)
             self.stt = LiveTranscriber(self.app.store, key, stt_mark, model=self.live_stt_model)
         self.stt_opening = asyncio.create_task(self.stt.open())
+
+    def eleven_transcriber(self):
+        return ElevenTranscriber(
+            self.app.store, self.eleven_key, self.mark, model=self.active_stt_model,
+            snapshot=self.eleven_price, background_filter=self.eleven_background_filter,
+        )
+
+    def restart_transcriber(self) -> bool:
+        """ElevenLabs cannot clear a stream, so resumed speech goes on to one that has heard none
+        of the request: the session's stream if unused, else a fresh one, usually open by the
+        next endpoint. Returns whether there is one."""
+        old = self.stt
+        if self.stt_provider != "elevenlabs" or old is None:
+            return False
+        if old.failure is None and not old.requests:
+            return True
+        self.stt = self.eleven_transcriber()
+        self.stt_opening = asyncio.create_task(self.stt.open())
+        # The old stream closes beside the call: closing waits for the provider.
+        retired = asyncio.create_task(old.close())
+        self.retired_stt.add(retired)
+        retired.add_done_callback(self.retired_stt.discard)
+        self.mark("stt_restart", reason=old.failure or "committed")
+        return True
 
     async def capture_turn(self, key):
         """Listen until a confirmed end of speech with words; returns its speculation. Stop
@@ -1238,6 +1289,7 @@ class VoiceSession(VoiceConversation):
                 # Closing waits for the provider, up to 0.2 s, so it comes after the client heard
                 # that the call ended.
                 await self.stt.close()
+            await asyncio.gather(*self.retired_stt, return_exceptions=True)
 
 
 class EndCall(Exception):

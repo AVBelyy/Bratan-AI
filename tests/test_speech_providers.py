@@ -36,6 +36,29 @@ def eleven_socket():
     return socket
 
 
+def test_eleven_sends_a_backlog_in_one_second_chunks(tmp_path):
+    """Buffered speech (a catch-up or a replay) goes in chunks of up to 1 s; live audio still
+    goes 100 ms at a time."""
+    async def scenario():
+        socket = eleven_socket()
+        stt = ElevenTranscriber(Store(tmp_path), "fixture", lambda e, **f: None,
+                                model="scribe_v3_live", tariff=220_000)
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await stt.open()
+            await stt.begin()
+            await stt.append(bytes(80_000))  # 2.5 s
+            for _ in range(5):
+                await stt.append(bytes(640))  # 20 ms blocks
+            assert await stt.commit() == "Привет, hello"
+            stt.settle()
+            await stt.close()
+        sizes = [len(base64.b64decode(event["audio_base_64"])) for event in socket.sent]
+        assert sizes[:4] == [32_000, 32_000, 16_000, 3_200]
+        assert socket.sent[-1]["commit"]
+
+    asyncio.run(scenario())
+
+
 def test_eleven_manual_commits_usage_and_cancelled_buffer(tmp_path):
     async def scenario():
         store = Store(tmp_path)

@@ -34,6 +34,9 @@ INWORLD_SENTENCE_MODELS = frozenset({"inworld-tts-2", "inworld-tts-2-flash"})
 ELEVEN_BACKGROUND_MODELS = frozenset({"scribe_v3_live", "scribe_v2_realtime"})
 ELEVEN_RATE = 16000
 ELEVEN_CHUNK = 3200  # 100 ms of mono PCM16.
+# A backlog (a catch-up or a whole buffered request) goes in 1 s chunks: a 5 s request is
+# transcribed ~130 ms sooner than in 100 ms chunks (Dec 22 measurement).
+ELEVEN_BURST = 32000
 SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
 
 
@@ -81,6 +84,7 @@ class ElevenTranscriber:
         self.buffer = bytearray()
         self.streamed_bytes = 0
         self.dirty = False
+        self.requests = 0  # Requests begun on this stream.
         self.first_partial = False
         self.started = self.commit_at = None
 
@@ -171,6 +175,7 @@ class ElevenTranscriber:
             # contaminate the next user turn.
             self.fail("uncommitted_audio")
             return
+        self.requests += 1
         self.buffer.clear()
         self.streamed_bytes = 0
         self.first_partial = False
@@ -202,8 +207,9 @@ class ElevenTranscriber:
             return
         self.buffer.extend(self.resampler.convert(pcm) if self.resampler else pcm)
         while len(self.buffer) >= ELEVEN_CHUNK and self.available:
-            chunk = bytes(self.buffer[:ELEVEN_CHUNK])
-            del self.buffer[:ELEVEN_CHUNK]
+            size = min(len(self.buffer) - len(self.buffer) % ELEVEN_CHUNK, ELEVEN_BURST)
+            chunk = bytes(self.buffer[:size])
+            del self.buffer[:size]
             await self.send(chunk)
 
     async def commit(self):
