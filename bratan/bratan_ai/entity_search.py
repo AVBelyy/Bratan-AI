@@ -11,11 +11,13 @@ found only in its room, device, model, integration, dashboards or entity ID.
 
 import math
 import re
+from functools import lru_cache
 
 WORD = re.compile(r"[^\W_]+")
 QUERY_WORDS = 24
 
 
+@lru_cache(maxsize=4096)  # Entities keep their metadata between searches.
 def words(*texts: str) -> frozenset[str]:
     return frozenset(WORD.findall(" ".join(texts).casefold()))
 
@@ -40,10 +42,6 @@ def same_word(query: str, word: str) -> bool:
     return stem >= 4 and len(query) - stem <= 3 and len(word) - stem <= 3
 
 
-def matched(query: str, vocabulary: frozenset[str]) -> bool:
-    return any(same_word(query, word) for word in vocabulary)
-
-
 def query_terms(query: str) -> list[str]:
     """The query's distinct words; a single letter is not a word to search for, a digit is."""
     found = [term for term in re.findall(WORD, query.casefold()) if len(term) > 1 or term.isdigit()]
@@ -57,21 +55,30 @@ def rank(candidates: list, catalog: list, query: str) -> tuple[str | None, list]
     terms = query_terms(query)
     if not terms:
         return None, [(entity, []) for entity in candidates]
-    vocabulary = {entity.id: (own_words(entity), context_words(entity))
-                  for entity in (*catalog, *candidates)}
-    weight = {}
+    entities = {entity.id: entity for entity in (*catalog, *candidates)}
+    # Each distinct word is compared with the query once, however many entities have it.
+    own, rest = {}, {}
+    for key, entity in entities.items():
+        for word in own_words(entity):
+            own.setdefault(word, set()).add(key)
+        for word in context_words(entity):
+            rest.setdefault(word, set()).add(key)
+    vocabulary = own.keys() | rest.keys()
+    found = {}
     for term in terms:
-        found = sum(matched(term, own) or matched(term, rest)
-                    for own, rest in (vocabulary[entity.id] for entity in catalog))
-        weight[term] = math.log((len(catalog) + 1) / (found + 0.5))
+        same = [word for word in vocabulary if same_word(term, word)]
+        found[term] = (set().union(*(own.get(word, ()) for word in same)),
+                       set().union(*(rest.get(word, ()) for word in same)))
+    weight = {term: math.log((len(catalog) + 1) / (0.5 + sum(
+        entity.id in named or entity.id in near for entity in catalog)))
+        for term, (named, near) in found.items()}
     scored = []
     for entity in candidates:
-        own, rest = vocabulary[entity.id]
         score, hits = 0.0, []
-        for term in terms:
-            if matched(term, own):
+        for term, (named, near) in found.items():
+            if entity.id in named:
                 score += weight[term]
-            elif matched(term, rest):
+            elif entity.id in near:
                 score += weight[term] / 2
             else:
                 continue
