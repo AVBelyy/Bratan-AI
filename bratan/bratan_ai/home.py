@@ -12,11 +12,13 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from .context import time_zone
+from .controls import SETTINGS
 from .entities import (
     ENTITY_ID,
     Entity,
     entity_area,
     entity_from_state,
+    feature_bits,
     measurements,
     slug,
 )
@@ -30,10 +32,11 @@ from .units import Units
 CORE = "http://supervisor/core"
 CORE_SOCKET = "ws://supervisor/core/websocket"
 # A change to these attributes refreshes the inventory.
-INVENTORY_ATTRIBUTES = (
+INVENTORY_ATTRIBUTES = tuple({
     "friendly_name", "device_class", "unit_of_measurement", "options", "entity_id",
-    "supported_features", "supported_color_modes",
-)
+    "supported_color_modes",
+    *(name for setting in SETTINGS.values() for name in (setting.options, *setting.limits)),
+} - {""})
 LOGGER = logging.getLogger(__name__)
 
 
@@ -133,6 +136,7 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         self._settling: dict[str, asyncio.Task] = {}
         self._tasks: set[asyncio.Task] = set()
         self._waiters: dict[str, set[asyncio.Queue]] = {}
+        self._features: dict[str, int] = {}
         self._admins: dict[str, float] = {}
         self._profile = None
         self._catalog: list[Entity] = []
@@ -140,6 +144,12 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         self._watching = False
         self._snapshot_lock = asyncio.Lock()
         self._inventory_write: asyncio.TimerHandle | None = None
+
+    def use_units(self, settings: dict) -> None:
+        before = self.units
+        super().use_units(settings)
+        if self.units != before:
+            self._profile = None  # The catalog names the limits of thermostats.
 
     @asynccontextmanager
     async def socket(self, timeout: int = 10, maximum: int = 16 * 1024 * 1024):
@@ -220,6 +230,8 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
             finally:
                 replay, self._replay = self._replay, None
             self._states = {row["entity_id"]: row for row in states}
+            for key, row in self._states.items():
+                self.learn_features(key, row.get("attributes", {}))
             self._registry = {row["entity_id"]: row for row in registry}
             self._identities = {row["id"]: row["entity_id"] for row in registry if row.get("id")}
             self._devices = {row["id"]: row for row in devices}
@@ -321,6 +333,15 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         if self._inventory_write is None:
             self._inventory_write = asyncio.get_running_loop().call_later(2, self.publish_inventory)
 
+    def learn_features(self, key: str, attributes: dict) -> bool:
+        """Whether a device shows a feature for the first time. Some come and go: a player may
+        offer to pause only while it plays. The catalog keeps every one that the device has had,
+        so that the model's cached prompt does not change with them, and each command is checked
+        against those of the moment."""
+        known = self._features.get(key, 0)
+        self._features[key] = known | feature_bits(attributes)
+        return self._features[key] != known
+
     def apply_state_event(self, data: dict):
         key = data.get("entity_id")
         if not key:
@@ -341,8 +362,8 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
             queue.put_nowait(incoming)
         before = (old or {}).get("attributes", {})
         after = incoming.get("attributes", {})
-        if old is None or any(before.get(field) != after.get(field)
-                              for field in INVENTORY_ATTRIBUTES):
+        if self.learn_features(key, after) or old is None or any(
+                before.get(field) != after.get(field) for field in INVENTORY_ATTRIBUTES):
             self.schedule_inventory()
 
     def stop(self):
@@ -523,7 +544,8 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         """The one way an entity is built: Home Assistant's state and registries, then the
         user's Inventory overrides and the dashboards that show it."""
         item = entity_from_state(self._states[key], self._registry.get(key), self._devices,
-                                 self._areas, self._services, self.units)
+                                 self._areas, self._services, self.units,
+                                 self._features.get(key))
         if not item:
             return None
         override = overrides.get(item.identity, {})

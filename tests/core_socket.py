@@ -9,13 +9,20 @@ from bratan_ai.home import HomeAssistant
 
 SERVICES = {
     "light": {"turn_on": {}, "turn_off": {}}, "switch": {"turn_on": {}, "turn_off": {}},
-    "fan": {"turn_on": {}, "turn_off": {}, "set_percentage": {}},
-    "climate": {"turn_on": {}, "turn_off": {}}, "select": {"select_option": {}},
+    "fan": {"turn_on": {}, "turn_off": {}, "set_percentage": {}, "set_preset_mode": {}},
+    "climate": {"turn_on": {}, "turn_off": {}, "set_temperature": {}, "set_humidity": {},
+                "set_hvac_mode": {}},
+    "water_heater": {"turn_on": {}, "turn_off": {}, "set_temperature": {},
+                     "set_operation_mode": {}},
+    "humidifier": {"turn_on": {}, "turn_off": {}, "set_humidity": {}, "set_mode": {}},
+    "media_player": {"turn_on": {}, "turn_off": {}, "volume_set": {}, "media_play": {},
+                     "media_pause": {}},
+    "select": {"select_option": {}}, "input_select": {"select_option": {}},
     "cover": {"open_cover": {}, "close_cover": {}, "set_cover_position": {}},
-    "valve": {"open_valve": {}, "close_valve": {}},
+    "valve": {"open_valve": {}, "close_valve": {}}, "scene": {"turn_on": {}},
 }
-MOTION = {"open_cover": "opening", "close_cover": "closing", "open_valve": "opening",
-          "close_valve": "closing"}
+SHOWS = {"open_cover": "opening", "close_cover": "closing", "open_valve": "opening",
+         "close_valve": "closing", "media_play": "playing", "media_pause": "paused"}
 
 
 def device(domain, name, state, **attributes):
@@ -46,7 +53,7 @@ class Core:
         self.sent, self.reports = [], reports or {}
         self.ready, self.answering = asyncio.Event(), asyncio.Event()
         self.ready.set(), self.answering.set()
-        self.connections = []
+        self.connections, self.timeout = [], None
         self.missed = {}  # States that the home object has not heard of.
         self.home = home = HomeAssistant("fixture")
         home.REPORT_SECONDS = 0.25 if None in self.reports.values() else 5
@@ -60,7 +67,8 @@ class Core:
         home.socket = self.socket
 
     @asynccontextmanager
-    async def socket(self, **_):
+    async def socket(self, timeout=10):
+        self.timeout = timeout
         self.connections.append(connection := Connection(self))
         yield connection
 
@@ -96,10 +104,24 @@ class Core:
             return "opening" if higher else "closing"
         if service == "set_percentage":
             return "on" if data["percentage"] else "off", {"percentage": data["percentage"]}
-        if "brightness_pct" in data:
-            level = data["brightness_pct"]
-            return "on" if level else "off", {"brightness": round(level * 2.55)}
-        return MOTION.get(service) or service.removeprefix("turn_")
+        if service == "set_hvac_mode":
+            return data["hvac_mode"]
+        if service == "set_operation_mode":
+            return data["operation_mode"], data
+        if service == "turn_on" and data:
+            shown = {}
+            if "brightness_pct" in data:
+                shown["brightness"] = round(data["brightness_pct"] * 2.55)
+            if "rgb_color" in data:
+                shown |= {"rgb_color": data["rgb_color"], "color_mode": "xy",
+                          "color_temp_kelvin": None}
+            if "color_temp_kelvin" in data:
+                shown |= {"rgb_color": [255, 200, 150], "color_mode": "color_temp",
+                          "color_temp_kelvin": data["color_temp_kelvin"]}
+            return "off" if shown.get("brightness") == 0 else "on", shown
+        if data:  # Any other value shows under its own name.
+            return "on" if service == "set_preset_mode" else row["state"], data
+        return SHOWS.get(service) or service.removeprefix("turn_")
 
     def show(self, entity_id, state):
         """The device reports a state, as (state, changed attributes) or the state alone."""

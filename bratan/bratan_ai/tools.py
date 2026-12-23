@@ -4,6 +4,7 @@ The home, memory, camera and conversation tools are declared here; setup, remind
 history declare their own. HomeTools (assistant.py) runs each with its method of the same name.
 """
 
+from .controls import ACTIONS
 from .google_maps import MAPS_TOOLS
 from .history import HISTORY_TOOLS
 from .reminders import REMINDER_TOOLS
@@ -59,10 +60,14 @@ CORE_TOOLS = (
         function(
             "control_home",
             "Execute one explicitly requested plan on exact catalog handles. "
-            "turn_on/turn_off/open/close require value=null and preserve other settings. "
-            "brightness/position/speed require the requested percentage; select "
-            "requires an exact option. "
-            "Never add a brightness change to a power command. When a target is ambiguous, "
+            "turn_on/turn_off/open/close/play/pause require value=null and preserve other "
+            "settings. brightness/position/speed/volume require the requested percentage, "
+            "temperature/humidity a number within the catalog's ranges and in their unit, color "
+            "#RRGGBB, color_temperature kelvin, mode/select an exact option. "
+            "A device may get several changes, such as its mode and temperature. For a relative "
+            "request, such as louder or warmer, read the current value first. "
+            "Never add a change that was not requested, such as brightness to a power command. "
+            "When a target is ambiguous, "
             "use targets=null to retain the pending plan, then ask which device/room. "
             "A generic singular device kind without an identifying detail needs targets=null when "
             "multiple eligible devices exist and no explicit default is configured. A use-case "
@@ -75,9 +80,8 @@ CORE_TOOLS = (
                     "maxItems": 8,
                     "items": object_schema({
                         "targets": HANDLES,
-                        "action": enum("turn_on", "turn_off", "open", "close", "brightness",
-                                       "position", "speed", "select"),
-                        "value": {"type": ["integer", "string", "null"]},
+                        "action": enum(*ACTIONS),
+                        "value": {"type": ["number", "string", "null"]},
                     }),
                 },
             },

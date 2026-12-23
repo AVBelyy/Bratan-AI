@@ -1,15 +1,14 @@
 """The entity model: what Bratan knows of a Home Assistant entity, built from HA's state and
-registries, and how a requested change shows in its state."""
+registries."""
 
 import math
 import re
 from dataclasses import dataclass
 
-from .controls import state_matches
-from .units import Units, convert_shown, in_unit
+from .controls import SET_BY, UNAVAILABLE, number, offered, shown_color, strings
+from .units import FAHRENHEIT, Units, convert, convert_shown, in_unit, whole
 
 ENTITY_ID = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+\Z")
-UNAVAILABLE = {"unknown", "unavailable"}
 READ_ATTRIBUTES = ("brightness", "current_position", "percentage", "current_temperature",
                    "temperature", "current_humidity", "humidity", "hvac_action", "preset_mode",
                    "fan_mode", "color_temp_kelvin")
@@ -31,6 +30,12 @@ def reading_attributes(attributes, domain="", units=AS_SHOWN):
     brightness = values.get("brightness")
     if type(brightness) in {int, float} and math.isfinite(brightness):
         values["brightness_pct"] = round(brightness * 100 / 255, 1)
+    if (volume := number(attributes.get("volume_level"))) is not None:
+        values["volume_pct"] = round(volume * 100)
+    if domain == "light" and (color := shown_color(attributes)):
+        values["color"] = color
+    if domain == "humidifier" and isinstance(attributes.get("mode"), str):
+        values["mode"] = attributes["mode"][:100]
     if domain in THERMAL:
         unit = attributes.get("temperature_unit") or units.home_temperature
         for key in ("current_temperature", "temperature"):
@@ -82,6 +87,8 @@ class Entity:
     camera_power: str = ""
     category: str = ""  # Home Assistant's entity_category: diagnostic, config or none.
     shown_unit: str | None = None  # Home Assistant's unit, if the agent is told another.
+    # The lowest and highest value of an action, as (action, lowest, highest, unit).
+    ranges: tuple[tuple[str, float, float, str], ...] = ()
 
     @property
     def domain(self) -> str:
@@ -113,14 +120,37 @@ def entity_area(registry: dict | None, devices=None, areas=None) -> tuple[str, d
     return area_id, {"name": area} if isinstance(area, str) else area
 
 
-def strings(values, limit: int) -> tuple[str, ...]:
-    """The first limit strings of an attribute's list; anything else in it is skipped."""
-    return tuple(value for value in (values or []) if isinstance(value, str))[:limit]
+def feature_bits(attributes: dict) -> int:
+    features = attributes.get("supported_features")
+    return features if type(features) is int else 0
+
+
+def told_ranges(actions: tuple, attributes: dict, units: Units) -> tuple:
+    """The limits of what a device can be set to, as (action, lowest, highest, unit): those of a
+    temperature in the unit that the agent is told."""
+    ranges = []
+    for action, service in actions:
+        setting = SET_BY.get((action, service))
+        if setting is None or not setting.limits:
+            continue
+        low, high = (attributes[name] for name in setting.limits)
+        unit = setting.unit
+        if unit == "°":
+            shown = attributes.get("temperature_unit") or units.home_temperature
+            unit = units.told(shown)
+            if unit != shown:  # Home Assistant has rounded them: half a °C or a °F is enough.
+                parts = 1 if unit == FAHRENHEIT else 2
+                low, high = (round(convert(value, shown, unit) * parts) / parts
+                             for value in (low, high))
+        ranges.append((action, whole(low), whole(high), unit))
+    return tuple(ranges)
 
 
 def entity_from_state(
-    state: dict, registry: dict | None, devices=None, areas=None, services=None, units=AS_SHOWN
+    state: dict, registry: dict | None, devices=None, areas=None, services=None, units=AS_SHOWN,
+    features=None,
 ) -> Entity | None:
+    """The entity of a state; features are those that it is known for, else those it has now."""
     entity_id = state.get("entity_id", "")
     if not ENTITY_ID.fullmatch(entity_id):
         return None
@@ -131,29 +161,13 @@ def entity_from_state(
     device = (devices or {}).get(registry.get("device_id"), {})
     area_id, area = entity_area(registry, devices, areas)
     domain = entity_id.split(".", 1)[0]
-    available = (services or {}).get(domain, {})
-    features = attributes.get("supported_features", 0)
-    features = features if type(features) is int else 0
-    actions = []
-    if {"turn_on", "turn_off"} <= available.keys():
-        actions.extend((("on", "turn_on"), ("off", "turn_off")))
-    if {f"open_{domain}", f"close_{domain}"} <= available.keys():
-        if domain != "cover" or features & 1:
-            actions.append(("open", f"open_{domain}"))
-        if domain != "cover" or features & 2:
-            actions.append(("closed", f"close_{domain}"))
-    # Service existence alone is not an entity capability: inspect HA feature metadata.
-    modes = attributes.get("supported_color_modes") or []
-    if (domain == "light" and "turn_on" in available
-            and any(mode not in {"onoff", "unknown"} for mode in modes)):
-        actions.append(("brightness", "turn_on"))
-    if domain == "cover" and "set_cover_position" in available and features & 4:
-        actions.append(("position", "set_cover_position"))
-    if domain == "fan" and "set_percentage" in available and features & 1:
-        actions.append(("speed", "set_percentage"))
-    options = strings(attributes.get("options"), 40)
-    if "select_option" in available:
-        actions.extend((option, "select_option") for option in options)
+    actions, options = (), ()
+    if available := (services or {}).get(domain):
+        if features is None:
+            features = feature_bits(attributes)
+        actions, options = offered(domain, attributes, available, features)
+    if registry.get("entity_category"):
+        actions = ()
     # Keep model context bounded even when an integration exposes arbitrary state strings.
     return Entity(
         id=entity_id,
@@ -170,46 +184,13 @@ def entity_from_state(
         observed_at=next((attributes[k] for k in ("measurement_timestamp", "measured_at")
                           if isinstance(attributes.get(k), str)), None),
         aliases=tuple(str(value)[:100] for value in (registry.get("aliases") or [])[:20]),
-        options=options,
+        options=options or strings(attributes.get("options"), 40),
         members=strings(attributes.get("entity_id"), 100),
         area_id=area_id,
         area_aliases=strings(area.get("aliases"), 20),
-        actions=tuple(actions) if not registry.get("entity_category") else (),
+        actions=actions,
+        ranges=told_ranges(actions, attributes, units),
         device_id=registry.get("device_id") or "",
         category=str(registry.get("entity_category") or "")[:24],
         members_truncated=len(attributes.get("entity_id") or []) > 100,
     )
-
-
-def motions(row: dict, desired, service: str) -> set[str]:
-    """The states of a cover or valve on its way to what is asked: opening or closing, either when
-    it reports no position to tell them apart, and none for any other change."""
-    if isinstance(desired, dict):
-        if desired["action"] != "position":
-            return set()
-        current = row.get("attributes", {}).get("current_position")
-        if type(current) not in {int, float}:
-            return {"opening", "closing"}
-        return {"opening" if desired["value"] > current else "closing"}
-    if service == "select_option":
-        return set()
-    return {"open": {"opening"}, "closed": {"closing"}}.get(desired, set())
-
-
-def change_outcome(row: dict, desired, service: str) -> str | None:
-    """verified, moving for a cover on its way, or None while the change is not visible, as when
-    a cover still moves the other way."""
-    if state_matches(row, desired, service):
-        return "verified"
-    return "moving" if row["state"] in motions(row, desired, service) else None
-
-
-def expected_outcome(row: dict, desired, service: str) -> dict | None:
-    """What a device in this state reports for a command that works; None if that is unclear."""
-    if state_matches(row, desired, service):
-        return {"outcome": "already_set", "state": row["state"]}
-    if ways := motions(row, desired, service):
-        return {"outcome": "moving", "state": ways.pop()} if len(ways) == 1 else None
-    if isinstance(desired, dict):
-        desired = "on" if desired["value"] else "off"
-    return {"outcome": "verified", "state": desired}

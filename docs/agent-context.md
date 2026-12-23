@@ -44,7 +44,7 @@ time zone, upcoming reminders, the speaker's room, the conversation with its rec
 a confirmation card that is waiting for an answer.
 
 Each catalog row gives an entity's handle, name, type, room, device, device class, unit, actions
-and any aliases, note, dashboards, select options, group members and camera power switch. Model
+and any aliases, note, dashboards, limits, options, group members and camera power switch. Model
 and integration appear once per device; read-only diagnostic entities get a short row. Rows carry
 no live states. A large home's catalog says it is incomplete; the model browses the rest with
 `find_entities`. Memories over the budget are read in pages with `read_knowledge`. Memories are
@@ -77,16 +77,15 @@ Changing the enabled tool set can invalidate the cached prefix.
 
 ## Device changes
 
-`control_home` takes a list of changes, each with exact targets, an action and a value. Power and
-open or close actions take no value; brightness, position and speed take a whole percentage; a
-select takes one of its options exactly. What a device can do comes from Home Assistant's
-services, entity metadata and supported features, never from words in its name. The schema lists
-the handles that can change, unless the home has more than 512 of them; either way, the backend
-checks every handle exactly.
+`control_home` takes a list of changes, each with exact targets, an action and a value: power,
+open or close, play or pause; brightness, position, speed, volume, temperature, humidity or color;
+a mode or another option. What a device takes, and within what limits, comes from Home Assistant's
+services and metadata, never from words in its name. The backend checks every handle exactly.
 
-After a change, Bratan waits until Home Assistant shows the exact value, such as the brightness,
-not just that the device is on. A moving cover is reported as moving, and a device that still
-shows nothing after Home Assistant has carried out its command as not confirmed yet.
+After a change, Bratan waits until Home Assistant shows the value, or the nearest one that the
+device has. A device gets its mode before a temperature, and the next command after the last. A
+moving cover is reported as moving, and a device that still shows nothing after Home Assistant has
+carried out its command as not confirmed yet.
 
 When the target is unclear, the model calls `control_home` without targets. Nothing runs: Bratan
 keeps the plan, the model asks which device, and a short answer in the next turn completes it.
@@ -94,7 +93,7 @@ A new question or a cancellation doesn't run it. Only configured default devices
 defaults; a memory about using a lamp for reading doesn't make it the default lamp.
 
 Before anything runs, Bratan validates every target and value. Groups expand to their member
-devices, and missing members, truncated groups, overlapping targets and plans over 32 devices are
+devices, and missing members, truncated groups, contradictory changes and plans over 32 devices are
 refused. A confirmation card keeps that exact list of devices, so a later change to a group can't
 add devices to an approved request. Permissions apply to each device and are checked again just
 before it changes, along with its identity, availability and features. Changes to several devices

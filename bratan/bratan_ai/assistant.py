@@ -11,7 +11,16 @@ from dataclasses import dataclass
 from . import prompts
 from .consent import ConsentEvaluator, entity_scope, proposal_plan
 from .context import catalog_context, entity_handle, entity_summary, local_reading
-from .controls import PERCENT, SIMPLE, action_label, capabilities, control_domain, desired_value
+from .controls import (
+    ACTIONS,
+    action_label,
+    capabilities,
+    checked,
+    contradictory,
+    control_domain,
+    desired_value,
+    service_for,
+)
 from .diagnostics import diagnostic_token
 from .entities import Entity
 from .entity_search import rank
@@ -107,9 +116,7 @@ async def change_batch(home, store, batch, *, confirmed=False, message_approved=
         if item.members or item.members_truncated:
             raise AppError("Resolve group members before dispatching exact devices.", 409)
         # Validate every change before dispatching any part of a plan.
-        from .controls import service_plan
-
-        service_plan(item, desired)
+        service_for(item, desired)
         fresh.append((item, desired))
     allowed = (
         {"allow", "confirm", "consent"}
@@ -482,21 +489,14 @@ class HomeTools:
         changes = arguments.get("changes")
         if not isinstance(changes, list) or not 1 <= len(changes) <= 8:
             raise AppError("Provide one plan with 1–8 changes.")
-        batch, pending, seen = [], False, set()
+        wanted, pending = [], False
         for change in changes:
             if not isinstance(change, dict):
                 raise AppError("Use structured home changes.")
             action, value, targets = (change.get(key) for key in ("action", "value", "targets"))
-            if not isinstance(action, str) or action not in {*SIMPLE, *PERCENT, "select"}:
+            if action not in ACTIONS:
                 raise AppError("Choose a supported home action.")
-            if (
-                (action in SIMPLE and value is not None)
-                or (action in PERCENT and (type(value) is not int or not 0 <= value <= 100))
-                or (action == "select" and (not isinstance(value, str) or len(value) > 160))
-            ):
-                raise AppError(
-                    "Use null for power/open/close, an integer percentage or an exact option."
-                )
+            value = checked(action, value)
             if targets is None:
                 pending = True
                 continue
@@ -508,12 +508,10 @@ class HomeTools:
                 raise AppError("Choose exact catalog handles or targets=null to clarify.")
             for handle in targets:
                 entity = await self.exact(handle)
-                if entity is None or entity.identity in seen:
-                    raise AppError("Each target must be a distinct discovered entity.")
-                seen.add(entity.identity)
-                batch.append((entity, desired_value(entity, action, value)))
-        if len(batch) > 32:
-            raise AppError("Choose at most 32 devices in one plan.")
+                if entity is None:
+                    raise AppError("Each target must be a discovered entity.")
+                desired_value(entity, action, value)
+                wanted.append((entity, action, value))
         if pending:
             return None, None, {
                 "status": "needs_target",
@@ -521,25 +519,23 @@ class HomeTools:
                 "instruction": "Ask which room/device. No changes have been applied.",
             }
         catalog = await self.catalog()
-        # Groups may not silently overlap other targets in the same plan.
-        affected = [e.identity for entity, _ in batch for e in affected_entities(entity, catalog)]
-        if len(affected) != len(set(affected)):
-            raise AppError("Overlapping groups/devices must be resolved before changing anything.")
-        mode, blocked = control_mode(self.store, batch, catalog)
+        mode, blocked = control_mode(self.store, [(entity, None) for entity, *_ in wanted],
+                                     catalog)
         if blocked:
             return None, None, {"status": "blocked", "blocked": blocked}
         # Freeze known groups into exact leaf targets. Reviews never dispatch a mutable group.
-        from .controls import service_plan
-
-        leaves = []
-        for entity, desired in batch:
+        batch, asked = [], {}
+        for entity, action, value in wanted:
             for leaf in affected_entities(entity, catalog):
                 if not leaf.members:
-                    service_plan(leaf, desired)
-                    leaves.append((leaf, desired))
-        if not leaves or len(leaves) > 32:
+                    batch.append((leaf, desired_value(leaf, action, value)))
+                    asked.setdefault(leaf.identity, []).append((action, value))
+        # Groups may not silently overlap other targets in the same plan.
+        if any(contradictory(actions) for actions in asked.values()):
+            raise AppError("Changes of one device must not repeat or contradict each other.")
+        if not 1 <= len(asked) <= 32:
             raise AppError("Choose at most 32 resolved devices in one plan.")
-        return leaves, mode, None
+        return batch, mode, None
 
     async def control_home(self, arguments):
         batch, mode, answer = await self.plan_changes(arguments)
@@ -579,6 +575,9 @@ class HomeTools:
                 arguments if isinstance(arguments, dict) else {})
             if mode != "allow":
                 return None
+            commands = {(entity.id, service_for(entity, desired)) for entity, desired in batch}
+            if len(commands) > len({entity.id for entity, _ in batch}):
+                return None  # What a device shows between two commands is unclear.
             results = [self.home.expected_change(entity, desired) for entity, desired in batch]
         except (AppError, json.JSONDecodeError):
             return None

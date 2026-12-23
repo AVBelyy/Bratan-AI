@@ -10,7 +10,7 @@ from bratan_ai import home as home_module
 from bratan_ai.assistant import change_batch
 from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant
-from bratan_ai.home_control import NOT_SENT
+from bratan_ai.home_control import NOT_NOW, NOT_SENT
 from bratan_ai.store import Store
 from core_socket import Core, Refused, lamp, shade
 from websockets.exceptions import ConnectionClosedError
@@ -199,7 +199,7 @@ def shows(**attributes):
     (flag("disabled_by", "user"), "The device changed."),
     (flag("area_id", "attic"), "The device scope changed."),
     (shows(entity_id=["light.example_other"]), "The device scope changed."),
-    (shows(supported_color_modes=["onoff"]), "does not support that action"),
+    (shows(supported_color_modes=["onoff"]), NOT_NOW),
     (unavailable, NOT_SENT),
 ], ids=["removed", "replaced", "hidden", "disabled", "moved", "a group now", "no longer dims",
         "unavailable"])

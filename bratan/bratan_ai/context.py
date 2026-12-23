@@ -60,6 +60,7 @@ def entity_summary(entity):
         "note": entity.note,
         "dashboard": list(entity.dashboard),
         "actions": capabilities(entity),
+        "ranges": {action: limits for action, *limits in entity.ranges},
         "options": list(entity.options),
         "members": list(entity.members),
         "power_handle": identity_handle(entity.camera_power) if entity.camera_power else None,
@@ -120,6 +121,9 @@ def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
                     "model": "" if listed else entity.model,
                     "integration": "" if listed else entity.integration,
                     "dashboard": list(entity.dashboard),
+                    # A lamp gets as close to a color temperature as it can, whatever is asked.
+                    "ranges": {action: limits for action, *limits in entity.ranges
+                               if action != "color_temperature"},
                     "options": list(entity.options),
                     # Home Assistant reports group members in no fixed order.
                     "members": sorted(by_id.get(key, key) for key in entity.members),

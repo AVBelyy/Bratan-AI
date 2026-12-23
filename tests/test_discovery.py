@@ -366,7 +366,7 @@ def test_groups_obey_member_permissions_and_cannot_overlap(tmp_path):
         assert result["blocked"]
         store.save_control_permission("light", "other", "allow")
         changes = plan(group)["changes"] + plan(desk)["changes"]
-        with pytest.raises(AppError, match="Overlapping"):
+        with pytest.raises(AppError, match="must not repeat or contradict each other"):
             await HomeTools(home, store, "reader").run("control_home", {"changes": changes})
         home.change.assert_not_awaited()
 
@@ -392,7 +392,7 @@ def test_capabilities_follow_native_features_and_no_room_is_inferred_from_names(
         "Study shade mode",
         "Off",
         options=("Off", "Blackout"),
-        actions=(("Off", "select_option"), ("Blackout", "select_option")),
+        actions=(("select", "select_option"),),
     )
     profile = DiscoveryProfile([select, lamp()])
     assert profile.entities[0].area == ""

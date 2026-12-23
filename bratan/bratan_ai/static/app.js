@@ -318,7 +318,7 @@ function describeChange(change) {
 
 function batchResult(changes) {
   const counts = changes.filter((item) => ["verified", "already_set", "moving"].includes(item.outcome)).length;
-  return counts + " of " + changes.length + " devices acknowledged. " +
+  return counts + " of " + changes.length + " changes acknowledged. " +
     changes.filter((item) => !["verified", "already_set", "moving"].includes(item.outcome))
       .map((item) => describeChange(item) + " (" + (item.reason ??
         (item.outcome === "sent" ? "not confirmed yet" : "unverified")) + ")").join("; ");

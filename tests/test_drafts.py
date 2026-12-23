@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from bratan_ai.assistant import ONE_REQUEST, ROUNDS, HomeTools, entity_handle, reply
 from bratan_ai.errors import AppError
-from bratan_ai.home_control import NOT_SENT
+from bratan_ai.home_control import NOT_NOW, NOT_SENT
 from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.provider import DebugFrame, ModelResult, RoundTiming
 from bratan_ai.speech import Notice
@@ -172,11 +172,10 @@ def test_an_unavailable_device_and_a_missing_option_are_expected_as_they_are_rep
         core = Core(lamp("unavailable"), gone)
         light, select = sorted(await core.home.catalog(), key=lambda item: item.id)
         core.home._states[gone["entity_id"]] = device("select", "mode", "Day", options=["Day"])
-        for item, desired in ((light, "on"), (select, "Night")):
+        for item, desired, reason in ((light, "on", NOT_SENT), (select, "Night", NOT_NOW)):
             expected = core.home.expected_change(item, desired)
-            assert expected == {"outcome": "blocked", "reason": NOT_SENT}
-            if item is light:
-                assert await real_change(core, item, desired) == expected
+            assert expected == {"outcome": "blocked", "reason": reason}
+            assert await real_change(core, item, desired) == expected
         assert not core.sent
         core.home.stop()
 
