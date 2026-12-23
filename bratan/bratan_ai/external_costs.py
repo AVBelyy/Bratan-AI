@@ -87,3 +87,6 @@ def fetch_eleven(key, now):
     metadata["observed_models"] = len(prices)
     return prices, metadata
 
+
+# The external providers whose prices are read, not entered: (key, now) -> price rows, metadata.
+RATE_SOURCES = {"elevenlabs": fetch_eleven}

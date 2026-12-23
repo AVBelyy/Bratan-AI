@@ -46,7 +46,7 @@ def test_a_model_without_a_tariff_cannot_be_selected(tmp_path):
     the OpenAI fallback."""
     async def test(http, runtime):
         check = AsyncMock(return_value=None)
-        with patch("bratan_ai.web_settings.check_inworld", check):
+        with patch("bratan_ai.speech_providers.check_inworld", check):
             status, body = await http.post("/api/settings", FLASH)
             assert status == 400
             assert json.loads(body)["error"] == (
@@ -73,7 +73,7 @@ def test_a_refused_model_or_voice_is_not_saved(tmp_path, change, check, reason):
         runtime.store.manual_price("elevenlabs", "stt", "scribe_v9", 220_000)
         runtime.store.save_settings(tts_provider="inworld")
         before = runtime.store.settings()
-        with patch(f"bratan_ai.web_settings.{check}", AsyncMock(return_value=reason)):
+        with patch(f"bratan_ai.speech_providers.{check}", AsyncMock(return_value=reason)):
             status, body = await http.post("/api/settings", change)
         assert status == 400
         provider = "Inworld" if check == "check_inworld" else "ElevenLabs"
@@ -90,8 +90,8 @@ def test_unchanged_speech_settings_and_a_plan_change_are_not_checked(tmp_path):
         runtime.store.save_settings(tts_provider="inworld")
         runtime.speech_health.block("inworld", "no_tariff", "Set a price.")
         with (
-            patch("bratan_ai.web_settings.check_inworld", AsyncMock()) as check,
-            patch("bratan_ai.web_settings.check_eleven", AsyncMock()) as eleven,
+            patch("bratan_ai.speech_providers.check_inworld", AsyncMock()) as check,
+            patch("bratan_ai.speech_providers.check_eleven", AsyncMock()) as eleven,
         ):
             assert (await http.post("/api/settings", {"tts_provider": "inworld",
                                                       "inworld_native_streaming": True,
@@ -107,7 +107,7 @@ def test_unchanged_speech_settings_and_a_plan_change_are_not_checked(tmp_path):
 
 def test_an_older_dashboard_may_send_the_tariff_with_its_model(tmp_path):
     async def test(http, runtime):
-        with patch("bratan_ai.web_settings.check_inworld", AsyncMock(return_value=None)):
+        with patch("bratan_ai.speech_providers.check_inworld", AsyncMock(return_value=None)):
             assert (await http.post("/api/settings",
                                     {**FLASH, "inworld_tts_rate": "15.00"}))[0] == 200
         tariff = runtime.store.speech_tariff("inworld", "tts", "inworld-tts-2-flash")
@@ -126,7 +126,7 @@ def test_new_settings_keys_and_tariffs_end_a_pause(tmp_path):
         status, body = await http.get("/api/status")
         assert json.loads(body)["speech_health"]["inworld"]["message"] == (
             "Unknown voice: Lev2 not found!")
-        with patch("bratan_ai.web_settings.check_inworld", AsyncMock(return_value=None)):
+        with patch("bratan_ai.speech_providers.check_inworld", AsyncMock(return_value=None)):
             assert (await http.post("/api/settings", {"inworld_voice": "Dmitry"}))[0] == 200
         assert health.blocked("inworld") is None
 
@@ -166,7 +166,7 @@ def test_inworld_voices_are_suggested_for_the_saved_key(tmp_path):
               {"id": "custom__1", "name": "My voice", "languages": []}]
 
     async def test(http, runtime):
-        with patch("bratan_ai.web_settings.inworld_voices", return_value=voices) as listed:
+        with patch("bratan_ai.speech_providers.inworld_voices", return_value=voices) as listed:
             status, body = await http.get("/api/speech-voices/inworld")
             assert status == 200
             assert json.loads(body)["values"] == [
@@ -181,8 +181,8 @@ def test_inworld_voices_are_suggested_for_the_saved_key(tmp_path):
 def test_demo_mode_checks_no_provider(tmp_path):
     async def test(http, runtime):
         with (
-            patch("bratan_ai.web_settings.check_inworld", AsyncMock()) as check,
-            patch("bratan_ai.web_settings.inworld_voices") as listed,
+            patch("bratan_ai.speech_providers.check_inworld", AsyncMock()) as check,
+            patch("bratan_ai.speech_providers.inworld_voices") as listed,
         ):
             assert (await http.post("/api/settings", FLASH))[0] == 200
             status, body = await http.get("/api/speech-voices/inworld")

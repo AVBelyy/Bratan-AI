@@ -536,6 +536,30 @@ test("the Inworld voice field suggests the voices of the saved key", async () =>
 });
 
 
+test("a speech provider's tariff is shown in the unit of its meter, for the plan in use", () => {
+  const context = vm.createContext({ document: { createElement: () => ({}) } });
+  vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8") +
+    "; var configuration; var priceMoney = { format: (amount) => '$' + amount.toFixed(2) };", context);
+  const row = (component, kind, micro_usd, source, scope = "") =>
+    ({ component, kind, micro_usd, source, scope, model: "m", observed: "2026-12-20" });
+  context.configuration = {
+    settings: { acme_plan: "team" },
+    model_registry: {
+      meters: { seconds: { amount: 3600, unit: "audio hour" }, characters: { amount: 1e6, unit: "1M characters" } },
+      providers: { acme: { label: "Acme", key: "an Acme API key", plan: { key: "acme_plan" } } },
+    },
+    costs: { providers: { acme: { prices: [
+      row("stt", "seconds", 50, "legacy_configured"), row("stt", "seconds", 100, "acme_usage"),
+      row("tts", "characters", 9, "manual", "team"), row("tts", "characters", 12, "manual", "solo"),
+    ] } } },
+  };
+  const text = (component) => vm.runInContext(
+    `rateText("acme", "m", modelRates("acme", "${component}", "m"))`, context);
+  assert.equal(text("stt"), "$0.36 / audio hour · Observed analytics");
+  assert.equal(text("tts"), "$9.00 / 1M characters · Manual tariff");
+});
+
+
 test("a paused speech provider says why and until when", () => {
   const context = vm.createContext({ document: { createElement: () => ({}) } });
   vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);

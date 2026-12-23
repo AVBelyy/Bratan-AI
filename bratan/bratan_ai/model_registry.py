@@ -3,25 +3,37 @@
 The settings keys are stable storage IDs (including those from older installations). The UI
 does not know these IDs or provider-specific form layouts: it renders this registry. An adapter
 owns its parameters, and a route selects a supported adapter, not an arbitrary executable URL.
+
+Another speech provider is a row in PROVIDERS and ROUTES here, its settings in settings.py and its
+adapter in speech_providers.py. The calls, reminders, prices and Settings know none by name.
 """
 
+from .external_costs import RATE_SOURCES
+from .rates import METERS
 from .settings import SETTINGS
 
+# key: what Settings calls an external provider's own API key. plan: the setting that holds the
+# billing plan its tariffs belong to.
 PROVIDERS = {
-    "openai": {"label": "OpenAI", "costs": "Organization Costs API", "separate_cost_key": True},
-    "elevenlabs": {"label": "ElevenLabs", "costs": "Workspace analytics"},
-    "inworld": {"label": "Inworld", "costs": "Manual model tariff", "pricing_url": "https://inworld.ai/pricing"},
+    "openai": {"label": "OpenAI"},
+    "elevenlabs": {"label": "ElevenLabs", "key": "an ElevenLabs API key",
+                   "use": "Streaming speech recognition (STT)."},
+    "inworld": {"label": "Inworld", "key": "an Inworld API key",
+                "use": "Streaming reply speech (TTS).",
+                "plan": "inworld_plan", "pricing_url": "https://inworld.ai/pricing"},
 }
 
 
 # component -> installed adapter -> stable setting IDs. Keep dormant adapter parameters when
 # switching. OpenAI's STT upload is a separate, buffered fallback, not its streaming model.
+# An external adapter names its meter, and the setting older dashboards still send its rate in.
 ROUTES = {
     "stt": {
         "label": "Speech recognition (STT)", "selector": "stt_provider",
         "adapters": {
             "openai": {"model": "live_stt_model"},
-            "elevenlabs": {"model": "eleven_stt_model", "meter": "seconds"},
+            "elevenlabs": {"model": "eleven_stt_model", "meter": "seconds",
+                           "rate": "eleven_stt_rate"},
         },
         "fallback": {
             "provider": "openai", "model": "upload_stt_model", "enabled": "stt_openai_fallback",
@@ -42,7 +54,7 @@ ROUTES = {
             "inworld": {
                 "model": "inworld_tts_model",
                 "fields": ["inworld_voice", "inworld_native_streaming"],
-                "meter": "characters",
+                "meter": "characters", "rate": "inworld_tts_rate",
             },
         },
         "fallback": {
@@ -60,6 +72,12 @@ ROUTES = {
         },
     },
 }
+
+# (provider, component) -> its external adapter, and what that adapter's model is billed by.
+EXTERNAL = {(provider, component): adapter for component, route in ROUTES.items()
+            for provider, adapter in route["adapters"].items() if "meter" in adapter}
+SPEECH_METERS = {route: (adapter["meter"], METERS[adapter["meter"]][0])
+                 for route, adapter in EXTERNAL.items()}
 
 FIELDS = {
     "effort": ("Reasoning effort", "Provider default lets the model choose."),
@@ -98,7 +116,12 @@ def model_registry() -> dict:
         return {**adapter, "fields": [field(name) for name in
                                      [adapter["model"], *adapter.get("fields", [])]]}
     return {
-        "providers": PROVIDERS,
+        "providers": {name: {
+            **provider, "synced": name == "openai" or name in RATE_SOURCES,
+            **({"plan": field(provider["plan"])} if "plan" in provider else {}),
+        } for name, provider in PROVIDERS.items()},
+        "meters": {name: {"amount": amount, "unit": unit}
+                   for name, (amount, unit) in METERS.items()},
         "routes": {name: {
             **route, "adapters": {provider: describe(adapter)
                                  for provider, adapter in route["adapters"].items()},

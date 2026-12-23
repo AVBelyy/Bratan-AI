@@ -3,14 +3,16 @@
 let modelDraft = {};
 let modelPriceControls = [];
 const modelSuggestions = {};  // Each suggestion route's values, loaded once they are found.
+// Any other price was read from its provider's usage analytics.
 const sourceLabels = {
-  openai_costs: "Costs API", eleven_usage: "Observed analytics",
-  manual: "Manual tariff", legacy_configured: "Previous configured tariff",
+  openai_costs: "Costs API", manual: "Manual tariff", legacy_configured: "Previous configured tariff",
 };
 const componentLabels = {
   stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", audio_llm: "Audio LLM",
 };
-const providerLabel = (provider) => configuration?.model_registry?.providers[provider]?.label || provider;
+const speechProvider = (provider) => configuration?.model_registry?.providers[provider];
+const providerLabel = (provider) => speechProvider(provider)?.label || provider;
+const billingPlan = (provider) => configuration.settings[speechProvider(provider)?.plan?.key];
 const modelNode = (tag, text, className) => {
   const node = document.createElement(tag);
   if (text) node.textContent = text;
@@ -20,8 +22,7 @@ const modelNode = (tag, text, className) => {
 
 function modelRates(provider, component, model) {
   const rates = configuration.costs?.providers?.[provider]?.prices || [];
-  const plan = configuration.settings.inworld_plan;
-  return selectModelRates(rates, provider, component, model, plan);
+  return selectModelRates(rates, provider, component, model, billingPlan(provider));
 }
 
 function selectModelRates(rates, provider, component, model, plan) {
@@ -33,9 +34,9 @@ function selectModelRates(rates, provider, component, model, plan) {
   const billed = matches.some((row) => row.model === model) ? model :
     [...matches].sort((a, b) => b.observed.localeCompare(a.observed))[0]?.model;
   const kinds = new Map();
-  const order = {manual: 0, openai_costs: 1, eleven_usage: 1, legacy_configured: 3};
+  const order = {manual: 0, legacy_configured: 2};
   for (const row of matches.filter((row) => row.model === billed)
-    .sort((a, b) => (order[a.source] ?? 99) - (order[b.source] ?? 99)
+    .sort((a, b) => (order[a.source] ?? 1) - (order[b.source] ?? 1)
       || Number(a.component === "*") - Number(b.component === "*"))) {
     if (!kinds.has(row.kind)) kinds.set(row.kind, row);
   }
@@ -123,28 +124,28 @@ function rateText(provider, model, rates) {
     ? "Awaiting reported prices · holds count toward limits"
     : "No tariff · requests use fallback if enabled";
   const first = rates[0];
-  const amount = provider === "elevenlabs" ? priceMoney.format(first.micro_usd * 3600 / 1e6) + " / audio hour"
-    : provider === "inworld" ? priceMoney.format(first.micro_usd) + " / 1M characters"
-      : priceSummary(first.model, rates);
-  return amount + " · " + (sourceLabels[first.source] || first.source) +
+  const meter = provider !== "openai" && configuration.model_registry.meters[first.kind];
+  const amount = meter ? priceMoney.format(first.micro_usd * meter.amount / 1e6) + " / " + meter.unit
+    : priceSummary(first.model, rates);
+  return amount + " · " + (sourceLabels[first.source] || "Observed analytics") +
     (first.model !== model ? " (" + first.model + ")" : "");
 }
 
 function updateModelPrices() {
   for (const control of modelPriceControls) {
-    const { provider, component, modelKey, status, input, clear } = control;
+    const { provider, component, modelKey, status, input, clear, meter } = control;
     const model = effectiveModel(modelKey);
     const rates = modelRates(provider, component, model);
     status.textContent = rateText(provider, model, rates);
-    if (rates[0]?.source === "eleven_usage" &&
+    if (rates.length && !(rates[0].source in sourceLabels) &&
         Date.now() - Date.parse(rates[0].observed) > 31 * 86400000) {
       status.textContent += " · No recent billed data";
     }
     status.title = rates[0]?.observed ? "Rate observed or entered: " + rates[0].observed : "";
     if (input && input.dataset.model !== model) {
       input.dataset.model = model || "";
-      input.value = rates.length ? String(Number((rates[0].micro_usd *
-        (provider === "elevenlabs" ? 3600 / 1e6 : 1)).toFixed(2))) : "";
+      input.value = rates.length ?
+        String(Number((rates[0].micro_usd * meter.amount / 1e6).toFixed(2))) : "";
     }
     if (clear) clear.hidden = rates[0]?.source !== "manual";
   }
@@ -157,18 +158,20 @@ function rateControls(component, provider, adapter) {
   const control = { provider, component, modelKey: adapter.model, status };
   modelPriceControls.push(control);
   if (adapter.meter) {
-    const unit = provider === "elevenlabs" ? "USD / audio hour" : "USD / 1M characters";
+    const { synced, pricing_url: pricing } = speechProvider(provider);
+    control.meter = configuration.model_registry.meters[adapter.meter];
+    const unit = "USD / " + control.meter.unit;
     const label = modelNode("label", unit);
     const input = modelNode("input");
     input.type = "number"; input.min = "0"; input.max = "10000"; input.step = "0.01";
     input.setAttribute("aria-label", unit);
     label.append(input);
-    const save = modelNode("button", provider === "elevenlabs" ? "Override" : "Set tariff");
+    const save = modelNode("button", synced ? "Override" : "Set tariff");
     save.type = "button";
     const clear = modelNode("button", "Use automatic");
     clear.type = "button"; clear.hidden = true;
     control.input = input;
-    if (provider === "elevenlabs") control.clear = clear;
+    if (synced) control.clear = clear;
     async function changeRate(reset) {
       if (!reset && (!input.value || !input.checkValidity())) {
         showStatus("model", "Enter a valid tariff first."); return;
@@ -190,11 +193,11 @@ function rateControls(component, provider, adapter) {
     clear.addEventListener("click", () => changeRate(true));
     const row = modelNode("div", "", "model-rate-edit");
     row.append(label, save);
-    if (provider === "elevenlabs") row.append(clear);
+    if (synced) row.append(clear);
     box.append(row);
-    if (provider === "inworld") {
+    if (pricing) {
       const link = modelNode("a", "Official pricing ↗");
-      link.href = configuration.model_registry.providers.inworld.pricing_url;
+      link.href = pricing;
       link.target = "_blank"; link.rel = "noopener noreferrer";
       box.append(link);
     }
@@ -281,14 +284,17 @@ function modelSettingsBody() {
 
 function renderProviderPrices() {
   if (!configuration.model_registry) return;
-  for (const provider of ["openai", "elevenlabs"]) {
+  const { providers, routes } = configuration.model_registry;
+  const components = (id) => Object.keys(routes).filter((name) => routes[name].adapters[id]);
+  for (const provider of Object.keys(providers).filter((id) => providers[id].synced)) {
     const entry = configuration.costs?.providers?.[provider] || {};
     const key = provider === "openai" ? configuration.costs.admin_key : configuration.speech_keys?.[provider];
     let message = entry.error ? entry.error + " · Last rates retained."
       : entry.synced ? "Last sync: " + priceTime.format(new Date(entry.synced)) + " UTC"
       : !key ? "Add a key to sync prices." : "Waiting for first sync.";
-    if (provider === "elevenlabs" && entry.synced && !entry.error) {
-      if (!entry.metadata?.observed_models) message += " · No billed STT data in the last month.";
+    if (provider !== "openai" && entry.synced && !entry.error) {
+      if (!entry.metadata?.observed_models) message += " · No billed " +
+        components(provider).map((name) => componentLabels[name]).join(" or ") + " data in the last month.";
       if (entry.metadata?.plan) message += " · Plan: " + entry.metadata.plan;
       for (const field of ["models_status", "subscription_status"]) {
         if (entry.metadata?.[field]) message += " · " + entry.metadata[field];
@@ -298,17 +304,16 @@ function renderProviderPrices() {
     const button = document.querySelector('[data-price-refresh="' + provider + '"]');
     if (button) button.disabled = !key || configuration.demo;
   }
-  el("inworld-plan").value = configuration.settings.inworld_plan;
-  for (const provider of ["elevenlabs", "inworld"]) {
-    const data = configuration.costs?.providers?.[provider] || {};
-    const component = provider === "elevenlabs" ? "stt" : "tts";
-    const models = [...new Set((data.prices || []).map((row) => row.model))];
-    const rows = models.map((model) => {
+  for (const provider of Object.keys(providers).filter((id) => providers[id].key)) {
+    if (providers[provider].plan) el(provider + "-plan").value = billingPlan(provider);
+    const prices = configuration.costs?.providers?.[provider]?.prices || [];
+    const models = [...new Set(prices.map((row) => row.model))];
+    const rows = components(provider).flatMap((component) => models.map((model) => {
       const rates = modelRates(provider, component, model);
       if (!rates.length) return null;
       return modelNode("div", model + " · " + rateText(provider, model, rates) +
         " · " + rates[0].observed.slice(0, 10), "provider-rate-row");
-    }).filter(Boolean);
+    })).filter(Boolean);
     el(provider + "-price-list").replaceChildren(...rows);
   }
 }

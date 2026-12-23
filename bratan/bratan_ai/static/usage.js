@@ -58,7 +58,7 @@ function spendingLines(summary = {}) {
 const usageModelPalette = ["#1685ad", "#8664c5", "#c67917", "#258968", "#7c8433", "#a86642", "#626cc7"];
 const usageModelColors = new Map();
 
-const usageProviderLabels = {openai: "OpenAI", elevenlabs: "ElevenLabs", inworld: "Inworld", google_maps: "Google Maps"};
+const usageProviderLabel = (provider) => provider === "google_maps" ? "Google Maps" : providerLabel(provider);
 const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", audio_llm: "Audio LLM", maps: "Google Maps"};
 let usageGroup = "model";
 let usageModelCollisions = new Set();
@@ -102,8 +102,8 @@ function usageSeriesStyle(id) {
   if (prefix === "provider-model") {
     const provider = parts.shift();
     const model = parts.join(":");
-    label = usageModelCollisions.has(model) ? model + " · " + (usageProviderLabels[provider] || provider) : model;
-  } else if (prefix === "provider") label = usageProviderLabels[parts[0]] || parts.join(":");
+    label = usageModelCollisions.has(model) ? model + " · " + usageProviderLabel(provider) : model;
+  } else if (prefix === "provider") label = usageProviderLabel(parts[0]);
   else if (prefix === "component") label = usageComponentLabels[parts[0]] || parts.join(":");
   else label = parts.join(":");
   return { label, color: usageModelColors.get(id) };
@@ -521,12 +521,15 @@ async function saveLimit(event) {
 }
 
 function loadUsage() {
-  usageRequest ??= Promise.all([api("usage").then((response) => response.json()), loadUsageChartLibrary()])
+  // The first status names the providers.
+  usageRequest ??= Promise.all([api("usage").then((response) => response.json()), loadUsageChartLibrary(), firstStatus])
     .then(([{ as_of, daily, monthly, receipts, metered_receipts, costs }]) => {
       const synced = costs?.synced;
+      const external = Object.values(configuration?.model_registry?.providers || {}).filter(({ key }) => key)
+        .map((provider) => provider.label + " uses " + (provider.synced ? "observed rates" : "manual tariffs"));
       el("spending-prices").textContent = "OpenAI costs use its reported prices" +
         (synced ? ", read " + usageTime.format(new Date(synced)) + " UTC" : "") +
-        ". ElevenLabs uses observed rates; Inworld uses manual tariffs." +
+        "." + (external.length ? " " + external.join("; ") + "." : "") +
         ((metered_receipts || receipts).some((row) => row[6] === "google_maps")
           ? " Google Maps costs are estimated from local requests." : "") +
         " Holds are excluded from charts.";

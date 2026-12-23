@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 
 import requests
 
-from .external_costs import RateError, fetch_eleven
+from .external_costs import RATE_SOURCES, RateError
 from .provider import get_openai
 from .web_search import WEB_SEARCH_MODEL
 
@@ -192,7 +192,7 @@ class Costs:
     def __init__(self, store):
         self.store = store
         self.lock = asyncio.Lock()
-        self.external_locks = {"elevenlabs": asyncio.Lock()}
+        self.external_locks = {provider: asyncio.Lock() for provider in RATE_SOURCES}
 
     def key(self) -> str:
         return self.store.admin_key()
@@ -237,13 +237,13 @@ class Costs:
         if provider == "openai":
             await self.refresh()
             return
-        if provider != "elevenlabs" or not self.store.has_speech_key(provider):
+        if provider not in RATE_SOURCES or not self.store.has_speech_key(provider):
             return
         async with self.external_locks[provider]:
             now = datetime.now(UTC)
             try:
                 key = self.store.speech_key(provider)
-                prices, metadata = await asyncio.to_thread(fetch_eleven, key, now)
+                prices, metadata = await asyncio.to_thread(RATE_SOURCES[provider], key, now)
                 self.store.save_provider_prices(
                     provider, prices, now.isoformat(timespec="seconds"), metadata=metadata)
                 LOGGER.info("%s prices refreshed: %d rates", provider, len(prices))
@@ -259,5 +259,5 @@ class Costs:
         """Refresh the prices hourly; saving an Admin key refreshes them at once."""
         while True:
             await asyncio.gather(*(self.refresh_provider(provider) for provider in
-                                   ("openai", "elevenlabs")))
+                                   ("openai", *RATE_SOURCES)))
             await asyncio.sleep(REFRESH_SECONDS)

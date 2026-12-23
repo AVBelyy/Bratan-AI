@@ -3,19 +3,17 @@
 import math
 import re
 
-SOURCE_ORDER = {
-    "manual": 0, "openai_costs": 1, "eleven_usage": 1, "legacy_configured": 3,
-}
+# Which of a model's prices counts: one entered by hand, then one read from its provider.
+SOURCE_ORDER = {"manual": 0, "legacy_configured": 2}
+READ_FROM_PROVIDER = 1
 # Maps list rates per request (micro-USD), and monthly no-cost caps per SKU.
 # https://developers.google.com/maps/billing-and-pricing/pricing
 MAPS_RATES = {
     "Maps Grounding Essentials": (10_000, 7_000),
     "Maps Grounding Pro": (5_000, 14_000),
 }
-SPEECH_METERS = {
-    ("elevenlabs", "stt"): ("seconds", 3600),
-    ("inworld", "tts"): ("characters", 1_000_000),
-}
+# What an external speech model is billed by: how many of them its tariff is for, in these words.
+METERS = {"seconds": (3600, "audio hour"), "characters": (1_000_000, "1M characters")}
 
 
 def component_for(billing: str | None) -> str:

@@ -10,11 +10,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .errors import AppError
+from .model_registry import PROVIDERS, SPEECH_METERS
 from .prompts import TEXT_PROMPT
 from .rates import (
     MAPS_RATES,
+    READ_FROM_PROVIDER,
     SOURCE_ORDER,
-    SPEECH_METERS,
     component_for,
     dated_alias,
     price_row,
@@ -122,10 +123,8 @@ class Store:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "bratan.sqlite3"
         self.vault = Vault(directory)
-        self.speech_vaults = {
-            "elevenlabs": Vault(directory, "elevenlabs", prefix="", label="an ElevenLabs API key"),
-            "inworld": Vault(directory, "inworld", prefix="", label="an Inworld API key"),
-        }
+        self.speech_vaults = {name: Vault(directory, name, prefix="", label=provider["key"])
+                              for name, provider in PROVIDERS.items() if "key" in provider}
         self.maps_vault = Vault(directory, "google-maps", prefix="", label="a Google Maps API key")
         # Read-only access to the organization's Costs API, the source of every price.
         self.admin_vault = Vault(directory, "openai-admin", prefix="sk-admin-",
@@ -313,13 +312,18 @@ class Store:
                 return [dict(row) for row in db.execute("SELECT * FROM model_price")]
         return self._cached("model_price", load)
 
+    def plan(self, provider: str) -> str | None:
+        """The billing plan in Settings that a provider's tariffs belong to, if it has plans."""
+        setting = PROVIDERS.get(provider, {}).get("plan")
+        return self.settings()[setting] if setting else None
+
     def rate_rows(self, provider: str, component: str, model: str, *, plan=None) -> list[dict]:
         """Select rates for the actual billing provider, component, model and account plan.
         Only OpenAI dated snapshots may share a price with their exact alias."""
         if not model:
             return []
-        if provider == "inworld" and plan is None:
-            plan = self.settings()["inworld_plan"]
+        if plan is None:
+            plan = self.plan(provider)
         candidates = [
             row for row in self._price_book()
             if row["provider"] == provider and row["component"] in (component, "*")
@@ -335,7 +339,7 @@ class Store:
             billed = model
         by_kind = {}
         for row in sorted(candidates, key=lambda row: (
-            SOURCE_ORDER.get(row["source"], 99), row["component"] == "*",
+            SOURCE_ORDER.get(row["source"], READ_FROM_PROVIDER), row["component"] == "*",
             row["model"] != model,
         )):
             if row["model"] == billed:
@@ -391,7 +395,7 @@ class Store:
     def manual_price(self, provider, component, model, amount=None):
         """A manual override belongs to exactly one model and meter. None restores automatic."""
         kind, factor = SPEECH_METERS[provider, component]
-        scope = self.settings()["inworld_plan"] if provider == "inworld" else ""
+        scope = self.plan(provider) or ""
         if amount is not None:
             return self.save_provider_prices(provider, [price_row(
                 provider, component, model, kind, "manual", amount / factor,
@@ -444,7 +448,6 @@ class Store:
 
     def provider_prices(self) -> dict:
         """Price evidence and independent refresh status, with no credentials."""
-        from .model_registry import PROVIDERS
         values = self._values()
         rows = self._price_book()
         return {provider: {

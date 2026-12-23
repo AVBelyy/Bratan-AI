@@ -252,8 +252,8 @@ async def speaker_call(runtime, transcripts):
     socket = SpeakerSocket()
     speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
     with (
-        patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-        patch("bratan_ai.voice_session.SpeechStream", Speech),
+        patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+        patch("bratan_ai.speech_providers.SpeechStream", Speech),
         patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
     ):
         call = asyncio.create_task(speaker.run())

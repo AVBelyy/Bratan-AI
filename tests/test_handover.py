@@ -65,8 +65,8 @@ async def home(tmp_path, monkeypatch, *transcripts, provider=None):
             name, speaker_entity=f"assist_satellite.{name}"), name) for name in ("study", "hall"))
         Transcriber, Speech, transcribers, _ = services(list(transcripts))
         with (
-            patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-            patch("bratan_ai.voice_session.SpeechStream", Speech),
+            patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+            patch("bratan_ai.speech_providers.SpeechStream", Speech),
             patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
         ):
             call = first.call(runtime)

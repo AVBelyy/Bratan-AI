@@ -353,51 +353,33 @@
         </div>
           <div class="heading-row"><p id="openai-price-status" class="muted"></p><button type="button" data-price-refresh="openai">Sync prices</button></div>
         </article>
+        <!-- An external speech provider's card: its id goes before each of these ids. -->
+        <template id="provider-card">
         <article class="panel provider-card">
-          <h3>ElevenLabs</h3>
-        <div id="elevenlabs-key-panel">
+          <h3></h3>
+        <div id="-key-panel">
 
-          <p class="muted">Streaming speech recognition (STT).</p>
+          <p class="muted"></p>
           <div class="heading-row">
-            <p id="elevenlabs-key-status"></p>
-            <button type="button" id="elevenlabs-key-change">Add key</button>
+            <p id="-key-status"></p>
+            <button type="button" id="-key-change">Add key</button>
           </div>
-          <form id="elevenlabs-key-form" autocomplete="off" hidden>
-            <label for="elevenlabs-key">New ElevenLabs key</label>
-            <input id="elevenlabs-key" type="password" autocomplete="new-password" spellcheck="false" required>
+          <form id="-key-form" autocomplete="off" hidden>
+            <label for="-key"></label>
+            <input id="-key" type="password" autocomplete="new-password" spellcheck="false" required>
             <div class="button-row">
               <button type="submit" class="primary">Save key</button>
-              <button type="button" id="elevenlabs-key-cancel">Cancel</button>
-              <button type="button" id="elevenlabs-key-clear">Remove key</button>
+              <button type="button" id="-key-cancel">Cancel</button>
+              <button type="button" id="-key-clear">Remove key</button>
             </div>
           </form>
         </div>
-          <div class="heading-row"><p id="elevenlabs-price-status" class="muted"></p><button type="button" data-price-refresh="elevenlabs">Sync prices</button></div>
-          <div id="elevenlabs-price-list"></div>
+          <div class="heading-row"><p id="-price-status" class="muted"></p><button type="button">Sync prices</button></div>
+          <div class="setting-row"><label for="-plan">Billing plan</label><select id="-plan"></select></div>
+          <p class="muted">Enter your model tariff in Models. <a target="_blank" rel="noopener noreferrer">Official pricing ↗</a></p>
+          <div id="-price-list"></div>
         </article>
-        <article class="panel provider-card">
-          <h3>Inworld</h3>
-        <div id="inworld-key-panel">
-
-          <p class="muted">Streaming reply speech (TTS).</p>
-          <div class="heading-row">
-            <p id="inworld-key-status"></p>
-            <button type="button" id="inworld-key-change">Add key</button>
-          </div>
-          <form id="inworld-key-form" autocomplete="off" hidden>
-            <label for="inworld-key">New Inworld key</label>
-            <input id="inworld-key" type="password" autocomplete="new-password" spellcheck="false" required>
-            <div class="button-row">
-              <button type="submit" class="primary">Save key</button>
-              <button type="button" id="inworld-key-cancel">Cancel</button>
-              <button type="button" id="inworld-key-clear">Remove key</button>
-            </div>
-          </form>
-        </div>
-          <div class="setting-row"><label for="inworld-plan">Billing plan</label><select id="inworld-plan"><option value="on_demand">On-Demand</option><option value="creator">Creator</option><option value="builder">Builder</option><option value="developer">Developer</option><option value="growth">Growth</option><option value="enterprise">Enterprise</option></select></div>
-          <p class="muted">Enter your model tariff in Models. <a href="https://inworld.ai/pricing" target="_blank" rel="noopener noreferrer">Official pricing ↗</a></p>
-          <div id="inworld-price-list"></div>
-        </article>
+        </template>
         <article class="panel provider-card">
           <h3>Google Maps</h3>
           <p class="muted">Place search, walking-time verification and weather.</p>

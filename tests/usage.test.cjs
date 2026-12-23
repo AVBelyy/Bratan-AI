@@ -105,6 +105,12 @@ test("usage loads categorized receipts for both charts and shows when prices wer
     el: () => prices,
     api: async () => ({ json: async () => usage }),
     showStatus() {},
+    configuration: { model_registry: { providers: {
+      openai: { label: "OpenAI", synced: true },
+      elevenlabs: { label: "ElevenLabs", key: "an ElevenLabs API key", synced: true },
+      inworld: { label: "Inworld", key: "an Inworld API key", synced: false },
+    } } },
+    firstStatus: Promise.resolve(),
   });
   vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/usage.js"), "utf8"), context);
   context.loadUsageChartLibrary = async () => {};

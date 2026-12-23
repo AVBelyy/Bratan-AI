@@ -34,7 +34,7 @@ from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .settings import PARTS_OF_DAY, URGENCIES
 from .speech import SPEECH_RATE, stream_reply
-from .speech_providers import can_fallback, inworld_reply
+from .speech_providers import can_fallback, speech_route
 from .toolkit import NULL_STRING, STRING, Tool, enum, function, object_schema
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("reminders")
@@ -391,18 +391,18 @@ async def synthesize(app, text: str) -> bytes:
         pcm.extend(chunk)
 
     async with asyncio.timeout(45):
-        if settings["tts_provider"] == "inworld":
+        voice = speech_route("tts", app, settings)
+        if voice.external:
             try:
-                await inworld_reply(app.store, app.store.speech_key("inworld"), text, emit,
-                                    settings=settings, max_seconds=app.options.reply_speech_seconds)
+                await voice.say(text, emit)
                 return bytes(pcm)
             except SPEECH_ERRORS as error:
-                if not settings["tts_openai_fallback"] or not can_fallback(error):
+                if not voice.fallback or not can_fallback(error):
                     raise
                 # A reminder is buffered before playback, so retrying cannot repeat audio.
                 pcm.clear()
-                LOGGER.info("reminder tts_fallback provider=inworld target=openai error=%s",
-                            type(error).__name__)
+                LOGGER.info("reminder tts_fallback provider=%s target=openai error=%s",
+                            voice.provider, type(error).__name__)
         await stream_reply(app.store, key, text, emit, settings["reply_voice"],
                            model=settings["tts_model"],
                            max_seconds=app.options.reply_speech_seconds)

@@ -430,6 +430,9 @@ class SpeechStream:
                   ms=round((monotonic() - started) * 1000))
         return pcm
 
+    async def finish(self) -> None:
+        """Nothing is left to send: each segment is a response of its own."""
+
     async def close(self) -> None:
         if self.socket is not None:
             started = monotonic()

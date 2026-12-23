@@ -189,6 +189,9 @@ def services(transcripts, spoken=None, *, commit_error=None, speak_error=None):
             await emit(b"ab" * len(script))
             return 2 * len(script)
 
+        async def finish(self):
+            pass
+
         async def close(self):
             pass
 
@@ -260,8 +263,8 @@ def test_new_wake_has_no_context_from_a_closed_speaker_call(tmp_path, end_reason
             transcript = ["Какая была температура в спальне?", "А вчера?"]
             Transcriber, Speech, transcribers, _ = services(transcript.copy())
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 for number, reason in enumerate((end_reason, "stopped")):
@@ -302,8 +305,8 @@ def test_two_household_turns_stream_replies_and_ignore_echo(tmp_path, caplog):
             speaker.idle_seconds = 0.2
             Transcriber, Speech, transcribers, spoken = services(["Как у тебя дела?", "Привет"])
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -400,8 +403,8 @@ def test_streamed_voice_skips_citations_and_keeps_them_in_the_transcript(tmp_pat
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, spoken = services(["Когда откроется кафе?"])
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -432,8 +435,8 @@ def test_reply_audio_and_turn_wait_for_the_confirmed_end_of_speech(tmp_path):
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, spoken = services(["Привет"])
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -494,8 +497,8 @@ def test_resumed_speech_abandons_speculation_and_transcribes_the_whole_turn(tmp_
             Transcriber, Speech, transcribers, spoken = services(["Запомни код"])
             upload = AsyncMock(return_value="Запомни код от гаража")
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -600,7 +603,7 @@ def test_eleven_resumed_speech_replays_whole_request(
             upload = AsyncMock(return_value=full_text)
             with (
                 patch("bratan_ai.speech_providers.connect", connect),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -714,7 +717,7 @@ def test_eleven_resumed_speech_continues_on_a_fresh_stream(
             upload = AsyncMock(return_value=full_text)
             with (
                 patch("bratan_ai.speech_providers.connect", connect),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -804,7 +807,7 @@ def test_eleven_request_before_the_stream_opens_waits_for_it(tmp_path, caplog, o
             upload = AsyncMock(return_value=text)
             with (
                 patch("bratan_ai.speech_providers.connect", connect),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -866,8 +869,8 @@ def test_an_upload_abandoned_by_resumed_speech_logs_what_it_heard(tmp_path, capl
                 return "Включи свет на кухне"
 
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -913,8 +916,8 @@ def test_memory_writes_wait_for_confirmation_and_never_run_when_abandoned(tmp_pa
             Transcriber, Speech, transcribers, _ = services(["Запомни код"])
             upload = AsyncMock(return_value="Запомни код семь три ноль девять")
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -949,8 +952,8 @@ def test_live_transcription_failure_falls_back_to_an_upload(tmp_path, caplog):
                 [], commit_error=AppError("Live transcription is unavailable.", 502))
             upload = AsyncMock(return_value="Привет")
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -985,8 +988,8 @@ def test_speech_failure_keeps_the_answer_and_reports_what_was_heard(tmp_path, ca
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, _ = services(["Привет"], speak_error=fail)
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", with_retry(Speech, [])),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", with_retry(Speech, [])),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -1032,8 +1035,8 @@ def test_a_failed_turn_speaks_its_notice_in_the_language_of_the_request(tmp_path
                 ["Какая завтра погода?"], speak_error=fail if speech_fails else None)
             fallback = []
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", with_retry(Speech, fallback)),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", with_retry(Speech, fallback)),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -1064,8 +1067,8 @@ def test_a_wake_without_a_request_closes_with_no_outcome(tmp_path, caplog):
             speaker.idle_seconds = 0.2
             Transcriber, Speech, transcribers, _ = services([])
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -1092,8 +1095,8 @@ def test_sound_without_words_keeps_the_microphone_open(tmp_path, caplog):
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, spoken = services(["", "Привет"])
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -1130,8 +1133,8 @@ def test_local_stop_during_a_reply_keeps_the_answer_and_resumes_listening(tmp_pa
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, _ = services(["Расскажи сказку"])
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -1191,8 +1194,8 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
             patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             patch.object(HomeAssistant, "is_admin", AsyncMock(return_value=True)),
             patch.object(HomeAssistant, "watch", AsyncMock()),
-            patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-            patch("bratan_ai.voice_session.SpeechStream", Speech),
+            patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+            patch("bratan_ai.speech_providers.SpeechStream", Speech),
         ):
             async with app.router.lifespan_context(app):
                 runtime = app.state.runtime
@@ -1345,8 +1348,8 @@ def test_stop_words_transcribed_after_the_pause_still_end_the_call(tmp_path, cap
 
             Transcriber.commit = slow_commit
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -1409,8 +1412,8 @@ def test_the_client_hears_that_the_call_ended_before_transcription_closes(tmp_pa
 
             Transcriber.close = close
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -1467,8 +1470,8 @@ def test_only_the_first_turn_waits_out_the_wake_sound(tmp_path):
             assert speaker.wake_sound_ms == 700
             Transcriber, Speech, transcribers, spoken = services(["Привет"])
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -1498,8 +1501,8 @@ def test_live_transcription_receives_audio_only_until_the_tentative_end(tmp_path
             speaker.idle_seconds = 0.2
             Transcriber, Speech, transcribers, _ = services(["Привет"])
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -1545,8 +1548,8 @@ def test_the_speech_check_logs_each_start_of_speech_and_keeps_speech(
             Transcriber, Speech, transcribers, _ = services(["Привет"])
             upload = AsyncMock(return_value="Привет, как дела")
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -1615,8 +1618,8 @@ async def enforced_call(tmp_path, monkeypatch, transcripts, **settings):
         Transcriber, Speech, transcribers, spoken = services(transcripts)
         upload = AsyncMock(return_value="unused")
         with (
-            patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-            patch("bratan_ai.voice_session.SpeechStream", Speech),
+            patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+            patch("bratan_ai.speech_providers.SpeechStream", Speech),
             patch("bratan_ai.voice_session.transcribe", upload),
             patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
         ):
@@ -1790,7 +1793,7 @@ def test_a_paused_elevenlabs_sends_requests_straight_to_the_upload_model(tmp_pat
             connect = AsyncMock(side_effect=AssertionError("ElevenLabs is paused"))
             with (
                 patch("bratan_ai.speech_providers.connect", connect),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -1835,7 +1838,7 @@ def test_a_slow_elevenlabs_commit_gets_an_upload_beside_it(tmp_path, caplog, win
                 patch("bratan_ai.speech_providers.connect", connected(upstream)),
                 patch("bratan_ai.speech_providers.ELEVEN_COMMIT_TIMEOUT", 1.0),
                 patch("bratan_ai.voice_session.HEDGE", 0.1),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", upload),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -1878,7 +1881,7 @@ def test_a_transcription_that_never_ends_fails_at_its_deadline(tmp_path, caplog)
                 patch("bratan_ai.voice_session.HEDGE", 0.1),
                 patch("bratan_ai.voice_session.STT_DEADLINE", 0.3),
                 patch("bratan_ai.voice_session.STT_DEADLINE_PER_SECOND", 0),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", AsyncMock(side_effect=hang)),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -1926,7 +1929,7 @@ def test_a_late_elevenlabs_transcript_beats_a_slower_upload(tmp_path, caplog):
                 patch("bratan_ai.speech_providers.connect", connected(upstream)),
                 patch("bratan_ai.speech_providers.ELEVEN_COMMIT_TIMEOUT", 0.2),
                 patch("bratan_ai.speech_providers.ELEVEN_BACKLOG_TIMEOUT", 0),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch("bratan_ai.voice_session.transcribe", AsyncMock(side_effect=transcribe)),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -1979,9 +1982,8 @@ def test_inworld_has_its_limit_from_the_replys_first_text(tmp_path, caplog):
             with (
                 patch("bratan_ai.speech_providers.connect", slowly(inworld_socket(), 0.4)),
                 patch("bratan_ai.speech_providers.INWORLD_CONNECT_TIMEOUT", 0.2),
-                patch("bratan_ai.voice_session.INWORLD_CONNECT_TIMEOUT", 0.2),
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(session.run())
@@ -2011,9 +2013,9 @@ def test_openai_says_the_reply_when_it_connects_before_a_slow_inworld(tmp_path, 
             Transcriber, Speech, transcribers, spoken = services(["Привет"])
             with (
                 patch("bratan_ai.speech_providers.connect", slowly(None)),
-                patch("bratan_ai.voice_session.TTS_HEDGE", 0.05),
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.reply_speech.TTS_HEDGE", 0.05),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(session.run())
@@ -2050,9 +2052,9 @@ def test_without_the_fallback_inworld_gives_up_after_the_first_text(tmp_path, ca
             Transcriber, Speech, transcribers, spoken = services(["Привет"])
             with (
                 patch("bratan_ai.speech_providers.connect", slowly(None)),
-                patch("bratan_ai.voice_session.INWORLD_CONNECT_TIMEOUT", 0.2),
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.INWORLD_CONNECT_TIMEOUT", 0.2),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(session.run())
@@ -2088,8 +2090,8 @@ def test_a_paused_inworld_says_replies_with_openai(tmp_path, caplog):
             connect = AsyncMock(side_effect=AssertionError("Inworld is paused"))
             with (
                 patch("bratan_ai.speech_providers.connect", connect),
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(session.run())
@@ -2144,8 +2146,8 @@ def test_the_tts_fallback_connects_while_the_agent_is_still_writing(tmp_path, ca
             Transcriber, _, transcribers, _ = services(["Привет"])
             with (
                 patch("bratan_ai.speech_providers.connect", refusing(OSError("unreachable"))),
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Fallback),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Fallback),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(session.run())
@@ -2190,8 +2192,8 @@ def test_the_reply_left_playing_starts_no_turn(tmp_path, caplog, speech_blocks):
             speaker.idle_seconds = 0.4
             Transcriber, Speech, transcribers, spoken = services(["Привет", "Как дела?"])
             with (
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 call = asyncio.create_task(speaker.run())
@@ -2225,7 +2227,7 @@ def test_the_trace_summary_names_each_attempt_of_each_speech_provider():
 
     # The call's ElevenLabs stream never connected; Inworld gave up in its TLS handshake.
     trail = [
-        ("stt_provider_fallback", 0, {"reason": "connect:TimeoutError",
+        ("stt_provider_fallback", 0, {"source": "elevenlabs", "reason": "connect:TimeoutError",
                                       "connect_error": "TimeoutError", "connect_stage": "tls",
                                       "connect_ms": 1500}),
         ("stt_commit", 1, {"mode": "upload", "provider": "openai"}),

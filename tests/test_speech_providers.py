@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from bratan_ai.errors import AppError
 from bratan_ai.journal import Journal
+from bratan_ai.options import Options
+from bratan_ai.reply_speech import ReplySpeech
 from bratan_ai.speech_providers import (
     BLOCK_SECONDS,
     ElevenTranscriber,
@@ -21,7 +23,7 @@ from bratan_ai.speech_providers import (
     check_inworld,
     eleven_context,
     eleven_request_timeout,
-    inworld_native_enabled,
+    speech_route,
 )
 from bratan_ai.store import SpendingTab, Store, charged_to
 from bratan_ai.voice_session import Speculation
@@ -350,38 +352,29 @@ def test_native_async_failure_wakes_waiting_consumer(tmp_path):
     asyncio.run(scenario())
 
 
+def reply_speech(native, stream=None, fallback=None):
+    """A reply's speech whose voice and OpenAI fallback open these streams."""
+    def voice(provider, stream, native):
+        return SimpleNamespace(
+            provider=provider, model="fixture", native=native, literal=native, fallback=True,
+            open_limit=1, blocked=lambda: None, stream=lambda mark: stream)
+
+    async def next_segment(queue):
+        return await queue.get()
+
+    stream = stream or SimpleNamespace(speak=AsyncMock(), finish=AsyncMock())
+    stream.open, stream.close, stream.next_segment = AsyncMock(), AsyncMock(), next_segment
+    return ReplySpeech(SimpleNamespace(
+        household=False, options=SimpleNamespace(reply_speech_seconds=10),
+        voice=voice("inworld" if native else "openai", stream, native),
+        openai_voice=voice("openai", fallback, False)), Mock())
+
+
 def test_native_fallback_retains_all_fragments_after_end_of_text():
     async def scenario():
-        spec = Speculation.__new__(Speculation)
-        spec.tts_native = True
-        spec.tts_provider = "inworld"
-        spec.tts_model = "inworld-tts-2"
-        spec.spoken_text = []
-        spec.pcm_bytes = 0
-        spec.pcm = asyncio.Queue()
-        spec.key = "fixture"
-        spec.mark_tts = Mock()
-        spec.note_synthesis_start = Mock()
-        spec.session = SimpleNamespace(
-            tts_openai_fallback=True, tts_model="openai-tts", reply_voice="cedar",
-            app=SimpleNamespace(store=Mock()), options=SimpleNamespace(reply_speech_seconds=10))
-        spec.opening = asyncio.create_task(asyncio.sleep(0))
-
-        async def next_segment(queue):
-            return await queue.get()
-
-        spec.speech = SimpleNamespace(next_segment=next_segment, speak=AsyncMock(),
-                                      finish=AsyncMock(side_effect=AppError("failed", 502)),
-                                      close=AsyncMock())
-        segments = asyncio.Queue()
-        for part in ("Да, ", "свет ", "выключен.", None):
-            segments.put_nowait(part)
         retried = []
 
         class Retry:
-            def __init__(self, *args, **kwargs):
-                pass
-
             async def open(self):
                 pass
 
@@ -392,11 +385,16 @@ def test_native_fallback_retains_all_fragments_after_end_of_text():
             async def close(self):
                 pass
 
-        with patch("bratan_ai.voice_session.SpeechStream", Retry):
-            await asyncio.wait_for(spec.speak(segments), 1)
+        speech = reply_speech(True, SimpleNamespace(
+            speak=AsyncMock(), finish=AsyncMock(side_effect=AppError("failed", 502))), Retry())
+        speech.start()
+        for part in ("Да, ", "свет ", "выключен."):
+            speech.add(part)
+        speech.end()
+        await asyncio.wait_for(speech.task, 1)
         assert retried == ["Да, свет выключен."]  # Every fragment, in sentences again.
-        assert spec.tts_provider == "openai"
-        assert await spec.pcm.get() is None
+        assert speech.voice.provider == "openai"
+        assert await speech.pcm.get() is None
 
     asyncio.run(scenario())
 
@@ -408,16 +406,19 @@ def test_native_fallback_retains_all_fragments_after_end_of_text():
     ("inworld", "unknown-model", True, False),
     ("openai", "inworld-tts-2", True, False),
 ])
-def test_native_capability_is_provider_and_model_scoped(provider, model, flag, expected):
-    assert inworld_native_enabled({"tts_provider": provider, "inworld_tts_model": model,
-                                   "inworld_native_streaming": flag}) is expected
+def test_native_capability_is_provider_and_model_scoped(tmp_path, provider, model, flag, expected):
+    app = SimpleNamespace(store=Store(tmp_path), options=Options(),
+                          speech_health=ProviderHealth())
+    app.store.save_settings(tts_provider=provider, inworld_tts_model=model,
+                            inworld_native_streaming=int(flag))
+    assert speech_route("tts", app, app.store.settings()).native is expected
 
 
 @pytest.mark.parametrize("native", [True, False])
 def test_streamed_answer_routes_filtered_text_with_or_without_chunker(native):
     async def scenario():
         spec = Speculation.__new__(Speculation)
-        spec.tts_native = native
+        spec.speech = reply_speech(native)
         spec.prepared = asyncio.Event()
         spec.answering = asyncio.Event()
         spec.mark = Mock()
@@ -437,7 +438,7 @@ def test_streamed_answer_routes_filtered_text_with_or_without_chunker(native):
                 consumed.append(part)
 
         spec.session = SimpleNamespace(answer=answer)
-        spec.speak = speak
+        spec.speech.speak = speak
         await spec.answer()
         assert consumed == (["Да. ", "Свет ", "выключен."] if native else
                             ["Да. Свет выключен."])

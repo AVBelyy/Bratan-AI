@@ -684,6 +684,9 @@ def voice_fixtures(transcript, spoken):
             spoken.append(script)
             await emit(b"ab" * len(script))
 
+        async def finish(self):
+            pass
+
         async def close(self):
             pass
 
@@ -748,8 +751,8 @@ def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplo
             Transcriber, Speech = voice_fixtures("Отложи на десять минут", spoken)
             with (
                 patch("bratan_ai.reminders.stream_reply", synthesized),
-                patch("bratan_ai.voice_session.LiveTranscriber", Transcriber),
-                patch("bratan_ai.voice_session.SpeechStream", Speech),
+                patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
                 delivery = asyncio.create_task(courier.deliver(claimed))

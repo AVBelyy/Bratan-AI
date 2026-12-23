@@ -99,8 +99,10 @@ async function refreshStatus() {
   el("key-change").textContent = hasKey ? "Change key" : "Add key";
   el("key-clear").hidden = !hasKey;
   el("admin-key-panel").hidden = demo;
-  for (const provider of ["elevenlabs", "inworld"]) {
+  for (const [provider, facts] of Object.entries(configuration.model_registry?.providers || {})) {
+    if (!facts.key) continue;
     const name = provider + "-key";
+    if (!el(name)) addProviderCard(provider, facts);
     const saved = configuration.speech_keys?.[provider];
     el(name + "-panel").hidden = demo;
     el(name + "-status").textContent = saved ? "API key configured." : "No API key configured.";
@@ -705,16 +707,18 @@ el("web-search-location").addEventListener("change", renderSearchLocation);
 saveSettingsForm("search-location", () => Object.fromEntries(
   Object.entries(searchLocationFields).map(([name, id]) => [name, el(id).value.trim()]),
 ), showSearchLocation);
-// Closing a key form forgets what was typed in it. Leaving Settings → Providers closes both.
-function closeKeyForm(names = ["key", "admin-key", "elevenlabs-key", "inworld-key", "google-maps-key"]) {
+const keyForms = [];
+// Closing a key form forgets what was typed in it. Leaving Settings → Providers closes them all.
+function closeKeyForm(names = keyForms) {
   for (const name of names) {
     el(name).value = "";
     el(name + "-form").hidden = true;
   }
 }
 
-// Both keys use one form shape: NAME-change opens NAME-form, which saves, cancels or clears.
+// Every key uses one form shape: NAME-change opens NAME-form, which saves, cancels or clears.
 function keyForm(name, section, label, checking = "", endpoint = name) {
+  keyForms.push(name);
   el(name + "-change").addEventListener("click", () => {
     el(name + "-form").hidden = false;
     el(name).focus();
@@ -752,8 +756,6 @@ function keyForm(name, section, label, checking = "", endpoint = name) {
   });
 }
 keyForm("key", "secrets", "Key");
-keyForm("elevenlabs-key", "secrets", "ElevenLabs key", "", "speech-key/elevenlabs");
-keyForm("inworld-key", "secrets", "Inworld key", "", "speech-key/inworld");
 keyForm("google-maps-key", "secrets", "Google Maps key", "", "maps-key");
 saveSettingsForm("maps-settings", () => ({
   maps_request_limit: Number(el("maps-request-limit").value),
@@ -762,17 +764,46 @@ saveSettingsForm("maps-settings", () => ({
 // OpenAI checks the Admin key before it is saved: it must read the organization's charges.
 keyForm("admin-key", "costs", "Admin key", "Checking the key with OpenAI…");
 
-for (const button of document.querySelectorAll("[data-price-refresh]")) {
-  button.addEventListener("click", () => syncModelPrices(button));
-}
-el("inworld-plan").addEventListener("change", async () => {
-  try {
-    await post("settings", { inworld_plan: el("inworld-plan").value });
-    await refreshStatus();
-    showStatus("secrets", "Billing plan saved.");
-  } catch (error) {
-    el("inworld-plan").value = configuration.settings.inworld_plan;
-    showStatus("secrets", error.message);
+const priceSync = (button) => button.addEventListener("click", () => syncModelPrices(button));
+document.querySelectorAll("[data-price-refresh]").forEach(priceSync);
+
+// The card of an external speech provider: its key, billing plan and prices.
+function addProviderCard(id, { label, use, synced, plan, pricing_url: pricing }) {
+  const template = el("provider-card");
+  const card = template.content.firstElementChild.cloneNode(true);
+  for (const node of card.querySelectorAll("[id], [for]")) {
+    if (node.id) node.id = id + node.id;
+    if (node.htmlFor) node.htmlFor = id + node.htmlFor;
   }
-});
-refreshStatus().catch((error) => showStatus("chat", error.message));
+  template.before(card);
+  card.querySelector("h3").textContent = label;
+  card.querySelector("p").textContent = use;
+  card.querySelector("form label").textContent = "New " + label + " key";
+  keyForm(id + "-key", "secrets", label + " key", "", "speech-key/" + id);
+  const status = el(id + "-price-status").parentNode, link = card.querySelector("a");
+  if (synced) {
+    const button = status.querySelector("button");
+    button.dataset.priceRefresh = id;
+    priceSync(button);
+    link.parentNode.remove();
+  } else {
+    status.remove();
+    if (pricing) link.href = pricing;
+    else link.remove();
+  }
+  const select = el(id + "-plan");
+  if (!plan) return select.parentNode.remove();
+  const title = (word) => word[0].toUpperCase() + word.slice(1);
+  select.append(...plan.choices.map((name) => option(name, name.split("_").map(title).join("-"))));
+  select.addEventListener("change", async () => {
+    try {
+      await post("settings", { [plan.key]: select.value });
+      await refreshStatus();
+      showStatus("secrets", "Billing plan saved.");
+    } catch (error) {
+      select.value = configuration.settings[plan.key];
+      showStatus("secrets", error.message);
+    }
+  });
+}
+const firstStatus = refreshStatus().catch((error) => showStatus("chat", error.message));

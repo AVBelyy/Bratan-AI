@@ -1,10 +1,14 @@
-"""Streaming speech adapters. All audio stays in memory; logs contain only protocol metadata."""
+"""Streaming speech adapters. All audio stays in memory; logs contain only protocol metadata.
+
+ADAPTERS has one class for each provider a home can choose: it says what the provider can do and
+opens its streams, so that a call or a reminder works with any of them alike (speech_route)."""
 
 import asyncio
 import base64
 import json
 import time
 from datetime import UTC, datetime
+from functools import partial
 from math import ceil
 from time import monotonic
 from urllib.parse import urlencode
@@ -17,18 +21,20 @@ from websockets.exceptions import ConnectionClosedOK, InvalidStatus, WebSocketEx
 
 from .diagnostics import ConnectStages, connection_stats
 from .errors import AppError
-from .rates import SPEECH_METERS, price_row
+from .model_registry import PROVIDERS, ROUTES, SPEECH_METERS
+from .rates import price_row
 from .speech import (
     LOGGER,
     SEGMENT_TIMEOUT,
     SPEECH_RATE,
     SPOKEN,
+    SpeechStream,
     diagnostic_token,
     error_fields,
     speech_parts,
 )
 from .store import CALL_HOLD
-from .streaming import Resampler
+from .streaming import LiveTranscriber, Resampler
 
 ELEVEN_SOCKET = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
 INWORLD_SOCKET = "wss://api.inworld.ai/tts/v1/voice:streamBidirectional"
@@ -674,13 +680,6 @@ class InworldSpeech:
             self.note("tts_closed", ms=ms(started), complete=self.finished, **stats)
 
 
-def inworld_native_enabled(settings):
-    """An opt-in capability of the selected Inworld model, not a global speech mode."""
-    return (settings.get("tts_provider") == "inworld"
-            and settings.get("inworld_native_streaming", False)
-            and settings.get("inworld_tts_model") in INWORLD_SENTENCE_MODELS)
-
-
 class InworldNativeSpeech(InworldSpeech):
     """One duplex context per reply: send text as it arrives and read PCM independently.
 
@@ -848,17 +847,159 @@ class InworldNativeSpeech(InworldSpeech):
                 await super().close()
 
 
-async def inworld_reply(store, key, reply, emit, *, settings, max_seconds):
-    # Finished reminder text keeps the existing manual path: native benefits incremental LLM output.
-    speech = InworldSpeech(store, key, model=settings["inworld_tts_model"],
-                          voice=settings["inworld_voice"],
-                          snapshot=store.speech_tariff("inworld", "tts",
-                                                      settings["inworld_tts_model"]),
-                          max_seconds=max_seconds)
-    try:
-        await speech.open()
-        for script in speech_parts(reply):
-            await speech.speak(script, emit)
-        await speech.finish()
-    finally:
-        await speech.close()
+class OpenAIRecognition:
+    """OpenAI's live transcription, with its own timeouts. What it misses, and speech that goes on
+    after its endpoint, is uploaded whole."""
+
+    provider = "openai"
+    external = False
+    fallback = True
+
+    def __init__(self, app, settings):
+        self.store, self.model = app.store, settings["live_stt_model"]
+
+    def blocked(self) -> None:
+        return None
+
+    def stream(self, mark):
+        return LiveTranscriber(self.store, self.store.api_key(),
+                               partial(mark, provider=self.provider, model=self.model),
+                               model=self.model)
+
+
+class ExternalProvider:
+    """A provider with a key and a tariff of its own, as one call uses it. With the home's
+    fallback on, OpenAI stands behind it: beside it when it is slow, instead of it when it fails
+    or while its key, account or settings are refused (ProviderHealth)."""
+
+    provider: str
+    external = True
+
+    def __init__(self, app, settings, component):
+        self.store, self.health = app.store, app.speech_health
+        self.label = PROVIDERS[self.provider]["label"]
+        self.model = settings[ROUTES[component]["adapters"][self.provider]["model"]]
+        self.fallback = settings[ROUTES[component]["fallback"]["enabled"]]
+        self.price = self.store.speech_tariff(self.provider, component, self.model)
+        self.key = self.read_key()
+
+    def read_key(self) -> str:
+        try:
+            return self.store.speech_key(self.provider)
+        except AppError:
+            LOGGER.warning("speech provider=%s event=credential_unavailable", self.provider)
+            return ""
+
+    def blocked(self) -> dict | None:
+        """The error that keeps calls on the OpenAI fallback for now, if any."""
+        return self.health.blocked(self.provider) if self.fallback else None
+
+
+class ElevenRecognition(ExternalProvider):
+    """Live transcription, and replay(): a whole buffered request, such as one that goes on after
+    its endpoint, on a stream that has heard none of it. ElevenLabs cannot clear a stream."""
+
+    provider = "elevenlabs"
+
+    def __init__(self, app, settings):
+        super().__init__(app, settings, "stt")
+        self.context = eleven_context(settings["languages"])
+
+    def stream(self, mark):
+        return ElevenTranscriber(self.store, self.key, mark, model=self.model,
+                                 snapshot=self.price, health=self.health, context=self.context)
+
+    def replay(self, audio, mark, *, bounded):
+        return eleven_replay(self.store, self.key, audio, mark, model=self.model,
+                             snapshot=self.price, health=self.health, bounded=bounded,
+                             context=self.context)
+
+    @staticmethod
+    def timeout(backlog_seconds, *, connecting=False) -> float:
+        return eleven_request_timeout(backlog_seconds, connecting=connecting)
+
+    @staticmethod
+    async def check(key, settings) -> str | None:
+        return await check_eleven(key, settings["eleven_stt_model"])
+
+
+class OpenAIVoice:
+    """OpenAI's Realtime speech: a sentence at a time. It can say the app's own notices in the
+    listener's language, and a second connection says what the first could not."""
+
+    provider, strategy = "openai", "openai"
+    external = native = literal = False
+    fallback = True
+    open_limit = None  # Its connection keeps its own timeout.
+
+    def __init__(self, app, settings):
+        self.store, self.model = app.store, settings["tts_model"]
+        self.voice, self.max_seconds = settings["reply_voice"], app.options.reply_speech_seconds
+
+    def blocked(self) -> None:
+        return None
+
+    def stream(self, mark):
+        return SpeechStream(self.store, self.store.api_key(), mark, self.voice, model=self.model,
+                            max_seconds=self.max_seconds)
+
+
+class InworldVoice(ExternalProvider):
+    """Inworld says exactly the text it gets, so it cannot put the app's notices into another
+    language. Models that detect sentence boundaries can take the text as it is written."""
+
+    provider = "inworld"
+    literal = True
+
+    def __init__(self, app, settings):
+        super().__init__(app, settings, "tts")
+        self.voice, self.max_seconds = settings["inworld_voice"], app.options.reply_speech_seconds
+        # An opt-in capability of the selected model, not a global speech mode.
+        self.native = (settings["inworld_native_streaming"]
+                       and self.model in INWORLD_SENTENCE_MODELS)
+        self.strategy = "sentence_boundary" if self.native else "manual"
+
+    @property
+    def open_limit(self) -> float:
+        """How long it may take to connect once the reply's first text is ready."""
+        return INWORLD_CONNECT_TIMEOUT
+
+    def stream(self, mark):
+        """A reply's speech, opened long before its first text, which starts its open_limit."""
+        adapter = InworldNativeSpeech if self.native else InworldSpeech
+        return adapter(self.store, self.key, mark, voice=self.voice, model=self.model,
+                       snapshot=self.price, max_seconds=self.max_seconds, health=self.health,
+                       connect_timeout=INWORLD_OPEN_CEILING)
+
+    async def say(self, text, emit):
+        """Finished text, such as a reminder, in parts: only text still being written gains from
+        native streaming."""
+        speech = InworldSpeech(self.store, self.key, model=self.model, voice=self.voice,
+                               snapshot=self.price, max_seconds=self.max_seconds)
+        try:
+            await speech.open()
+            for script in speech_parts(text):
+                await speech.speak(script, emit)
+            await speech.finish()
+        finally:
+            await speech.close()
+
+    @staticmethod
+    async def check(key, settings) -> str | None:
+        return await check_inworld(key, settings["inworld_tts_model"], settings["inworld_voice"])
+
+    @staticmethod
+    def voices(key) -> list[dict]:
+        return inworld_voices(key)
+
+
+ADAPTERS = {
+    "stt": {"openai": OpenAIRecognition, "elevenlabs": ElevenRecognition},
+    "tts": {"openai": OpenAIVoice, "inworld": InworldVoice},
+}
+
+
+def speech_route(component, app, settings):
+    """The provider that Settings chose to hear requests (stt) or say replies (tts), with its
+    model, key and price as they are now."""
+    return ADAPTERS[component][settings[ROUTES[component]["selector"]]](app, settings)
