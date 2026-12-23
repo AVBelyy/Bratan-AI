@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tokenize
+from collections.abc import Iterator
 from pathlib import PurePosixPath
 
 RUNTIME_NAMES = {"options.json", "configuration.yaml", "secrets.yaml",
@@ -25,12 +26,41 @@ CONTENT_RULES = {
     ),
 }
 RULES = {message: re.compile(pattern) for message, pattern in CONTENT_RULES.items()}
-ENTITY_ID = re.compile(
-    r"\b(?:sensor|binary_sensor|light|switch|camera|lock|input_boolean|media_player)\.[a-z0-9_]+\b"
-)
+# Checked wherever they stand before a dot, also inside a longer name.
+STRICT_TYPES = "binary_sensor camera input_boolean light lock media_player sensor switch".split()
+# Modules and attributes share these names, so they count at the start of a name or after "states.".
+OTHER_TYPES = """
+    ai_task air_quality alarm_control_panel assist_satellite automation button calendar climate
+    cover date datetime device_tracker event fan geo_location humidifier image input_button
+    input_datetime input_number input_select input_text lawn_mower notify number person remote scene
+    script select siren text time todo update vacuum valve water_heater weather
+""".split()
+# In a web page's code these are tags and variables.
+WEB_WORDS = {"button", "date", "event", "image", "number", "script", "select", "text", "time"}
+WEB_FILES = {".cjs", ".css", ".html", ".js"}
+
+
+def entity_id(others: list[str]) -> re.Pattern:
+    return re.compile(rf"(?:\b(?:{'|'.join(STRICT_TYPES)})|(?:(?<![\w.])|(?<=\bstates\.))"
+                      rf"(?:{'|'.join(others)}))\.[a-z0-9_]+\b")
+
+
+ENTITY_ID = entity_id(OTHER_TYPES)
+WEB_ENTITY_ID = entity_id([kind for kind in OTHER_TYPES if kind not in WEB_WORDS])
 FIXTURE_ENTITY = re.compile(r"[a-z_]+\.example(?:_[a-z0-9_]+)?\Z")
-ESPHOME_LIGHT_ACTION = re.compile(
-    r"(?m)^[ \t]*(?:-[ \t]+)?light\.(?:turn_on|turn_off|is_on)(?=[ \t]*:)"
+# Made-up names in the tests, and the prefix of every phone's notification service.
+FIXTURES = {
+    "assist_satellite.bedroom", "assist_satellite.kitchen_speaker", "assist_satellite.study",
+    "assist_satellite.study_speaker", "assist_satellite.unknown", "automation.other",
+    "device_tracker.alex_gps", "device_tracker.alex_phone", "device_tracker.kim_watch",
+    "device_tracker.sams_tablet", "notify.alex_phone", "notify.mobile_app_", "notify.sams_tablet",
+    "person.alex", "person.kim", "person.lee", "person.sam",
+}
+# An old version of tests/test_discovery.py, from before the check knew shades and selects.
+REVIEWED_BLOBS = {"3a590da14110c991dc0323813fb819be3d60645d"}
+ESPHOME_ACTION = re.compile(
+    r"(?m)^[ \t]*(?:-[ \t]+)?(?:light\.(?:turn_on|turn_off|is_on)|script\.(?:execute|stop))"
+    r"(?=[ \t]*:)"
 )
 # The files that have held the ingress peer constant: --history checks the older commits too.
 INGRESS_PEER_FILES = {"bratan/bratan_ai/runtime.py", "bratan/bratan_ai/web.py"}
@@ -81,25 +111,51 @@ def source_errors(path: str, source: bytes) -> set[str]:
             literal_contents += "\n" + "\n".join(comments)
     if entry.parts[:2] == ("satellite", "voice_pe") and entry.suffix == ".yaml":
         # These YAML keys are ESPHome actions and conditions, never Home Assistant entity IDs.
-        literal_contents = ESPHOME_LIGHT_ACTION.sub("", literal_contents)
-    if any(not FIXTURE_ENTITY.fullmatch(value) for value in ENTITY_ID.findall(literal_contents)):
+        literal_contents = ESPHOME_ACTION.sub("", literal_contents)
+    web = entry.suffix in WEB_FILES or "vendor" in entry.parts
+    names = (WEB_ENTITY_ID if web else ENTITY_ID).findall(literal_contents)
+    if any(name not in FIXTURES and not FIXTURE_ENTITY.fullmatch(name) for name in names):
         violations.add("literal HA entity ID")
     return violations
+
+
+def versions(history: bool) -> dict[tuple[str, str], str]:
+    """Each version of each file once: its path and blob, and the newest commit that has it."""
+    found = {}
+    if not history:
+        for row in git("ls-files", "-s", "-z").decode().split("\0")[:-1]:
+            details, path = row.split("\t", 1)
+            found[path, details.split()[1]] = ""
+        return found
+    for ref in git("rev-list", "--all").decode().split():
+        for row in git("ls-tree", "-r", "-z", ref).decode().split("\0")[:-1]:
+            details, path = row.split("\t", 1)
+            found.setdefault((path, details.split()[2]), ref[:12])
+    return found
+
+
+def sources(found: dict[tuple[str, str], str]) -> Iterator[tuple[str, str, str, bytes]]:
+    """Path, blob, commit and contents of these versions, read by one git process."""
+    output = subprocess.run(
+        ["git", "cat-file", "--batch"], input="\n".join(blob for _, blob in found).encode(),
+        stdout=subprocess.PIPE, check=True).stdout
+    start = 0
+    for (path, blob), ref in found.items():
+        header = output.index(b"\n", start)
+        size = int(output[start:header].split()[2])
+        yield path, blob, ref, output[header + 1:header + 1 + size]
+        start = header + size + 2
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--history", action="store_true", help="Check all reachable commits.")
     args = parser.parse_args()
-    refs = git("rev-list", "--all").decode().splitlines() if args.history else [""]
-    violations = set()
-    for ref in refs:
-        names = git("ls-tree", "-r", "-z", "--name-only", ref) if ref else git("ls-files", "-z")
-        for path in names.decode().split("\0"):
-            if not path:
-                continue
-            for message in source_errors(path, git("show", f"{ref}:{path}")):
-                violations.add((ref[:12], path, message))
+    violations = {
+        (ref, path, message)
+        for path, blob, ref, source in sources(versions(args.history)) if blob not in REVIEWED_BLOBS
+        for message in source_errors(path, source)
+    }
     for ref, path, error in sorted(violations):
         print(f"{ref + ' ' if ref else ''}{path}: {error}", file=sys.stderr)
     return int(bool(violations))
