@@ -161,6 +161,7 @@ class Playback:
     """Collect the full PCM before publishing an immutable announcement."""
 
     streaming = False
+    aside_bytes = 0
 
     def __init__(self):
         self.buffer = bytearray()
@@ -170,7 +171,8 @@ class Playback:
         return len(self.buffer) * 1000 // (LIVE_RATE * SAMPLE_BYTES)
 
     def append(self, pcm: bytes) -> None:
-        if not pcm or len(pcm) % 2 or len(self.buffer) + len(pcm) > MAX_OUTPUT:
+        length = len(self.buffer) - self.aside_bytes + len(pcm)
+        if not pcm or len(pcm) % 2 or length > MAX_OUTPUT:
             raise ValueError("Invalid or excessive Bratan playback audio")
         self.buffer.extend(pcm)
 
@@ -183,14 +185,14 @@ class Playback:
 
 class StreamingPlayback(Playback):
     """Reply PCM that readers can stream while it is still arriving. It is primed, ready to be
-    played, with prime_ms of audio or all of it."""
+    played, with prime_ms of audio or all of it. An aside at its start plays before that."""
 
     streaming = True
 
     def __init__(self, prime_ms: int = 0):
         super().__init__()
-        self.prime_ms = prime_ms
-        self.primed = asyncio.Event()
+        self.prime_bytes = prime_ms * LIVE_RATE * SAMPLE_BYTES // 1000
+        self.primed = False
         self.finished = False
         self.updated = asyncio.Event()
 
@@ -202,24 +204,41 @@ class StreamingPlayback(Playback):
         if self.finished:
             raise ValueError("Bratan sent audio after the end of the reply")
         super().append(pcm)
-        if self.duration_ms >= self.prime_ms:
-            self.primed.set()
+        if len(self.buffer) - self.aside_bytes >= self.prime_bytes:
+            self.primed = True
         self._signal()
+
+    def aside(self, pcm: bytes) -> float:
+        """Words to play while the reply is still being written, all of them at once. Silence
+        fills the encoder's last block, or their end would sound only with the reply. Returns
+        the seconds until the reply can follow."""
+        super().append(pcm)
+        block = FLAC_BLOCK * SAMPLE_BYTES
+        self.buffer.extend(bytes(2 * block - len(self.buffer) % block))
+        self.aside_bytes = len(self.buffer)
+        self._signal()
+        return self.aside_bytes / (LIVE_RATE * SAMPLE_BYTES)
 
     def finish(self) -> None:
         if not self.finished:
-            self.finished = True
-            self.primed.set()
+            self.finished = self.primed = True
             self._signal()
 
+    def hush(self, silence: bytes) -> None:
+        """End without the reply: silence takes the place of what there is of it."""
+        self.buffer[self.aside_bytes:] = silence
+        self.finish()
+
     async def read(self, offset: int, timeout: float) -> bytes:
-        """New PCM from offset; b"" once the reply is complete. Raises TimeoutError on a stall."""
+        """New PCM from offset, b"" once the reply is complete. It waits as long as it takes for
+        the reply to be primed, and then raises TimeoutError on a stall."""
         while True:
-            if offset < len(self.buffer):
-                return bytes(self.buffer[offset:])
+            end = len(self.buffer) if self.primed else self.aside_bytes
+            if offset < end:
+                return bytes(self.buffer[offset:end])
             if self.finished:
                 return b""
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout if self.primed else None):
                 await self.updated.wait()
 
 

@@ -1,10 +1,12 @@
-"""A reply whose player connects before its audio is there (early_stream), on a device that acts
-like Voice PE: the whole integration, from Bratan's messages to the sound."""
+"""A reply whose player connects before its audio is there (early_stream), and the words it can
+play while it waits, on a device that acts like Voice PE: the whole integration, from Bratan's
+messages to the sound."""
 
 import asyncio
 import json
 import logging
 import sys
+from base64 import b64encode
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -91,20 +93,25 @@ class VoicePE(Client):
         self.request = SimpleNamespace(headers={}, received=received, closed=False)
         serving = asyncio.create_task(self.view.get(self.request, url.rpartition("/")[2]))
         try:
-            body = await received.get()  # The header comes at once.
+            self.body = await received.get()  # The header comes at once.
             self.announcing = True
             self.connected.set()
             self.reports("playing")
             while (data := await received.get()) is not None:
-                body += data
+                self.body += data
             await serving
-            self.heard.append(decode_flac(body)[2])
+            self.heard.append(self.sound)
             await asyncio.sleep(0.02)
         finally:
             self.request.closed = True
             self.announcing = False
             self.connected.clear()
         await self.finished()
+
+    @property
+    def sound(self):
+        """What the player has of the reply so far."""
+        return decode_flac(self.body)[2]
 
     async def finished(self):
         self.reports("idle")
@@ -186,6 +193,15 @@ async def until(condition):
 
 def pcm(ms, level=1000):
     return level.to_bytes(2, "little") * (24 * ms)
+
+
+def aside(words):
+    return {"type": "aside", "value": b64encode(words).decode()}
+
+
+def spoken_first(words):
+    """What the player gets of an aside: with silence to the end of a FLAC block, and one more."""
+    return words + bytes(2 * 8192 - len(words) % 8192)
 
 
 @asynccontextmanager
@@ -474,3 +490,209 @@ def test_a_stop_word_during_the_reply_still_stops_it(integration, caplog):  # no
     run(scenario, caplog)
     [stopped] = marked(caplog, "reply_stopped_on_device")
     assert stopped.endswith(' word="Stop"')
+
+
+# Words that play while the reply is still being written.
+
+WORDS = pcm(900, 500)
+AHEAD = spoken_first(WORDS)
+AHEAD_MS = len(AHEAD) // 48
+
+
+def test_words_ahead_of_a_reply_play_while_the_device_still_thinks(integration, caplog):  # noqa: F811
+    async def scenario():
+        async with request(integration) as call:
+            assert call.app.sent[0]["asides"] is True
+            call.app.say(aside(WORDS))
+            await until(lambda: call.device.connected.is_set() and call.device.sound)
+            # All of the words have reached the player; the device shows no reply yet.
+            assert call.device.sound == AHEAD and call.device.ring == "thinking"
+            assert call.device.told == ["INTENT_END", "TTS_END"] and call.bridge.player_waits
+            call.app.say("synthesizing", pcm(200))
+            await until(lambda: call.bridge.reply_bytes)
+            await asyncio.sleep(0.01)
+            assert call.device.sound == AHEAD and call.device.ring == "thinking"
+            call.app.say(pcm(200))
+            await until(lambda: call.device.ring == "replying")
+            assert call.device.told[2:] == ["INTENT_PROGRESS", "TTS_START", "RUN_END"]
+            assert call.bridge.reply_ms == 400
+            call.app.say(pcm(50, 3000), "audio_end")
+            await until(lambda: call.bridge.phase == "listening")
+            assert call.device.heard == [AHEAD + pcm(400) + pcm(50, 3000)]
+            # The next reply has no words ahead of it.
+            call.app.say("speech_started", "processing", "reply")
+            await until(lambda: call.bridge.phase == "buffering")
+            await waiting(call)
+            began = asyncio.get_running_loop().time()
+            call.app.say(pcm(450), "audio_end")
+            await until(lambda: call.device.heard[1:])
+            assert call.device.heard[1] == pcm(450)
+            assert (call.bridge.playing_at - began) * 1000 < 200
+
+    run(scenario, caplog)
+    [words] = marked(caplog, "stream_aside")
+    assert f"audio_ms={AHEAD_MS} " in words
+    first, _ = marked(caplog, "stream_first_bytes")
+    assert "buffered_ms=400" in first and "stream_stall" not in caplog.text
+    assert "audio_ms=900" in marked(caplog, "aside_received")[0]
+
+
+@pytest.mark.parametrize("player", ["waits already", "connects after the reply is there"])
+def test_a_reply_begins_when_the_words_ahead_of_it_have_ended(
+        integration, caplog, player):  # noqa: F811
+    """Bratan hears when the reply itself begins, and a reply stopped by hand is seen as such."""
+    async def scenario():
+        async with request(integration) as call:
+            if player != "waits already":
+                call.device.reachable.clear()
+            began = asyncio.get_running_loop().time()
+            call.app.say(aside(WORDS))
+            if player == "waits already":
+                await until(lambda: call.device.connected.is_set() and call.device.sound)
+            call.app.say("synthesizing", pcm(1000), "audio_end")
+            await until(lambda: call.device.ring == "replying")
+            call.device.reachable.set()
+            await until(lambda: call.bridge.playing_at is not None)
+            begins = AHEAD_MS + (100 if player == "waits already" else 0)
+            assert 0 <= (call.bridge.playing_at - began) * 1000 - begins < 60
+            await until(lambda: "listen" in call.app.told)
+            [playing] = [item for item in call.app.told if isinstance(item, dict)]
+            assert playing["type"] == "reply_playing" and 0 <= playing["ms"] - begins < 100
+
+    run(scenario, caplog)
+    # The device model plays in no time, as if the player had stopped during the words.
+    [cut] = marked(caplog, "reply_cut_short")
+    assert int(cut.partition("played_ms=")[2].split()[0]) < 0 and "audio_ms=1000" in cut
+
+
+@pytest.mark.parametrize("failure", ["error", None])
+def test_a_reply_that_does_not_come_leaves_the_words_whole(integration, caplog, failure):  # noqa: F811
+    async def scenario():
+        async with request(integration) as call:
+            call.app.say(aside(WORDS))
+            await until(lambda: call.device.connected.is_set() and call.device.sound)
+            call.app.say("synthesizing", pcm(200), failure)
+            await ended(call)
+            assert call.device.heard == [AHEAD + bytes(12_000)]
+            assert call.device.ring == ("off" if failure is None else "error")
+            assert not call.device.continued and not call.device.stops
+
+    run(scenario, caplog)
+
+
+def test_a_failed_reply_lets_the_words_ahead_of_it_end(integration, caplog, monkeypatch):  # noqa: F811
+    async def scenario():
+        async with request(integration) as call:
+            call.app.say(aside(pcm(100)))
+            await until(lambda: call.device.connected.is_set() and call.device.sound)
+            monkeypatch.setattr(sys.modules["bratan_voice_stubbed.bridge"], "HUSH_SECONDS", 0.05)
+            monkeypatch.setattr(call.device, "finished", AsyncMock())  # It never tells.
+            started = asyncio.get_running_loop().time()
+            call.app.say("error")
+            await ended(call)
+            waited = asyncio.get_running_loop().time() - started
+            assert waited > len(spoken_first(pcm(100))) / 48_000
+            assert call.device.stops == 1
+            call.device.state, call.device.timer = "idle", False
+
+    run(scenario, caplog)
+
+
+@pytest.mark.parametrize("word", [True, False])
+def test_words_stopped_by_hand_end_the_call(integration, caplog, word):  # noqa: F811
+    async def scenario():
+        async with request(integration) as call:
+            call.app.say(aside(WORDS))
+            await until(lambda: call.device.connected.is_set() and call.device.sound)
+            await (call.device.hears_wake_word() if word else call.device.press_button())
+            await ended(call)
+            assert not call.device.heard and call.device.ring == "off"
+
+    run(scenario, caplog)
+    assert marked(caplog, "reply_stopped_on_device")
+
+
+def test_a_player_that_waits_already_plays_the_words(integration, caplog):  # noqa: F811
+    async def scenario():
+        async with request(integration) as call:
+            await waiting(call)
+            began = asyncio.get_running_loop().time()
+            call.app.say(aside(WORDS))
+            await until(lambda: call.device.sound == AHEAD)
+            assert call.device.told.count("TTS_END") == 1
+            call.app.say(pcm(400), "audio_end")
+            await until(lambda: call.device.heard)
+            assert 0 <= (call.bridge.playing_at - began) * 1000 - AHEAD_MS - 100 < 60
+
+    run(scenario, caplog)
+
+
+def test_words_come_only_ahead_of_a_reply_that_a_player_waits_for(integration, caplog):  # noqa: F811
+    async def scenario(prepare, **options):
+        async with request(integration, **options) as call:
+            assert call.app.sent[0]["asides"] is (not options)
+            prepare(call)
+            call.app.say(aside(WORDS), pcm(20))
+            await until(lambda: call.bridge.reply_bytes)
+            await asyncio.sleep(0.01)
+            assert not call.bridge.aside_seconds and not call.device.told
+            call.bridge.announcing = False
+
+    def begun(call):
+        call.app.say(pcm(20))
+
+    def announces(call):
+        call.bridge.announcing = True
+
+    run(lambda: scenario(lambda call: None, early=False), caplog)
+    run(lambda: scenario(begun), caplog)
+    run(lambda: scenario(announces), caplog)
+    assert not marked(caplog, "aside_received")
+
+
+def test_only_words_ahead_of_a_reply_move_its_start(integration, caplog):  # noqa: F811
+    """How much of a reply has played is counted from its handover, not from the player's report,
+    which comes later."""
+    async def scenario():
+        async with request(integration, early=False) as call:
+            call.device.reachable.clear()
+            call.app.say(pcm(450))
+            await until(lambda: call.bridge.published)
+            published = call.bridge.published
+            await asyncio.sleep(0.02)
+            call.device.reachable.set()
+            await until(lambda: call.bridge.playing_at)
+            assert call.bridge.published == published < call.bridge.playing_at
+            call.app.say("audio_end")
+
+    run(scenario, caplog)
+
+
+def test_a_player_waits_for_a_reply_as_long_as_it_takes(
+        integration, caplog, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(integration[0], "STALL_ABANDON_SECONDS", 0.05)
+
+    async def scenario():
+        async with request(integration) as call:
+            call.app.say(aside(WORDS))
+            await until(lambda: call.device.connected.is_set() and call.device.sound)
+            await asyncio.sleep(0.15)
+            call.app.say(pcm(450))
+            await until(lambda: call.device.ring == "replying")
+            await asyncio.sleep(0.15)  # Once it plays, a reply that breaks off is given up.
+            assert call.device.heard == [AHEAD + pcm(450)]
+
+    run(scenario, caplog)
+    assert len(marked(caplog, "stream_abandoned")) == 1
+
+
+def test_the_longest_reply_fits_after_words(integration):  # noqa: F811
+    audio = sys.modules["bratan_voice_stubbed.audio"]
+    playback = audio.StreamingPlayback(400)
+    assert playback.aside(WORDS) == len(AHEAD) / 48_000 and not playback.primed
+    playback.append(bytes(audio.MAX_OUTPUT))
+    with pytest.raises(ValueError):
+        playback.append(bytes(2))
+    for wrong in (b"", b"\0"):
+        with pytest.raises(ValueError):
+            audio.StreamingPlayback().aside(wrong)

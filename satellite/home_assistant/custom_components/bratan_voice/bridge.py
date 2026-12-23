@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+from base64 import b64decode
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
@@ -177,6 +178,8 @@ class BridgeCall:
         self.reply_at = None  # When Bratan announced the reply.
         self.reply_bytes = 0
         self.reply_complete = False
+        self.aside_seconds = 0.0  # How long the player says something else first.
+        self.aside_end = 0.0  # When it will have said that.
         self.published = None  # When its audio was there for the player.
         self.player_ready = False  # The player has connected and waits for the audio.
         self.playing_at = None
@@ -298,7 +301,7 @@ class BridgeCall:
     def publish(self):
         """Enough of the reply's audio is there to play it, or all of it."""
         waited, self.phase = self.player_waits, "playing"
-        self.published = monotonic()
+        self.published = max(monotonic(), self.aside_end)
         if waited:
             self.speaker.begin()
             if self.player_ready:
@@ -308,6 +311,20 @@ class BridgeCall:
             self.speaker.announce(partial(self.mark, turn=self.turn), self.announcement_failed)
         else:
             self.speaker.publish(partial(self.mark, turn=self.turn))
+
+    def play_aside(self, pcm):
+        """A few words while Bratan searches. The player goes on waiting for the reply, and the
+        device goes on showing that it thinks."""
+        self.mark("aside_received", audio_ms=len(pcm) * 1000 // (LIVE_RATE * SAMPLE_BYTES))
+        self.aside_seconds = self.speaker.aside(pcm)
+        self.connect_player()
+        if self.player_ready:
+            self.aside_end = monotonic() + self.aside_seconds
+
+    def connect_player(self):
+        """Give the device the reply's URL ahead of its audio, if its player waits for that."""
+        if self.speaker.early and not self.speaker.opened:
+            self.speaker.publish(partial(self.mark, turn=self.turn), early=True)
 
     def announcement_failed(self, reason):
         """The device did not play the reminder: Bratan delivers it another way."""
@@ -324,10 +341,15 @@ class BridgeCall:
         if (waits or self.phase in ("playing", "follow_up")) and self.player_changes < 8:
             self.player_changes += 1
             self.mark("player_state", phase=self.phase, state=state)
-        if state == "playing" and waits:
-            self.player_ready = True
-        elif state == "playing" and self.phase == "playing" and self.playing_at is None:
-            self.note_playing(monotonic())
+        if state != "playing":
+            return
+        reply = monotonic() + self.aside_seconds
+        if waits:
+            self.player_ready, self.aside_end = True, reply
+        elif self.phase == "playing" and self.playing_at is None:
+            if self.aside_seconds:
+                self.published = reply
+            self.note_playing(reply)
 
     def note_playing(self, at):
         """The player plays the reply from this moment on."""
@@ -412,7 +434,7 @@ class BridgeCall:
         self.phase = "hushing"
         self.speaker.hush()
         with suppress(TimeoutError):
-            async with asyncio.timeout(HUSH_SECONDS):
+            async with asyncio.timeout(max(0, self.aside_end - monotonic()) + HUSH_SECONDS):
                 await self.hushed.wait()
 
     async def capture(self, socket):
@@ -474,9 +496,10 @@ class BridgeCall:
                         self.speaker.play(event["value"])
                     case "synthesizing" if self.phase == "buffering" and not self.announcing:
                         self.speaker.synthesizing()
-                        if self.speaker.early and not self.speaker.opened:
-                            # The reply's speech is on its way: let the player connect meanwhile.
-                            self.speaker.publish(partial(self.mark, turn=self.turn), early=True)
+                        self.connect_player()  # The reply's speech is on its way.
+                    case "aside" if (self.phase == "buffering" and self.speaker.early
+                                     and not self.announcing and not self.reply_bytes):
+                        self.play_aside(b64decode(event["value"]))
                     case "audio_end":
                         self.reply_complete = True
                         self.mark("reply_audio_complete", audio_ms=self.reply_ms)
@@ -506,13 +529,15 @@ class BridgeCall:
                 await socket.send_json({
                     "type": "announce", "announcement": self.announcement,
                     "call_id": self.call_id, "speaker_entity": self.speaker_entity,
-                    "vad": self.vad,
+                    "vad": self.vad, "asides": self.speaker.early,
                 })
             else:
                 await socket.send_json({
                     "type": "wake", "confidence": 500, "call_id": self.call_id,
                     "speaker_entity": self.speaker_entity,
                     "wake_sound_ms": self.wake_sound_ms, "vad": self.vad, "wake": self.wake,
+                    # Whether its player can say a few words and then wait for the reply.
+                    "asides": self.speaker.early,
                 })
                 if self.wake.get("clip"):
                     # Bratan reads the wake word clip and the start of the command while it

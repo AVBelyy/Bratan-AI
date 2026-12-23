@@ -174,7 +174,7 @@ class AudioView(HomeAssistantView):
 
     async def stream(self, request, clip, mark):
         """Chunked FLAC that follows the reply while it is still being synthesized, once there is
-        enough of it to play."""
+        enough of it to play. An aside goes out before that."""
         playback = clip.playback
         response = web.StreamResponse(headers={"Content-Type": "audio/flac",
                                                "Cache-Control": "no-store"})
@@ -182,14 +182,11 @@ class AudioView(HomeAssistantView):
         await response.prepare(request)
         encoder = FlacEncoder(clip.rate, clip.channels)
         offset, sent, stalls, stalled_ms = 0, 0, 0, 0
-        last_write = None
+        connected, begun = monotonic(), False
         try:
             await response.write(encoder.header())
-            connected = monotonic()
-            await playback.primed.wait()  # Set at the latest when the call ends.
-            early_ms = round((monotonic() - connected) * 1000)
             while True:
-                waiting = monotonic()
+                waiting, primed = monotonic(), playback.primed
                 try:
                     pcm = await playback.read(offset, STALL_ABANDON_SECONDS)
                 except TimeoutError:
@@ -197,7 +194,7 @@ class AudioView(HomeAssistantView):
                         mark("stream_abandoned", reason="no_audio", sent_ms=self.ms(offset))
                     break
                 waited = round((monotonic() - waiting) * 1000)
-                if waited >= STALL_LOG_MS and last_write is not None:
+                if waited >= STALL_LOG_MS and primed:
                     stalls += 1
                     stalled_ms += waited
                     if mark and stalls <= 3:
@@ -209,12 +206,16 @@ class AudioView(HomeAssistantView):
                 if data:
                     await response.write(data)
                     sent += len(data)
-                    if last_write is None and mark:
+                    now = monotonic()
+                    if mark and offset <= playback.aside_bytes:
+                        mark("stream_aside", audio_ms=self.ms(offset),
+                             ms_after_publish=round((now - clip.published) * 1000))
+                    elif mark and not begun:
+                        begun = True
                         mark("stream_first_bytes",
-                             ms_after_publish=round((monotonic() - clip.published) * 1000),
-                             waited_ms=early_ms,
-                             buffered_ms=self.ms(len(playback.buffer)))
-                    last_write = monotonic()
+                             ms_after_publish=round((now - clip.published) * 1000),
+                             waited_ms=round((now - connected) * 1000),
+                             buffered_ms=self.ms(len(playback.buffer) - playback.aside_bytes))
             await response.write(encoder.encode(b"", final=True))
             await response.write_eof()
         except (ConnectionError, OSError) as error:
@@ -303,10 +304,13 @@ class Speaker:
         if self.playback is not None:
             self.playback.append(pcm)
 
+    def aside(self, pcm):
+        return self.playback.aside(pcm)
+
     def ready(self):
         """A streamed reply can start before it is complete."""
         return (self.playback is not None and self.playback.streaming
-                and self.playback.primed.is_set())
+                and self.playback.primed)
 
     @property
     def opened(self):
@@ -393,8 +397,7 @@ class Speaker:
         """The player waits for audio that will not come. Let it play a moment of silence to the
         end: a player stopped before it has connected would keep the device waiting for 15 s."""
         self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "0"})
-        self.playback.buffer[:] = HUSH  # In place of a beginning too short to play.
-        self.playback.finish()
+        self.playback.hush(HUSH)
 
     def announce(self, mark, failed):
         """Play a reminder on the idle device, which then opens its microphone for an answer.

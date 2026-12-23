@@ -147,8 +147,8 @@ def test_search_waits_for_voice_commit_without_consent_evaluation(tmp_path):
         tools.search = AsyncMock(return_value={"answer": "Public answer"})
         tools.consent = AsyncMock()
         definition = next(d for d in tools.definitions() if d["name"] == "web_search")
-        assert set(definition["parameters"]["properties"]) == {"query", "use_default_location"}
-        assert set(definition["parameters"]["required"]) == {"query", "use_default_location"}
+        assert set(definition["parameters"]["properties"]) == set(
+            definition["parameters"]["required"]) == {"query", "use_default_location", "spoken"}
         tools.write_gate = asyncio.Event()
         task = asyncio.create_task(tools.run("web_search", {
             "query": "weather in New York", "use_default_location": False,

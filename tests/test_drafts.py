@@ -139,6 +139,7 @@ class Model:
         self.first = [*first, *calls]
         self.answer = answer or (lambda items, number: [told(items)])
         self.requests, self.running = [], 0
+        self.found = asyncio.Event()  # What it searches for, if it does (test_asides).
 
     async def stream(self, items, allowed, *, definitions, debug=False, system_prompt=None):
         number = len(self.requests)
@@ -657,7 +658,7 @@ class Voices:
 
 
 @asynccontextmanager
-async def spoken_call(tmp_path, core, model, *, voices=None):
+async def spoken_call(tmp_path, core, model, *, voices=None, **options):
     """A speaker's call to a home, answered by `model`."""
     app = session_app(tmp_path)
     async with app.router.lifespan_context(app):
@@ -667,7 +668,7 @@ async def spoken_call(tmp_path, core, model, *, voices=None):
             runtime.store.save_control_permission(domain, "", "allow")
         runtime.home, runtime.provider = core.home, model
         socket, voices = SpeakerSocket(), voices or Voices()
-        speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+        speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True, **options)
         Transcriber, _, transcribers, _ = services(["Request"])
         with (
             patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
@@ -683,6 +684,7 @@ async def spoken_call(tmp_path, core, model, *, voices=None):
                                       runtime=runtime, call=running)
             finally:
                 core.ready.set()
+                model.found.set()
                 socket.put(command="stop")
                 await asyncio.wait_for(running, 3)
                 core.home.stop()

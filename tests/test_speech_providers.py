@@ -26,7 +26,7 @@ from bratan_ai.speech_providers import (
     speech_route,
 )
 from bratan_ai.store import SpendingTab, Store, charged_to
-from bratan_ai.voice_session import Speculation
+from bratan_ai.voice_session import Aside, Speculation
 from test_streaming import Socket, connected
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosedOK, InvalidStatus
@@ -419,6 +419,7 @@ def test_streamed_answer_routes_filtered_text_with_or_without_chunker(native):
     async def scenario():
         spec = Speculation.__new__(Speculation)
         spec.speech, spec.replaced = reply_speech(native), None
+        spec.said, spec.aside = [], Aside(spec)
         spec.prepared = asyncio.Event()
         spec.answering = asyncio.Event()
         spec.mark = Mock()

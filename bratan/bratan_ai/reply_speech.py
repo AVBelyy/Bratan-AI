@@ -60,6 +60,12 @@ class ReplySpeech:
     def start(self):
         self.task = asyncio.create_task(self.speak(self.segments))
 
+    def idle(self) -> bool:
+        """Whether the provider that Settings chose is connected and has nothing to say yet."""
+        return (self.voice is self.session.voice and self.held is None and not self.spoken_text
+                and self.opening.done() and not self.opening.cancelled()
+                and self.opening.exception() is None)
+
     def hold(self):
         self.held = []
 

@@ -160,8 +160,10 @@ class StreamingAudioTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await playback.read(10, 1), b"")
         with self.assertRaises(ValueError):
             playback.append(b"\x03\x00")
+        stalled = audio.StreamingPlayback()
+        stalled.append(b"\x01\x00")
         with self.assertRaises(TimeoutError):
-            await audio.StreamingPlayback().read(0, 0.01)
+            await stalled.read(2, 0.01)
 
     def test_announcement_format_follows_the_players_declared_formats(self):
         from types import SimpleNamespace as Format

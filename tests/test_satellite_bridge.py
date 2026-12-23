@@ -462,7 +462,7 @@ def test_the_announcement_call_asks_bratan_for_its_reminder(bridge, monkeypatch)
     asyncio.run(scenario())
     assert socket.sent == [{"type": "announce", "announcement": "0123456789abcdef",
                             "call_id": call.call_id, "speaker_entity": "assist_satellite.example",
-                            "vad": {"onset_ratio": 5.0}}]
+                            "vad": {"onset_ratio": 5.0}, "asides": False}]
     assert client.options["headers"] == {"Authorization": "Bearer " + "t" * 43}
 
 
@@ -600,7 +600,7 @@ def test_without_wake_word_audio_the_microphone_waits_for_ready(bridge, monkeypa
         await asyncio.sleep(0.05)
         assert socket.sent == [{"type": "wake", "confidence": 500, "call_id": call.call_id,
                                 "speaker_entity": "assist_satellite.example",
-                                "wake_sound_ms": 0, "vad": {},
+                                "wake_sound_ms": 0, "vad": {}, "asides": False,
                                 "wake": {"word": "Example"}}]
         await socket.answers.put({"type": "ready", "value": None})
         await asyncio.sleep(0.05)

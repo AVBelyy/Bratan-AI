@@ -290,6 +290,7 @@ class HomeTools:
         self.has_maps_result = False
         self.search_attempted = self.has_web_result = False
         self.on_write_wait = None
+        self.aside = None  # Says a few words while a lookup runs (voice_session.Aside).
         self._definitions = None
 
     def capabilities(self) -> set[str]:
@@ -615,6 +616,10 @@ class HomeTools:
 
     async def run(self, name, arguments):
         waits_for_turn = name in WRITE_TOOLS or name == "web_search" or name in MAPS_NAMES
+        aside = None
+        if self.aside is not None and name in self.allowed() and REGISTRY[name].aside:
+            aside = self.aside
+            aside.prepare(arguments.get("spoken"))
         if waits_for_turn and self.write_gate is not None and not self.write_gate.is_set():
             if self.on_write_wait:
                 self.on_write_wait(name)
@@ -630,6 +635,8 @@ class HomeTools:
                 result = await self.approve_proposal(result)
             outcome = "error" if "error" in result else diagnostic_token(result.get("status"))
         finally:
+            if aside is not None:
+                aside.end()
             log_step("tool", name=diagnostic_token(name), outcome=outcome or "ok",
                      devices=device_count(arguments, result),
                      ms=round((time.monotonic() - started) * 1000))
@@ -806,6 +813,8 @@ class HomeTools:
         if location is not None:
             trace["location"] = location.preview()
         self.debug_frames.append(DebugFrame("Public web search input", trace).view())
+        if self.aside is not None:
+            self.aside.begin()
         try:
             result = await self.search(query, location=location)
         except AppError as error:
@@ -853,6 +862,8 @@ class HomeTools:
         self.maps_attempted.add(name)
         # Mark the context sensitive before dispatch, including partially failed calls.
         self.has_maps_result = True
+        if self.aside is not None:
+            self.aside.begin()
         return await (self.maps.places(parsed, location) if name == "search_places"
                       else self.maps.weather(parsed, location))
 

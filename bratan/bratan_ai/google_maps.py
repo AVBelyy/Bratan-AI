@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
 
 from .errors import AppError
-from .toolkit import NULL_STRING, STRING, Tool, function, object_schema
+from .toolkit import ASIDE, NULL_STRING, STRING, Tool, function, object_schema
 
 BASE = "https://mapstools.googleapis.com/v1:"
 LOGGER = logging.getLogger("uvicorn.error").getChild("google_maps")
@@ -115,9 +115,10 @@ MAPS_TOOLS = (
                 "limit": NULL_INT,
                 "extended_details": BOOL,
                 "max_walk_minutes": NULL_INT,
+                "spoken": ASIDE,
             },
         ),
-        requires=("google_maps",),
+        requires=("google_maps",), aside=True,
         output=output(
             object_schema(
                 {

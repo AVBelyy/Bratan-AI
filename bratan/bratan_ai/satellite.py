@@ -473,7 +473,8 @@ class Satellites:
         return VoiceSession(
             audio, app, HOUSEHOLD, household=True, call_id=call_id,
             speaker_entity=speaker_entity,
-            endpointing=Endpointing.from_payload(payload.get("vad")), **options,
+            endpointing=Endpointing.from_payload(payload.get("vad")),
+            asides=payload.get("asides") is True, **options,
         )
 
     async def announce(self, socket, app, pairing, payload):

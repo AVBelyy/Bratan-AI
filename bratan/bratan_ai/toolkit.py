@@ -36,6 +36,10 @@ STRING = {"type": "string"}
 NULL_STRING = {"type": ["string", "null"]}
 OFFSET = {"type": ["integer", "null"], "minimum": 0}
 OBJECT = {"type": "object"}
+# What a speaker says while a lookup runs (Tool.aside).
+ASIDE = {**NULL_STRING, "description": "In a voice conversation, what you say while the search "
+         "runs: three to six words in the user's language that name what you are looking up. "
+         "Null in a text chat."}
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,8 @@ class Tool:
     writes: bool = False
     # What a turn must have for the tool to be offered at all (HomeTools.capabilities).
     requires: tuple[str, ...] = ()
+    # A lookup that takes seconds: a speaker says its `spoken` argument meanwhile.
+    aside: bool = False
     output: dict = field(default_factory=lambda: OBJECT)  # Result schema for Settings → Tools.
 
     @property
