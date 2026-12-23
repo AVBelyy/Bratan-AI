@@ -64,7 +64,7 @@ class LevelMeter:
         samples.frombytes(pcm[:len(pcm) // 2 * 2])
         if sys.byteorder != "little":
             samples.byteswap()
-        self.squares += sum(sample * sample for sample in samples)
+        self.squares += sumprod(samples, samples)
         self.samples += len(samples)
         if self.samples >= self.WINDOW:
             self.values.append(round((self.squares / self.samples) ** 0.5))
@@ -234,10 +234,21 @@ for _value in range(256):
     _CRC16.append(_crc)
 
 
+# The same for two bytes at once: a reply's checksums are most of the encoder's work.
+_CRC16_PAIR = array("H", (((_CRC16[_high] << 8) & 0xFFFF) ^ _CRC16[_CRC16[_high] >> 8] ^ _low
+                          for _high in range(256) for _low in _CRC16))
+
+
 def _crc16(data: bytes) -> int:
-    crc = 0
-    for byte in data:
-        crc = ((crc << 8) & 0xFFFF) ^ _CRC16[(crc >> 8) ^ byte]
+    crc, table = 0, _CRC16_PAIR
+    pairs = array("H")
+    pairs.frombytes(data[:len(data) // 2 * 2])
+    if sys.byteorder == "little":
+        pairs.byteswap()
+    for pair in pairs:
+        crc = table[crc ^ pair]
+    if len(data) % 2:
+        crc = ((crc << 8) & 0xFFFF) ^ _CRC16[(crc >> 8) ^ data[-1]]
     return crc
 
 
