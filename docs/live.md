@@ -121,8 +121,8 @@ Each wake word gets a line from the [wake word
 checks](../satellite/README.md#wake-word-checks): `wake check call=<id> speaker=<entity>
 word="<phrase>" peak=0.97/accept speech=0.91/accept … decision=accept verify_ms=<n>`;
 `decision` is `shadow` while no check is enforced, else `accept` or `reject:<checks>`; a missing
-score shows `none/<reason>`. After the call, `wake record … result=won … outcome=answered` adds
-every score.
+score shows `none/<reason>`; `verify_ms` leaves out the wait for the audio. After the call,
+`wake record … result=won … outcome=answered` adds every score.
 
 The speaker integration's main events, in the order of a call:
 

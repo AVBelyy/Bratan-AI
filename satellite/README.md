@@ -6,10 +6,10 @@ Bratan talks through ESPHome voice speakers such as Home Assistant Voice PE. The
 
 Every speaker that hears the wake word calls in. Bratan collects the calls of the first 0.22 seconds, gives the conversation to the speaker that heard the word best, and sends the others back to idle:
 
-- When every speaker sends the audio of its wake word (Voice PE from firmware 26.11), the clearest word on the unprocessed microphone channel wins. Speakers within 1.5 dB of it are ranked by their wake word model's probability, then by arrival. The election waits up to 0.8 seconds for the audio.
+- When every speaker sends the audio of its wake word (Voice PE from firmware 26.11), the clearest word on the unprocessed microphone channel wins. Speakers within 1.5 dB of it are ranked by their wake word model's probability, then by arrival. The election waits up to 0.8 seconds for the audio, and up to 1.2 seconds in all for an enforced [check](#wake-word-checks).
 - Otherwise the highest reported confidence wins, then the first to arrive. Home Assistant speakers all report the same confidence.
 
-[Wake word checks](#wake-word-checks) can also decline a wake word. A wake word takes the conversation over from another speaker that only waits for a follow-up; during any other conversation it is ignored.
+A wake word takes the conversation over from another speaker that only waits for a follow-up; during any other conversation it is ignored.
 
 ## Set up an ESPHome speaker
 
@@ -80,7 +80,7 @@ Voice PE from firmware 26.11 can send about two seconds of audio up to its wake 
 - `peak`: the device's wake word model's highest probability during the word, from its debug log, or the same model's over the processed channel, if higher, when its `.json` and `.tflite` are in `/share/microwakeword/` on the Home Assistant host.
 - `speech`: the highest speech probability that Silero VAD finds in the processed channel.
 
-The app options `wake_check_peak` and `wake_check_speech` set each check to `off`, `shadow` (the default: only logged) or `enforce`. A score below an enforced check's threshold (0.5 by default) declines the word: the device goes back to idle, and another speaker that heard it can still win. A check without a score abstains, unless the speaker's promised audio never came: then an enforced check declines. If Bratan hasn't answered within 1.6 seconds, the integration accepts the word itself.
+The app options `wake_check_peak` and `wake_check_speech` set each check to `off`, `shadow` (the default: only logged) or `enforce`. A score below an enforced check's threshold (0.5 by default) declines the word: the device goes back to idle, and the speaker that heard it next best is checked. Words that cannot win are checked after the election, for the record. A check without a score abstains, unless the speaker's promised audio never came: then an enforced check declines. If Bratan hasn't answered within 1.6 seconds, the integration accepts the word itself.
 
 While it sends wake word audio, Voice PE skips its own voice activity check, so words that the stock firmware would drop reach Bratan; `wake_check_speech: enforce` puts a speech check in its place.
 

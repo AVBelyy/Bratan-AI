@@ -5,7 +5,9 @@ import io
 import json
 import logging
 import lzma
+import re
 import shutil
+import threading
 import wave
 import zipfile
 from datetime import UTC, datetime, timedelta
@@ -20,7 +22,7 @@ import pytest
 from bratan_ai.options import Options
 from bratan_ai.satellite import SUBPROTOCOL, AudioSocket, Satellites
 from bratan_ai.store import Store
-from bratan_ai.wake_check import NoModel, WakeChecker, WakeClips, WakeWord, wake_levels
+from bratan_ai.wake_check import NoModel, WakeChecker, WakeClips, WakeWord, samples, wake_levels
 from websockets.exceptions import ConnectionClosedOK
 
 
@@ -57,12 +59,14 @@ class Speaker:
             raise ConnectionClosedOK(None, None)
         getting = asyncio.ensure_future(self.incoming.get())
         closing = asyncio.ensure_future(self.closed.wait())
-        await asyncio.wait({getting, closing}, return_when=asyncio.FIRST_COMPLETED)
-        closing.cancel()
-        if getting.done():
-            return getting.result()
-        getting.cancel()
-        raise ConnectionClosedOK(None, None)
+        try:
+            await asyncio.wait({getting, closing}, return_when=asyncio.FIRST_COMPLETED)
+            if getting.done():
+                return getting.result()
+            raise ConnectionClosedOK(None, None)
+        finally:
+            getting.cancel()
+            closing.cancel()
 
     async def send(self, message):
         self.sent.append(json.loads(message))
@@ -297,6 +301,145 @@ def test_a_word_every_enforced_judge_rejects_wakes_no_speaker(household):
     assert satellites.active is None and not app.voice_slot.locked()
 
 
+LOUD = {2000: "a", 1900: "b", 1800: "c"}
+
+
+class Judge:
+    """A speech judge that takes its time over the first clip, until told to go on. It knows the
+    calls by how loud their clips are."""
+
+    def __init__(self, monkeypatch, declined=""):
+        self.declined = declined
+        self.going = threading.Event()
+        monkeypatch.setattr(WakeChecker, "speech", lambda _, audio: self.hear(audio))
+
+    def hear(self, audio):
+        assert self.going.wait(5)
+        return 0.1 if LOUD.get(max(samples(audio)), "-") in self.declined else 0.9
+
+
+def events(caplog) -> list:
+    """The order of the checks' lines and the election's, each check by its call's letter."""
+    lines = [record.getMessage() for record in caplog.records]
+    return [line[len("wake check call=")] if line.startswith("wake check call=")
+            else "election " + line.split("winner=")[1][0] for line in lines
+            if line.startswith(("wake check call=", "speaker election"))]
+
+
+def decided_ms(caplog) -> int:
+    [decided] = re.findall(r"speaker election .* decided_ms=(\d+) ", caplog.text)
+    return int(decided)
+
+
+@pytest.fixture
+def hall(household):
+    """A third speaker's calls, beside the household's two."""
+    def build(**options):
+        satellites, study, bedroom, app = household(**options)
+        rooms = {"a": study, "b": bedroom,
+                 "c": satellites.pair("Hall", speaker_entity="assist_satellite.example_hall")}
+        entities = {"a": "study", "b": "bedroom", "c": "example_hall"}
+
+        def call(letter, clarity):
+            level = next(level for level, name in LOUD.items() if name == letter)
+            return wake_call(rooms[letter], f"assist_satellite.{entities[letter]}", letter * 16,
+                             clip(level), clip(clarity), frames(*[300] * 50))
+
+        return satellites, app, call
+
+    return build
+
+
+async def judged(judge, satellites, app, *sockets):
+    """The calls, with the first clip that comes still being judged when the last one has come."""
+    calling = asyncio.create_task(calls(satellites, app, *sockets))
+    await asyncio.sleep(0.15)
+    judge.going.set()
+    await calling
+
+
+@pytest.mark.parametrize("order, declined, expected", [
+    ("abc", "", ["a", "election a", "b", "c"]),  # The others are judged for the record alone.
+    ("acb", "a", ["a", "b", "election b", "c"]),  # Declined: the next clearest.
+    ("cba", "", ["c", "a", "election a", "b"]),  # A clearer word came, and another before it.
+    ("abc", "abc", ["a", "b", "c", "election N"]),
+])
+def test_the_judges_hear_the_word_that_would_win(hall, monkeypatch, caplog, order, declined,
+                                                 expected):
+    satellites, app, call = hall(wake_check_speech="enforce")
+    sockets = {letter: call(letter, clarity) for letter, clarity
+               in zip("abc", (900, 400, 100), strict=True)}
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(judged(Judge(monkeypatch, declined), satellites, app,
+                           *(sockets[letter] for letter in order)))
+    decided = expected.index(next(event for event in expected if event.startswith("election")))
+    assert events(caplog)[:decided + 1] == expected[:decided + 1]
+    assert sorted(events(caplog)[decided + 1:]) == expected[decided + 1:]
+    winner = expected[decided][-1]
+    assert {letter: [message["reason"] for message in socket.sent]
+            for letter, socket in sockets.items()} == {
+        letter: [] if letter == winner else ["wake_check" if letter in declined else "election"]
+        for letter in "abc"}
+    scores = {name[0]: record["checks"]["speech"]["score"]
+              for name, record in records(satellites.clips.directory).items()}
+    assert scores == {letter: 0.1 if letter in declined else 0.9 for letter in "abc"}
+
+
+def test_judges_in_shadow_hear_nothing_before_the_answer(hall, monkeypatch, caplog):
+    satellites, app, call = hall(wake_check_speech="shadow")
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(judged(Judge(monkeypatch), satellites, app, call("a", 900), call("b", 400)))
+    assert events(caplog)[0] == "election a" and sorted(events(caplog)[1:]) == ["a", "b"]
+    # The time of a check leaves out how long it waited for its turn, here the whole election.
+    assert all(record["verify_ms"] < 150
+               for record in records(satellites.clips.directory).values())
+
+
+@pytest.mark.parametrize("options, least", [
+    ({"wake_check_speech": "shadow"}, 800),
+    ({"wake_check_speech": "enforce"}, 1000),
+    ({"wake_check_speech": "off", "wake_check_peak": "enforce"}, 800),  # The device was sure.
+])
+def test_only_a_judge_that_needs_the_clip_waits_longer_for_it(household, caplog, options, least):
+    satellites, study, _, app = household(**options)
+    silent = Speaker(study, "assist_satellite.study", [
+        nomination("assist_satellite.study", call_id="a" * 16)])
+
+    async def scenario():
+        calling = asyncio.create_task(calls(satellites, app, silent))
+        await asyncio.sleep(1.1)
+        silent.incoming.put_nowait(frames(*[300] * 50))
+        await calling
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert least <= decided_ms(caplog) < least + 100
+
+
+@pytest.mark.parametrize("options, late", [
+    # Later than an election without judges waits for a clip.
+    ({"wake_check_speech": "enforce"}, 0.88),
+    # Both words are accepted at once, by the devices' own probabilities.
+    ({"wake_check_speech": "off", "wake_check_peak": "enforce"}, 0.4),
+])
+def test_the_clearest_word_can_come_late(hall, monkeypatch, caplog, options, late):
+    satellites, app, call = hall(**options)
+    near, far = call("a", 900), call("b", 400)
+    messages = [near.incoming.get_nowait() for _ in range(near.incoming.qsize())]
+    near.incoming.put_nowait(messages[0])
+
+    async def scenario():
+        calling = asyncio.create_task(judged(Judge(monkeypatch), satellites, app, far, near))
+        await asyncio.sleep(late)
+        for message in messages[1:]:
+            near.incoming.put_nowait(message)
+        await calling
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert events(caplog) == ["b", "a", "election a"]
+
+
 def test_without_a_clip_from_every_speaker_the_first_call_wins(household, caplog):
     satellites, study, bedroom, app = household()
     old = Speaker(bedroom, "assist_satellite.bedroom", [
@@ -310,6 +453,7 @@ def test_without_a_clip_from_every_speaker_the_first_call_wins(household, caplog
     [election] = [record.getMessage() for record in caplog.records
                   if "speaker election" in record.getMessage()]
     assert f"winner={'b' * 16} reason=first_arrival " in election
+    assert decided_ms(caplog) < 400  # Nothing waits for the clip that nobody promised.
 
 
 def test_a_clip_is_read_ahead_and_the_command_after_it_reaches_the_session_in_order():
@@ -374,6 +518,7 @@ def test_the_server_model_hears_the_phrase_its_manifest_names(tmp_path):
         wake = WakeWord(word=" hey JARVIS ", peak=0.3, clip_expected=True)
         assert wake.header(header(clip(2000), clip(400)))
         wake.take(clip(2000) + clip(400))
+        wake.turn.set()
         return await checker.check(wake, call_id="a" * 16, speaker="assist_satellite.study")
 
     try:

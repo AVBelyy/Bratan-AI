@@ -110,6 +110,7 @@ class WakeWord:
     levels: list = field(default_factory=list)  # (wake, background) dB per channel
     clip_done: asyncio.Event = field(default_factory=asyncio.Event)
     tail_done: asyncio.Event = field(default_factory=asyncio.Event)
+    turn: asyncio.Event = field(default_factory=asyncio.Event)  # The judges may hear the clip.
     clip_ms: int | None = None  # When the clip was complete, after the nomination.
     started: float = field(default_factory=monotonic)
 
@@ -205,7 +206,7 @@ class WakeWord:
     def clarity(self) -> float | None:
         """How far the word rose over the background on the channel before automatic gain
         control (Voice PE's second), in dB; the louder and closer, the more."""
-        if self.clip is None or not self.levels or self.levels[-1] is None:
+        if not self.levels or self.levels[-1] is None:
             return None
         wake, background = self.levels[-1]
         return wake - background
@@ -323,13 +324,15 @@ class WakeChecker:
 
     async def check(self, wake: WakeWord, *, call_id: str, speaker: str) -> WakeCheck:
         """The verdicts, as soon as they can be given: the device's probability at once, then the
-        scores that can still change a verdict, once the clip has arrived."""
+        scores that can still change a verdict, once the clip has arrived and it is its turn."""
         started = monotonic()
         scores = {}
         if wake.clip_expected and (self.modes["speech"] != "off" or (
                 self.modes["peak"] != "off" and not self.sure(wake))):
             await _wait(wake.clip_done, CLIP_WAIT_SECONDS - (monotonic() - wake.started))
             if wake.clip is not None:
+                await wake.turn.wait()
+                started = monotonic()
                 scores = await asyncio.get_running_loop().run_in_executor(
                     self.worker, self.decisive, wake)
         verdicts = self.verdicts(wake, scores)

@@ -3,8 +3,8 @@
 Every speaker that hears the wake word calls in. The calls of the first 0.22 s form an election:
 the speaker that heard the word most clearly gets the conversation, and the others are skipped.
 A speaker that sends its wake word audio is ranked by the clarity of the word on its unprocessed
-microphone channel; the election waits up to 0.8 s for every clip. Each wake word also gets the
-judges' second opinion (wake_check.py), which can decline it.
+microphone channel; the election waits up to 0.8 s for every clip. The judges (wake_check.py)
+give a second opinion on the winner's wake word; if an enforced one declines it, on the next's.
 
 The home has one voice conversation at a time. While a speaker only waits for a follow-up, a wake
 word that another speaker hears moves the conversation there; a busy one keeps it.
@@ -76,6 +76,10 @@ class WakeCandidate:
     wake: WakeWord | None = None
     check: asyncio.Task | None = None  # The judges' verdicts on the wake word
     report: dict = field(default_factory=dict)  # How the election went for this call
+
+    @property
+    def unjudged(self) -> bool:
+        return self.check is not None and not self.check.done()
 
     @property
     def rejected_by(self) -> list[str]:
@@ -203,24 +207,32 @@ class Satellites:
                 "SELECT id,speaker_entity FROM satellite WHERE token_hash=?", (self.digest(token),),
             ).fetchone()
 
-    async def settle(self, ready, deadline: float) -> None:
-        """Wait until every candidate still in the election is ready, or the deadline."""
+    async def settle(self) -> None:
+        """Wait until every clip has come and the enforced judges have accepted the winner's word,
+        or time is up. They hear one word at a time, that of the speaker that would win just then:
+        a verdict on any other would only hold up the answer."""
         loop = asyncio.get_running_loop()
-        while loop.time() < deadline and not all(
-                ready(entry) for entry in self.candidates.values() if not entry.result.done()):
+        first = loop.time()
+        enforced = self.checker is not None and self.checker.enforced
+        while (now := loop.time()) < first + (VERDICT_SECONDS if enforced else CLIP_SECONDS):
+            entries = {key: entry for key, entry in self.candidates.items()
+                       if not entry.result.done() and not entry.rejected_by}
+            here = [key for key, entry in entries.items() if entry.wake is None
+                    or not entry.wake.clip_expected or entry.wake.clip_done.is_set()
+                    or now >= first + CLIP_SECONDS and not entry.unjudged]
+            leader = entries.get(rank(entries, here)[0])
+            unjudged = enforced and leader is not None and leader.unjudged
+            if unjudged and not any(entry.unjudged and entry.wake.turn.is_set()
+                                    for entry in entries.values()):
+                leader.wake.turn.set()
+            if now >= first + ELECTION_SECONDS and len(here) == len(entries) and not unjudged:
+                return
             await asyncio.sleep(0.01)
 
     async def choose_winner(self, waiting: SpeakerCall | None = None):
         """Decide the election. A call that only waited for speech when the wake word came, or
         does so by now, hands the conversation over to the winner."""
-        await asyncio.sleep(ELECTION_SECONDS)
-        if self.candidates:
-            first = next(iter(self.candidates.values())).received_at
-            await self.settle(lambda entry: entry.wake is None or not entry.wake.clip_expected
-                              or entry.wake.clip_done.is_set(), first + CLIP_SECONDS)
-            if self.checker is not None and self.checker.enforced:
-                await self.settle(lambda entry: entry.check is None or entry.check.done(),
-                                  first + VERDICT_SECONDS)
+        await self.settle()
         candidates, self.candidates = self.candidates, {}
         self.election_task = None
         if not candidates:
@@ -406,6 +418,7 @@ class Satellites:
         when that came: every wake word counts, whether it won, lost, was declined or skipped."""
         result = None
         if check is not None:
+            wake.turn.set()
             try:
                 async with asyncio.timeout(30):
                     result = await check
