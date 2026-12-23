@@ -16,6 +16,7 @@ from bratan_ai.provider import ModelResult
 from bratan_ai.setup import SETUP_TOOLS, SETUP_WRITES
 from bratan_ai.store import Store
 from bratan_ai.toolkit import names
+from bratan_ai.units import CELSIUS, Units
 from bratan_ai.voice import VoiceConversation
 from bratan_ai.web import create_app
 from test_app import HTTP
@@ -456,7 +457,12 @@ def test_automation_tools_compose_with_existing_search_and_scope_trace_ids(tmp_p
         config = await tools.run(
             "inspect_automation", {"operation": "config", "automation": "вечерние шторы"}
         )
-        assert config["config"] == {"condition": ["weather"]}
+        assert config["config"] == {"condition": ["weather"]} and "units" not in config
+        home.units = Units(CELSIUS)  # An automation's numbers are in Home Assistant's own.
+        config = await tools.run(
+            "inspect_automation", {"operation": "config", "automation": "вечерние шторы"}
+        )
+        assert "in the units that Home Assistant shows" in config["units"]
         listed = await tools.run("inspect_automation", {"operation": "list", "offset": 20})
         assert listed["automations"][0]["entity_id"] == AUTOMATION
         assert ("automation__list_automations", {"offset": 20}) in home.setup_mcp.calls

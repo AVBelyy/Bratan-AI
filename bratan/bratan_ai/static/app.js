@@ -201,10 +201,12 @@ async function loadSettings() {
   el("stop-words").value = settings.stop_words.join(", ");
   el("text-prompt").value = settings.text_prompt;
   el("parallel-tools").checked = settings.parallel_tools;
+  el("temperature-unit").value = settings.temperature_unit;
+  el("unit-system").value = settings.unit_system;
   showSearchLocation();
   for (const button of document.querySelectorAll([
     "#voice-form [type=submit]", "#model-form [type=submit]", "#advanced-form [type=submit]",
-    "#search-location-form [type=submit]",
+    "#search-location-form [type=submit]", "#units-form [type=submit]",
   ].join(", "))) {
     button.disabled = false;
   }
@@ -708,6 +710,10 @@ el("web-search-location").addEventListener("change", renderSearchLocation);
 saveSettingsForm("search-location", () => Object.fromEntries(
   Object.entries(searchLocationFields).map(([name, id]) => [name, el(id).value.trim()]),
 ), showSearchLocation);
+saveSettingsForm("units", () => ({
+  temperature_unit: el("temperature-unit").value,
+  unit_system: el("unit-system").value,
+}));
 const keyForms = [];
 // Closing a key form forgets what was typed in it. Leaving Settings → Providers closes them all.
 function closeKeyForm(names = keyForms) {

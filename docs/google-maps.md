@@ -10,7 +10,7 @@ Create a Google Cloud project with billing enabled, enable **Maps Experience age
 (`mapstools.googleapis.com`), and restrict a dedicated API key to that API. Save it under
 **Settings → Providers → Google Maps**. For test-only use Google also offers a Maps Demo Key.
 
-- `$home` resolves through the existing **Settings → Location** configuration. Explicit public
+- `$home` resolves through **Settings → Location and units**. Explicit public
   places do not attach the default location. Manual location without an exact landmark cannot
   establish a home walking limit. The model may rephrase, translate and correct spelling in
   search queries and place names, preserving criteria such as closest and open now. Origins
@@ -19,7 +19,7 @@ Create a Google Cloud project with billing enabled, enable **Maps Experience age
   data in free-text queries, and no private-context override is exposed for Maps.
 - A walking limit verifies each candidate with `computeRoutes` in parallel; missing, failed or
   over-budget routes are unverified. The original summary indices and source links stay paired.
-- Weather selects only `WEATHER`, in metric units; multiple dates/hours run in parallel. A
+- Weather selects only `WEATHER`, in the units of those settings; dates/hours run in parallel. A
   current-conditions lookup resolves the target timezone when an explicit place is queried for
   a relative day. Current data from that lookup is reused if also requested. No weather history
   is substituted for out-of-range requests. Empty or failed results are not invented.

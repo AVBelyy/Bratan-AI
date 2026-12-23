@@ -3,7 +3,7 @@
 import json
 from dataclasses import replace
 
-from .entities import Entity
+from .entities import Entity, measurements
 from .errors import AppError
 from .home import HomeBase
 from .provider import DebugFrame, ModelResult
@@ -17,7 +17,9 @@ class DemoHome(HomeBase):
                            actions=(("on", "turn_on"), ("off", "turn_off")))
 
     async def catalog(self):
-        return [self.temperature, self.lamp]
+        shown = {"state": self.temperature.state,
+                 "attributes": {"unit_of_measurement": self.temperature.unit}}
+        return [replace(self.temperature, **measurements(shown, self.units)), self.lamp]
 
     async def change(self, changes, is_allowed):
         if not is_allowed():

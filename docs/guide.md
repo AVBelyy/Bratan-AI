@@ -80,18 +80,17 @@ edits the system prompt and turns tools on or off.
 ## Web search
 
 When its home tools can't answer, Bratan can search the web through OpenAI, once per turn. The
-agent can rephrase, translate and correct the query. It is instructed to keep private context
-out of public searches; this is a model instruction, not a guaranteed data-loss prevention
-filter. Intentional disclosure requires explicit permission in the current user request;
-the search agent applies that rule without a separate consent-evaluation call.
-After a search, the turn can't change anything.
+agent is instructed to keep private context out of public searches unless you ask it to share
+some; this is a model instruction, not a guaranteed filter. After a search, the turn can't
+change anything.
 
-In **Settings → Models & keys**, **Web search output limit** sets the token budget for the search,
-including reasoning. It shares the reasoning effort setting with chat and voice replies.
+In **Settings → Models**, **Web search output limit** sets the token budget for the search,
+including reasoning.
 
-**Settings → Location** sets where local searches look, as for the weather: **Off** (the default:
-Bratan asks), the **Home Assistant home zone**, or a **manual location**. A search that names a
-place uses that place.
+**Settings → Location and units** sets where local searches look, as for the weather: **Off** (the
+default: Bratan asks), the **Home Assistant home zone**, or a **manual location**. A search that
+names a place uses that place. **Units** are those in which Bratan reads devices, their history
+and the weather: as Home Assistant shows them, or all in °C or °F, and in metric or US units.
 
 ## Voice
 

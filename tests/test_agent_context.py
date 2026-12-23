@@ -14,6 +14,7 @@ from bratan_ai.mcp import HomeContextMCP
 from bratan_ai.prompts import TEXT_PROMPT
 from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
+from bratan_ai.units import Units
 
 
 class Home(HomeBase):
@@ -91,6 +92,11 @@ def test_exposed_context_coverage_and_registry_fallback_are_explicit(tmp_path):
         fallback = await tools.run("read_home", arguments)
         assert fallback["source"] == "ha_registry" and len(fallback["readings"]) == 1
         home.read.assert_awaited_once()
+        # Home Assistant's own summary would name its own units, whatever Settings chooses.
+        home.mcp.read.reset_mock()
+        home.units = Units(system="us")
+        assert (await tools.run("read_home", arguments))["source"] == "ha_registry"
+        home.mcp.read.assert_not_awaited()
 
     asyncio.run(scenario())
 

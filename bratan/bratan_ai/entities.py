@@ -6,12 +6,17 @@ import re
 from dataclasses import dataclass
 
 from .controls import state_matches
+from .units import Units, convert_shown, in_unit
 
 ENTITY_ID = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+\Z")
 UNAVAILABLE = {"unknown", "unavailable"}
 READ_ATTRIBUTES = ("brightness", "current_position", "percentage", "current_temperature",
                    "temperature", "current_humidity", "humidity", "hvac_action", "preset_mode",
                    "fan_mode", "color_temp_kelvin")
+# These entities show temperatures of their own, in the unit that temperature_unit names or else
+# in that of Home Assistant's unit system.
+THERMAL = {"climate", "water_heater", "weather"}
+AS_SHOWN = Units()
 
 
 def slug(text: str) -> str:
@@ -19,14 +24,33 @@ def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", re.sub(r"['’]", "", text.casefold())).strip("_")
 
 
-def reading_attributes(attributes):
+def reading_attributes(attributes, domain="", units=AS_SHOWN):
     values = {key: value for key in READ_ATTRIBUTES if (value := attributes.get(key)) is not None
               and (type(value) in {int, bool} or type(value) is float and math.isfinite(value)
                    or isinstance(value, str) and len(value) <= 100)}
     brightness = values.get("brightness")
     if type(brightness) in {int, float} and math.isfinite(brightness):
         values["brightness_pct"] = round(brightness * 100 / 255, 1)
+    if domain in THERMAL:
+        unit = attributes.get("temperature_unit") or units.home_temperature
+        for key in ("current_temperature", "temperature"):
+            if type(values.get(key)) in {int, float}:
+                values[key] = convert_shown(values[key], unit, units.told(unit))
+                values["temperature_unit"] = units.told(unit)
     return tuple(values.items())
+
+
+def measurements(row: dict, units=AS_SHOWN) -> dict:
+    """What an entity's state shows, in the units that the agent is told."""
+    attributes = row.get("attributes", {})
+    device_class = attributes.get("device_class") or ""
+    shown = attributes.get("unit_of_measurement")
+    shown = str(shown)[:24] if shown is not None else None
+    unit = units.told(shown, device_class)
+    return {"state": in_unit(str(row.get("state", "unknown")), shown, unit, device_class)[:160],
+            "unit": unit, "shown_unit": shown if shown != unit else None,
+            "values": reading_attributes(
+                attributes, row.get("entity_id", "").split(".", 1)[0], units)}
 
 
 @dataclass(frozen=True)
@@ -57,6 +81,7 @@ class Entity:
     members_truncated: bool = False
     camera_power: str = ""
     category: str = ""  # Home Assistant's entity_category: diagnostic, config or none.
+    shown_unit: str | None = None  # Home Assistant's unit, if the agent is told another.
 
     @property
     def domain(self) -> str:
@@ -94,7 +119,7 @@ def strings(values, limit: int) -> tuple[str, ...]:
 
 
 def entity_from_state(
-    state: dict, registry: dict | None, devices=None, areas=None, services=None
+    state: dict, registry: dict | None, devices=None, areas=None, services=None, units=AS_SHOWN
 ) -> Entity | None:
     entity_id = state.get("entity_id", "")
     if not ENTITY_ID.fullmatch(entity_id):
@@ -102,7 +127,6 @@ def entity_from_state(
     attributes = state.get("attributes", {})
     if registry and (registry.get("hidden_by") or registry.get("disabled_by")):
         return None
-    value = str(state.get("state", "unknown"))
     registry = registry or {}
     device = (devices or {}).get(registry.get("device_id"), {})
     area_id, area = entity_area(registry, devices, areas)
@@ -135,9 +159,7 @@ def entity_from_state(
         id=entity_id,
         identity=registry.get("id") or f"unregistered:{entity_id}",
         name=str(attributes.get("friendly_name") or entity_id)[:120],
-        state=value[:160],
-        unit=(str(attributes["unit_of_measurement"])[:24]
-              if attributes.get("unit_of_measurement") is not None else None),
+        **measurements(state, units),
         changed=state.get("last_changed"),
         area=area.get("name", ""),
         device=device.get("name_by_user") or device.get("name") or "",
@@ -155,7 +177,6 @@ def entity_from_state(
         actions=tuple(actions) if not registry.get("entity_category") else (),
         device_id=registry.get("device_id") or "",
         category=str(registry.get("entity_category") or "")[:24],
-        values=reading_attributes(attributes),
         members_truncated=len(attributes.get("entity_id") or []) > 100,
     )
 

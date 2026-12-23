@@ -191,6 +191,7 @@ async def settings(request: Request) -> Response:
         if adapter.get("rate") in changed:
             app.store.manual_price(provider, component, current[adapter["model"]],
                                    changed[adapter["rate"]])
+    app.home.use_units(current)
     if update_location:
         await app.home.search_location.resolve(app.store)
     return await overview(request)

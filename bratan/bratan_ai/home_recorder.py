@@ -1,6 +1,7 @@
 """Bounded reads of Home Assistant's recorder for history analysis."""
 
 from .errors import AppError
+from .units import in_unit
 
 
 class Recorder:
@@ -27,7 +28,9 @@ class Recorder:
                         422)
                 if "change" in metrics and not meta.get("has_sum"):
                     raise AppError("Use change only for a statistic with an accumulated sum.", 422)
-                unit = meta.get("display_unit_of_measurement", entity.unit)
+                # Home Assistant converts its statistics itself, within their unit class.
+                unit = (entity.unit if entity.shown_unit and meta.get("unit_class")
+                        else meta.get("display_unit_of_measurement", entity.unit))
                 metadata.append({"entity_id": entity.id, "unit": unit})
                 fields = {"types": list(metrics)}
                 if meta.get("unit_class") and unit is not None:
@@ -77,4 +80,9 @@ class Recorder:
         if any(not isinstance(points, list) or len(points) > 1001
                for points in body["history"].values()):
             raise AppError("Home Assistant raw history exceeded the analysis limit.", 413)
+        for entity in entities:
+            for point in body["history"].get(entity.id, []) if entity.shown_unit else []:
+                if isinstance(point.get("state"), str):
+                    point["state"] = in_unit(point["state"], entity.shown_unit, entity.unit,
+                                             entity.device_class)
         return body["history"]

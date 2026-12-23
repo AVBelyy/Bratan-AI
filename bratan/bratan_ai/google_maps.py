@@ -15,11 +15,13 @@ import requests
 
 from .errors import AppError
 from .toolkit import ASIDE, NULL_STRING, STRING, Tool, function, object_schema
+from .units import CELSIUS, FAHRENHEIT, Units, convert
 
 BASE = "https://mapstools.googleapis.com/v1:"
 LOGGER = logging.getLogger("uvicorn.error").getChild("google_maps")
 HOME = "$home"
 MAPS_NAMES = frozenset(("search_places", "lookup_weather"))
+METRIC = Units(CELSIUS, "metric")
 HTTP = thread_local()
 MAX_RESPONSE_BYTES = 512_000
 TURN_TIMEOUT_SECONDS = 15
@@ -35,9 +37,11 @@ WALK = object_schema(
     {
         "status": STRING,
         "distance_m": NULL_INT,
+        "distance_mi": {"type": ["number", "null"]},
         "duration_s": {"type": ["number", "null"]},
         "source": NULL_SOURCE,
-    }
+    },
+    required=["status", "duration_s", "source"],
 )
 PLACE = object_schema(
     {
@@ -53,24 +57,19 @@ WEATHER_FIELDS = {
     **{
         name: NUM
         for name in (
-            "temperature_c",
-            "feels_like_c",
-            "min_temperature_c",
-            "max_temperature_c",
-            "min_feels_like_c",
-            "max_feels_like_c",
-            "heat_index_c",
-            "max_heat_index_c",
+            *(f"{name}_{unit}" for unit in "cf" for name in (
+                "temperature", "feels_like", "min_temperature", "max_temperature",
+                "min_feels_like", "max_feels_like", "heat_index", "max_heat_index")),
+            *(f"{name}_water_equivalent_{unit}" for unit in ("mm", "in")
+              for name in ("rain", "snow")),
+            *(f"wind_{name}_{unit}" for unit in ("kmh", "mph") for name in ("speed", "gust")),
+            "pressure_hpa",
+            "pressure_inhg",
             "precipitation_probability_pct",
-            "rain_water_equivalent_mm",
-            "snow_water_equivalent_mm",
-            "wind_speed_kmh",
-            "wind_gust_kmh",
             "wind_direction_deg",
             "humidity_pct",
             "cloud_cover_pct",
             "thunderstorm_probability_pct",
-            "pressure_hpa",
             "uv_index",
         )
     },
@@ -331,10 +330,21 @@ def local_time(value, zone):
         return None
 
 
-def weather_value(body, zone):
+# How a key of a result names the unit of its number.
+ENDINGS = {CELSIUS: "c", FAHRENHEIT: "f", "mm": "mm", "in": "in", "km/h": "kmh", "mph": "mph",
+           "hPa": "hpa", "inHg": "inhg"}
+
+
+def weather_value(body, zone, units):
     # New responses have a weather container; older responses expose these fields at the top.
     data = obj(body.get("weather")) or body
     result = {"source": source(data.get("attribution") or body.get("attribution"))}
+
+    def measured(name, value, unit, device_class):
+        if (value := num(value)) is not None:
+            to = units.told(unit, device_class)
+            result[f"{name}_{ENDINGS[to]}"] = convert(value, unit, to)
+
     if stamp := local_time(data.get("dateTime"), zone):
         result["time"] = stamp
     elif civil := obj(data.get("date")):
@@ -346,20 +356,18 @@ def weather_value(body, zone):
     if isinstance(condition := obj(cond.get("description")).get("text") or cond.get("type"), str):
         result["condition"] = condition
     for remote, local in {
-        "temperature": "temperature_c",
-        "feelsLikeTemperature": "feels_like_c",
-        "minTemperature": "min_temperature_c",
-        "maxTemperature": "max_temperature_c",
-        "feelsLikeMinTemperature": "min_feels_like_c",
-        "feelsLikeMaxTemperature": "max_feels_like_c",
-        "heatIndex": "heat_index_c",
-        "maxHeatIndex": "max_heat_index_c",
+        "temperature": "temperature",
+        "feelsLikeTemperature": "feels_like",
+        "minTemperature": "min_temperature",
+        "maxTemperature": "max_temperature",
+        "feelsLikeMinTemperature": "min_feels_like",
+        "feelsLikeMaxTemperature": "max_feels_like",
+        "heatIndex": "heat_index",
+        "maxHeatIndex": "max_heat_index",
     }.items():
         temp = obj(data.get(remote))
-        if (degrees := num(temp.get("degrees"))) is not None:
-            if temp.get("unit") == "FAHRENHEIT":
-                degrees = round((degrees - 32) * 5 / 9, 2)
-            result[local] = degrees
+        measured(local, temp.get("degrees"),
+                 FAHRENHEIT if temp.get("unit") == "FAHRENHEIT" else CELSIUS, "temperature")
     for remote, local in {
         "relativeHumidity": "humidity_pct",
         "cloudCover": "cloud_cover_pct",
@@ -375,23 +383,21 @@ def weather_value(body, zone):
     if isinstance(value := prob.get("type"), str):
         result["precipitation_type"] = value
     for remote, local in (
-        ("qpf", "rain_water_equivalent_mm"),
-        ("snowQpf", "snow_water_equivalent_mm"),
+        ("qpf", "rain_water_equivalent"),
+        ("snowQpf", "snow_water_equivalent"),
     ):
         amount = obj(precip.get(remote))
-        if (value := num(amount.get("quantity"))) is not None:
-            result[local] = round(value * 25.4, 3) if amount.get("unit") == "INCHES" else value
+        measured(local, amount.get("quantity"),
+                 "in" if amount.get("unit") == "INCHES" else "mm", "precipitation")
     wind = obj(data.get("wind"))
-    for remote, local in (("speed", "wind_speed_kmh"), ("gust", "wind_gust_kmh")):
+    for remote, local in (("speed", "wind_speed"), ("gust", "wind_gust")):
         speed = obj(wind.get(remote))
-        if (value := num(speed.get("value"))) is not None:
-            result[local] = (
-                round(value * 1.609344, 3) if speed.get("unit") == "MILES_PER_HOUR" else value
-            )
+        measured(local, speed.get("value"),
+                 "mph" if speed.get("unit") == "MILES_PER_HOUR" else "km/h", "wind_speed")
     if (value := num(obj(wind.get("direction")).get("degrees"))) is not None:
         result["wind_direction_deg"] = value
-    if (value := num(obj(data.get("airPressure")).get("meanSeaLevelMillibars"))) is not None:
-        result["pressure_hpa"] = value
+    measured("pressure", obj(data.get("airPressure")).get("meanSeaLevelMillibars"), "hPa",
+             "atmospheric_pressure")
     for remote, local in (("sunriseTime", "sunrise"), ("sunsetTime", "sunset")):
         if value := local_time(obj(data.get("sunEvents")).get(remote), zone):
             result[local] = value
@@ -504,7 +510,7 @@ class MapsTurn:
                 "The Maps lookup reached its time limit.", 504, code="timeout"
             ) from error
 
-    async def places(self, args, home_location):
+    async def places(self, args, home_location, units=METRIC):
         query, near, limit, extended, walking = args
         body = {"textQuery": query, "pageSize": limit, "includeExtendedDetails": extended}
         origin = waypoint(near, home_location) if near else None
@@ -537,10 +543,12 @@ class MapsTurn:
         if len(places) > 10 or len(summary) > 24_000:
             raise AppError("Google Maps returned too much place data.", 502)
 
+        length = "mi" if units.system == "us" else "m"
+
         async def walk(place):
             checked = {
                 "status": "unverified",
-                "distance_m": None,
+                f"distance_{length}": None,
                 "duration_s": None,
                 "source": None,
             }
@@ -558,10 +566,11 @@ class MapsTurn:
                 if isinstance(duration, str) and re.fullmatch(r"\d+(?:\.\d{1,9})?s", duration):
                     seconds = float(duration[:-1])
                     distance = first.get("distanceMeters")
+                    if type(distance) is int and distance >= 0:
+                        checked[f"distance_{length}"] = convert(distance, "m", length)
                     checked.update(
                         status="within_limit" if seconds <= walking * 60 else "outside_limit",
                         duration_s=seconds,
-                        distance_m=distance if type(distance) is int and distance >= 0 else None,
                         source=source(first.get("attribution")),
                     )
             except AppError:
@@ -600,7 +609,7 @@ class MapsTurn:
             {"summary": summary, "places": rows, "warnings": warnings},
         )
 
-    async def weather(self, args, home_location):
+    async def weather(self, args, home_location, units=METRIC):
         location, times = args
         loc = waypoint(location, home_location)
         body = {"location": loc, "capabilities": ["WEATHER"], "unitsSystem": "METRIC"}
@@ -641,7 +650,7 @@ class MapsTurn:
                     else await self.call("lookupWeather", request)
                 )
                 observed_zone = timezone(data.get("timeZone")) or zone
-                row["weather"] = weather_value(data, observed_zone)
+                row["weather"] = weather_value(data, observed_zone, units)
                 return row, observed_zone
             except AppError as error:
                 row["error"] = str(error)

@@ -435,6 +435,9 @@ class HomeSetup:
                 "source": "ha_mcp",
                 "reason": "The configuration or trace exceeds Bratan's diagnostic output limit.",
             }
+        if self.home.units.chosen:
+            clean["units"] = ("These numbers are in the units that Home Assistant shows. "
+                              "find_entities and read_home may give the same device in others.")
         return {"source": "ha_mcp", "timezone": timezone, **clean}
 
     @staticmethod

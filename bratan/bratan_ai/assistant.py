@@ -448,7 +448,8 @@ class HomeTools:
         filters = {
             key: value for key, value in (("area", area), ("domain", kind)) if value is not None
         }
-        if self.home.mcp is not None:
+        # Home Assistant's summary shows its own units, not those that Settings chooses.
+        if self.home.mcp is not None and not self.home.units.chosen:
             try:
                 result = await self.home.mcp.read(filters)
                 if len(json.dumps(result).encode()) > 24_000:
@@ -846,8 +847,8 @@ class HomeTools:
         self.has_maps_result = True
         if self.aside is not None:
             self.aside.begin()
-        return await (self.maps.places(parsed, location) if name == "search_places"
-                      else self.maps.weather(parsed, location))
+        lookup = self.maps.places if name == "search_places" else self.maps.weather
+        return await lookup(parsed, location, self.home.units.elsewhere())
 
     async def search_places(self, arguments):
         return await self._maps_call("search_places", arguments)

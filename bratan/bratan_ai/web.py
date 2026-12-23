@@ -537,6 +537,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             store.save_control_permission("light", "", "confirm")  # Shows the review card.
         inventory = Inventory(store)
         home = DemoHome() if demo else HomeAssistant(token, inventory)
+        home.use_units(store.settings())
         if demo:
             inventory.update([{
                 "identity": item.identity, "entity_id": item.id, "label": item.name,

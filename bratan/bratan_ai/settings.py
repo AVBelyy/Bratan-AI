@@ -11,6 +11,7 @@ from decimal import Decimal
 
 from .errors import AppError
 from .prompts import TEXT_PROMPT
+from .units import CELSIUS, FAHRENHEIT, SYSTEMS
 
 EFFORTS = ("low", "medium", "high", "default")
 PARTS_OF_DAY = ("morning", "afternoon", "evening", "night")
@@ -139,6 +140,11 @@ SETTINGS = {
                                     maximum=120),
     "web_search_home_region": Setting("label", "", "Enter a region of up to 120 characters.",
                                       maximum=120),
+    # What the agent is told measurements in (units.py).
+    "temperature_unit": Setting("choice", "home", "Choose a temperature unit.",
+                                choices=("home", CELSIUS, FAHRENHEIT)),
+    "unit_system": Setting("choice", "home", "Choose a system of units.",
+                           choices=("home", *SYSTEMS)),
     "text_prompt": Setting("text", TEXT_PROMPT,
                            "The system prompt must contain 1–6,000 characters."),
     "save_household_voice": Setting("flag", False,

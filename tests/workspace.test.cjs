@@ -400,7 +400,7 @@ test("web search location shows the fields of the chosen source and saves them",
     effort: "low", languages: [], stop_words: [], text_prompt: "Prompt",
     web_search_location: "home", web_search_city: "", web_search_region: "", web_search_country: "",
     web_search_landmark: "", web_search_home_landmark: "", web_search_home_city: "Fallback City",
-    web_search_home_region: "",
+    web_search_home_region: "", temperature_unit: "°C", unit_system: "home",
   };
   let area = {
     city: "Minneapolis", region: "Minnesota", country: "US", neighborhood: "Downtown West",
@@ -415,7 +415,8 @@ test("web search location shows the fields of the chosen source and saves them",
         const body = JSON.parse(options.body);
         saved.push(body);
         // The app stores the country code in capitals and resolves the area again.
-        settings = { ...settings, ...body, web_search_country: body.web_search_country.toUpperCase() };
+        settings = { ...settings, ...body };
+        settings.web_search_country = settings.web_search_country.toUpperCase();
         area = { city: settings.web_search_city, country: settings.web_search_country,
           neighborhood: "", landmark: settings.web_search_landmark, has_coordinates: false };
       }
@@ -466,6 +467,13 @@ test("web search location shows the fields of the chosen source and saves them",
   get("web-search-location").value = "off";
   get("web-search-location").listeners.get("change")();
   assert.deepEqual(shown(), [false, false, false]);
+
+  // Units have their own form there.
+  assert.deepEqual([get("temperature-unit").value, get("unit-system").value], ["°C", "home"]);
+  get("unit-system").value = "metric";
+  await get("units-form").listeners.get("submit")({ preventDefault() {}, submitter });
+  assert.deepEqual(saved.at(-1), { temperature_unit: "°C", unit_system: "metric" });
+  assert.equal(get("units-status").textContent, "Saved.");
 
   // A Home zone that has coordinates but no area yet says so.
   settings = { ...settings, web_search_location: "home" };

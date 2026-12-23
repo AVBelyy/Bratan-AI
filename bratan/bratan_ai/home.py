@@ -17,7 +17,7 @@ from .entities import (
     Entity,
     entity_area,
     entity_from_state,
-    reading_attributes,
+    measurements,
     slug,
 )
 from .errors import AppError
@@ -25,6 +25,7 @@ from .home_control import DeviceControl
 from .home_recorder import Recorder
 from .mcp import HomeContextMCP, HomeSetupMCP
 from .search_location import HomeSearchLocation
+from .units import Units
 
 CORE = "http://supervisor/core"
 CORE_SOCKET = "ws://supervisor/core/websocket"
@@ -61,6 +62,12 @@ class HomeBase:
     mcp = None  # Exposed-entity summaries through Home Assistant's MCP server.
     setup_mcp = None  # Registry setup through Home Assistant's MCP server.
     analysis_statistics = analysis_segments = None  # History analysis over the recorder.
+    units = Units()  # What the agent is told measurements in.
+
+    def use_units(self, settings: dict) -> None:
+        """Tell the agent measurements in the units that the settings choose."""
+        self.units = replace(self.units, temperature=settings["temperature_unit"],
+                             system=settings["unit_system"])
 
     @cached_property
     def recorder_gate(self) -> RecorderGate:
@@ -218,6 +225,10 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
             self._devices = {row["id"]: row for row in devices}
             self._areas = {row["area_id"]: row for row in areas}
             self._services = services if isinstance(services, dict) else {}
+            system = self._config.get("unit_system") or {}
+            self.units = replace(
+                self.units, home_temperature=system.get("temperature", self.units.home_temperature),
+                home_system="us" if system.get("length") == "mi" else "metric")
             for data in replay:
                 self.apply_state_event(data)
             self._fresh = now
@@ -480,10 +491,9 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         return self._devices, self._areas, {row["label_id"]: row for row in entries}
 
     def current_value(self, item):
-        state = self._states.get(item.id, {})
+        state = self._states[item.id]
         attrs = state.get("attributes", {})
-        return replace(item, state=str(state.get("state", "unavailable"))[:160],
-                       values=reading_attributes(attrs),
+        return replace(item, **measurements(state, self.units),
                        changed=state.get("last_changed"), updated=state.get("last_updated"),
                        observed_at=next((attrs[key]
                                          for key in ("measurement_timestamp", "measured_at")
@@ -513,7 +523,7 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         """The one way an entity is built: Home Assistant's state and registries, then the
         user's Inventory overrides and the dashboards that show it."""
         item = entity_from_state(self._states[key], self._registry.get(key), self._devices,
-                                 self._areas, self._services)
+                                 self._areas, self._services, self.units)
         if not item:
             return None
         override = overrides.get(item.identity, {})
