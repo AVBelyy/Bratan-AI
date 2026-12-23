@@ -411,6 +411,35 @@ class TurnDetector:
         return events
 
 
+class DraftSpeech:
+    """The words of an answer that may not stand (assistant.Draft), said by the reply's own speech
+    and held there. The first words that stand release it; otherwise another speech replaces it."""
+
+    def __init__(self, speculation, said):
+        self.speculation, self.said = speculation, said
+
+    @property
+    def speech(self):
+        return self.speculation.speech
+
+    def write(self, text):
+        if self.said:
+            return  # The reply has begun: what follows is said once it stands.
+        if self.speech.held is None:
+            self.speculation.note_first_text()
+            self.speech.hold()
+        self.speech.write(text)
+
+    def end(self):
+        if self.speech.held is not None:
+            self.speech.flush()
+            self.speech.end()
+
+    def drop(self):
+        if self.speech.held is not None:
+            self.speculation.replace_speech()
+
+
 class Speculation:
     """Transcript, answer and reply audio for one tentative end of speech."""
 
@@ -437,7 +466,10 @@ class Speculation:
         self.turn = None
         self.agent_task = None
         self.answering = asyncio.Event()
+        self.agent_started = None
         self.speech = ReplySpeech(session, self.mark)
+        self.replaced = None  # The closing of a speech whose words did not stand.
+        self.silenced = False  # The listener stopped the reply.
         self.task = asyncio.create_task(self.run())
 
     def mark(self, event, **fields):
@@ -648,22 +680,42 @@ class Speculation:
             self.prepared.set()
             self.answering.set()
 
+    def note_first_text(self):
+        self.mark("agent_first_text", ms=round((monotonic() - self.agent_started) * 1000))
+
+    def replace_speech(self):
+        """What the speech was given does not stand: another says the reply in its place."""
+        if self.silenced:
+            return
+        # The turn's timing and summary tell of the speech that is heard.
+        self.trail = [entry for entry in self.trail if not entry[0].startswith("tts_")]
+        for event in ("agent_first_text", "tts_first_audio"):
+            self.session.timeline.pop(event, None)
+        spent, self.speech = self.speech, ReplySpeech(self.session, self.mark, self.speech.pcm)
+        self.speech.start()
+        self.replaced = asyncio.create_task(spent.close())
+
     async def answer(self):
         self.speech.start()
         fed = []
-        first = monotonic()
+        self.agent_started = monotonic()
 
         async def on_delta(text):
-            if not fed:
-                self.mark("agent_first_text", ms=round((monotonic() - first) * 1000))
+            drafted = self.speech.held is not None
+            if not fed and not drafted:
+                self.note_first_text()
             fed.append(text)
-            self.speech.write(text)
+            if drafted:
+                self.speech.release()  # The draft stands: its speech has had these words.
+            else:
+                self.speech.write(text)
 
         self.mark("agent_started")
         # The agent's model rounds log their timing as this call's lines.
         logging_rounds = ROUND_LOG.set(self.mark)
         try:
-            self.agent_task = asyncio.create_task(self.session.answer(self.turn, on_delta))
+            self.agent_task = asyncio.create_task(
+                self.session.answer(self.turn, on_delta, ahead=DraftSpeech(self, fed)))
         finally:
             ROUND_LOG.reset(logging_rounds)
         self.prepared.set()
@@ -683,7 +735,10 @@ class Speculation:
                 self.turn.notice = True
             turn = self.turn
             self.mark("agent_finished", source=turn.work.answer_source, complete=turn.complete,
-                      chars=len(turn.result), ms=round((monotonic() - first) * 1000))
+                      chars=len(turn.result),
+                      ms=round((monotonic() - self.agent_started) * 1000))
+            if self.speech.held is not None:
+                self.replace_speech()  # The agent failed or ran out of time before its draft stood.
             streamed = "".join(fed)
             # The app's own messages are said in the language the listener spoke.
             result = Notice(turn.result, turn.text) if turn.notice else turn.result
@@ -702,6 +757,8 @@ class Speculation:
         finally:
             self.speech.end()  # The speaker always ends, so the client always gets an end.
         await self.speech.task
+        if self.replaced is not None:
+            await self.replaced
 
     async def cancel(self, reason: str):
         """Abandon uncommitted work: nothing has been persisted and no write has run."""
@@ -714,10 +771,12 @@ class Speculation:
         tasks = [task for task in (self.task, self.agent_task) if task is not None]
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, self.speech.close(), return_exceptions=True)
+        closing = [self.replaced] if self.replaced is not None else []
+        await asyncio.gather(*tasks, *closing, self.speech.close(), return_exceptions=True)
 
     async def stop_speech(self):
         """The listener stopped playback: stop synthesizing, but let the answer finish."""
+        self.silenced = True
         if self.speech.speaking():
             self.mark("tts_stopped")
             await self.speech.stop()
@@ -1208,12 +1267,14 @@ class VoiceSession(VoiceConversation):
         """Stream the reply PCM to the client as it is synthesized."""
         self.phase = "sending_audio"
         speech = speculation.speech
-        self.mark("reply_started", ready_ms=speech.pcm_bytes * 500 // SPEECH_RATE)
-        text = "".join(speech.spoken_text) or speculation.turn.result
-        await self.send("reply", text[:500])
+        ready, text = speech.pcm_bytes, "".join(speech.spoken_text)
+        if speech.held is not None:  # A draft: neither its words nor its audio stand yet.
+            ready, text = 0, ""
+        self.mark("reply_started", ready_ms=ready * 500 // SPEECH_RATE)
+        await self.send("reply", (text or speculation.turn.result)[:500])
         sent = 0
         end = b""  # The reply's last 1.5 s, for its quiet end.
-        while (pcm := await speech.pcm.get()) is not None:
+        while (pcm := await speech.pcm.get()) is not None:  # Shared with a speech in its place.
             if not pcm:
                 await self.send("synthesizing")
                 continue
@@ -1224,13 +1285,14 @@ class VoiceSession(VoiceConversation):
             sent += len(pcm)
             end = (end + pcm)[-SPEECH_RATE * 3:]
         self.reply_quiet_ms = quiet_end_ms(end)
+        failure = speculation.speech.failure
         if not sent:
-            await self.send("error", speech.failure or "The speech service returned no audio.")
+            await self.send("error", failure or "The speech service returned no audio.")
             return False
         await self.send("audio_end")
         self.phase = "waiting_for_player"
         self.mark("audio_sent", pcm_bytes=sent, audio_ms=sent * 500 // SPEECH_RATE,
-                  quiet_ms=self.reply_quiet_ms, failure=speech.failure or "none")
+                  quiet_ms=self.reply_quiet_ms, failure=failure or "none")
         return True
 
     async def respond(self, speculation):

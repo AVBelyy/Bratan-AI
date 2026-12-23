@@ -160,12 +160,35 @@ def entity_from_state(
     )
 
 
+def motions(row: dict, desired, service: str) -> set[str]:
+    """The states of a cover or valve on its way to what is asked: opening or closing, either when
+    it reports no position to tell them apart, and none for any other change."""
+    if isinstance(desired, dict):
+        if desired["action"] != "position":
+            return set()
+        current = row.get("attributes", {}).get("current_position")
+        if type(current) not in {int, float}:
+            return {"opening", "closing"}
+        return {"opening" if desired["value"] > current else "closing"}
+    if service == "select_option":
+        return set()
+    return {"open": {"opening"}, "closed": {"closing"}}.get(desired, set())
+
+
 def change_outcome(row: dict, desired, service: str) -> str | None:
-    """verified, moving for a cover on its way, or None while the change is not visible."""
+    """verified, moving for a cover on its way, or None while the change is not visible, as when
+    a cover still moves the other way."""
     if state_matches(row, desired, service):
         return "verified"
-    moving = desired in ("open", "closed") or (
-        isinstance(desired, dict) and desired["action"] == "position")
-    if moving and row["state"] in {"opening", "closing"}:
-        return "moving"
-    return None
+    return "moving" if row["state"] in motions(row, desired, service) else None
+
+
+def expected_outcome(row: dict, desired, service: str) -> dict | None:
+    """What a device in this state reports for a command that works; None if that is unclear."""
+    if state_matches(row, desired, service):
+        return {"outcome": "already_set", "state": row["state"]}
+    if ways := motions(row, desired, service):
+        return {"outcome": "moving", "state": ways.pop()} if len(ways) == 1 else None
+    if isinstance(desired, dict):
+        desired = "on" if desired["value"] else "off"
+    return {"outcome": "verified", "state": desired}

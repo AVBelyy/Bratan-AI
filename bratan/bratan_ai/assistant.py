@@ -2,6 +2,7 @@ import asyncio
 import base64
 import copy
 import json
+import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
@@ -19,10 +20,15 @@ from .google_maps import HOME, MAPS_NAMES, MapsTurn, trace_result, validate_plac
 from .google_maps import result as maps_result
 from .history import HistoryAnalysis
 from .journal import HOUSEHOLD, utcnow
-from .provider import DebugFrame, RoundClock, RoundTiming, log_step
+from .provider import DebugFrame, ModelResult, RoundClock, RoundTiming, log_step
 from .setup import SETUP_WRITES, HomeSetup, SetupConfirmation
 from .store import Store
 from .tools import REGISTRY, TOOLS, WRITE_TOOLS
+
+LOGGER = logging.getLogger("uvicorn.error").getChild("assistant")
+ROUNDS = 6  # Model rounds in one reply; the last may not call tools.
+# A turn makes one such request: the home changes at most once, and a review card is left alone.
+ONE_REQUEST = {"control_home", "request_camera"} | SETUP_WRITES
 
 
 @dataclass(frozen=True)
@@ -38,6 +44,8 @@ class Proposal:
 
 
 def affected_entities(entity, catalog):
+    if not entity.members:
+        return [entity]  # Only a group needs the index of the whole home.
     by_id = {item.id: item for item in catalog}
     found, pending = {}, [entity]
     while pending:
@@ -81,6 +89,11 @@ def control_mode(store, batch, catalog=None):
     return max(modes, key=RESTRICTION.index, default="allow"), list(dict.fromkeys(blocked))
 
 
+def change_report(entity, desired, result) -> dict:
+    """One device's line in the result of a home change."""
+    return {"name": entity.name, "area": entity.area, "target": action_label(desired), **result}
+
+
 async def change_batch(home, store, batch, *, confirmed=False, message_approved=False):
     # Without live events, read Home Assistant before checking the plan against it.
     await home.refresh(force=not home.watching)
@@ -120,9 +133,7 @@ async def change_batch(home, store, batch, *, confirmed=False, message_approved=
                 )
             except AppError as error:
                 result = {"outcome": "blocked", "reason": str(error)}
-            changes[index] = {
-                "name": entity.name, "area": entity.area, "target": action_label(target), **result
-            }
+            changes[index] = change_report(entity, target, result)
 
     # The whole plan is valid, so devices change at once; one device's changes keep their order.
     devices = {}
@@ -312,7 +323,7 @@ class HomeTools:
         if not self.thread_id:
             names.discard("recall_context")  # A conversation's first turn has nothing saved yet.
         if self.proposal is not None or self.action_issued:
-            names.difference_update({"control_home", "request_camera"} | SETUP_WRITES)
+            names.difference_update(ONE_REQUEST)
         elif self.setup_write_uncertain:
             names.difference_update(SETUP_WRITES)
         if self.household_setup and self.setup_attempted:
@@ -482,7 +493,9 @@ class HomeTools:
             "readings": [await self.reading(entity) for entity in selected],
         }
 
-    async def control_home(self, arguments):
+    async def plan_changes(self, arguments):
+        """control_home's call as (exact devices with what each becomes, their permission mode,
+        None), or as (None, None, answer) when it needs a target or is blocked. Changes nothing."""
         changes = arguments.get("changes")
         if not isinstance(changes, list) or not 1 <= len(changes) <= 8:
             raise AppError("Provide one plan with 1–8 changes.")
@@ -519,10 +532,9 @@ class HomeTools:
         if len(batch) > 32:
             raise AppError("Choose at most 32 devices in one plan.")
         if pending:
-            self.clarification = {"changes": changes, "request": self.request_text[:500]}
-            return {
+            return None, None, {
                 "status": "needs_target",
-                "pending": self.clarification,
+                "pending": {"changes": changes, "request": self.request_text[:500]},
                 "instruction": "Ask which room/device. No changes have been applied.",
             }
         catalog = await self.catalog()
@@ -532,7 +544,7 @@ class HomeTools:
             raise AppError("Overlapping groups/devices must be resolved before changing anything.")
         mode, blocked = control_mode(self.store, batch, catalog)
         if blocked:
-            return {"status": "blocked", "blocked": blocked}
+            return None, None, {"status": "blocked", "blocked": blocked}
         # Freeze known groups into exact leaf targets. Reviews never dispatch a mutable group.
         from .controls import service_plan
 
@@ -542,9 +554,16 @@ class HomeTools:
                 if not leaf.members:
                     service_plan(leaf, desired)
                     leaves.append((leaf, desired))
-        batch = leaves
-        if not batch or len(batch) > 32:
+        if not leaves or len(leaves) > 32:
             raise AppError("Choose at most 32 resolved devices in one plan.")
+        return leaves, mode, None
+
+    async def control_home(self, arguments):
+        batch, mode, answer = await self.plan_changes(arguments)
+        if answer is not None:
+            if "pending" in answer:
+                self.clarification = answer["pending"]
+            return answer
         if mode == "allow":
             self.action_issued = True
             return {"applied": await change_batch(self.home, self.store, batch)}
@@ -563,6 +582,27 @@ class HomeTools:
                 for e, target in batch
             ],
         }
+
+    async def expected_result(self, call) -> dict | None:
+        """What a control_home call returns if every device does as it is told, by the states they
+        are in now. None when that is unclear, or when the call will not change devices at once:
+        it is invalid, blocked, or waits for a target or an approval. Changes nothing."""
+        if (call["name"] != "control_home" or call["name"] not in self.allowed()
+                or not self.home.watching):  # Without live events the states can be old.
+            return None
+        try:
+            arguments = json.loads(call.get("arguments", "{}"))
+            batch, mode, _ = await self.plan_changes(
+                arguments if isinstance(arguments, dict) else {})
+            if mode != "allow":
+                return None
+            results = [self.home.expected_change(entity, desired) for entity, desired in batch]
+        except (AppError, json.JSONDecodeError):
+            return None
+        if None in results:
+            return None
+        return {"applied": [change_report(entity, desired, result)
+                            for (entity, desired), result in zip(batch, results, strict=True)]}
 
     def observe(self, name, arguments, result):
         self.observations.append(
@@ -1111,9 +1151,129 @@ def with_attachments(context: list[dict], tools: HomeTools) -> list[dict]:
     return context
 
 
+def function_calls(result: ModelResult) -> list[dict]:
+    return [item for item in result.output if item["type"] == "function_call"]
+
+
+def call_outputs(calls: list[dict], outputs: dict[str, dict]) -> list[dict]:
+    """The calls' results as the model reads them."""
+    return [
+        {
+            "type": "function_call_output",
+            "call_id": call["call_id"],
+            "output": json.dumps(
+                outputs.get(call["call_id"], {"error": "Tool batch limit reached."}),
+                ensure_ascii=False,
+            ),
+        }
+        for call in calls
+    ]
+
+
+def traced_outputs(calls, outputs, returned, *, after_maps) -> list[dict]:
+    """The same for the trace. Raw Maps Content is transient in the live model context only;
+    persist the adapter's errors and operational diagnostics, not the provider data."""
+    trace = []
+    for call, item in zip(calls, returned, strict=True):
+        if call["name"] in MAPS_NAMES:
+            item = {**item, "output": json.dumps(trace_result(
+                call["name"],
+                outputs.get(call["call_id"], {"error": "Tool batch limit reached."}),
+            ), ensure_ascii=False)}
+        elif after_maps and call["name"] == "web_search":
+            # The provider's answer may repeat Maps-derived terms from the query.
+            item = {**item, "output": "[omitted after Google Maps lookup]"}
+        trace.append(item)
+    return trace
+
+
+class Draft:
+    """The round after a home change, asked for while the devices still carry the change out, as if
+    they do as they are told. It stands only if their real result is the same to the letter: the
+    round would then have sent this very request, only later. Until that is known its words go to
+    `ahead` alone, and its tools do not run."""
+
+    def __init__(self, expected: list[dict], events, ahead=None):
+        self.expected, self.ahead = expected, ahead
+        self.started = time.monotonic()
+        self.text = ""  # Its words while it may not stand.
+        self.rest = asyncio.Queue()  # Its other events, then the words it still writes.
+        self.outcome = self.failure = None
+        self.task = asyncio.create_task(self.write(events))
+
+    async def write(self, events):
+        await asyncio.sleep(0)  # The devices' commands go out before this request is built.
+        try:
+            async for event in events:
+                if self.outcome is None and isinstance(event, str):
+                    self.text += event
+                    if self.ahead is not None:
+                        self.ahead.write(event)
+                    continue
+                self.rest.put_nowait(event)
+                if (self.outcome is None and self.ahead is not None
+                        and isinstance(event, ModelResult) and not function_calls(event)):
+                    self.ahead.end()
+        except Exception as error:
+            self.failure = error
+        self.rest.put_nowait(None)
+
+    def settle(self, returned: list[dict]) -> bool:
+        """Whether it stands, now that the real result is known."""
+        self.outcome = ("failed" if self.failure is not None
+                        else "used" if returned == self.expected else "dropped")
+        self.ahead_ms = round((time.monotonic() - self.started) * 1000)
+        log_step("draft", outcome=self.outcome, chars=len(self.text), ms=self.ahead_ms)
+        if self.outcome != "used" and self.ahead is not None:
+            self.ahead.drop()
+        return self.outcome == "used"
+
+    async def events(self):
+        """The round's events once it stands."""
+        if self.text:
+            yield self.text
+        while (event := await self.rest.get()) is not None:
+            yield event
+        if self.failure is not None:
+            raise self.failure
+
+    def frame(self) -> DebugFrame:
+        data = {"outcome": self.outcome, "ahead_ms": self.ahead_ms}
+        if self.outcome != "used":
+            data |= {"expected": [json.loads(item["output"]) for item in self.expected],
+                     "text": self.text}
+        if self.failure is not None:
+            data["error"] = type(self.failure).__name__
+        return DebugFrame("Answer drafted during the change", data)
+
+    async def close(self):
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+
+async def draft_answer(provider, tools, context, calls, *, last, debug, ahead) -> Draft | None:
+    """Ask for the round after these calls before they run, when their result can be told."""
+    try:
+        expected = await tools.expected_result(calls[0]) if len(calls) == 1 else None
+    except Exception:  # A head start is all that is lost: the change itself goes on.
+        LOGGER.exception("Could not tell the result of a home change ahead")
+        return None
+    if expected is None:
+        return None
+    returned = call_outputs(calls, {calls[0]["call_id"]: expected})
+    return Draft(returned, provider.stream(
+        [*context, *returned], set() if last else tools.allowed() - ONE_REQUEST,
+        debug=debug, definitions=tools.definitions(),
+    ), ahead)
+
+
 async def reply(
-    provider, tools: HomeTools, messages: list[dict], *, debug=False
+    provider, tools: HomeTools, messages: list[dict], *, debug=False, ahead=None
 ) -> AsyncIterator:
+    """The answer as the agent writes it: ("delta", words), and ("debug", frame) for its trace.
+    `ahead` gets the words of a draft while they may not stand: write(words), end() when the draft
+    is complete and drop() when it does not stand. The words of one that stands come as deltas
+    too, the first of which repeats all that write() got."""
     context = await turn_context(provider, tools, messages)
     if debug:
         yield (
@@ -1128,67 +1288,55 @@ async def reply(
                 },
             ).view(),
         )
-    for round_number in range(6):
-        result = None
-        allowed = tools.allowed() if round_number < 5 else set()
-        after_maps = tools.has_maps_result
-        async for event in provider.stream(
-            context, allowed, debug=debug and not after_maps,
-            definitions=tools.definitions()
-        ):
-            if isinstance(event, str):
-                yield "delta", event
-            elif isinstance(event, DebugFrame):
-                yield "debug", event.view()
-            elif isinstance(event, RoundTiming):
-                if debug:  # Timings hold no content, so rounds after a Maps result keep them.
-                    yield "debug", DebugFrame("OpenAI round timing", {
-                        "round": round_number + 1, "summary": [RoundClock.summary(event.data)],
-                        **event.data,
-                    }).view()
-            else:
-                result = event
-        if result is None:
-            raise AppError("OpenAI did not complete the response.", 502)
-        calls = [item for item in result.output if item["type"] == "function_call"]
-        if not calls:
-            return
-        context.extend(result.output)
-        outputs = await run_calls(tools, calls)
-        returned = [
-            {
-                "type": "function_call_output",
-                "call_id": call["call_id"],
-                "output": json.dumps(
-                    outputs.get(call["call_id"], {"error": "Tool batch limit reached."}),
-                    ensure_ascii=False,
-                ),
-            }
-            for call in calls
-        ]
-        context.extend(returned)
-        if tools.attachments:
-            context = with_attachments(context, tools)
-        if debug:
-            for frame in tools.debug_frames:
-                yield "debug", frame
-            # Raw Maps Content is transient in the live model context only; persist
-            # the adapter's errors and operational diagnostics, not the provider data.
-            private_calls = {call["call_id"]: call["name"] for call in calls
-                             if call["name"] in MAPS_NAMES}
-            private_web_calls = {call["call_id"] for call in calls
-                                 if after_maps and call["name"] == "web_search"}
-            trace = []
-            for item in returned:
-                if item["call_id"] in private_calls:
-                    item = {**item, "output": json.dumps(trace_result(
-                        private_calls[item["call_id"]],
-                        outputs.get(item["call_id"], {"error": "Tool batch limit reached."}),
-                    ), ensure_ascii=False)}
-                elif item["call_id"] in private_web_calls:
-                    # The provider's answer may repeat Maps-derived terms from the query.
-                    item = {**item, "output": "[omitted after Google Maps lookup]"}
-                trace.append(item)
-            yield "debug", DebugFrame("Home Assistant tool results", trace).view()
-        tools.debug_frames.clear()
-    raise AppError("The assistant reached its tool-call limit.", 502)
+    draft, drafts = None, []
+    try:
+        for round_number in range(ROUNDS):
+            result = None
+            after_maps = tools.has_maps_result
+            events = draft.events() if draft is not None else provider.stream(
+                context, tools.allowed() if round_number < ROUNDS - 1 else set(),
+                debug=debug and not after_maps, definitions=tools.definitions(),
+            )
+            async for event in events:
+                if isinstance(event, str):
+                    yield "delta", event
+                elif isinstance(event, DebugFrame):
+                    yield "debug", event.view()
+                elif isinstance(event, RoundTiming):
+                    if debug:  # Timings hold no content, so rounds after a Maps result keep them.
+                        yield "debug", DebugFrame("OpenAI round timing", {
+                            "round": round_number + 1,
+                            "summary": [RoundClock.summary(event.data)], **event.data,
+                        }).view()
+                else:
+                    result = event
+            if result is None:
+                raise AppError("OpenAI did not complete the response.", 502)
+            calls = function_calls(result)
+            if not calls:
+                return
+            context.extend(result.output)
+            draft = await draft_answer(provider, tools, context, calls, debug=debug, ahead=ahead,
+                                       last=round_number + 1 >= ROUNDS - 1)
+            if draft is not None:
+                drafts.append(draft)
+            outputs = await run_calls(tools, calls)
+            returned = call_outputs(calls, outputs)
+            context.extend(returned)
+            stands = draft is not None and draft.settle(returned)
+            if tools.attachments:
+                context = with_attachments(context, tools)
+            if debug:
+                for frame in tools.debug_frames:
+                    yield "debug", frame
+                yield "debug", DebugFrame("Home Assistant tool results", traced_outputs(
+                    calls, outputs, returned, after_maps=after_maps)).view()
+                if draft is not None:
+                    yield "debug", draft.frame().view()
+            tools.debug_frames.clear()
+            if not stands:
+                draft = None  # One that does not stand ends beside the round that replaces it.
+        raise AppError("The assistant reached its tool-call limit.", 502)
+    finally:
+        for draft in drafts:
+            await draft.close()

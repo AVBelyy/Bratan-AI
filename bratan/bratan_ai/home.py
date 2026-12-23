@@ -89,6 +89,10 @@ class HomeBase:
         return next((item for item in await self.catalog() if item.identity == entity.identity),
                     None)
 
+    def expected_change(self, entity: Entity, desired) -> dict | None:
+        """What change() returns if the device does as it is told; None when that is unclear."""
+        return None
+
     def clock_context(self) -> dict:
         now = datetime.now(UTC)
         return {"now": now.isoformat(), "weekday": f"{now:%A}", "timezone": "UTC"}

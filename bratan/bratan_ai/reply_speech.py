@@ -21,9 +21,10 @@ class ReplySpeech:
     """One reply's speech. Its connection opens at once, long before the reply's first text;
     start() begins to wait for that text. add() and write() give it text and end() closes it;
     its PCM goes to `pcm`, with None after the last. A native provider gets the text as it is
-    written, any other a sentence or more at a time."""
+    written, any other a sentence or more at a time. After hold() the PCM waits for release():
+    its text may not stand, and another speech then says the reply on the same `pcm`."""
 
-    def __init__(self, session, mark):
+    def __init__(self, session, mark, pcm=None):
         self.session, self.mark = session, mark
         self.voice = session.voice  # Who says the reply; OpenAI once it has taken over.
         if blocked := self.voice.blocked():
@@ -35,7 +36,8 @@ class ReplySpeech:
         self.filter = SpeechText()  # Both kinds of provider get the same links and citations.
         self.chunker = None if self.native else SentenceChunker()
         self.segments = asyncio.Queue()
-        self.pcm = asyncio.Queue()
+        self.pcm = asyncio.Queue() if pcm is None else pcm
+        self.held = None  # The PCM that waits for release(), after hold().
         self.pcm_bytes = 0
         self.spoken_text = []
         self.failure = None
@@ -57,6 +59,20 @@ class ReplySpeech:
 
     def start(self):
         self.task = asyncio.create_task(self.speak(self.segments))
+
+    def hold(self):
+        self.held = []
+
+    def release(self):
+        held, self.held = self.held, None
+        for pcm in held:
+            self.put(pcm)
+
+    def put(self, pcm):
+        if self.held is None:
+            self.pcm.put_nowait(pcm)
+        else:
+            self.held.append(pcm)
 
     def write(self, text: str):
         """More of the reply as the agent writes it."""
@@ -138,7 +154,7 @@ class ReplySpeech:
                 self.opening.cancel()  # Nothing is left for it to say.
                 await asyncio.gather(self.opening, return_exceptions=True)
             await self.stream.close()
-            self.pcm.put_nowait(None)
+            self.put(None)
 
     def note_spoken(self, segment):
         if not self.spoken_text:
@@ -276,13 +292,13 @@ class ReplySpeech:
         # Queue the marker with this reply's audio. An abandoned attempt never advances
         # the speaker's ring, and synthesis proceeds without waiting for the speaker.
         if self.session.household:
-            self.pcm.put_nowait(b"")
+            self.put(b"")
 
     async def emit(self, pcm: bytes):
         if self.pcm_bytes + len(pcm) > SPEECH_RATE * 2 * self.session.options.reply_speech_seconds:
             raise AppError("The reply is too long to play. Ask for a shorter answer.", 502)
         self.pcm_bytes += len(pcm)
-        self.pcm.put_nowait(pcm)
+        self.put(pcm)
 
     def speaking(self) -> bool:
         return self.task is not None and not self.task.done()

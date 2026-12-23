@@ -10,7 +10,7 @@ import asyncio
 import json
 import logging
 from collections import deque
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from uuid import uuid4
 
@@ -194,21 +194,24 @@ class VoiceConversation:
         if turn.writer is not None:
             await asyncio.gather(turn.writer, return_exceptions=True)
 
-    async def answer(self, turn: SpokenTurn, on_delta=None) -> None:
-        """Produce the answer text. Before commit() write tools wait and nothing is saved."""
+    async def answer(self, turn: SpokenTurn, on_delta=None, ahead=None) -> None:
+        """Produce the answer text; `ahead` gets the words of a draft (assistant.reply). Before
+        commit() write tools wait and nothing is saved."""
         if turn.failure is not None:
             turn.result, turn.notice = turn.failure, True
             return
         try:
             async with (asyncio.timeout(self.app.options.answer_timeout_seconds),
-                        self.app.text_slots):
+                        self.app.text_slots,
+                        aclosing(reply(
+                            self.app.provider,
+                            turn.tools,
+                            [SPOKEN_REPLY, *self.notes, *turn.messages],
+                            debug=self.debug or turn.saved,
+                            ahead=ahead,
+                        )) as answer):
                 turn.work.answer_source = "model"
-                async for kind, value in reply(
-                    self.app.provider,
-                    turn.tools,
-                    [SPOKEN_REPLY, *self.notes, *turn.messages],
-                    debug=self.debug or turn.saved,
-                ):
+                async for kind, value in answer:
                     if kind == "delta":
                         turn.result += value
                         if on_delta:

@@ -6,8 +6,22 @@ from contextlib import contextmanager, nullcontext
 from websockets.exceptions import WebSocketException
 
 from .controls import service_plan, state_matches
-from .entities import UNAVAILABLE, Entity, change_outcome, entity_from_state
+from .entities import (
+    UNAVAILABLE,
+    Entity,
+    change_outcome,
+    entity_from_state,
+    expected_outcome,
+)
 from .errors import AppError
+
+NOT_SENT = "The device is unavailable. No command was sent."
+
+
+def unreachable(row: dict | None, desired, service: str) -> bool:
+    """Whether a device can take no command now: it is unavailable or lacks the option."""
+    return (not row or row["state"] in UNAVAILABLE or service == "select_option"
+            and desired not in row.get("attributes", {}).get("options", []))
 
 
 class DeviceControl:
@@ -15,6 +29,17 @@ class DeviceControl:
     and state first, and reported verified only once Home Assistant shows it."""
 
     REPORT_SECONDS = 1.5
+
+    def expected_change(self, entity: Entity, desired) -> dict | None:
+        """What change() returns if the device does as it is told, by the state it is in now, as
+        control_home reports it; None when that is unclear. Reads and sends nothing."""
+        row = self._states.get(self._identities.get(entity.identity, entity.id))
+        if row is None:
+            return None
+        service, _ = service_plan(entity, desired)
+        if unreachable(row, desired, service):
+            return {"outcome": "blocked", "reason": NOT_SENT}
+        return expected_outcome(row, desired, service)
 
     async def change(self, entity: Entity, desired, is_allowed) -> dict:
         current = await self.read(entity)
@@ -38,9 +63,8 @@ class DeviceControl:
                 else:
                     states = await self.call(ws, 2, "get_states")
                     existing = next((row for row in states if row["entity_id"] == entity.id), None)
-                if (not existing or existing["state"] in UNAVAILABLE or (service == "select_option"
-                        and desired not in existing.get("attributes", {}).get("options", []))):
-                    raise AppError("The device is unavailable. No command was sent.", 409)
+                if unreachable(existing, desired, service):
+                    raise AppError(NOT_SENT, 409)
                 # Re-admit capabilities from the latest state, including numeric feature flags.
                 latest = entity_from_state(
                     existing, entry, self._devices, self._areas, self._services)

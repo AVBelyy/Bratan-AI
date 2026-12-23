@@ -418,7 +418,7 @@ def test_native_capability_is_provider_and_model_scoped(tmp_path, provider, mode
 def test_streamed_answer_routes_filtered_text_with_or_without_chunker(native):
     async def scenario():
         spec = Speculation.__new__(Speculation)
-        spec.speech = reply_speech(native)
+        spec.speech, spec.replaced = reply_speech(native), None
         spec.prepared = asyncio.Event()
         spec.answering = asyncio.Event()
         spec.mark = Mock()
@@ -427,7 +427,7 @@ def test_streamed_answer_routes_filtered_text_with_or_without_chunker(native):
             work=SimpleNamespace(answer_source="model"))
         consumed = []
 
-        async def answer(turn, on_delta):
+        async def answer(turn, on_delta, ahead):
             await on_delta("Да. ")
             await asyncio.sleep(0)
             assert consumed == (["Да. "] if native else [])

@@ -17,21 +17,19 @@ wake word takes it over from another speaker that only waits for a follow-up, or
 3. After 0.6 seconds of quiet (the app option `tentative_pause_ms`), Bratan takes the transcript
    and starts answering speculatively. The agent runs with the chat's tools and permissions, and
    the speech model turns the answer into speech sentence by sentence. Reads run at once.
-   Changes to devices, setup, reminders or memories, and web searches, wait. Nothing is saved
-   yet.
-4. **Wait through a pause** (3 seconds by default) confirms the turn. If the transcript has no
-   words, Bratan keeps listening. Otherwise it closes the microphone, saves your words in the
-   chat, lets the waiting work run, and streams the reply while it is still being synthesized.
+   Changes to devices, setup, reminders or memories, and web searches, wait.
+4. **Wait through a pause** (3 seconds by default) confirms the turn. Without words, Bratan keeps
+   listening. Otherwise it closes the microphone, saves your words in the chat, lets the waiting
+   work run and streams the reply. While devices change, their answer is already prepared; you
+   hear it only if they report just what it expects.
 5. If you start speaking again before the pause ends, Bratan drops the speculative answer without
-   side effects. The whole request is transcribed again, on a fresh ElevenLabs stream or by
-   OpenAI's upload model. Each sent request costs money, including abandoned work.
+   side effects and transcribes the whole request again, on a fresh ElevenLabs stream or by
+   OpenAI's upload model.
 6. After the reply, the microphone reopens for a follow-up, with no wake word needed. **Stop
    reply** in the dashboard stops the reply and listens again. A speaker's stop word during a
-   reply, or **Stop words** alone after 0.6 seconds of quiet, end the conversation. An answer
-   still running then finishes and is saved.
+   reply, or **Stop words** alone after 0.6 seconds of quiet, end the conversation.
 
-The pause is a trade-off: a shorter one answers complete requests sooner, but cuts off people
-who pause to think.
+A shorter pause answers complete requests sooner, but cuts off people who stop to think.
 
 With fallback enabled, a slow or failed ElevenLabs request also goes to OpenAI's upload model,
 and the first transcript wins. If Inworld fails before reply audio, OpenAI says the reply as it
@@ -97,6 +95,7 @@ Speaker calls without an `answered` or `stopped` turn point to false wakes.
 
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
 the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time;
+`agent_draft`, whether an answer prepared during a change was `used`, `dropped` or `failed`;
 `stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_fallback`, `provider_blocked` and
 `tts_failed_midstream`; `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
 ElevenLabs and Inworld add connection, first-result and finish times, audio, usage and cost.
