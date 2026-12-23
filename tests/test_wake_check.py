@@ -294,7 +294,7 @@ def test_a_word_every_enforced_judge_rejects_wakes_no_speaker(household):
     asyncio.run(calls(satellites, app, *sockets))
     assert [socket.sent for socket in sockets] == [
         [{"type": "skip", "value": None, "reason": "wake_check"}]] * 2
-    assert satellites.active_id is None
+    assert satellites.active is None and not app.voice_slot.locked()
 
 
 def test_without_a_clip_from_every_speaker_the_first_call_wins(household, caplog):

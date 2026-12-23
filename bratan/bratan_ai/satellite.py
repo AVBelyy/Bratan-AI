@@ -5,6 +5,9 @@ the speaker that heard the word most clearly gets the conversation, and the othe
 A speaker that sends its wake word audio is ranked by the clarity of the word on its unprocessed
 microphone channel; the election waits up to 0.8 s for every clip. Each wake word also gets the
 judges' second opinion (wake_check.py), which can decline it.
+
+The home has one voice conversation at a time. While a speaker only waits for a follow-up, a wake
+word that another speaker hears moves the conversation there; a busy one keeps it.
 """
 
 import asyncio
@@ -15,7 +18,7 @@ import re
 import secrets
 import ssl
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from sqlite3 import IntegrityError, Row
@@ -40,6 +43,12 @@ VERDICT_SECONDS = 1.2  # and for the judges' verdicts while one of them is enfor
 # Speakers that heard the word this close to the clearest one tie; the device model's
 # probability, then the first call, breaks the tie.
 CLARITY_MARGIN_DB = 1.5
+# A call this soon after the first one is the same phrase heard by a slower speaker: in two weeks
+# of logs those came within 0.91 s, and the first repeated phrase after 1.93 s.
+SAME_PHRASE_SECONDS = 1.5
+# How long after its first call an election's winner waits for the conversation of a speaker that
+# hands it over, or that hangs up because it heard the same wake word.
+HANDOVER_SECONDS = 1.0
 SATELLITE_PORT = 8102
 CALL_ID = re.compile("[a-f0-9]{16}")
 # Why a speaker's call is skipped, as the skip message tells it.
@@ -77,6 +86,20 @@ class WakeCandidate:
         return check.result().rejected_by
 
 
+@dataclass(slots=True, eq=False)
+class SpeakerCall:
+    """The speaker call that has the home's voice conversation."""
+
+    identifier: str
+    call_id: str
+    since: float  # Event-loop time when its wake word, or its reminder's call, came.
+    socket: object
+    session: VoiceSession | None = None
+
+    def waits(self) -> bool:
+        return self.session is not None and self.session.waits_for_speech()
+
+
 def rank(candidates: dict, eligible: list) -> tuple:
     """The winner among the eligible candidates, in arrival order, and why it won."""
     if not eligible:
@@ -112,9 +135,9 @@ class Satellites:
         self.keeping = set()  # Wake words whose record is being completed
         self.candidates = {}
         self.election_task = None
-        self.active_id = None
-        self.active_since = None  # Event-loop time when the active speaker call began.
-        self.active_socket = None
+        self.active: SpeakerCall | None = None
+        # Event-loop time of the first call in the latest election that a speaker won.
+        self.won_at = None
         # Due reminders by speaker entity, each waiting for its speaker to call back.
         self.announcements = {}
 
@@ -150,15 +173,20 @@ class Satellites:
             raise AppError("Choose a paired satellite.")
         with self.store.connect() as db:
             db.execute("DELETE FROM satellite WHERE id=?", (identifier,))
-        if self.active_id == identifier and self.active_socket is not None:
-            await self.active_socket.close(code=1008)
+        if self.active is not None and self.active.identifier == identifier:
+            await self.active.socket.close(code=1008)
 
     def active_ms(self) -> int | None:
-        """How long the current speaker call has held the voice, for skip logs: a wake from a
-        second speaker soon after is usually the same request heard twice."""
-        if self.active_id is None or self.active_since is None:
+        """How long ago the current speaker call began, for skip logs."""
+        if self.active is None and not self.same_phrase():
             return None
-        return round((asyncio.get_running_loop().time() - self.active_since) * 1000)
+        since = self.active.since if self.active is not None else self.won_at
+        return round((asyncio.get_running_loop().time() - since) * 1000)
+
+    def same_phrase(self) -> bool:
+        """Whether a wake word heard now is the one that the latest election gave to a speaker."""
+        return (self.won_at is not None
+                and asyncio.get_running_loop().time() - self.won_at < SAME_PHRASE_SECONDS)
 
     @staticmethod
     def digest(token: str) -> str:
@@ -182,7 +210,9 @@ class Satellites:
                 ready(entry) for entry in self.candidates.values() if not entry.result.done()):
             await asyncio.sleep(0.01)
 
-    async def choose_winner(self):
+    async def choose_winner(self, waiting: SpeakerCall | None = None):
+        """Decide the election. A call that only waited for speech when the wake word came, or
+        does so by now, hands the conversation over to the winner."""
         await asyncio.sleep(ELECTION_SECONDS)
         if self.candidates:
             first = next(iter(self.candidates.values())).received_at
@@ -221,8 +251,12 @@ class Satellites:
         LOGGER.info("speaker election winner=%s reason=%s decided_ms=%d candidates=%s",
                     leader.call_id if leader else None, reason, decided_ms,
                     json.dumps(summary, ensure_ascii=False))
-        self.active_id = winner
-        self.active_since = asyncio.get_running_loop().time()
+        if leader is not None:
+            self.won_at = first
+            rival = self.active
+            if (rival is not None and (rival is waiting or rival.waits())
+                    and rival.session.hand_over()):
+                LOGGER.info("speaker handover call=%s from=%s", leader.call_id, rival.call_id)
         for identifier, entry in candidates.items():
             if not entry.result.done():
                 entry.report.update(
@@ -234,12 +268,9 @@ class Satellites:
 
     async def elect(self, identifier, confidence, *, call_id=None, speaker_entity=None,
                     wake=None, check=None, report=None) -> bool:
-        if self.active_id or identifier in self.candidates:
-            reason = "voice_active" if self.active_id else "same_pairing"
-            LOGGER.info("speaker skipped call=%s speaker=%s reason=%s active_ms=%s",
-                        call_id, speaker_entity or identifier[:8], reason, self.active_ms())
-            if report is not None:
-                report.update(result="skipped", reason=reason)
+        if (same_phrase := self.same_phrase()) or identifier in self.candidates:
+            self.skipped(call_id, speaker_entity or identifier[:8],
+                         "voice_active" if same_phrase else "same_pairing", report)
             return False
         loop = asyncio.get_running_loop()
         result = loop.create_future()
@@ -248,16 +279,41 @@ class Satellites:
             report if report is not None else {},
         )
         if self.election_task is None:
-            self.election_task = asyncio.create_task(self.choose_winner())
+            # Asked now: the speaker in the conversation hears this wake word, and what the user
+            # says after it, too.
+            waiting = self.active if self.active is not None and self.active.waits() else None
+            self.election_task = asyncio.create_task(self.choose_winner(waiting))
         try:
             return await result
-        except asyncio.CancelledError:
-            if self.active_id == identifier and self.active_socket is None:
-                self.active_id = None
-            raise
         finally:
             if self.candidates.get(identifier) is candidate:
                 del self.candidates[identifier]
+
+    def skipped(self, call_id, speaker, reason, report):
+        LOGGER.info("speaker skipped call=%s speaker=%s reason=%s active_ms=%s",
+                    call_id, speaker, reason, self.active_ms())
+        if report is not None:
+            report.update(result="skipped", reason=reason)
+
+    @staticmethod
+    async def take_conversation(app, since: float) -> bool:
+        """Take the voice conversation for the speaker that won the election begun at `since`. It
+        is free, or about to be, unless the speaker that has it is busy."""
+        # After the latest verdicts too, the answer reaches the speaker's integration before it
+        # accepts the word itself, 1.6 s after the word.
+        until = max(since + HANDOVER_SECONDS, asyncio.get_running_loop().time() + .2)
+        try:
+            async with asyncio.timeout_at(until):
+                await app.voice_slot.acquire()
+        except TimeoutError:
+            return False
+        return True
+
+    def over(self, call: SpeakerCall):
+        if self.active is call:
+            self.active = None
+        if self.won_at == call.since:
+            self.won_at = None
 
     async def handle(self, socket, app):
         pairing = self.authenticate(socket.request.headers.get("Authorization", ""))
@@ -305,10 +361,9 @@ class Satellites:
                                                            speaker=speaker))
         report, session = {}, None
         try:
-            if app.voice_slot.locked():
-                LOGGER.info("speaker skipped call=%s speaker=%s reason=voice_active active_ms=%s",
-                            call_id, speaker, self.active_ms())
-                report.update(result="skipped", reason="voice_active")
+            if self.active is None and app.voice_slot.locked():
+                # The dashboard has the conversation, or a reminder that is about to be said.
+                self.skipped(call_id, speaker, "voice_active", report)
                 await socket.send(skip("voice_active"))
                 return
             if not await self.elect(identifier, confidence, call_id=call_id,
@@ -317,27 +372,28 @@ class Satellites:
                 await socket.send(skip(SKIP_REASONS.get(report.get("result"))
                                        or report.get("reason") or "election"))
                 return
-            self.active_socket = socket
-            try:
-                if app.voice_slot.locked():
-                    LOGGER.info("speaker skipped call=%s speaker=%s reason=voice_active",
-                                call_id, speaker)
-                    report.update(result="skipped", reason="voice_active")
-                    await socket.send(skip("voice_active"))
-                    return
-                async with app.voice_slot:
-                    if wake is not None and wake.clip_expected:
-                        # Ready accepts the word, and the device's wake sound plays from then on.
-                        wake_sound_ms = wake.accepted_sound_ms()
-                    session = self.session(audio, app, payload, call_id, speaker_entity,
-                                           wake_sound_ms=wake_sound_ms)
-                    if wake is not None:
-                        # The clip holds the room before the word: the first turn starts with its
-                        # background level rather than learning it after the wake sound.
-                        session.levels.extend(wake.background())
-                    await session.run()
-            finally:
-                self.active_id = self.active_socket = None
+            since = self.won_at
+            if not await self.take_conversation(app, since):
+                self.skipped(call_id, speaker, "voice_active", report)
+                await socket.send(skip("voice_active"))
+                return
+            call = self.active = SpeakerCall(identifier, call_id, since, socket)
+            # The conversation is free again once the call ends for its speaker (hold.close),
+            # although its last answer may still be finishing.
+            with ExitStack() as hold:
+                hold.callback(app.voice_slot.release)
+                hold.callback(self.over, call)
+                if wake is not None and wake.clip_expected:
+                    # Ready accepts the word, and the device's wake sound plays from then on.
+                    wake_sound_ms = wake.accepted_sound_ms()
+                session = call.session = self.session(
+                    audio, app, payload, call_id, speaker_entity, wake_sound_ms=wake_sound_ms,
+                    on_over=hold.close)
+                if wake is not None:
+                    # The clip holds the room before the word: the first turn starts with its
+                    # background level rather than learning it after the wake sound.
+                    session.levels.extend(wake.background())
+                await session.run()
         finally:
             if wake is not None:
                 task = asyncio.create_task(self.keep(app, wake, check, call_id, speaker_entity,
@@ -424,15 +480,15 @@ class Satellites:
             await socket.send(skip("unknown_announcement"))
             return
         announcement.claimed.set()
-        self.active_id, self.active_socket = pairing["id"], socket
-        self.active_since = asyncio.get_running_loop().time()
-        try:
-            await self.session(AudioSocket(socket), app, payload, call_id, speaker_entity,
-                               announcement=announcement).run()
-        finally:
-            self.active_id = self.active_socket = None
-            announcement.resolve("call_ended")
-            announcement.release()
+        call = self.active = SpeakerCall(pairing["id"], call_id, asyncio.get_running_loop().time(),
+                                         socket)
+        with ExitStack() as hold:
+            hold.callback(announcement.release)
+            hold.callback(self.over, call)
+            hold.callback(announcement.resolve, "call_ended")
+            call.session = self.session(AudioSocket(socket), app, payload, call_id, speaker_entity,
+                                        announcement=announcement, on_over=hold.close)
+            await call.session.run()
 
 
 def outcome_of(session) -> dict | None:

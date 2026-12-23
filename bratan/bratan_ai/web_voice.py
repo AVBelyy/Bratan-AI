@@ -4,7 +4,7 @@ clips kept for evaluation."""
 import asyncio
 import os
 import tempfile
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from starlette.background import BackgroundTask
@@ -68,7 +68,10 @@ async def voice_audio(socket: WebSocket) -> None:
         if app.voice_slot.locked():
             await session.send("error", "Another voice conversation is active.")
         else:
-            async with app.voice_slot:
+            await app.voice_slot.acquire()
+            with ExitStack() as hold:
+                hold.callback(app.voice_slot.release)
+                session.on_over = hold.close
                 await session.run()
     finally:
         if socket.application_state == socket.client_state == WebSocketState.CONNECTED:

@@ -9,7 +9,7 @@ Every speaker that hears the wake word calls in. Bratan collects the calls of th
 - When every speaker sends the audio of its wake word (Voice PE from firmware 26.11), the clearest word on the unprocessed microphone channel wins. Speakers within 1.5 dB of it are ranked by their wake word model's probability, then by arrival. The election waits up to 0.8 seconds for the audio.
 - Otherwise the highest reported confidence wins, then the first to arrive. Home Assistant speakers all report the same confidence.
 
-[Wake word checks](#wake-word-checks) can also decline a wake word. A wake during a call is ignored.
+[Wake word checks](#wake-word-checks) can also decline a wake word. A wake word takes the conversation over from another speaker that only waits for a follow-up; during any other conversation it is ignored.
 
 ## Set up an ESPHome speaker
 

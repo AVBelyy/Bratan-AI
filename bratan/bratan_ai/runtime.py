@@ -74,6 +74,8 @@ class Runtime:
     history_worker: ComputeWorker = field(default_factory=ComputeWorker)
     speech_health: ProviderHealth = field(default_factory=ProviderHealth)
     call_failures: CallFailures = field(default_factory=CallFailures)
+    # The last voice call's latest answer, which may still be finishing after the call.
+    last_answer: asyncio.Task | None = None
 
 
 def runtime(request: Request) -> Runtime:

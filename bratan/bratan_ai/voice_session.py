@@ -92,6 +92,9 @@ STT_DEADLINE_PER_SECOND = 0.2
 PLAYBACK_DELAY_MS = 240
 ECHO_MARGIN_MS = 120
 MAX_ECHO_MS = 1000
+# Speech that began no longer ago than this can be the wake word that another speaker has just
+# heard: its device reports the word once it ends.
+WAKE_WORD_MS = 1200
 QUIET_FRAME = SPEECH_RATE * 2 // 100  # 10 ms of reply PCM
 
 
@@ -1048,6 +1051,10 @@ class Utterance:
         """Milliseconds of audio the detector has heard after this sample of the stream."""
         return (self.offset + self.detector.blocks * (MIC_BLOCK // 2) - at) * 1000 // MIC_RATE
 
+    def speech_ms(self) -> int:
+        """How long ago its speech began, 0 before it does."""
+        return self.since(self.sample("onset")) if self.detector.speaking else 0
+
     async def stream(self):
         """Send new speech to live transcription, up to the next tentative endpoint."""
         session, detector, stt = self.session, self.detector, self.session.stt
@@ -1103,7 +1110,7 @@ class VoiceSession(VoiceConversation):
     def __init__(
         self, socket, app, user, *, thread_id=None, household=False, debug=False,
         call_id=None, speaker_entity=None, wake_sound_ms=0, announcement=None,
-        endpointing: Endpointing | None = None,
+        endpointing: Endpointing | None = None, on_over=lambda: None,
     ):
         super().__init__(socket, app, user, thread_id=thread_id, household=household, debug=debug,
                          speaker_entity=speaker_entity)
@@ -1168,7 +1175,13 @@ class VoiceSession(VoiceConversation):
         self.stt = None
         self.stt_opening = None
         self.retired_stt: set[asyncio.Task] = set()  # Replaced streams that are still closing.
-        self.previous_answer = None
+        # The answer before this turn's, or the last one of the call before: it may still be
+        # finishing after a local stop, and one turn runs at a time.
+        self.previous_answer = getattr(app, "last_answer", None)
+        self.on_over = on_over  # Called once the call has ended for its client: another may begin.
+        self.utterance: Utterance | None = None  # The request being listened for.
+        self.limit = None  # The timeout that ends the call, and why it does.
+        self.limit_reason = "session_limit"
         # The room's background level carries over from one turn to the next.
         self.levels = deque(maxlen=FLOOR_BLOCKS)
         self.timeline = {}
@@ -1237,6 +1250,20 @@ class VoiceSession(VoiceConversation):
         self.mark("reply_echo", tail_ms=tail, quiet_ms=self.reply_quiet_ms, mask_ms=mask)
         return mask
 
+    def waits_for_speech(self) -> bool:
+        """Whether the call only listens and nobody has begun a request. Speech that has just
+        begun can be the wake word that another speaker heard."""
+        return (self.phase == "listening" and self.utterance is not None
+                and self.utterance.speech_ms() < WAKE_WORD_MS)
+
+    def hand_over(self) -> bool:
+        """End the call, which only listens, for a speaker that has heard the wake word."""
+        if self.phase != "listening" or self.limit.expired():
+            return False
+        self.limit_reason = "handed_over"
+        self.limit.reschedule(asyncio.get_running_loop().time())
+        return True
+
     async def ensure_transcriber(self, key):
         """Keep one live transcription session open per call; replace it after a failure."""
         if self.stt_opening is not None and not self.stt_opening.done():
@@ -1292,7 +1319,7 @@ class VoiceSession(VoiceConversation):
         await self.ensure_transcriber(key)
         if self.check:
             self.check.start()
-        utterance = Utterance(self, self.wake_sound_ms or self.echo_mask_ms())
+        utterance = self.utterance = Utterance(self, self.wake_sound_ms or self.echo_mask_ms())
         self.wake_sound_ms = 0
         deadline = asyncio.get_running_loop().time() + self.idle_seconds
         try:
@@ -1320,7 +1347,8 @@ class VoiceSession(VoiceConversation):
                         elif event == "confirmed":
                             if (speculation := await self.confirm(utterance)) is not None:
                                 return speculation
-                            utterance = Utterance(self)  # Sound without words: listen on.
+                            # Sound without words: listen on.
+                            utterance = self.utterance = Utterance(self)
                     # Audio keeps coming through the pause, so stop words end the call once
                     # their transcript is in, without waiting for the pause to confirm the turn.
                     if self.stop_heard(utterance):
@@ -1684,6 +1712,8 @@ class VoiceSession(VoiceConversation):
                     if not await self.respond(speculation):
                         return
         finally:
+            self.app.last_answer = self.previous_answer
+            self.on_over()
             if self.previous_answer is not None:
                 await asyncio.gather(asyncio.shield(self.previous_answer), return_exceptions=True)
             if self.stt_opening is not None:
@@ -1737,18 +1767,18 @@ class VoiceSession(VoiceConversation):
             self.mark_closed("no_api_key")
             await self.send("error", NO_KEY)
             return
-        deadline = asyncio.timeout(self.max_seconds)
+        self.limit = asyncio.timeout(self.max_seconds)
         warning = asyncio.create_task(self.warn_at_limit())
         self.lag.start()
         reason = "ended"
         try:
-            async with deadline, charged_to(self.spending):
+            async with self.limit, charged_to(self.spending):
                 await self.conversation(key)
         except EndCall as stop:
             reason = str(stop)
             await self.send("closed", {"reason": str(stop)})
         except TimeoutError:
-            reason = "session_limit" if deadline.expired() else "idle"
+            reason = self.limit_reason if self.limit.expired() else "idle"
             await self.send("closed", {"reason": reason})
         except AppError as error:
             reason = type(error).__name__

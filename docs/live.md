@@ -2,8 +2,8 @@
 
 Dashboard voice and room speakers use the same turn-based conversation. **Start voice** in Chat
 opens one in the selected chat, and a speaker opens one with its wake word. Bratan never talks
-over you: the microphone is closed while a reply plays. The home has one voice conversation at a
-time, so a wake on another speaker during a call is ignored.
+over you: the microphone is closed while a reply plays. The home has one conversation at a time: a
+wake word takes it over from another speaker that only waits for a follow-up, or else is ignored.
 
 ## A turn, step by step
 
@@ -90,11 +90,10 @@ as **Voice turn timing**.
 | `*_ms` | Milestones after the end of speech: tentative end, transcript, first agent text, agent done, first speech audio, confirmation, last audio sent |
 
 Each call ends with one `event=closed` line. It gives the `reason` (`ended`, `stopped`, `idle`,
-`session_limit` or an error name), each turn's `outcomes` in order (`none` when nobody spoke),
-`first_onset_ms` (from `ready` to the first speech), the speech check's CPU time
-(`speech_check_ms`, for `speech_audio_ms` of audio) and, for a speaker, `speaker=<entity>`. A
-speaker call without an `answered` or `stopped` turn led to no request: counted per speaker,
-these point to false wakes.
+`handed_over`, `session_limit` or an error name), each turn's `outcomes` (`none` when nobody
+spoke), `first_onset_ms` (from `ready` to the first speech), the speech check's CPU time
+(`speech_check_ms`, for `speech_audio_ms` of audio) and, for a speaker, `speaker=<entity>`.
+Speaker calls without an `answered` or `stopped` turn point to false wakes.
 
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
 the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time;
@@ -115,8 +114,8 @@ When several speakers hear a wake word, Bratan logs one line for the
 reason=<reason> decided_ms=<n> candidates=[...]`. The reason is `clarity`, `probability`,
 `first_arrival`, `highest_confidence`, `only_candidate` or `no_eligible_candidate`. Each
 candidate shows its speaker, score and arrival, and the clarity of its wake word on each channel
-(`ch0_clarity_db`, `ch1_clarity_db`), or `clip=missing` when its audio came too late. A wake
-during a call logs `speaker skipped … reason=voice_active`.
+(`ch0_clarity_db`, `ch1_clarity_db`), or `clip=missing` when its audio came too late. During a
+call, a winner logs `speaker handover` or `speaker skipped … reason=voice_active`.
 
 Each wake word gets a line from the [wake word
 checks](../satellite/README.md#wake-word-checks): `wake check call=<id> speaker=<entity>
