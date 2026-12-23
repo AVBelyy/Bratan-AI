@@ -71,14 +71,13 @@ def test_eleven_sends_a_backlog_in_one_second_chunks(tmp_path):
 
 
 @pytest.mark.parametrize("languages, context", [
-    (["ru", "en"], "русский, English, العربية, español"),
-    (["ru", "en", "uk"], "русский, English, українська, العربية, español, 中文"),
-    (["pt-br", "xx", "en", "pt-pt"], "português, English, العربية, español"),
-    (["de", "en", "es", "fr", "it"], "Deutsch, English, español, français, italiano, 中文"),
+    (["ru", "en"], "русский, English"), (["ru", "en", "uk"], "русский, English, українська"),
+    (["pt-br", "xx", "en", "pt-pt"], "português, English"),
+    (["de", "en", "es", "fr", "it"], "Deutsch, English, español, français, italiano"),
     (["de", "en", "es", "fr", "it", "pl"], ""),  # Polish would not fit.
     ([], ""), (["ru"], ""), (["en-us", "en-gb"], ""), (["ru", "xx"], ""),
 ])
-def test_eleven_context_names_all_the_homes_languages_and_as_many_others(languages, context):
+def test_eleven_context_names_all_the_homes_languages_or_none(languages, context):
     assert eleven_context(languages) == context
 
 

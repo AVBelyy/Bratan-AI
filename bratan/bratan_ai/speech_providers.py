@@ -41,7 +41,6 @@ ELEVEN_CHUNK = 3200  # 100 ms of mono PCM16.
 # transcribed ~130 ms sooner than in 100 ms chunks (Dec 22 measurement).
 ELEVEN_BURST = 32000
 ELEVEN_CONTEXT = 50  # Characters of preceding text that ElevenLabs recommends at most.
-WORLD_LANGUAGES = ("ar", "en", "es", "fr", "ru", "zh")  # The United Nations' official ones.
 # Each provider's own ceilings, about three times the slowest seen in production on Dec 19–22:
 # ElevenLabs connected within 493 ms and answered live commits within 318 ms, Inworld connected
 # within 577 ms. A commit after a backlog also waits for that audio: a replay of 17 s took 2.2 s.
@@ -66,36 +65,22 @@ def ms(start):
     return round((monotonic() - start) * 1000)
 
 
-def language_names(codes) -> list[str]:
-    """The languages by their own names (Unicode CLDR), without repeats and unknown codes."""
+def eleven_context(languages) -> str:
+    """Text to precede the audio: the home's languages by their own names (Unicode CLDR).
+
+    ElevenLabs favors the languages this text is written in when the audio is unclear. One left
+    out would be heard worse than with no text, so there is none unless all of them fit. Nor is
+    there for a single language, which has not been measured."""
     names = []
-    for code in codes:
+    for code in languages:
         try:
             name = Locale.parse(code, sep="-").language_name
         except (UnknownLocaleError, ValueError):
             continue
         if name and name not in names:
             names.append(name)
-    return names
-
-
-def eleven_context(languages) -> str:
-    """Text to precede the audio: the home's languages by name, then up to as many others.
-
-    ElevenLabs favors the languages this text is written in when the audio is unclear, and the
-    others keep that soft enough for guests: its language parameters lost two to three times as
-    many of their phrases (Dec 22 measurement). A home language missing here would be heard worse
-    than with no text, so there is none unless all of them fit. Nor is there for a single
-    language, which has not been measured."""
-    home = language_names(languages)
-    if len(home) < 2 or len(", ".join(home)) > ELEVEN_CONTEXT:
-        return ""
-    names = list(home)
-    for name in language_names(WORLD_LANGUAGES):
-        if (len(names) < 2 * len(home) and name not in names
-                and len(", ".join((*names, name))) <= ELEVEN_CONTEXT):
-            names.append(name)
-    return ", ".join(names)
+    text = ", ".join(names)
+    return text if len(names) > 1 and len(text) <= ELEVEN_CONTEXT else ""
 
 
 def can_fallback(error):

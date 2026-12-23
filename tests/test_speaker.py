@@ -738,7 +738,7 @@ def test_eleven_resumed_speech_continues_on_a_fresh_stream(
             assert upstreams[1].sent[-1]["commit"]
             assert len(urls) == (3 if commit_fails and not fallback else 2)
             # Every stream of the call hears the home's languages before its audio.
-            assert all(upstream.sent[0]["previous_text"] == "українська, 中文, العربية, English"
+            assert all(upstream.sent[0]["previous_text"] == "українська, 中文"
                        for upstream in upstreams[:len(urls)])
             assert upload.await_count == int(commit_fails and fallback)
             assert runtime.store.usage()["unsettled"] == 0
