@@ -690,7 +690,7 @@ def test_a_model_round_logs_when_each_stage_ended(tmp_path):
     assert event == "agent_round" and timings == [{**fields, "done_ms": timings[0]["done_ms"]}]
     assert fields["outcome"] == "completed" and fields["status"] == 200
     assert fields["request_id"] == "req_fixture123" and fields["server_ms"] == 310
-    assert fields["new_connections"] == 1
+    assert fields["new_connections"] == 1 and fields["transport"] == "http"
     assert 0 <= fields["headers_ms"] <= fields["first_token_ms"] <= fields["done_ms"]
     assert (fields["input_tokens"], fields["cached_tokens"], fields["output_tokens"],
             fields["reasoning_tokens"]) == (100, 80, 20, 12)
@@ -728,4 +728,4 @@ def test_round_timings_reach_the_trace_even_after_a_maps_lookup():
     timing = next(frame for frame in frames if frame["label"] == "OpenAI round timing")
     assert timing["data"]["round"] == 1
     assert timing["data"]["summary"] == [
-        "headers 0.40 s (OpenAI 0.30 s), first token 2.10 s, done 7.00 s"]
+        "accepted 0.40 s (OpenAI 0.30 s), first token 2.10 s, done 7.00 s"]

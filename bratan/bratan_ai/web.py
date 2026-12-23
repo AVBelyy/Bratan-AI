@@ -544,8 +544,9 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
                 "integration": "demo", "device_class": item.domain, "unit": item.unit,
                 "enabled": True, "hidden": False,
             } for item in await home.catalog()])
+        provider = DemoProvider() if demo else OpenAIProvider(store)
         app.state.runtime = Runtime(
-            store=store, home=home, provider=DemoProvider() if demo else OpenAIProvider(store),
+            store=store, home=home, provider=provider,
             journal=Journal(store), knowledge=Knowledge(store), inventory=inventory,
             tickets=VoiceTickets(), demo=demo, text_slots=asyncio.Semaphore(2),
             voice_slot=asyncio.Lock(),
@@ -590,6 +591,8 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
                 watcher.cancel()
                 with suppress(asyncio.CancelledError):
                     await watcher
+            if not demo:
+                await provider.close()
             await app.state.runtime.history_worker.close()
             app.state.runtime.satellites.checker.close()
 

@@ -58,9 +58,9 @@ The dashboard connects with a single-use ticket for your Home Assistant user and
 valid for 25 seconds. Speakers use their own pairing tokens: see [room
 speakers](../satellite/README.md).
 
-Usage counts live transcription, fallback uploads, text tokens and reply speech. Dropped
-speculative work is still billed for what it sent. Waiting for a follow-up costs nothing: no
-audio goes to the STT provider until you speak.
+Usage counts live transcription, fallback uploads, text tokens and reply speech, also of dropped
+speculative work. Waiting for a follow-up costs nothing: no audio goes to the STT provider until
+you speak.
 
 ## Diagnostics
 
@@ -95,6 +95,7 @@ Speaker calls without an `answered` or `stopped` turn point to false wakes.
 
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
 the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time;
+`agent_rerouted`, a round that went over HTTP because OpenAI's WebSocket did not answer;
 `agent_draft`, whether an answer prepared during a change was `used`, `dropped` or `failed`;
 `stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_fallback`, `provider_blocked` and
 `tts_failed_midstream`; `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.

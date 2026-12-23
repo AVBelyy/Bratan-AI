@@ -5,6 +5,7 @@ import threading
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from time import monotonic
 
 import requests
@@ -15,6 +16,7 @@ from .diagnostics import diagnostic_token
 from .errors import AppError
 from .google_maps import MAPS_NAMES, GoogleMaps
 from .markup import CitationFilter, without_markup
+from .model_socket import RESPONSE_HEADERS, ModelSocket, Unanswered
 from .prompt_cache import CacheKeeper
 from .store import CALL_HOLD, IMAGE_CALL_HOLD, Store
 from .web_search import (
@@ -37,8 +39,6 @@ WARM_SECONDS = 20
 pool_used = pool_warmed = 0.0
 # Where the timing lines of an answer's steps go: a voice call's own log when it set one, else here.
 ROUND_LOG: ContextVar = ContextVar("round_log", default=None)
-# The first event of a successful response: what its headers said, for the round's timing.
-RESPONSE_HEADERS = "bratan.response_headers"
 ROUND_LOGGER = logging.getLogger("uvicorn.error").getChild("model")
 
 
@@ -64,13 +64,14 @@ class RoundTiming:
 
 
 class RoundClock:
-    """One model round's stages, in milliseconds after its request was sent: the response
-    headers (OpenAI's own processing time among them), the first output token, the end."""
+    """One model round's stages, in milliseconds after its request was sent: OpenAI accepted it
+    (over HTTP the response headers, with OpenAI's own processing time), the first output token,
+    the end."""
 
     def __init__(self, model):
         self.model = model
         self.started = monotonic()
-        self.meta = {}  # From the response's headers event.
+        self.meta = {}  # From the RESPONSE_HEADERS event.
         self.first_token = self.ended = None
         self.outcome = "pending"
         self.usage = {}
@@ -96,8 +97,9 @@ class RoundClock:
 
     def view(self) -> dict:
         meta = self.meta
-        return {"model": self.model, "outcome": self.outcome, "status": meta.get("status"),
-                "request_id": meta.get("request_id"), "new_connections": meta.get("connections"),
+        return {"model": self.model, "outcome": self.outcome, "transport": meta.get("transport"),
+                "status": meta.get("status"), "request_id": meta.get("request_id"),
+                "new_connections": meta.get("connections"),
                 "headers_ms": self.ms(meta.get("headers_at")), "server_ms": meta.get("server_ms"),
                 "first_token_ms": self.ms(self.first_token),
                 "done_ms": self.ms(self.ended or monotonic()), **self.usage}
@@ -109,7 +111,7 @@ class RoundClock:
             return "–" if ms is None else f"{ms / 1000:.2f} s"
 
         server = f" (OpenAI {seconds(view['server_ms'])})" if view["server_ms"] is not None else ""
-        return (f"headers {seconds(view['headers_ms'])}{server}, first token "
+        return (f"accepted {seconds(view['headers_ms'])}{server}, first token "
                 f"{seconds(view['first_token_ms'])}, done {seconds(view['done_ms'])}")
 
     def log(self):
@@ -277,18 +279,47 @@ class EventStream:
         # An abandoned request finishes its current read in the background.
         self.stopped.set()
 
+    def abandon(self, spent):
+        """Nobody reads on, and OpenAI does not say what the response used."""
+        self.stop()
+        spent(None)
+
+
+class SocketFirst:
+    """A request's events from the standing connection, or over HTTP if it gets no answer there."""
+
+    def __init__(self, lane, over_http):
+        self.source, self.over_http = lane, over_http
+
+    async def next(self):
+        try:
+            return await self.source.next()
+        except Unanswered as error:
+            log_step("rerouted", reason=str(error))
+            self.source = self.over_http()
+            return await self.source.next()
+
+    def stop(self):
+        self.source.stop()
+
+    def abandon(self, spent):
+        self.source.abandon(spent)
+
 
 class OpenAIProvider:
     def __init__(self, store: Store):
         self.store = store
         self.maps = GoogleMaps(store)
         self.uncached_models = set()  # Models that rejected explicit prompt-cache options.
+        self.socket = ModelSocket()
         self.cache = CacheKeeper(self.renew_cache,
                                  lambda: self.store.settings()["prompt_cache_minutes"])
 
     def warm(self):
-        """Open a pooled connection to OpenAI in the background before the agent needs it."""
+        """Open the connections to OpenAI in the background before the agent needs them."""
         global pool_warmed
+        if key := self.store.api_key():
+            self.socket.open(key)
         if monotonic() - pool_warmed < WARM_SECONDS:
             return
         pool_warmed = monotonic()
@@ -302,6 +333,9 @@ class OpenAIProvider:
                 pass
 
         threading.Thread(target=head, name="openai-warm", daemon=True).start()
+
+    async def close(self):
+        await self.socket.close()
 
     async def search_web(self, query: str, *, location=None) -> dict:
         # The worker collects terminal usage even if a voice reply is interrupted after dispatch.
@@ -398,6 +432,24 @@ class OpenAIProvider:
                           detail.get("cached_tokens", 0), detail.get("cache_write_tokens", 0),
                           model)
 
+    def send(self, key: str, body: dict, *, only_http: bool):
+        """Send a request over the standing connection if it can take it, else over HTTP. Returns
+        its events."""
+        def over_http():
+            return EventStream(self._events(key, body))
+
+        lane = None if only_http else self.socket.request(key, body)
+        return over_http() if lane is None else SocketFirst(lane, over_http)
+
+    def _settle_abandoned(self, receipt: int, model: str, size: int, response: dict | None):
+        """Abandoned requests (speculative voice turns) are routine. OpenAI reports what one used
+        on the standing connection only. Else the prompt it sent is estimated at the uncached
+        rate, instead of keeping the one-cent reservation, and shown as an estimate."""
+        if usage := (response or {}).get("usage"):
+            self._settle_text(receipt, usage, response.get("model") or model)
+        else:
+            self.store.settle(receipt, size // 4, 0, 0, 0, model, estimated=True)
+
     async def stream(
         self,
         items: list[dict],
@@ -463,7 +515,8 @@ class OpenAIProvider:
         if debug:
             yield DebugFrame("OpenAI Responses request", body)
         clock = RoundClock(model)
-        events = EventStream(self._events(key, body))
+        # Maps results stay out of the connection's memory at OpenAI.
+        events = self.send(key, body, only_http=maps_content or has_image)
         citations = CitationFilter()
         settled = False
         try:
@@ -534,10 +587,7 @@ class OpenAIProvider:
         except (asyncio.CancelledError, GeneratorExit):
             clock.finish("abandoned")
             if not settled:
-                # Abandoned requests (speculative voice turns) are routine: OpenAI reports nothing
-                # for them, so the prompt they sent is estimated at the uncached rate instead of
-                # keeping the one-cent reservation, and shown as an estimate.
-                self.store.settle(receipt, size // 4, 0, 0, 0, model, estimated=True)
+                events.abandon(partial(self._settle_abandoned, receipt, model, size))
             raise
         except Exception:
             clock.finish("failed")
@@ -590,12 +640,14 @@ class OpenAIProvider:
                 headers = getattr(response, "headers", None) or {}
                 server_ms = str(headers.get("openai-processing-ms", ""))
                 yield {"type": RESPONSE_HEADERS, "meta": {
-                    "headers_at": monotonic(), "status": response.status_code,
+                    "transport": "http", "headers_at": monotonic(),
+                    "status": response.status_code,
                     "server_ms": int(server_ms) if server_ms.isdigit() else None,
                     "request_id": diagnostic_token(headers.get("x-request-id")),
                     "connections": getattr(response, "new_connections", None),
                 }}
-                for line in response.iter_lines(chunk_size=128):
+                # A chunk ends where the server's does, however many bytes it may hold.
+                for line in response.iter_lines(chunk_size=65536):
                     if line.startswith(b"data: ") and line != b"data: [DONE]":
                         yield json.loads(line[6:])
         except (requests.RequestException, ValueError) as error:

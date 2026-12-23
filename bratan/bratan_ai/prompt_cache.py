@@ -19,20 +19,23 @@ RETRY_SECONDS = 60
 CHECK_SECONDS = 60  # How often a waiting keeper rereads the setting.
 
 
+def cached_items(body: dict) -> int:
+    """How many of a request's first items its explicit prompt cache covers."""
+    if "prompt_cache_options" not in body:
+        return 0
+    return max((number for number, item in enumerate(body["input"], 1)
+                if isinstance(item.get("content"), list)
+                and any("prompt_cache_breakpoint" in part for part in item["content"]
+                        if isinstance(part, dict))), default=0)
+
+
 def renewal_body(body: dict) -> dict | None:
     """The request that renews a request's cached prefix: everything up to its last cache
     breakpoint, then one short message, with a minimal output. Its tool choice stays "auto":
     with "none", OpenAI reads all but the last 72 tokens of a 29.6k prefix (Dec 22 probe)."""
-    if "prompt_cache_options" not in body:
+    if not (count := cached_items(body)):
         return None
-    items = body["input"]
-    end = max((index for index, item in enumerate(items)
-               if isinstance(item.get("content"), list)
-               and any("prompt_cache_breakpoint" in part for part in item["content"]
-                       if isinstance(part, dict))), default=None)
-    if end is None:
-        return None
-    return {**body, "input": [*items[:end + 1], {"role": "user", "content": "."}],
+    return {**body, "input": [*body["input"][:count], {"role": "user", "content": "."}],
             "tool_choice": "auto", "max_output_tokens": 16}
 
 
