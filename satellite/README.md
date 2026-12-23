@@ -6,8 +6,8 @@ Bratan talks through ESPHome voice speakers such as Home Assistant Voice PE. The
 
 Every speaker that hears the wake word calls in. Bratan collects the calls of the first 0.22 seconds, gives the conversation to the speaker that heard the word best, and sends the others back to idle:
 
-- When every speaker sends the audio of its wake word (Voice PE from firmware 26.11), the clearest word on the unprocessed microphone channel wins. Speakers within 1.5 dB of it are ranked by their wake word model's probability, then by arrival. The election waits up to 0.8 seconds for the audio, and up to 1.2 seconds in all for an enforced [check](#wake-word-checks).
-- Otherwise the highest reported confidence wins, then the first to arrive. Home Assistant speakers all report the same confidence.
+- The clearest word on the unprocessed microphone channel wins. The Bratan firmware measures it; other Voice PE firmware (from 26.11) sends the word's audio, which takes up to 0.8 seconds. Speakers within 1.5 dB of it are ranked by their wake word model's probability, then by arrival. An enforced [check](#wake-word-checks) takes up to 1.2 seconds in all.
+- If a speaker offers neither, the highest reported confidence wins, then the first to arrive.
 
 A wake word takes the conversation over from another speaker that only waits for a follow-up; during any other conversation it is ignored.
 
@@ -67,7 +67,7 @@ After each reply, the device reopens its microphone; if it hasn't within 1.5 sec
 
 Home Assistant streams each reply as 24 kHz FLAC while Bratan synthesizes it. Players without FLAC announcements get the finished reply as WAV.
 
-After the wake word, Home Assistant holds up to 24 seconds of microphone audio while the connection to Bratan opens, so nothing said after it is lost. With `wake_audio` on, the integration also asks the device for the audio of its wake word and sends it to Bratan first, for the election and the wake word checks. A Voice PE that sends it lights up at once; with the Bratan firmware, only the chosen speaker plays its wake sound.
+After the wake word, Home Assistant holds up to 24 seconds of microphone audio while the connection to Bratan opens, so nothing said after it is lost. With `wake_audio` on, the integration also asks the device for the audio of its wake word and sends it to Bratan first, for the election and the wake word checks. A Voice PE that sends it lights up at once.
 
 ## Speech detection
 
@@ -80,7 +80,7 @@ Voice PE from firmware 26.11 can send about two seconds of audio up to its wake 
 - `peak`: the device's wake word model's highest probability during the word, from its debug log, or the same model's over the processed channel, if higher, when its `.json` and `.tflite` are in `/share/microwakeword/` on the Home Assistant host.
 - `speech`: the highest speech probability that Silero VAD finds in the processed channel.
 
-The app options `wake_check_peak` and `wake_check_speech` set each check to `off`, `shadow` (the default: only logged) or `enforce`. A score below an enforced check's threshold (0.5 by default) declines the word: the device goes back to idle, and the speaker that heard it next best is checked. Words that cannot win are checked after the election, for the record. A check without a score abstains, unless the speaker's promised audio never came: then an enforced check declines. If Bratan hasn't answered within 1.6 seconds, the integration accepts the word itself.
+The app options `wake_check_peak` and `wake_check_speech` set each check to `off`, `shadow` (the default: only logged) or `enforce`. A score below an enforced check's threshold (0.5 by default) declines the word, and the next speaker's audio is checked. Once one passes, the word counts for every speaker that measured it. The rest is checked after the election, for the record. A check without a score abstains, unless the promised audio never came: then an enforced check declines. If Bratan hasn't answered within 1.6 seconds, the integration accepts the word itself.
 
 While it sends wake word audio, Voice PE skips its own voice activity check, so words that the stock firmware would drop reach Bratan; `wake_check_speech: enforce` puts a speech check in its place.
 
@@ -103,8 +103,9 @@ satellite/voice_pe/build.sh path/to/model.json --upload home-assistant-voice-abc
 The firmware keeps the device's name, Wi-Fi and encryption key, so the device stays paired. Compared with the stock firmware, it:
 
 - makes your model the active wake word on its first connection after flashing. Later choices in Home Assistant stick, and **Wake word sensitivity** applies to the stock models only.
-- carries the LED ring's rotation through the voice phases. A clockwise arc grows during synthesis and closes as the reply starts. The ring uses the listening brightness setting and runs independently of audio.
-- keeps two seconds of wake word audio instead of 1.5.
+- carries the LED ring's rotation through the voice phases. A clockwise arc grows during synthesis and closes as the reply starts.
+- keeps two seconds of wake word audio instead of 1.5, and tells Bratan at once how clearly it heard the word.
+- keeps its Wi-Fi radio awake during a conversation, so that audio and replies arrive sooner.
 - plays the wake sound when Bratan accepts the word, unless **Wake sound** is off.
 - has no firmware update entity, because installing Nabu Casa's build would remove your wake word. Rebuild with a newer `VOICE_PE_TAG` instead.
 
@@ -147,7 +148,7 @@ The app and the integration speak the same protocol version; update them togethe
 | Step | Wire format |
 | --- | --- |
 | Connect | `wss://<host>:8102/audio`, subprotocol `bratan-satellite.v2`, header `Authorization: Bearer <pairing token>` |
-| Nominate | One JSON text frame `{"type":"wake","confidence":720}`, with an integer confidence from 0 to 1000. A Home Assistant speaker adds `speaker_entity`, the `assist_satellite` entity of its token. Optional: `wake_sound_ms` (0–3000); `vad`, with any of `onset_ratio`, `quiet_ratio`, `onset_floor` and `quiet_floor` (a missing or out-of-range value keeps Bratan's default); and `wake`, what the speaker knows of its wake word: `word` (the phrase), `average` and `peak` (its model's sliding-average and highest probability, 0–1), `cutoff` (the model's threshold), `clip` (`true` when the wake word audio follows) and `sound_ms` (how long the wake sound plays once the word is accepted, 0–3000). `asides: true` asks for `aside` events. |
+| Nominate | One JSON text frame `{"type":"wake","confidence":720}`, with an integer confidence from 0 to 1000. A Home Assistant speaker adds `speaker_entity`, the `assist_satellite` entity of its token. Optional: `wake_sound_ms` (0–3000); `vad`, with any of `onset_ratio`, `quiet_ratio`, `onset_floor` and `quiet_floor` (a missing or out-of-range value keeps Bratan's default); and `wake`, what the speaker knows of its wake word: `word` (the phrase), `average` and `peak` (its model's sliding-average and highest probability, 0–1), `cutoff` (the model's threshold), `clarity` (how far the word rose over the background, in dB), `clip` (`true` when the wake word audio follows) and `sound_ms` (how long the wake sound plays once the word is accepted, 0–3000). `asides: true` asks for `aside` events. |
 | Wake clip | A speaker that nominated with `clip: true` sends at once, without waiting for `ready`: a text frame `{"type":"wake_clip","bytes":[<channel 0>,<channel 1>]}` with the size of each channel's clip (even, at most 5 seconds; 0 without a second channel), then binary frames of at most 8 KiB: channel 0's clip, channel 1's clip, then the command as in Listen. A frame may hold the end of one part and the start of the next. |
 | Announce | Instead of nominating, a Home Assistant speaker that Bratan asked to say a reminder sends `{"type":"announce","announcement":"<id>","speaker_entity":"<entity>"}`. After `ready`, a `reply` with its audio follows at once. Send `playback_started` when the device starts playing it, or `playback_failed` if it can't; the call then goes on as after any reply. |
 | Wait | `skip` means close quietly. Its `reason` says why: `election` (another speaker heard the word better), `wake_check` (an enforced check declined the word), `voice_active` (a conversation is under way) or another reason. `ready` means start sending audio. Keep a short buffer of what follows the wake word on the device, and send it only after `ready`, unless the wake word audio is being sent. |

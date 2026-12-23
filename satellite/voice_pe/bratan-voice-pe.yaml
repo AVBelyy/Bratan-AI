@@ -12,6 +12,7 @@ packages:
 esphome:
   includes:
     - bratan_voice_ring.h
+    - bratan_wake_clarity.h
   project:
     name: Nabu Casa.Home Assistant Voice PE
     version: ${firmware_version}
@@ -21,6 +22,16 @@ micro_wake_word:
     # The model keeps its manifest cutoff; Wake word sensitivity tunes the stock models only.
     - model: wake_words/bratan.json
       id: bratan_wake_word
+  # After the stock actions, which start the voice assistant, and before it calls: the bridge reads
+  # this line of the log, and Bratan can choose a speaker without waiting for everyone's audio.
+  on_wake_word_detected:
+    - lambda: 'ESP_LOGD("bratan", "Wake word clarity %.1f dB", bratan::wake_clarity.value());'
+    - script.execute: bratan_radio
+
+microphone:
+  - id: !extend i2s_mics
+    on_data:
+      - lambda: bratan::wake_clarity.add(x);
 
 globals:
   - id: bratan_reply_synthesizing
@@ -78,6 +89,22 @@ light:
               it[pixel] = color * static_cast<uint8_t>(levels[pixel] * 255.0f + 0.5f);
 
 script:
+  # With Wi-Fi power saving, whatever Home Assistant sends waits up to 0.3 s for the radio to wake
+  # up: a reply's address, and the acknowledgements that the wake word audio needs to go on. Keep
+  # the radio awake during a conversation, as the stock firmware does for Sendspin playback.
+  - id: bratan_radio
+    then:
+      - lambda: |-
+          static bool awake = false;
+          static uint32_t talked = 0;
+          if (id(va).is_running())
+            talked = millis();
+          const bool wanted = id(va).is_running() || (awake && millis() - talked < 3000);
+          if (wanted != awake && (wanted ? id(wifi_id).request_high_performance()
+                                         : id(wifi_id).release_high_performance())) {
+            awake = wanted;
+            ESP_LOGD("bratan", "Wi-Fi power saving %s", awake ? "off" : "on");
+          }
   # Keep the stock dispatch and its priority for buttons, timers and errors. Use one effect
   # throughout a conversation so its angular position survives voice phase changes.
   - id: !remove control_leds_voice_assistant_waiting_for_command_phase
@@ -124,6 +151,11 @@ script:
             light.is_on: led_ring
           then:
             - light.turn_on: led_ring
+
+interval:
+  - interval: 500ms
+    then:
+      - script.execute: bratan_radio
 
 voice_assistant:
   # When Bratan asks for the wake word audio, the device sends this much from before each

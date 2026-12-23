@@ -2,9 +2,9 @@
 
 Every speaker that hears the wake word calls in. The calls of the first 0.22 s form an election:
 the speaker that heard the word most clearly gets the conversation, and the others are skipped.
-A speaker that sends its wake word audio is ranked by the clarity of the word on its unprocessed
-microphone channel; the election waits up to 0.8 s for every clip. The judges (wake_check.py)
-give a second opinion on the winner's wake word; if an enforced one declines it, on the next's.
+How clearly is measured on its unprocessed microphone channel, by the speaker itself or else from
+the wake word audio it sends, which the election waits for up to 0.8 s. The judges (wake_check.py)
+give a second opinion: once an enforced one accepts the word in any speaker's audio, it was said.
 
 The home has one voice conversation at a time. While a speaker only waits for a follow-up, a wake
 word that another speaker hears moves the conversation there; a busy one keeps it.
@@ -31,15 +31,17 @@ from websockets.exceptions import ConnectionClosed
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .voice_session import Endpointing, VoiceSession
-from .wake_check import WakeWord
+from .wake_check import WakeCheck, WakeWord
 
 AUTH_PREFIX = "Bearer "
 LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 SUBPROTOCOL = "bratan-satellite.v2"
 SPEAKER_ENTITY = re.compile(r"assist_satellite\.[a-z0-9_]{1,238}\Z")
 ELECTION_SECONDS = .22
-CLIP_SECONDS = .8  # How long after the first call the election waits for wake word clips,
-VERDICT_SECONDS = 1.2  # and for the judges' verdicts while one of them is enforced.
+# How long after the first call the election waits for the clips of speakers that do not say how
+# clearly they heard the word, and for a verdict on the word while a judge is enforced.
+CLIP_SECONDS = .8
+VERDICT_SECONDS = 1.2
 # Speakers that heard the word this close to the clearest one tie; the device model's
 # probability, then the first call, breaks the tie.
 CLARITY_MARGIN_DB = 1.5
@@ -82,12 +84,25 @@ class WakeCandidate:
         return self.check is not None and not self.check.done()
 
     @property
-    def rejected_by(self) -> list[str]:
-        """The enforced judges that rejected this call's wake word."""
+    def verdict(self) -> WakeCheck | None:
         check = self.check
         if check is None or not check.done() or check.cancelled() or check.exception():
-            return []
-        return check.result().rejected_by
+            return None
+        return check.result()
+
+    @property
+    def rejected_by(self) -> list[str]:
+        """The enforced judges that rejected this call's wake word."""
+        return self.verdict.rejected_by if self.verdict is not None else []
+
+    @property
+    def accepted(self) -> bool:
+        """Whether the enforced judges heard this call's wake word and accepted it."""
+        return self.verdict is not None and self.verdict.accepted
+
+    @property
+    def clarity(self) -> float | None:
+        return self.wake.clarity if self.wake is not None else None
 
 
 @dataclass(slots=True, eq=False)
@@ -110,8 +125,7 @@ def rank(candidates: dict, eligible: list) -> tuple:
         return None, "no_eligible_candidate"
     if len(eligible) == 1:
         return eligible[0], "only_candidate"
-    clarity = {key: candidates[key].wake.clarity if candidates[key].wake else None
-               for key in eligible}
+    clarity = {key: candidates[key].clarity for key in eligible}
     if None not in clarity.values():
         best = max(clarity.values())
         near = [key for key in eligible if clarity[key] >= best - CLARITY_MARGIN_DB]
@@ -128,6 +142,15 @@ def rank(candidates: dict, eligible: list) -> tuple:
     top = max(candidates[key].confidence for key in eligible)
     leaders = [key for key in eligible if candidates[key].confidence == top]
     return leaders[0], "highest_confidence" if len(leaders) == 1 else "first_arrival"
+
+
+def standing(candidates: dict) -> dict:
+    """The candidates that can win. A word that the judges accepted in one speaker's audio was
+    said: then every speaker that measured its clarity can win, although its own audio is late or
+    was declined. Until then, only a speaker whose word no enforced judge has declined can."""
+    said = any(entry.accepted for entry in candidates.values())
+    return {key: entry for key, entry in candidates.items()
+            if not entry.rejected_by or said and entry.clarity is not None}
 
 
 class Satellites:
@@ -208,24 +231,30 @@ class Satellites:
             ).fetchone()
 
     async def settle(self) -> None:
-        """Wait until every clip has come and the enforced judges have accepted the winner's word,
-        or time is up. They hear one word at a time, that of the speaker that would win just then:
-        a verdict on any other would only hold up the answer."""
+        """Wait until the speakers can be ranked and the word stands, or time is up. The enforced
+        judges hear one clip at a time, the clearest that is here, until they accept one: a verdict
+        on any other would only hold up the answer."""
         loop = asyncio.get_running_loop()
         first = loop.time()
         enforced = self.checker is not None and self.checker.enforced
         while (now := loop.time()) < first + (VERDICT_SECONDS if enforced else CLIP_SECONDS):
             entries = {key: entry for key, entry in self.candidates.items()
-                       if not entry.result.done() and not entry.rejected_by}
-            here = [key for key, entry in entries.items() if entry.wake is None
-                    or not entry.wake.clip_expected or entry.wake.clip_done.is_set()
-                    or now >= first + CLIP_SECONDS and not entry.unjudged]
-            leader = entries.get(rank(entries, here)[0])
-            unjudged = enforced and leader is not None and leader.unjudged
-            if unjudged and not any(entry.unjudged and entry.wake.turn.is_set()
+                       if not entry.result.done()}
+            able = standing(entries)
+            ranked = [key for key, entry in able.items() if entry.wake is None
+                      or not entry.wake.clip_expected or entry.wake.clip_done.is_set()
+                      or entry.clarity is not None
+                      or now >= first + CLIP_SECONDS and not entry.unjudged]
+            leader = able.get(rank(able, ranked)[0])
+            doubtful = (enforced and leader is not None and leader.unjudged
+                        and not any(entry.accepted for entry in entries.values()))
+            if doubtful and not any(entry.unjudged and entry.wake.turn.is_set()
                                     for entry in entries.values()):
-                leader.wake.turn.set()
-            if now >= first + ELECTION_SECONDS and len(here) == len(entries) and not unjudged:
+                here = [key for key, entry in able.items()
+                        if entry.unjudged and entry.wake.clip is not None]
+                if here:
+                    able[rank(able, here)[0]].wake.turn.set()
+            if now >= first + ELECTION_SECONDS and len(ranked) == len(able) and not doubtful:
                 return
             await asyncio.sleep(0.01)
 
@@ -239,11 +268,10 @@ class Satellites:
             return
         with self.store.connect() as db:
             valid = {row[0] for row in db.execute("SELECT id FROM satellite")}
-        eligible = [key for key, entry in candidates.items()
-                    if key in valid and not entry.result.done()]
-        # A word an enforced judge rejected cannot win; another speaker's may.
-        rejected = [key for key in eligible if candidates[key].rejected_by]
-        eligible = [key for key in eligible if key not in rejected]
+        entered = {key: entry for key, entry in candidates.items()
+                   if key in valid and not entry.result.done()}
+        eligible = list(standing(entered))
+        rejected = [key for key in entered if key not in eligible]
         # Dict order is arrival order, so ties favor the first nomination.
         winner, reason = rank(candidates, eligible)
         leader = candidates[winner] if winner is not None else None
@@ -256,7 +284,7 @@ class Satellites:
                 "arrival_ms": round((entry.received_at - first) * 1000),
                 "eligible": key in eligible,
                 **(entry.wake.summary() if entry.wake is not None else {}),
-                **({"rejected_by": entry.rejected_by} if key in rejected else {}),
+                **({"rejected_by": entry.rejected_by} if entry.rejected_by else {}),
             }
             for key, entry in candidates.items()
         ]
@@ -403,8 +431,9 @@ class Satellites:
                     on_over=hold.close)
                 if wake is not None:
                     # The clip holds the room before the word: the first turn starts with its
-                    # background level rather than learning it after the wake sound.
-                    session.levels.extend(wake.background())
+                    # background level rather than learning it after the wake sound. It comes
+                    # ahead of the command, if not before the election is over.
+                    wake.when_heard(lambda: session.levels.extend(wake.background()))
                 await session.run()
         finally:
             if wake is not None:
@@ -444,7 +473,8 @@ class Satellites:
             return
         record = {
             "version": 2, "call": call_id, "speaker": speaker_entity, "word": wake.word,
-            "device": {"average": wake.average, "peak": wake.peak, "cutoff": wake.cutoff},
+            "device": {"average": wake.average, "peak": wake.peak, "cutoff": wake.cutoff,
+                       "clarity": wake.own_clarity},
             "levels": {f"ch{channel}": {"wake_db": round(levels[0], 2),
                                         "background_db": round(levels[1], 2)}
                        for channel, levels in enumerate(wake.levels) if levels is not None},

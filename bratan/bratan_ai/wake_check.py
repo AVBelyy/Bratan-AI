@@ -11,8 +11,8 @@ the word:
 - speech: Silero VAD's highest speech probability in the clip's processed channel.
 
 Each judge is off, in shadow (its verdict is only logged) or enforced (its rejection declines the
-wake word: the speaker returns to idle; so does a clip that was promised and never came). One
-`wake check` line logs the verdicts as soon as they are in; the scores they did not need follow
+wake word, unless another speaker's clip passes; so does a clip that was promised and never came).
+One `wake check` line logs the verdicts as soon as they are in; the scores they did not need follow
 once the call is over, in a `wake record` line with how the election and the call went. With the
 save_wake_clips setting on, every wake word's record, and its clip when one came, is kept as files
 in wake_clips/ for evaluation (scripts/wake_eval.py) until the wake_clip_ttl option.
@@ -28,6 +28,7 @@ import sys
 import wave
 import zipfile
 from array import array
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -87,8 +88,8 @@ def wake_levels(pcm: bytes) -> tuple[float, float] | None:
     return _percentile(levels, 90), _percentile(levels, 10)
 
 
-def _probability(value):
-    if type(value) in (int, float) and 0 <= value <= 1:
+def _number(value, highest=1):
+    if type(value) in (int, float) and 0 <= value <= highest:
         return float(value)
     return None
 
@@ -102,6 +103,7 @@ class WakeWord:
     average: float | None = None  # The device model's sliding average at the detection
     peak: float | None = None  # and its highest probability during the word.
     cutoff: float | None = None
+    own_clarity: float | None = None  # How clearly the device measured that it heard the word
     clip_expected: bool = False
     sound_ms: int = 0  # How long the device's wake sound plays once its word is accepted.
     sizes: list[int] | None = None
@@ -112,6 +114,7 @@ class WakeWord:
     tail_done: asyncio.Event = field(default_factory=asyncio.Event)
     turn: asyncio.Event = field(default_factory=asyncio.Event)  # The judges may hear the clip.
     clip_ms: int | None = None  # When the clip was complete, after the nomination.
+    awaited: Callable | None = None  # Called then
     started: float = field(default_factory=monotonic)
 
     @classmethod
@@ -121,9 +124,9 @@ class WakeWord:
         word = value.get("word")
         sound_ms = value.get("sound_ms")
         return cls(word=word.strip()[:80] if isinstance(word, str) else "",
-                   average=_probability(value.get("average")),
-                   peak=_probability(value.get("peak")),
-                   cutoff=_probability(value.get("cutoff")),
+                   average=_number(value.get("average")), peak=_number(value.get("peak")),
+                   cutoff=_number(value.get("cutoff")),
+                   own_clarity=_number(value.get("clarity"), 200),
                    clip_expected=value.get("clip") is True,
                    sound_ms=sound_ms if type(sound_ms) is int and 0 <= sound_ms <= 3000 else 0)
 
@@ -179,7 +182,16 @@ class WakeWord:
             self.levels = [wake_levels(bytes(channel)) for channel in self.channels]
             self.clip_ms = round((monotonic() - self.started) * 1000)
             self.clip_done.set()
+            if self.awaited is not None:
+                self.awaited()
         return data
+
+    def when_heard(self, callback: Callable) -> None:
+        """Call back once the clip is complete, or now if it is."""
+        if self.clip is not None:
+            callback()
+        else:
+            self.awaited = callback
 
     def add_tail(self, data: bytes) -> None:
         """Keep the start of the command after the clip, to be saved with it."""
@@ -205,7 +217,10 @@ class WakeWord:
     @property
     def clarity(self) -> float | None:
         """How far the word rose over the background on the channel before automatic gain
-        control (Voice PE's second), in dB; the louder and closer, the more."""
+        control (Voice PE's second), in dB; the louder and closer, the more. As the device
+        measured it, or else from the clip, once that is here."""
+        if self.own_clarity is not None:
+            return self.own_clarity
         if not self.levels or self.levels[-1] is None:
             return None
         wake, background = self.levels[-1]
@@ -214,6 +229,8 @@ class WakeWord:
     def summary(self) -> dict:
         """The wake word's measurements, for the election log and the saved record."""
         values = {}
+        if self.own_clarity is not None:
+            values["clarity_db"] = round(self.own_clarity, 1)
         if self.clip is not None:
             values["clip_ms"] = len(self.channels[0]) // BYTES_PER_MS
             values["clip_arrived_ms"] = self.clip_ms
@@ -278,6 +295,12 @@ class WakeCheck:
     def rejected_by(self) -> list[str]:
         """The enforced judges that declined the word."""
         return [name for name, verdict in self.verdicts.items() if verdict.declines]
+
+    @property
+    def accepted(self) -> bool:
+        """Whether an enforced judge accepted the word, and none declined it."""
+        return not self.rejected_by and any(
+            verdict.mode == "enforce" and verdict.accepted for verdict in self.verdicts.values())
 
     def record(self) -> dict:
         return {name: verdict.record() for name, verdict in self.verdicts.items()}
@@ -362,8 +385,15 @@ class WakeChecker:
 
     async def complete(self, wake: WakeWord, result: WakeCheck) -> WakeCheck:
         """The verdicts with the scores they did not need added, for evaluation: the server
-        model's where the device was sure, and Silero's on the second channel."""
-        clip, verdicts = wake.clip, dict(result.verdicts)
+        model's where the device was sure, and Silero's on the second channel. All of them, if
+        the clip came later than an election waits for it."""
+        clip = wake.clip
+        if clip is not None and any(verdict.reason == "no_clip"
+                                    for verdict in result.verdicts.values()):
+            scores = await asyncio.get_running_loop().run_in_executor(
+                self.worker, self.decisive, wake)
+            result = replace(result, verdicts=self.verdicts(wake, scores))
+        verdicts = dict(result.verdicts)
         wanted = []
         if clip is not None and "peak" in verdicts and "server" not in verdicts["peak"].detail:
             wanted.append("server")

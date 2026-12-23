@@ -47,7 +47,13 @@ from .audio import (
     StreamingPlayback,
     announcement_format,
 )
-from .bridge import NATIVE_FOLLOW_UP_SECONDS, BridgeCall, device_detection, heard_wake_word
+from .bridge import (
+    NATIVE_FOLLOW_UP_SECONDS,
+    BridgeCall,
+    device_detection,
+    heard_wake_word,
+    with_clarity,
+)
 
 DOMAIN = "bratan_voice"
 _LOGGER = logging.getLogger(__name__)
@@ -580,6 +586,9 @@ class Binding:
     def device_log(self, message):
         detection = device_detection(message.message)
         if detection is None:
+            if self.heard is not None:
+                logged, word = self.heard
+                self.heard = logged, with_clarity(word, message.message)
             return
         if self.call is not None:
             self.call.device_word(detection)

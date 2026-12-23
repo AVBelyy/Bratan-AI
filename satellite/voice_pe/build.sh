@@ -127,7 +127,7 @@ manifest["model"] = "bratan.tflite"
 (target / "bratan.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
 print(f"Wake word {manifest['wake_word']!r}, cutoff {manifest['micro']['probability_cutoff']}")
 EOF
-cp "$here/bratan-voice-pe.yaml" "$here/bratan_voice_ring.h" "$work/"
+cp "$here/bratan-voice-pe.yaml" "$here"/*.h "$work/"
 config=bratan-voice-pe.yaml
 rm -f "$work/bratan-voice-pe-idf.yaml"
 if [ -n "$idf_version" ]; then

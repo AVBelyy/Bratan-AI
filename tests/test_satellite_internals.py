@@ -554,3 +554,31 @@ def test_a_device_that_sent_its_wake_word_audio_waits_for_the_verdict(integratio
         await binding.task
 
     asyncio.run(scenario())
+
+
+def test_what_the_device_logs_of_its_wake_word_joins_the_call(integration):
+    """Its models' probabilities, then the clarity, then the call: the last word it logged."""
+    module, _ = integration
+    logs = ["Detected 'Stop' with sliding average probability is 0.62 and max probability is 0.75",
+            "Wake word clarity 9.1 dB",
+            "Detected 'Example' with sliding average probability is 0.91 and max probability is "
+            "0.97", "State changed from IDLE to START_MICROPHONE", "Wake word clarity 23.4 dB"]
+
+    async def scenario():
+        study = device()
+        speakers = await attached(module, study, wake_audio=False)
+        endless = SimpleNamespace(ws_connect=lambda url, **options: asyncio.Event().wait())
+        speakers.endpoint = (endless, "wss://127.0.0.1:8102/audio", None)
+        binding = speakers.bindings[STUDY]
+        binding.device_log(SimpleNamespace(message=b"Wake word clarity 50.0 dB"))
+        for line in logs:
+            binding.device_log(SimpleNamespace(message=line.encode()))
+        assert await binding.start("conversation", 0, None, "Example") == 0
+        assert binding.call.wake == {"word": "Example", "average": 0.91, "peak": 0.97,
+                                     "clarity": 23.4}
+        binding.device_log(SimpleNamespace(message=logs[-1].encode()))
+        assert binding.heard is None  # Nothing for the next call.
+        binding.call.stopped.set()
+        await binding.task
+
+    asyncio.run(scenario())

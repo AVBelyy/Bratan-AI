@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -116,6 +117,17 @@ def test_the_release_builds_with_the_esphome_version_its_workflow_names_first(bu
     assert "ref: dev" not in compiled and "/raw/26.11.0/sounds/" in compiled
     assert read(fixtures, "esphome-calls") == (
         "-s firmware_version 26.11.0+bratan compile bratan-voice-pe.yaml\n")
+
+
+def test_the_build_has_every_header_that_the_firmware_includes(build, tmp_path):
+    result, _ = build()
+    assert result.returncode == 0, result.stderr
+    overlay = SCRIPT.with_name("bratan-voice-pe.yaml").read_text()
+    headers = re.findall(r"^    - (\w+\.h)$", overlay, re.MULTILINE)
+    assert len(headers) == 2
+    for name in headers:
+        assert (tmp_path / "cache/build-26.11.0" / name).read_text() == SCRIPT.with_name(
+            name).read_text()
 
 
 def test_another_esphome_release_replaces_the_components_pinned_to_a_commit(build):

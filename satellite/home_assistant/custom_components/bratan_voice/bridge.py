@@ -6,7 +6,7 @@ import logging
 import re
 from base64 import b64decode
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from time import monotonic
 from uuid import uuid4
@@ -48,6 +48,8 @@ HUSH_SECONDS = 2
 DETECTED = re.compile(r"Detected '(?P<word>.+)' with sliding average probability is "
                       r"(?P<average>[0-9.]+) and max probability is (?P<peak>[0-9.]+)")
 VAD_BLOCKED = re.compile(r"Wake word model predicts '(?P<word>.+)', but VAD model doesn't")
+# Bratan's firmware adds how clearly the device heard the word it has just detected.
+CLARITY = re.compile(r"Wake word clarity (?P<clarity>[0-9.]+) dB")
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 VAD_BLOCKED_LOG_SECONDS = 1
 # A device logs its wake word this long or less before it starts the call.
@@ -60,8 +62,8 @@ AUDIO_MESSAGE_BYTES = 7680
 REASON = re.compile(r"[a-z_]{1,40}")
 
 
-def probability(text):
-    """A probability the device logged, such as "0.87", as a number; None if there is none."""
+def number(text):
+    """A number the device logged, such as "0.87"; None if there is none."""
     try:
         return float(text)
     except ValueError:
@@ -76,11 +78,14 @@ class Detection:
     average: str = ""
     peak: str = ""
     vad_blocked: bool = False
+    clarity: str = ""
 
     def fields(self):
         fields = {"word": json.dumps(self.word, ensure_ascii=False)}
         if not self.vad_blocked:
             fields.update(average=self.average, max=self.peak)
+        if self.clarity:
+            fields.update(clarity_db=self.clarity)
         return fields
 
 
@@ -92,6 +97,12 @@ def device_detection(message):
     if match := VAD_BLOCKED.search(line):
         return Detection(match["word"], vad_blocked=True)
     return None
+
+
+def with_clarity(detection, message):
+    """The detection with the clarity that a later line of the device's log tells, if it does."""
+    match = CLARITY.search(message.decode("utf-8", "replace"))
+    return replace(detection, clarity=match["clarity"]) if match else detection
 
 
 def heard_wake_word(heard, phrase):
@@ -156,8 +167,10 @@ class BridgeCall:
         wake = {"speaker": speaker_entity}
         if wake_detection is not None:
             wake.update(wake_detection.fields())
-            self.wake.update(average=probability(wake_detection.average),
-                             peak=probability(wake_detection.peak))
+            self.wake.update(average=number(wake_detection.average),
+                             peak=number(wake_detection.peak))
+            if wake_detection.clarity:
+                self.wake.update(clarity=number(wake_detection.clarity))
         if wake_audio is not None:
             self.wake_clip = WakeClip(wake_audio.audio_bytes, wake_audio.audio_bytes2)
             self.verdict = "pending"

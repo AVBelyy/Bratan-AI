@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from test_satellite_audio import decode_flac
-from test_satellite_bridge import STOP_HEARD, Bratan, logged, marked
+from test_satellite_bridge import STOP_HEARD, WAKE_HEARD, Bratan, marked
 from test_satellite_internals import (
     STUDY,
     TOKENS,
@@ -24,9 +24,6 @@ from test_satellite_internals import (
     integration,  # noqa: F401
     settings,
 )
-
-WAKE_HEARD = logged("Detected 'Example' with sliding average probability is 0.91 and max "
-                    "probability is 0.97")
 
 
 class VoicePE(Client):

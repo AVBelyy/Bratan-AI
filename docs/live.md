@@ -114,9 +114,9 @@ When several speakers hear a wake word, Bratan logs one line for the
 [election](../satellite/README.md#how-a-speaker-is-chosen): `speaker election winner=<call>
 reason=<reason> decided_ms=<n> candidates=[...]`. The reason is `clarity`, `probability`,
 `first_arrival`, `highest_confidence`, `only_candidate` or `no_eligible_candidate`. Each
-candidate shows its speaker, score and arrival, and the clarity of its wake word on each channel
-(`ch0_clarity_db`, `ch1_clarity_db`), or `clip=missing` when its audio came too late. During a
-call, a winner logs `speaker handover` or `speaker skipped … reason=voice_active`.
+candidate shows its speaker, score and arrival, and the clarity of its wake word: as it measured it
+(`clarity_db`) and in its audio (`ch0_clarity_db`, `ch1_clarity_db`), or `clip=missing` before that
+came. During a call, a winner logs `speaker handover` or `speaker skipped … reason=voice_active`.
 
 Each wake word gets a line from the [wake word
 checks](../satellite/README.md#wake-word-checks): `wake check call=<id> speaker=<entity>
@@ -128,18 +128,16 @@ score shows `none/<reason>`; `verify_ms` leaves out the wait for the audio. Afte
 The speaker integration's main events, in the order of a call:
 
 - `wake_received speaker=<entity>`, then `nominated` and `app_ready` (or `skipped`).
-- `wake_clip`: the wake word's level, the background and their difference on each channel
-  (`ch1_clarity_db` and so on).
-- `wake_word_accepted reason=bratan`, `reason=no_verdict` (Bratan didn't answer within 1.6
-  seconds) or `wake_word_rejected`.
+- `wake_clip`: the wake word's level, the background and their difference on each channel.
+- `wake_word_accepted reason=bratan`, `reason=no_verdict` (no answer in time) or
+  `wake_word_rejected`.
 - `mic_backlog_drained`: the audio queued during the wake-up has been sent to Bratan.
 - `clip_published format=flac|wav` and `stream_stall`, for the reply's audio.
 - `microphone_reopened` when the device reopened its microphone itself, or `follow_up_announcement
   reason=native_timeout|playback_failed` when Home Assistant had to.
 - `reply_stopped_on_device word=<word>` when a word the device heard stopped the reply, and
   `reply_cut_short played_ms=… audio_ms=…` when a reply ended early without one.
-- `device_word word=… average=… max=…`: what the device's wake word models heard, taken from its
-  debug log.
+- `device_word word=… average=… max=…`: what the device's wake word models heard, by its debug log.
 - `mic_levels ch0=… ch1=…`: the level of each microphone channel every half second, without the
   audio.
 
