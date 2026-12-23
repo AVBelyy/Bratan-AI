@@ -15,8 +15,7 @@ from . import traces
 BASELINE = (
     # Settings, permissions and spending.
     "CREATE TABLE IF NOT EXISTS setting (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
-    # Unused since control permissions replaced per-device grants; an earlier version of the
-    # app still reads it after a rollback.
+    # Dropped by unused_grants().
     "CREATE TABLE IF NOT EXISTS write_grant (identity TEXT PRIMARY KEY)",
     """CREATE TABLE IF NOT EXISTS control_permission (
         domain TEXT NOT NULL, area TEXT NOT NULL, mode TEXT NOT NULL,
@@ -291,8 +290,14 @@ def provider_prices(db) -> None:
                     model, datetime.now(UTC).isoformat(timespec="seconds")))
 
 
+def unused_grants(db) -> None:
+    """Control permissions replaced the per-device grants long ago."""
+    db.execute("DROP TABLE IF EXISTS write_grant")
+
+
 MIGRATIONS = (baseline, trace_blobs, thread_spending, openai_prices, turn_spending,
-              review_observations, voice_reserves, former_default_prompts, provider_prices)
+              review_observations, voice_reserves, former_default_prompts, provider_prices,
+              unused_grants)
 
 
 def migrate(db) -> int:

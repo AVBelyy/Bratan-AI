@@ -132,7 +132,9 @@ REMINDER_TOOLS = (
 )
 LATE = timedelta(minutes=2)  # A later push shows the time it was due.
 STALE = timedelta(hours=1)  # Too late to say aloud: the phone gets it instead.
-SPEAKER_WAIT = 120  # How long a reminder waits for a speaker that is in a conversation.
+# How long a reminder waits for a speaker that is in a conversation before it goes to the phone.
+# Most conversations are over by then.
+SPEAKER_WAIT = 60
 CALLBACK_SECONDS = 20  # The speaker integration opens its call to Bratan within this time.
 # Pushes keep trying through a Home Assistant Core restart, which takes a minute or two.
 PUSH_ATTEMPTS = 6

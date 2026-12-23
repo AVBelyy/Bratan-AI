@@ -119,7 +119,7 @@ talking, so its reminders go to the only person with a phone, or Bratan asks who
 A speaker says the reminder instead when you name its room ("remind me in the study…") or ask
 for "the speaker". When it's due, the speaker chimes, says it and listens, so you can postpone it
 (by 10 minutes unless you name a time), mark it done or cancel it; the phone gets a quiet push as
-a record. If the reminder is over an hour late, the speaker is offline or busy for two minutes,
+a record. If the reminder is over an hour late, the speaker is offline or busy for a minute,
 the recipient is away, or speech fails, the phone gets a push with sound instead.
 
 The **Reminders** page lists upcoming reminders, which you can cancel, and the last 7 days'

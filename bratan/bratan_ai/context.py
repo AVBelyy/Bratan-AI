@@ -3,6 +3,7 @@
 import hashlib
 import json
 from datetime import UTC, datetime, tzinfo
+from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .controls import capabilities
@@ -39,6 +40,7 @@ def entity_handle(entity):
     return identity_handle(entity.identity)
 
 
+@lru_cache(maxsize=20_000)  # Every search and home change goes through the whole home.
 def identity_handle(identity):
     return "entity_" + hashlib.sha256(identity.encode()).hexdigest()[:20]
 

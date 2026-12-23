@@ -82,3 +82,10 @@ def test_a_change_dispatching_when_the_app_stopped_is_uncertain_once(tmp_path):
     assert observations(store) == [("review:review", "t1", result)]
     Journal(Store(tmp_path))
     assert len(observations(store)) == 1
+
+
+def test_the_unused_grants_table_is_dropped(tmp_path):
+    with closing(earlier(tmp_path, schema.unused_grants)) as db, db:
+        db.execute("INSERT INTO write_grant VALUES ('lamp')")
+    with Store(tmp_path).connect() as db:
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='write_grant'").fetchone() is None

@@ -14,7 +14,7 @@ from bratan_ai.store import Store, charged_to
 from bratan_ai.voice import VoiceConversation, VoiceTurn
 from bratan_ai.web import create_app
 from openai_prices import price
-from starlette.websockets import WebSocketState
+from starlette.websockets import WebSocket, WebSocketState
 from test_app import HTTP
 from test_consent import Home
 from test_protocol import FakeSocket
@@ -325,6 +325,24 @@ def test_backend_exception_reports_terminal_result_and_next_turn_keeps_request(t
     asyncio.run(scenario())
 
 
+def test_an_answer_outlives_the_page_that_asked_for_it(tmp_path):
+    """Starlette refuses every send after the one that found the connection closed."""
+    async def closed(message):
+        raise OSError
+
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            page = WebSocket({"type": "websocket"}, None, closed)
+            page.client_state = page.application_state = WebSocketState.CONNECTED
+            thread = runtime.journal.create("reader")["id"]
+            session = VoiceConversation(page, runtime, "reader", thread_id=thread, debug=True)
+            await spoken_turn(session, "How are you?")
+            [turn] = runtime.journal.page(thread, "reader")["turns"]
+            assert turn["status"] == "complete" and "failed" not in turn["response"]
+
+    asyncio.run(scenario())
 
 
 def test_home_changes_and_the_reply_do_not_wait_for_a_turns_traces(tmp_path):

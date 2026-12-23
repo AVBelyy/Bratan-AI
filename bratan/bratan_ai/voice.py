@@ -109,7 +109,8 @@ class VoiceConversation:
 
     async def send(self, kind: str, value=None, **extra) -> None:
         if self.browser is not None and self.browser.client_state == WebSocketState.CONNECTED:
-            with suppress(WebSocketDisconnect, OSError):
+            # Starlette raises RuntimeError once an earlier send found the connection closed.
+            with suppress(WebSocketDisconnect, OSError, RuntimeError):
                 await self.browser.send_json({"type": kind, "value": value, **extra})
 
     def begin(self, work: VoiceTurn) -> SpokenTurn:
