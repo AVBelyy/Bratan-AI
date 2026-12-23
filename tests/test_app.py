@@ -223,6 +223,9 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
                 )))[0], 403)
 
                 ingress = HTTP(app, SUPERVISOR_PEER)
+                # The Supervisor's watchdog has no user and learns only that the app answers.
+                self.assertEqual(await ingress.request("/health"), (204, b""))
+                self.assertEqual((await HTTP(app).request("/health"))[0], 403)
                 self.assertEqual((await ingress.request("/api/status"))[0], 403)
                 self.assertEqual((await ingress.request("/api/status", headers=(
                     (b"x-remote-user-id", b"fixture-guest"),

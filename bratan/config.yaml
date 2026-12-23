@@ -10,6 +10,7 @@ ingress_port: 8099
 panel_icon: mdi:message-processing-outline
 panel_title: Братан AI
 panel_admin: true
+watchdog: http://[HOST]:[PORT:8099]/health
 homeassistant_api: true
 init: false
 startup: application

@@ -17,8 +17,8 @@ through [MCP](#home-assistant-mcp), raw history in [history analysis](history.md
 
 ## First start
 
-1. Start the app and open its **Web UI** (administrators only). **Devices → Inventory** fills in
-   by itself, even before you add an OpenAI key.
+1. Start the app and turn on **Watchdog** on its page: Home Assistant restarts it if it hangs.
+   Open its **Web UI** (administrators only): **Devices → Inventory** fills in by itself.
 2. In **Settings → Models & keys**, save your OpenAI API key. The same page picks the models, reasoning
    effort, reply limit and prompt cache time. For speech, choose the STT and TTS providers independently:
    - ElevenLabs STT: create a restricted API key with Speech to Text access, save it in the
@@ -26,8 +26,7 @@ through [MCP](#home-assistant-mcp), raw history in [history analysis](history.md
    - Inworld TTS: in Manage → API Keys, create a Standard key (no Voice or Router write
      permissions needed), copy its Base64 credential as-is, save it in the Inworld key panel
      and choose Inworld with model ID `inworld-tts-2` and a voice ID such as `Lev`.
-   - Keep the OpenAI fallback toggles enabled for reliability. Both OpenAI speech model IDs
-     and its reply voice remain saved when another provider is selected.
+   - Keep the OpenAI fallback toggles on for reliability.
    - Credentials are encrypted at rest; configured tariff changes apply to future calls.
 3. Add an OpenAI Admin key there too, so that **Usage** shows what OpenAI charged. An
    organization owner creates it on the OpenAI platform under **Settings → Organization → Admin

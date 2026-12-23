@@ -86,7 +86,10 @@ class IngressGuard:
             trusted = peer == SUPERVISOR_PEER
             user = headers.get("x-remote-user-id")
 
-        if not trusted or not user:
+        if trusted and not user and scope["path"] == "/health":
+            # The Supervisor's watchdog restarts an app that stops answering (config.yaml).
+            response = Response(status_code=204)
+        elif not trusted or not user:
             response = JSONResponse({"error": "Use Home Assistant ingress to open Братан AI."}, 403)
         elif scope["method"] not in {"GET", "HEAD"} and (
             headers.get("x-bratan-request") != "1"
