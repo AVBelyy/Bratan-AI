@@ -74,10 +74,11 @@ class Home(HomeBase):
     async def discovery_profile(self):
         return DiscoveryProfile(await self.catalog())
 
-    async def _change(self, entity, target, allowed):
+    async def _change(self, changes, allowed):
+        [(_, target)] = changes
         assert allowed()
         self.power = replace(self.power, state=target)
-        return {"outcome": "verified", "state": target}
+        return [{"outcome": "verified", "state": target}]
 
 
 def tools_for(tmp_path, judge, text="Show a new frame; I permit turning on the camera."):
@@ -156,6 +157,22 @@ def test_bound_template_camera_accepts_independent_consent_and_saves_evidence(tm
         assert "input_image" in json.dumps(context)
         with pytest.raises(AppError):
             reopened.claim_review(page["reviews"][0]["id"], "reader", True)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("outcome", ["sent", "unknown", "blocked"])
+def test_a_frame_shows_what_the_cameras_switch_has_not_confirmed_yet(tmp_path, outcome):
+    async def scenario():
+        tools, home, _ = tools_for(tmp_path, Judge())
+        home.change = AsyncMock(return_value=[{"outcome": outcome, "state": "off"}])
+        asked = tools.run("request_camera", {"handle": entity_handle(home.camera)})
+        if outcome == "sent":
+            assert (await asked)["outcome"] == "captured"
+        else:
+            with pytest.raises(AppError, match="could not verify that the camera turned on"):
+                await asked
+        assert home.snapshot.await_count == (outcome == "sent")
 
     asyncio.run(scenario())
 

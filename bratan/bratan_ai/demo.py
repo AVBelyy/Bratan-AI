@@ -19,13 +19,13 @@ class DemoHome(HomeBase):
     async def catalog(self):
         return [self.temperature, self.lamp]
 
-    async def change(self, entity, desired, is_allowed):
+    async def change(self, changes, is_allowed):
         if not is_allowed():
             raise AppError("Write access to this device was revoked.", 403)
-        if self.lamp.state == desired:
-            return {"outcome": "already_set", "state": desired}
+        [(_, desired)] = changes  # The lamp is the only device that changes.
+        outcome = "already_set" if self.lamp.state == desired else "verified"
         self.lamp = replace(self.lamp, state=desired)
-        return {"outcome": "verified", "state": desired}
+        return [{"outcome": outcome, "state": desired}]
 
 
 

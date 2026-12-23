@@ -94,8 +94,9 @@ spoke), `first_onset_ms` (from `ready` to the first speech), the speech check's 
 Speaker calls without an `answered` or `stopped` turn point to false wakes.
 
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
-the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time;
-`agent_rerouted`, a round that went over HTTP because OpenAI's WebSocket did not answer;
+the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time
+and, for a change, how many devices were `late` to confirm it; `agent_rerouted`, a round that
+went over HTTP because OpenAI's WebSocket did not answer;
 `agent_draft`, whether an answer prepared during a change was `used`, `dropped` or `failed`;
 `stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_fallback`, `provider_blocked` and
 `tts_failed_midstream`; `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.

@@ -33,7 +33,8 @@ def lamp(suffix="desk", name="Desk lamp", **fields):
 class Home(HomeBase):
     def __init__(self, *entities):
         self.entities = list(entities)
-        self.change = AsyncMock(return_value={"outcome": "verified", "state": "on"})
+        self.change = AsyncMock(side_effect=lambda changes, _: [
+            {"outcome": "verified", "state": "on"} for _ in changes])
         self.read = AsyncMock(
             side_effect=lambda e: next(x for x in self.entities if x.identity == e.identity)
         )
@@ -233,7 +234,7 @@ def test_specific_lamp_never_expands_to_room_and_power_preserves_brightness(tmp_
         result = await tools.run("control_home", plan(desk))
         assert len(result["applied"]) == 1
         home.change.assert_awaited_once()
-        assert home.change.await_args.args[:2] == (desk, "on")
+        assert home.change.await_args.args[0] == [(desk, "on")]
         assert "control_home" not in tools.allowed()
 
     asyncio.run(scenario())
@@ -253,7 +254,7 @@ def test_control_uses_only_the_requested_property(tmp_path, action, value, desir
         await HomeTools(home, Store(tmp_path), "reader").run(
             "control_home", plan(item, action, value)
         )
-        assert home.change.await_args.args[1] == desired
+        assert home.change.await_args.args[0] == [(item, desired)]
 
     asyncio.run(scenario())
 
@@ -347,7 +348,8 @@ def test_confirm_rechecks_permissions_and_freezes_group_targets(tmp_path):
         other = lamp("other")
         home.entities = [desk, other, replace(group, members=(other.id,))]
         await change_batch(home, store, tools.proposal.batch, confirmed=True)
-        assert home.change.await_args.args[0].identity == desk.identity
+        assert [entity.identity for entity, _ in home.change.await_args.args[0]] == [
+            desk.identity]
         assert len(tools.proposal.batch) == 1
 
     asyncio.run(scenario())

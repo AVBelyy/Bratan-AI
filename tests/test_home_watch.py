@@ -2,10 +2,9 @@ import asyncio
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
-from bratan_ai.assistant import change_batch
 from bratan_ai.entities import entity_from_state
 from bratan_ai.errors import AppError
-from bratan_ai.home import HomeAssistant, HomeBase
+from bratan_ai.home import HomeAssistant
 from bratan_ai.inventory import Inventory
 from bratan_ai.store import Store
 
@@ -162,100 +161,6 @@ def test_reading_one_entity_keeps_every_inventory_override(tmp_path):
         home.stop()
 
     asyncio.run(scenario())
-
-
-def watched_lamp():
-    home = HomeAssistant("fixture")
-    entry = {"id": "lamp-id", "entity_id": "light.example_lamp"}
-    state = lamp("off", "10:00:01")
-    state["attributes"]["supported_color_modes"] = ["onoff"]
-    home._services, home._watching = SERVICES, True
-    home._states, home._registry = {"light.example_lamp": state}, {"light.example_lamp": entry}
-    item = entity_from_state(state, entry, services=SERVICES)
-    home.read = AsyncMock(return_value=item)
-    return home, item, entry
-
-
-def test_a_watched_change_is_verified_by_its_state_event():
-    async def scenario():
-        home, item, entry = watched_lamp()
-        commands = []
-
-        async def call(_ws, _id, command, **fields):
-            commands.append(command)
-            if command == "config/entity_registry/get":
-                return entry
-            assert command == "call_service"
-            # Home Assistant reports the new state a moment after it accepts the call.
-            asyncio.get_running_loop().call_later(0.05, home.apply_state_event, {
-                "entity_id": "light.example_lamp", "new_state": lamp("on", "10:00:02"),
-            })
-            return {}
-
-        home.socket, home.call = socket, call
-        assert await home.change(item, "on", lambda: True) == {"outcome": "verified", "state": "on"}
-        assert commands == ["config/entity_registry/get", "call_service"]
-        assert not home._waiters
-        home.stop()
-
-    asyncio.run(scenario())
-
-
-def test_without_a_state_event_the_change_reads_home_assistant_once():
-    async def scenario():
-        home, item, entry = watched_lamp()
-        home.REPORT_SECONDS = 0.05
-        commands = []
-
-        async def call(_ws, _id, command, **fields):
-            commands.append(command)
-            if command == "config/entity_registry/get":
-                return entry
-            if command == "get_states":
-                return [lamp("on", "10:00:02")]
-            return {}
-
-        home.socket, home.call = socket, call
-        assert await home.change(item, "on", lambda: True) == {"outcome": "verified", "state": "on"}
-        assert commands == ["config/entity_registry/get", "call_service", "get_states",
-                            "config/entity_registry/get"]
-        home.stop()
-
-    asyncio.run(scenario())
-
-
-def test_a_plan_changes_devices_at_once_and_each_device_in_order(tmp_path):
-    def light(entity_id, key):
-        return entity_from_state({"entity_id": entity_id, "state": "off", "attributes": {
-            "friendly_name": key, "supported_color_modes": ["brightness"],
-        }}, {"id": key}, services=SERVICES)
-
-    desk, ceiling = light("light.example_desk", "desk"), light("light.example_ceiling", "ceiling")
-    dim = {"action": "brightness", "value": 40}
-    log = []
-
-    class Home(HomeBase):
-        watching = True
-        refresh = AsyncMock()
-
-        async def catalog(self):
-            return [desk, ceiling]
-
-        async def change(self, entity, desired, is_allowed):
-            log.append(("start", entity.identity, str(desired)))
-            await asyncio.sleep(0.01)
-            log.append(("end", entity.identity, str(desired)))
-            return {"outcome": "verified", "state": "on"}
-
-    home = Home()
-    changes = asyncio.run(change_batch(home, Store(tmp_path),
-                                       [(desk, "on"), (ceiling, "on"), (desk, dim)]))
-    home.refresh.assert_awaited_once_with(force=False)
-    assert [(change["name"], change["outcome"]) for change in changes] == [
-        ("desk", "verified"), ("ceiling", "verified"), ("desk", "verified"),
-    ]
-    assert log.index(("start", "ceiling", "on")) < log.index(("end", "desk", "on"))
-    assert log.index(("end", "desk", "on")) < log.index(("start", "desk", str(dim)))
 
 
 def test_a_confirmed_administrator_is_trusted_for_a_while():

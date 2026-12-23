@@ -318,7 +318,8 @@ function batchResult(changes) {
   const counts = changes.filter((item) => ["verified", "already_set", "moving"].includes(item.outcome)).length;
   return counts + " of " + changes.length + " devices acknowledged. " +
     changes.filter((item) => !["verified", "already_set", "moving"].includes(item.outcome))
-      .map((item) => describeChange(item) + " (" + (item.reason ?? "unverified") + ")").join("; ");
+      .map((item) => describeChange(item) + " (" + (item.reason ??
+        (item.outcome === "sent" ? "not confirmed yet" : "unverified")) + ")").join("; ");
 }
 
 function addReview(review, target = el("messages")) {

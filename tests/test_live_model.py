@@ -89,14 +89,15 @@ class SyntheticHome(HomeBase):
         self.reads.append(entity.identity)
         return next(e for e in self.entities if e.identity == entity.identity)
 
-    async def change(self, entity, desired, is_allowed):
-        if not is_allowed():
-            return {"outcome": "blocked"}
-        self.changes.append((entity.identity, desired))
-        state = desired if isinstance(desired, str) else "on"
-        self.entities = [replace(e, state=state) if e.identity == entity.identity else e
-                         for e in self.entities]
-        return {"outcome": "verified", "state": state, "synthetic": True}
+    async def change(self, changes, is_allowed):
+        assert is_allowed()
+        self.changes += [(entity.identity, desired) for entity, desired in changes]
+        states = {entity.identity: desired if isinstance(desired, str) else "on"
+                  for entity, desired in changes}
+        self.entities = [replace(entity, state=states.get(entity.identity, entity.state))
+                         for entity in self.entities]
+        return [{"outcome": "verified", "state": state, "synthetic": True}
+                for state in states.values()]
 
 
 class Household:

@@ -84,8 +84,9 @@ services, entity metadata and supported features, never from words in its name. 
 the handles that can change, unless the home has more than 512 of them; either way, the backend
 checks every handle exactly.
 
-After a change, Bratan reads the device back and checks the exact value, such as the brightness,
-not just whether it is on. A moving cover is reported as moving.
+After a change, Bratan waits until Home Assistant shows the exact value, such as the brightness,
+not just that the device is on. A moving cover is reported as moving, and a device that still
+shows nothing after Home Assistant has carried out its command as not confirmed yet.
 
 When the target is unclear, the model calls `control_home` without targets. Nothing runs: Bratan
 keeps the plan, the model asks which device, and a short answer in the next turn completes it.

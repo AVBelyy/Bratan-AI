@@ -138,10 +138,9 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
     async def socket(self, timeout: int = 10, maximum: int = 16 * 1024 * 1024):
         try:
             async with asyncio.timeout(timeout):
-                async with connect(
-                    CORE_SOCKET, proxy=None, open_timeout=5, close_timeout=1,
-                    max_size=maximum,
-                ) as ws:
+                ws = await connect(CORE_SOCKET, proxy=None, open_timeout=5, close_timeout=1,
+                                   max_size=maximum)
+                try:
                     greeting = json.loads(await ws.recv())
                     if greeting.get("type") != "auth_required":
                         raise AppError("Home Assistant authentication is unavailable.", 503)
@@ -149,6 +148,8 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
                     if json.loads(await ws.recv()).get("type") != "auth_ok":
                         raise AppError("Home Assistant authentication failed.", 503)
                     yield ws
+                finally:  # Nobody has to wait for Home Assistant to agree.
+                    self.background(ws.close())
         except (OSError, TimeoutError, WebSocketException, ValueError) as error:
             raise AppError("Home Assistant is temporarily unavailable.", 503) from error
 

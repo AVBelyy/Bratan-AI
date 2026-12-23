@@ -118,29 +118,9 @@ async def change_batch(home, store, batch, *, confirmed=False, message_approved=
     )
     if control_mode(store, fresh, catalog)[0] not in allowed:
         raise AppError("Home control permissions changed. Ask for the action again.", 403)
-    changes = [None] * len(fresh)
-
-    async def dispatch(indexes):
-        for index in indexes:
-            entity, target = fresh[index]
-            try:
-                result = await home.change(
-                    entity,
-                    target,
-                    lambda entity=entity, target=target: (
-                        control_mode(store, ((entity, target),), catalog)[0] in allowed
-                    ),
-                )
-            except AppError as error:
-                result = {"outcome": "blocked", "reason": str(error)}
-            changes[index] = change_report(entity, target, result)
-
-    # The whole plan is valid, so devices change at once; one device's changes keep their order.
-    devices = {}
-    for index, (entity, _) in enumerate(fresh):
-        devices.setdefault(entity.identity, []).append(index)
-    await asyncio.gather(*(dispatch(indexes) for indexes in devices.values()))
-    return changes
+    results = await home.change(fresh, lambda: control_mode(store, fresh, catalog)[0] in allowed)
+    return [change_report(entity, desired, result)
+            for (entity, desired), result in zip(fresh, results, strict=True)]
 
 
 def device_count(arguments, result) -> int:
@@ -204,7 +184,8 @@ async def capture_camera_frame(home, store, camera, power, *, message_approved=F
                 message_approved=message_approved,
             )
         )[0]
-        if result["outcome"] not in {"verified", "already_set"}:
+        # A frame proves that a camera is on whose switch has not confirmed it yet.
+        if result["outcome"] not in {"verified", "already_set", "sent"}:
             raise AppError("Home Assistant could not verify that the camera turned on.", 409)
     for attempt in range(3 if switch else 1):
         if attempt:
@@ -637,8 +618,9 @@ class HomeTools:
         finally:
             if aside is not None:
                 aside.end()
+            late = sum(change["outcome"] == "sent" for change in result.get("applied", ()))
             log_step("tool", name=diagnostic_token(name), outcome=outcome or "ok",
-                     devices=device_count(arguments, result),
+                     devices=device_count(arguments, result), **({"late": late} if late else {}),
                      ms=round((time.monotonic() - started) * 1000))
         if name not in {"recall_context", "web_search"} | MAPS_NAMES:
             self.observe(name, arguments, result)

@@ -3,6 +3,7 @@ import inspect
 import logging
 import re
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from bratan_ai.assistant import HomeTools
@@ -46,6 +47,8 @@ def test_the_log_names_each_tool_with_its_devices_and_time_but_not_its_content(t
                     actions=(("on", "turn_on"), ("off", "turn_off")))
              for entity in ("light.example_a", "light.example_b")]
     tools = HomeTools(Home(*lamps), Store(tmp_path), "reader")
+    tools.home.change = AsyncMock(return_value=[{"outcome": "verified", "state": "on"},
+                                                {"outcome": "sent", "state": "off"}])
     tools.store.save_control_permission("light", "", "allow")
     both = plan(lamps[0])
     both["changes"] += plan(lamps[1])["changes"]
@@ -62,6 +65,6 @@ def test_the_log_names_each_tool_with_its_devices_and_time_but_not_its_content(t
         asyncio.run(scenario())
     lines = [re.sub(r"ms=\d+$", "ms=", record.getMessage()) for record in caplog.records]
     assert lines == ["model event=tool name=control_home outcome=failed devices=0 ms=",
-                     "model event=tool name=control_home outcome=ok devices=2 ms=",
+                     "model event=tool name=control_home outcome=ok devices=2 late=1 ms=",
                      "model event=tool name=read_home outcome=ok devices=1 ms=",
                      "model event=tool name=web_search outcome=error devices=0 ms="]

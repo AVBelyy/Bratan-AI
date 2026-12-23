@@ -12,7 +12,8 @@ from bratan_ai import voice_session
 from bratan_ai.errors import AppError
 from bratan_ai.satellite import Satellites
 from bratan_ai.tools import REGISTRY
-from test_drafts import Core, Model, Voices, change, heard, lamp, saved_turn, spoken_call
+from core_socket import Core, lamp
+from test_drafts import Model, Voices, change, heard, saved_turn, spoken_call
 from test_drafts import call as asks
 from test_google_maps import KEY, SEARCH, FixtureMaps
 from test_speaker import logged, wait_for

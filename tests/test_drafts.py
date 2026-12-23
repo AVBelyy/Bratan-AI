@@ -7,106 +7,20 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from math import inf
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from bratan_ai.assistant import ONE_REQUEST, ROUNDS, HomeTools, entity_handle, reply
 from bratan_ai.errors import AppError
-from bratan_ai.home import HomeAssistant
 from bratan_ai.home_control import NOT_SENT
 from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.provider import DebugFrame, ModelResult, RoundTiming
 from bratan_ai.speech import Notice
 from bratan_ai.store import Store
 from bratan_ai.voice_session import VoiceSession
+from core_socket import SERVICES, Core, device, lamp, shade
 from test_speaker import SpeakerSocket, configure, logged, services, session_app, wait_for
-
-SERVICES = {
-    "light": {"turn_on": {}, "turn_off": {}}, "switch": {"turn_on": {}, "turn_off": {}},
-    "fan": {"turn_on": {}, "turn_off": {}, "set_percentage": {}},
-    "climate": {"turn_on": {}, "turn_off": {}}, "select": {"select_option": {}},
-    "cover": {"open_cover": {}, "close_cover": {}, "set_cover_position": {}},
-    "valve": {"open_valve": {}, "close_valve": {}},
-}
-MOTION = {"open_cover": "opening", "close_cover": "closing", "open_valve": "opening",
-          "close_valve": "closing"}
-
-
-def device(domain, name, state, **attributes):
-    return {"entity_id": f"{domain}.example_{name}", "state": state, "last_updated": "0000",
-            "attributes": {"friendly_name": f"Example {name}", **attributes}}
-
-
-def lamp(state="off", name="lamp", **attributes):
-    return device("light", name, state, supported_color_modes=["brightness"], **attributes)
-
-
-def shade(state, position=None, name="shade"):
-    known = {} if position is None else {"current_position": position}
-    return device("cover", name, state, supported_features=7, **known)
-
-
-class Core:
-    """Home Assistant behind a HomeAssistant that hears its events. A device shows what it was told
-    once `ready` is set, or what `reports` has for it: a state, or None for nothing at all."""
-
-    def __init__(self, *rows, reports=None):
-        self.sent, self.reports, self.ready = [], reports or {}, asyncio.Event()
-        self.ready.set()
-        self.home = home = HomeAssistant("fixture")
-        home.REPORT_SECONDS = 0.05
-        home._states = {row["entity_id"]: row for row in rows}
-        home._registry = {key: {"id": key.partition(".")[2], "entity_id": key}
-                          for key in home._states}
-        home._identities = {row["id"]: key for key, row in home._registry.items()}
-        home._services = SERVICES
-        home._watching, home._fresh = True, 1.0
-        home._dashboard_known, home._dashboard_due = True, inf
-        home.socket, home.call = self.socket, self.call
-
-    @asynccontextmanager
-    async def socket(self, **_):
-        yield None
-
-    async def call(self, _ws, _number, command, *, entity_id=None, service=None, target=None,
-                   service_data=None, **_):
-        if command == "config/entity_registry/get":
-            return self.home._registry[entity_id]
-        if command == "get_states":
-            return list(self.home._states.values())
-        assert command == "call_service"
-        entity_id = target["entity_id"]
-        self.sent.append((entity_id, service, service_data or {}))
-        await self.ready.wait()
-        row = self.home._states[entity_id]
-        self.show(entity_id, self.reports[entity_id] if entity_id in self.reports
-                  else self.obeyed(row, service, service_data or {}))
-
-    @staticmethod
-    def obeyed(row, service, data):
-        if service == "select_option":
-            return data["option"]
-        if service == "set_cover_position":
-            higher = data["position"] > row["attributes"].get("current_position", 0)
-            return "opening" if higher else "closing"
-        if service == "set_percentage":
-            return "on" if data["percentage"] else "off", {"percentage": data["percentage"]}
-        if "brightness_pct" in data:
-            level = data["brightness_pct"]
-            return "on" if level else "off", {"brightness": round(level * 2.55)}
-        return MOTION.get(service) or service.removeprefix("turn_")
-
-    def show(self, entity_id, state):
-        """The device reports a state, as (state, changed attributes) or the state alone."""
-        if state is None:
-            return
-        state, changed = state if isinstance(state, tuple) else (state, {})
-        old = self.home._states[entity_id]
-        self.home.apply_state_event({"entity_id": entity_id, "new_state": {
-            **old, "state": state, "last_updated": f"{int(old['last_updated']) + 1:04}",
-            "attributes": {**old["attributes"], **changed}}})
 
 
 def call(name, call_id="call-1", **arguments):
@@ -233,10 +147,8 @@ OBEDIENT = {
 
 
 async def real_change(core, item, desired):
-    try:
-        return await core.home.change(item, desired, lambda: True)
-    except AppError as error:
-        return {"outcome": "blocked", "reason": str(error)}
+    [result] = await core.home.change([(item, desired)], lambda: True)
+    return result
 
 
 @pytest.mark.parametrize(("row", "desired", "outcome", "state"), OBEDIENT.values(), ids=OBEDIENT)
@@ -287,7 +199,7 @@ def test_nothing_is_expected_of_a_device_that_leaves_it_open():
 @pytest.mark.parametrize(("report", "result"), [
     ("opening", {"outcome": "moving", "state": "opening"}),
     ("open", {"outcome": "verified", "state": "open"}),
-    (None, {"outcome": "unknown", "state": None}),
+    (None, {"outcome": "sent", "state": "closing"}),
 ])
 def test_a_shade_still_moving_the_other_way_is_no_report_of_the_change(report, result):
     """Asked to open while it closed, a shade was reported as "moving, closing" (December 18)."""
@@ -295,7 +207,7 @@ def test_a_shade_still_moving_the_other_way_is_no_report_of_the_change(report, r
         row = shade("closing", 70)
         core = Core(row, reports={row["entity_id"]: report})
         [item] = await core.home.catalog()
-        assert await core.home.change(item, "open", lambda: True) == result
+        assert await real_change(core, item, "open") == result
         core.home.stop()
 
     asyncio.run(scenario())
@@ -366,13 +278,13 @@ def test_a_draft_falls_when_a_device_reports_something_else(tmp_path, caplog, re
         core = Core(good, bad, reports={bad["entity_id"]: report})
         ahead, model = Ahead(), Model(change(([good, bad], "turn_off", None)))
         text, frames = await answered(model, tools_for(tmp_path, core), debug=True, ahead=ahead)
-        real = "Example good verified off; Example bad unknown None."
+        real = "Example good verified off; Example bad sent " + (report or "on") + "."
         assert text == real  # Only what is true comes as the answer.
         assert ahead.heard == ["Example good verified off; Example bad verified off.", "<end>",
                                "<drop>"]
         drafted, final = model.requests[1:]
         assert drafted.items[:-1] == final.items[:-1] and drafted.allowed == final.allowed
-        assert "unknown" in final.items[-1]["output"]
+        assert '"sent"' in final.items[-1]["output"]
         [note] = [frame["data"] for frame in frames
                   if frame["label"] == "Answer drafted during the change"]
         assert note["outcome"] == "dropped" and note["text"] == ahead.heard[0]
@@ -751,7 +663,7 @@ def test_a_draft_that_falls_is_never_heard(tmp_path, caplog):
             await wait_for(lambda: drafted(call) and call.voices[0].closed)
             core.ready.set()
             await call.socket.event("audio_end")
-            real = "Example lamp unknown None."
+            real = "Example lamp sent on."
             assert heard(call.socket) == real
             assert [voice.said for voice in call.voices] == [["Example lamp verified off."], [real]]
             assert call.socket.kinds().count("audio_end") == 1
@@ -790,7 +702,7 @@ def test_a_draft_still_being_written_when_the_devices_report_is_said_once(tmp_pa
                 rest.set()
             await call.socket.event("audio_end")
             assert heard(call.socket) == (first + "Good night." if report
-                                          else "Example lamp unknown None.")
+                                          else "Example lamp sent on.")
             call.socket.put(command="playback_finished")
             call.socket.put(command="listen")
             await wait_for(lambda: call.speaker.phase == "listening")
@@ -823,7 +735,7 @@ def test_words_that_are_already_being_said_are_followed_only_by_what_stands(tmp_
             await asyncio.sleep(0.02)
             core.ready.set()
             await call.socket.event("audio_end")
-            assert heard(call.socket) == "Turning it off now. Example lamp unknown None."
+            assert heard(call.socket) == "Turning it off now. Example lamp sent on."
             assert len(call.voices) == 1
             call.socket.put(command="playback_finished")
             call.socket.put(command="listen")
@@ -868,7 +780,7 @@ def test_a_reply_stopped_during_the_change_is_saved_and_said_no_more(tmp_path, r
             assert not call.socket.audio
             assert sum(bool(voice.said) for voice in call.voices) == 1
             assert saved_turn(call.runtime)["response"] == (
-                "Example lamp verified off." if report else "Example lamp unknown None.")
+                "Example lamp verified off." if report else "Example lamp sent on.")
 
     asyncio.run(scenario())
 
