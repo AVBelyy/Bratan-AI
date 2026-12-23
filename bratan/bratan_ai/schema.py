@@ -160,7 +160,9 @@ def trace_blobs(db) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS trace_event_created ON trace_event(created)")
     rows = db.execute("SELECT id, created, payload FROM trace_event ORDER BY id").fetchall()
     for identifier, created, payload in rows:
-        packed = json.dumps(traces.pack(db, json.loads(payload), created), ensure_ascii=False)
+        blobs = {}
+        packed = json.dumps(traces.pack(blobs, json.loads(payload)), ensure_ascii=False)
+        traces.save(db, blobs, created)
         if len(packed) < len(payload):
             db.execute("UPDATE trace_event SET payload=? WHERE id=?", (packed, identifier))
 

@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import threading
 import wave
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -324,6 +325,41 @@ def test_backend_exception_reports_terminal_result_and_next_turn_keeps_request(t
     asyncio.run(scenario())
 
 
+
+
+def test_home_changes_and_the_reply_do_not_wait_for_a_turns_traces(tmp_path):
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            thread = runtime.journal.create("reader")["id"]
+            session = VoiceConversation(browser(), runtime, "reader", thread_id=thread)
+            turn = session.begin(VoiceTurn(text="Turn on the light"))
+            save, disk = runtime.journal.append_traces, threading.Event()
+
+            def slow_disk(*args):
+                assert disk.wait(5)
+                save(*args)
+
+            with patch.object(runtime.journal, "append_traces", slow_disk):
+                await session.capture(turn, {"label": "first"})
+                await session.capture(turn, {"label": "second"})
+                made = [created for created, _ in turn.frames]
+                async with asyncio.timeout(1):
+                    await session.commit(turn)
+                assert turn.gate.is_set()
+                await session.capture(turn, {"label": "third"})
+                disk.set()
+                await session.frames_saved(turn)
+            with runtime.store.connect() as db:
+                rows = db.execute("SELECT created, payload FROM trace_event WHERE turn_id=? "
+                                  "ORDER BY id", (turn.turn_id,)).fetchall()
+            assert [json.loads(row["payload"])["label"] for row in rows] == [
+                "first", "second", "third"]
+            # A frame keeps the time it was made, not the time the turn was confirmed.
+            assert [row["created"] for row in rows[:2]] == made
+
+    asyncio.run(scenario())
 
 
 def test_reply_voice_is_checked_with_openai_when_it_changes(tmp_path):

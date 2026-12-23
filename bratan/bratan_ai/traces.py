@@ -14,24 +14,29 @@ BLOB_BYTES = 2048
 EXPIRED = "[expired]"
 
 
-def pack(db, value, now: str):
-    """Return the value with each large part replaced by a reference to a stored blob."""
+def pack(blobs: dict, value):
+    """Return the value with each large part replaced by a reference; the parts go to blobs, by
+    their hash, for save()."""
     if isinstance(value, dict):
-        value = {key: pack(db, item, now) for key, item in value.items()}
+        value = {key: pack(blobs, item) for key, item in value.items()}
     elif isinstance(value, list):
-        value = [pack(db, item, now) for item in value]
+        value = [pack(blobs, item) for item in value]
     elif not isinstance(value, str) or len(value) < BLOB_BYTES // 4:
         return value  # A shorter string cannot reach BLOB_BYTES, even with escapes.
     text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     if len(text.encode()) < BLOB_BYTES:
         return value
     digest = hashlib.sha256(text.encode()).hexdigest()
-    db.execute(
+    blobs[digest] = text
+    return {BLOB: digest}
+
+
+def save(db, blobs: dict, now: str) -> None:
+    db.executemany(
         """INSERT INTO trace_blob(hash, payload, used) VALUES (?,?,?)
         ON CONFLICT(hash) DO UPDATE SET used=MAX(used, excluded.used)""",
-        (digest, text, now),
+        [(digest, text, now) for digest, text in blobs.items()],
     )
-    return {BLOB: digest}
 
 
 def unpack(db, value, blobs: dict | None = None):

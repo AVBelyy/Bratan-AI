@@ -112,11 +112,17 @@ class Journal:
                 "before": rows[29]["id"] if len(rows) > 30 else None, "reviews": reviews}
 
     def append_trace(self, turn_id: int, event: dict) -> None:
-        now = utcnow()
+        self.append_traces(turn_id, [(utcnow(), event)])
+
+    def append_traces(self, turn_id: int, frames: list[tuple[str, dict]]) -> None:
+        """Save frames, each with the time it was made. The database is locked only to insert."""
+        blobs = {}
+        rows = [(turn_id, created, json.dumps(traces.pack(blobs, frame), ensure_ascii=False))
+                for created, frame in frames]
         with self.store.connect() as db:
-            payload = json.dumps(traces.pack(db, event, now), ensure_ascii=False)
-            db.execute("INSERT INTO trace_event(turn_id, created, payload) VALUES (?,?,?)",
-                       (turn_id, now, payload))
+            traces.save(db, blobs, utcnow())
+            db.executemany("INSERT INTO trace_event(turn_id, created, payload) VALUES (?,?,?)",
+                           rows)
 
     def trace(self, thread_id: str, turn_id: int, user: str) -> list[dict]:
         with self.store.connect() as db:

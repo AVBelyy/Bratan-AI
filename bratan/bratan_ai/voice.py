@@ -8,6 +8,7 @@ gate once the turn is confirmed. finish() saves the result.
 
 import asyncio
 import json
+import logging
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from .journal import HOUSEHOLD, utcnow
 from .provider import DebugFrame
 from .store import SPENDING, SpendingTab
 
+LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 SPOKEN_REPLY = {
     "role": "developer",
     "content": "Delivery channel: voice. Write simple spoken prose. Put any web citations "
@@ -56,7 +58,8 @@ class SpokenTurn:
         self.work = work
         self.text = work.text
         self.gate = asyncio.Event()
-        self.frames = []
+        self.frames = []  # Debug frames not yet saved, each with the time it was made.
+        self.writer = None
         self.thread_id = None
         self.new_thread = False
         self.tools = None
@@ -164,13 +167,31 @@ class VoiceConversation:
 
     async def capture(self, turn: SpokenTurn, frame) -> None:
         """Keep a debug frame with its turn; frames before commit wait for the turn to exist."""
-        if not turn.committed:
-            turn.frames.append(frame)
-            return
-        if turn.turn_id is not None:
-            self.app.journal.append_trace(turn.turn_id, frame)
-        if self.debug:
-            await self.send("debug", frame)
+        turn.frames.append((utcnow(), frame))
+        if turn.committed:
+            self.save_frames(turn)
+            if self.debug:
+                await self.send("debug", frame)
+
+    def save_frames(self, turn: SpokenTurn) -> None:
+        """Save the waiting frames in order on another thread: packing a turn's model requests
+        takes about 0.1 s on HA Green, which its audio and home changes must not wait for."""
+        if turn.turn_id is None:
+            turn.frames.clear()
+        elif turn.frames and (turn.writer is None or turn.writer.done()):
+            turn.writer = asyncio.create_task(self.write_frames(turn))
+
+    async def write_frames(self, turn: SpokenTurn) -> None:
+        while turn.frames:
+            frames, turn.frames = turn.frames, []
+            try:
+                await asyncio.to_thread(self.app.journal.append_traces, turn.turn_id, frames)
+            except Exception:  # A lost trace must not end the call.
+                LOGGER.exception("Could not save %d debug frames", len(frames))
+
+    async def frames_saved(self, turn: SpokenTurn) -> None:
+        if turn.writer is not None:
+            await asyncio.gather(turn.writer, return_exceptions=True)
 
     async def answer(self, turn: SpokenTurn, on_delta=None) -> None:
         """Produce the answer text. Before commit() write tools wait and nothing is saved."""
@@ -232,11 +253,13 @@ class VoiceConversation:
         self.history = deque(
             recent([*self.history, {"role": "user", "content": turn.text}]), maxlen=100
         )
-        await self.send("input", {"id": work.id, "text": turn.text, "created": work.created})
-        frames, turn.frames = turn.frames, []
-        for frame in frames:
-            await self.capture(turn, frame)
         turn.gate.set()
+        early = [frame for _, frame in turn.frames]
+        self.save_frames(turn)
+        await self.send("input", {"id": work.id, "text": turn.text, "created": work.created})
+        if self.debug:
+            for frame in early:
+                await self.send("debug", frame)
 
     async def finish(self, turn: SpokenTurn) -> None:
         """Save the completed (or interrupted) answer and report it to the client."""

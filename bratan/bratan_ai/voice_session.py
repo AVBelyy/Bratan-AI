@@ -1589,6 +1589,7 @@ class VoiceSession(VoiceConversation):
         frame = {"summary": speech_summary(speculation.trail), "call_id": self.call_id,
                  "call_turn": speculation.call_turn, **timing}
         await self.capture(speculation.turn, DebugFrame("Voice turn timing", frame).view())
+        await self.frames_saved(speculation.turn)
 
     def speech_failed(self, route, speculation, reason):
         """A turn that speech left without an answer, for Settings: it has no chat to show it."""
