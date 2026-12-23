@@ -43,6 +43,7 @@ from .runtime import (
     runtime,
 )
 from .satellite import Satellites, satellite_listener
+from .speech_providers import eleven_context
 from .store import SpendingTab, Store, charged_to
 from .tools import REGISTRY, tool_definitions
 from .wake_check import WakeChecker, WakeClips
@@ -528,6 +529,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
     @asynccontextmanager
     async def lifespan(app: Starlette):
         store = Store(directory)
+        eleven_context(store.settings()["languages"])  # Loads the names before the first call.
         if demo and not store.control_permissions():
             store.save_control_permission("light", "", "confirm")  # Shows the review card.
         inventory = Inventory(store)

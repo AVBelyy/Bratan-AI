@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 import requests
+from babel import Locale, UnknownLocaleError
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosedOK, InvalidStatus, WebSocketException
 
@@ -39,6 +40,8 @@ ELEVEN_CHUNK = 3200  # 100 ms of mono PCM16.
 # A backlog (a catch-up or a whole buffered request) goes in 1 s chunks: a 5 s request is
 # transcribed ~130 ms sooner than in 100 ms chunks (Dec 22 measurement).
 ELEVEN_BURST = 32000
+ELEVEN_CONTEXT = 50  # Characters of preceding text that ElevenLabs recommends at most.
+WORLD_LANGUAGES = ("ar", "en", "es", "fr", "ru", "zh")  # The United Nations' official ones.
 # Each provider's own ceilings, about three times the slowest seen in production on Dec 19–22:
 # ElevenLabs connected within 493 ms and answered live commits within 318 ms, Inworld connected
 # within 577 ms. A commit after a backlog also waits for that audio: a replay of 17 s took 2.2 s.
@@ -61,6 +64,38 @@ SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException
 
 def ms(start):
     return round((monotonic() - start) * 1000)
+
+
+def language_names(codes) -> list[str]:
+    """The languages by their own names (Unicode CLDR), without repeats and unknown codes."""
+    names = []
+    for code in codes:
+        try:
+            name = Locale.parse(code, sep="-").language_name
+        except (UnknownLocaleError, ValueError):
+            continue
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def eleven_context(languages) -> str:
+    """Text to precede the audio: the home's languages by name, then up to as many others.
+
+    ElevenLabs favors the languages this text is written in when the audio is unclear, and the
+    others keep that soft enough for guests: its language parameters lost two to three times as
+    many of their phrases (Dec 22 measurement). A home language missing here would be heard worse
+    than with no text, so there is none unless all of them fit. Nor is there for a single
+    language, which has not been measured."""
+    home = language_names(languages)
+    if len(home) < 2 or len(", ".join(home)) > ELEVEN_CONTEXT:
+        return ""
+    names = list(home)
+    for name in language_names(WORLD_LANGUAGES):
+        if (len(names) < 2 * len(home) and name not in names
+                and len(", ".join((*names, name))) <= ELEVEN_CONTEXT):
+            names.append(name)
+    return ", ".join(names)
 
 
 def can_fallback(error):
@@ -128,8 +163,9 @@ class ElevenTranscriber:
     """One manual-commit STT connection per call; never commit an abandoned buffer twice."""
 
     def __init__(self, store, key, mark, *, model, tariff=None, snapshot=None, rate=16000,
-                 health=None):
+                 health=None, context=""):
         self.store, self.key, self.mark, self.health = store, key, mark, health
+        self.context = context  # Goes with the stream's first audio; ElevenLabs takes it once.
         self.model, self.rate = model, rate
         self.snapshot = tariff_snapshot(store, "elevenlabs", "stt", model, tariff, snapshot)
         self.tariff = self.snapshot["micro_usd"] * 3600 if self.snapshot else None
@@ -203,7 +239,7 @@ class ElevenTranscriber:
             if self.health is not None:
                 self.health.clear("elevenlabs")
             self.reader = asyncio.create_task(self.read())
-            self.log("stt_opened", connect_ms=stages.ms(),
+            self.log("stt_opened", connect_ms=stages.ms(), context_chars=len(self.context),
                      session_id=diagnostic_token(event.get("session_id")))
         except SPEECH_ERRORS as error:
             failed = stages.failed()
@@ -273,12 +309,13 @@ class ElevenTranscriber:
     async def send(self, pcm, *, commit=False):
         if not self.available:
             return
+        event = {"message_type": "input_audio_chunk",
+                 "audio_base_64": base64.b64encode(pcm).decode("ascii"),
+                 "sample_rate": ELEVEN_RATE, "commit": commit}
+        if self.context:
+            event["previous_text"], self.context = self.context, ""
         try:
-            await self.socket.send(json.dumps({
-                "message_type": "input_audio_chunk",
-                "audio_base_64": base64.b64encode(pcm).decode("ascii"),
-                "sample_rate": ELEVEN_RATE, "commit": commit,
-            }))
+            await self.socket.send(json.dumps(event))
             self.streamed_bytes += len(pcm)
             if pcm:
                 self.dirty = True
@@ -353,10 +390,10 @@ class ElevenTranscriber:
 
 
 async def eleven_replay(store, key, audio, mark, *, model, tariff=None, snapshot=None,
-                        health=None, bounded=True):
+                        health=None, bounded=True, context=""):
     """A whole buffered request after speech resumes or a live connection fails."""
     stt = ElevenTranscriber(store, key, mark, model=model, tariff=tariff, snapshot=snapshot,
-                            health=health)
+                            health=health, context=context)
     try:
         await stt.open()
         if not stt.available:

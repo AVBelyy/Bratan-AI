@@ -19,6 +19,7 @@ from bratan_ai.speech_providers import (
     can_fallback,
     check_eleven,
     check_inworld,
+    eleven_context,
     eleven_request_timeout,
     inworld_native_enabled,
 )
@@ -65,6 +66,38 @@ def test_eleven_sends_a_backlog_in_one_second_chunks(tmp_path):
         sizes = [len(base64.b64decode(event["audio_base_64"])) for event in socket.sent]
         assert sizes[:4] == [32_000, 32_000, 16_000, 3_200]
         assert socket.sent[-1]["commit"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("languages, context", [
+    (["ru", "en"], "русский, English, العربية, español"),
+    (["ru", "en", "uk"], "русский, English, українська, العربية, español, 中文"),
+    (["pt-br", "xx", "en", "pt-pt"], "português, English, العربية, español"),
+    (["de", "en", "es", "fr", "it"], "Deutsch, English, español, français, italiano, 中文"),
+    (["de", "en", "es", "fr", "it", "pl"], ""),  # Polish would not fit.
+    ([], ""), (["ru"], ""), (["en-us", "en-gb"], ""), (["ru", "xx"], ""),
+])
+def test_eleven_context_names_all_the_homes_languages_and_as_many_others(languages, context):
+    assert eleven_context(languages) == context
+
+
+def test_eleven_context_goes_with_the_first_audio_only(tmp_path):
+    async def scenario():
+        for context in ("українська, 中文", ""):
+            socket = eleven_socket()
+            stt = ElevenTranscriber(Store(tmp_path), "fixture", lambda e, **f: None,
+                                    model="scribe_v3_live", tariff=220_000, context=context)
+            with patch("bratan_ai.speech_providers.connect", connected(socket)):
+                await stt.open()
+                for _ in range(2):
+                    await stt.begin()
+                    await stt.append(bytes(6400))
+                    await stt.commit()
+                    stt.settle()
+                await stt.close()
+            assert [event.get("previous_text") for event in socket.sent] == [
+                context or None, *[None] * (len(socket.sent) - 1)]
 
     asyncio.run(scenario())
 

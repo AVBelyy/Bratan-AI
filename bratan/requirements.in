@@ -1,3 +1,4 @@
+babel==2.19.0
 cryptography==51.0.1
 numpy==2.5.5
 pymicro-features==2.0.2

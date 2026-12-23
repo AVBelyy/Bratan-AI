@@ -7,10 +7,9 @@ time, so a wake on another speaker during a call is ignored.
 
 ## A turn, step by step
 
-1. While you speak, Bratan streams the microphone audio to the live transcription model, with the
-   **Languages spoken at home** as hints for OpenAI; ElevenLabs Scribe v3 Live uses automatic
-   multilingual recognition and returns partial transcripts before the manual commit. It keeps the half second before you started, so the
-   first word arrives whole.
+1. While you speak, Bratan streams the microphone audio to the live transcription model, from half
+   a second before you started, so the first word arrives whole. The **Languages spoken at home**
+   go along as hints; ElevenLabs gets them when there are two to about five.
 2. Bratan finds speech by its loudness against the room's background level: the quietest tenth
    of the last three seconds, carried over from turn to turn. Steady noise doesn't hold a turn
    open. A speaker's wake sound at the start of a call neither starts a turn nor counts as

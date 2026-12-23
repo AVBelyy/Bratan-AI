@@ -698,7 +698,7 @@ def test_eleven_resumed_speech_continues_on_a_fresh_stream(
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
             configure(runtime, save_household_voice=1, stt_provider="elevenlabs",
-                      stt_openai_fallback=int(fallback))
+                      stt_openai_fallback=int(fallback), languages="uk,zh")
             runtime.store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
             runtime.store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
             model = SlowModel(remember=True)
@@ -737,6 +737,9 @@ def test_eleven_resumed_speech_continues_on_a_fresh_stream(
             assert fresh.count(VOICE) == 10  # The whole request: caught up, then live.
             assert upstreams[1].sent[-1]["commit"]
             assert len(urls) == (3 if commit_fails and not fallback else 2)
+            # Every stream of the call hears the home's languages before its audio.
+            assert all(upstream.sent[0]["previous_text"] == "українська, 中文, العربية, English"
+                       for upstream in upstreams[:len(urls)])
             assert upload.await_count == int(commit_fails and fallback)
             assert runtime.store.usage()["unsettled"] == 0
             assert all(upstream.closed for upstream in upstreams[:len(urls)])

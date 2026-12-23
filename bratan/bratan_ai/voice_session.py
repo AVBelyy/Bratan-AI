@@ -48,6 +48,7 @@ from .speech_providers import (
     InworldNativeSpeech,
     InworldSpeech,
     can_fallback,
+    eleven_context,
     eleven_replay,
     eleven_request_timeout,
     inworld_native_enabled,
@@ -567,6 +568,7 @@ class Speculation:
                         session.app.store, session.eleven_key, self.audio, self.mark,
                         model=self.stt_model, snapshot=session.eleven_price,
                         health=session.health, bounded=self.bounded,
+                        context=session.stt_context,
                     ), eleven_request_timeout(self.seconds, connecting=True))
                 except SPEECH_ERRORS as error:
                     if not session.stt_openai_fallback or not can_fallback(error):
@@ -1129,6 +1131,7 @@ class VoiceSession(VoiceConversation):
                                                      settings["inworld_tts_model"])
                               if self.tts_provider == "inworld" else None)
         self.inworld_voice = settings["inworld_voice"]
+        self.stt_context = eleven_context(settings["languages"])
         self.eleven_key = (self.external_key("elevenlabs")
                            if self.stt_provider == "elevenlabs" else "")
         self.inworld_key = (self.external_key("inworld")
@@ -1254,7 +1257,7 @@ class VoiceSession(VoiceConversation):
     def eleven_transcriber(self):
         return ElevenTranscriber(
             self.app.store, self.eleven_key, self.mark, model=self.active_stt_model,
-            snapshot=self.eleven_price, health=self.health,
+            snapshot=self.eleven_price, health=self.health, context=self.stt_context,
         )
 
     def eleven_blocked(self) -> dict | None:
