@@ -289,10 +289,11 @@ class ReplySpeech:
         await say(chunker.flush() if chunker is not None else [])
 
     def note_synthesis_start(self):
-        # Queue the marker with this reply's audio. An abandoned attempt never advances
-        # the speaker's ring, and synthesis proceeds without waiting for the speaker.
+        # Queue the marker with this reply's audio, ahead of any that is held: the speaker can
+        # connect to it meanwhile. An abandoned attempt never advances the speaker's ring, and
+        # synthesis proceeds without waiting for the speaker.
         if self.session.household:
-            self.put(b"")
+            self.pcm.put_nowait(b"")
 
     async def emit(self, pcm: bytes):
         if self.pcm_bytes + len(pcm) > SPEECH_RATE * 2 * self.session.options.reply_speech_seconds:

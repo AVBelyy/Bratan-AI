@@ -59,6 +59,9 @@ PLAYBACK_PATH = "/api/bratan_voice/playback"
 PRIME_MS = 1600
 STALL_LOG_MS = 500
 STALL_ABANDON_SECONDS = 30
+# What a player that waits for a reply's audio gets when none comes: long enough for ESPHome to
+# notice that it played, so that the device ends the reply itself.
+HUSH = bytes(LIVE_RATE * SAMPLE_BYTES // 4)
 # A reminder announcement reports its end once it has played; reminders are short.
 ANNOUNCE_TIMEOUT = 60
 
@@ -92,6 +95,9 @@ CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({
         vol.Optional("stream", default="auto"): vol.In(["auto", "flac", "wav"]),
         # Streamed replies only: how much audio to buffer before handing the URL to the player.
         vol.Optional("prime_ms", default=PRIME_MS): vol.All(cv.positive_int, vol.Range(max=10_000)),
+        # Streamed replies only: hand over the URL as soon as the reply's speech is on its way, so
+        # that the player has connected by its first audio. The player must wait for that audio.
+        vol.Optional("early_stream", default=False): cv.boolean,
         # How long the device's wake sound plays over the start of the microphone stream.
         vol.Optional("wake_sound_ms", default=0): vol.All(cv.positive_int, vol.Range(max=3000)),
         # Ask a device that can (ESPHome 2026.12) for the audio of each wake word, so Bratan can
@@ -167,7 +173,8 @@ class AudioView(HomeAssistantView):
         return AudioResponse(clip, mark)
 
     async def stream(self, request, clip, mark):
-        """Chunked FLAC that follows the reply while it is still being synthesized."""
+        """Chunked FLAC that follows the reply while it is still being synthesized, once there is
+        enough of it to play."""
         playback = clip.playback
         response = web.StreamResponse(headers={"Content-Type": "audio/flac",
                                                "Cache-Control": "no-store"})
@@ -178,6 +185,9 @@ class AudioView(HomeAssistantView):
         last_write = None
         try:
             await response.write(encoder.header())
+            connected = monotonic()
+            await playback.primed.wait()  # Set at the latest when the call ends.
+            early_ms = round((monotonic() - connected) * 1000)
             while True:
                 waiting = monotonic()
                 try:
@@ -202,6 +212,7 @@ class AudioView(HomeAssistantView):
                     if last_write is None and mark:
                         mark("stream_first_bytes",
                              ms_after_publish=round((monotonic() - clip.published) * 1000),
+                             waited_ms=early_ms,
                              buffered_ms=self.ms(len(playback.buffer)))
                     last_write = monotonic()
             await response.write(encoder.encode(b"", final=True))
@@ -221,7 +232,8 @@ class AudioView(HomeAssistantView):
 
 
 class Speaker:
-    def __init__(self, hass, native, player, view, stream="auto", prime_ms=PRIME_MS):
+    def __init__(self, hass, native, player, view, stream="auto", prime_ms=PRIME_MS,
+                 early_stream=False):
         self.hass = hass
         self.native = native
         self.player = player
@@ -230,6 +242,7 @@ class Speaker:
         self.base_url = get_url(hass, allow_external=False).rstrip("/")
         self.format, self.rate, self.channels = announcement_format(
             internals.player_formats(player), stream)
+        self.early = early_stream and self.format == "flac"
         self.playback = None
         self.text = ""
         self.key = None
@@ -279,7 +292,8 @@ class Speaker:
 
     def play(self, text):
         self.text = text
-        self.playback = StreamingPlayback() if self.format == "flac" else Playback()
+        self.playback = (StreamingPlayback(self.prime_ms) if self.format == "flac"
+                         else Playback())
 
     @property
     def receiving(self):
@@ -291,8 +305,13 @@ class Speaker:
 
     def ready(self):
         """A streamed reply can start before it is complete."""
-        return (self.key is None and self.playback is not None and self.playback.streaming
-                and self.playback.duration_ms >= self.prime_ms)
+        return (self.playback is not None and self.playback.streaming
+                and self.playback.primed.is_set())
+
+    @property
+    def opened(self):
+        """Whether the device has the reply's URL."""
+        return self.key is not None
 
     def end_reply(self):
         if self.playback is not None and self.playback.streaming:
@@ -346,17 +365,36 @@ class Speaker:
              complete=not playback.streaming or playback.finished)
         return self.url(self.key, extension)
 
-    def publish(self, mark):
-        """Hand the reply to the device's voice assistant run."""
+    def publish(self, mark, *, early=False):
+        """Hand the reply to the device's voice assistant run. Early, before its audio is there,
+        the player only connects, and the device goes on showing that it thinks until begin()."""
         url = self.handover(mark)
         # The device reopens its microphone itself once the reply has played.
         self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "1"})
+        if not early:
+            self.show_reply()
+        sent = self.event(EVENT.VOICE_ASSISTANT_TTS_END, {"url": url})
+        mark("tts_event_sent", queued=sent)
+        if not early:
+            self.event(EVENT.VOICE_ASSISTANT_RUN_END)
+
+    def begin(self):
+        """The audio of a reply handed over early is there."""
+        self.show_reply()
+        # The run ends only now: a reply without audio ends it with an error the device can show.
+        self.event(EVENT.VOICE_ASSISTANT_RUN_END)
+
+    def show_reply(self):
         # ESPHome ignores TTS_START without text, and with it the reply's stop word and LEDs.
         # Streamed reply audio can start before the reply text reached the bridge.
         self.event(EVENT.VOICE_ASSISTANT_TTS_START, {"text": self.text or "…"})
-        sent = self.event(EVENT.VOICE_ASSISTANT_TTS_END, {"url": url})
-        mark("tts_event_sent", queued=sent)
-        self.event(EVENT.VOICE_ASSISTANT_RUN_END)
+
+    def hush(self):
+        """The player waits for audio that will not come. Let it play a moment of silence to the
+        end: a player stopped before it has connected would keep the device waiting for 15 s."""
+        self.event(EVENT.VOICE_ASSISTANT_INTENT_END, {"continue_conversation": "0"})
+        self.playback.buffer[:] = HUSH  # In place of a beginning too short to play.
+        self.playback.finish()
 
     def announce(self, mark, failed):
         """Play a reminder on the idle device, which then opens its microphone for an answer.
@@ -500,7 +538,8 @@ class Binding:
         A call after a wake word starts listening; a reminder's starts by speaking."""
         try:
             speaker = Speaker(self.hass, self.native, self.player, self.view,
-                              self.options["stream"], self.options["prime_ms"])
+                              self.options["stream"], self.options["prime_ms"],
+                              self.options["early_stream"])
         except NoURLAvailableError:
             _LOGGER.warning("Bratan Live requires an internal Home Assistant URL for playback")
             return False
@@ -575,6 +614,7 @@ class Binding:
         if self.unsubscribe_logs is not None:
             self.unsubscribe_logs()
         if self.call is not None:
+            self.call.hushed.set()  # The device reports to someone else from now on.
             self.call.stopped.set()
         satellites = self.hass.data.get(SATELLITES)
         current = satellites and satellites.get_entity(self.options["satellite"])
@@ -654,13 +694,14 @@ class Speakers:
                 f"{getattr(item, 'num_channels', 0)}/{getattr(item, 'purpose', '?')}"
                 for item in formats or []
             ]
+            streamed = (f", streamed after {options['prime_ms']} ms"
+                        + (" to a player that waits" if options["early_stream"] else "")
+                        if kind == "flac" else "")
             wake_audio = ("on" if binding.wake_audio
                           else "off" if not options["wake_audio"] else "unsupported")
             _LOGGER.info("Bratan Live attached to %s: replies as %s %d Hz %d ch%s "
                          "(declared formats: %s), wake word audio %s", name, kind, rate,
-                         channels,
-                         f", streamed after {options['prime_ms']} ms" if kind == "flac" else "",
-                         ", ".join(declared) or "none", wake_audio)
+                         channels, streamed, ", ".join(declared) or "none", wake_audio)
 
     def close(self):
         for binding in self.bindings.values():

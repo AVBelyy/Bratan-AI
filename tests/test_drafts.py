@@ -716,7 +716,8 @@ def test_the_speaker_hears_the_draft_the_moment_the_devices_report(tmp_path, cap
             await wait_for(lambda: core.sent)
             await asyncio.sleep(0.02)
             # It is written and said, but neither heard nor shown: the lamp has not reported.
-            assert not call.socket.audio and "synthesizing" not in call.socket.kinds()
+            # The speaker knows only that speech is on its way, and can connect to it meanwhile.
+            assert not call.socket.audio and call.socket.kinds()[-1] == "synthesizing"
             assert words not in json.dumps(call.socket.events)
             core.ready.set()
             await call.socket.event("audio_end")
@@ -751,7 +752,6 @@ def test_a_draft_that_falls_is_never_heard(tmp_path, caplog):
             real = "Example lamp unknown None."
             assert heard(call.socket) == real
             assert [voice.said for voice in call.voices] == [["Example lamp verified off."], [real]]
-            assert call.socket.kinds().count("synthesizing") == 1
             assert call.socket.kinds().count("audio_end") == 1
             call.socket.put(command="playback_finished")
             call.socket.put(command="listen")

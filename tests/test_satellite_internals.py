@@ -303,7 +303,8 @@ def settings(**tokens):
     return {"url": "wss://127.0.0.1:8102/audio", "speakers": [
         {"satellite": f"assist_satellite.{room}", "player": f"media_player.{room}",
          "token": token, "wake_words": ["Example"], "stream": "auto", "prime_ms": 400,
-         "wake_sound_ms": 0, "wake_audio": True, "accept_sound_ms": 1000, "vad": {}}
+         "early_stream": False, "wake_sound_ms": 0, "wake_audio": True, "accept_sound_ms": 1000,
+         "vad": {}}
         for room, token in tokens.items()
     ]}
 

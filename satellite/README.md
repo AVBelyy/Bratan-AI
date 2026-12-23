@@ -49,14 +49,15 @@ Each speaker entry takes these options:
 | `accept_sound_ms` | `1000` | With wake word audio: how long the wake sound plays once Bratan accepts the word, as the Bratan Voice PE firmware does. `0` for a device that plays none. |
 | `wake_sound_ms` | `0` | Without wake word audio: how long the wake sound covers the start of the microphone stream. Use `700` for Voice PE with its wake sound on. |
 | `prime_ms` | `1600` | How much reply audio Home Assistant buffers before the player starts. Voice PE recovers from gaps, and `400` suits it. |
+| `early_stream` | `false` | Connect the player while the reply is still being synthesized, so it starts sooner. For players that wait for the audio, as Voice PE's does from ESPHome 2026.12. |
 | `stream` | `auto` | The reply format: `auto`, `flac` to always stream, or `wav` to send the finished reply |
 | `vad` | | Speech detection levels: see [Speech detection](#speech-detection) |
 
-Changes to `bratan_voice`, such as a new speaker, token or wake word, take effect with the `bratan_voice.reload` action, without a restart; a speaker whose settings changed reconnects, which ends its open call. Restart Home Assistant after updating the integration's files.
+The `bratan_voice.reload` action applies changed settings without a restart; a speaker whose settings changed reconnects, which ends its open call. Restart Home Assistant after updating the integration's files.
 
 Bratan answers "what's the temperature in here?" for the room of the speaker's `assist_satellite` entity, or else of its device: set the room in Home Assistant. Renaming the device or moving it to another room keeps its pairing. A new `assist_satellite` entity ID needs a new token.
 
-Other ESPHome speakers can work the same way if they send microphone audio over the ESPHome API, have a separate announcement media player, and report when an announcement has finished.
+Other ESPHome speakers also work if they send microphone audio over the ESPHome API, have a separate announcement media player, and report when an announcement has finished.
 
 The integration uses private parts of Home Assistant's ESPHome integration, all named in `internals.py`. If a Home Assistant update renames one, the integration logs which one and leaves the speaker on its stock Assist pipeline until the integration is updated.
 
@@ -64,9 +65,9 @@ The integration uses private parts of Home Assistant's ESPHome integration, all 
 
 After each reply, the device reopens its microphone for a follow-up; if it hasn't within 1.5 seconds, the integration reopens it. The device's stop word ends the conversation. A reply cut short by the button or a player error also ends it. See [voice conversations](../docs/live.md) for how turns work and how to read the logs.
 
-Home Assistant streams each reply as 24 kHz FLAC while Bratan is still synthesizing it, and starts the player once `prime_ms` of audio is buffered. Players that don't declare FLAC announcements get the finished reply as a WAV file instead.
+Home Assistant streams each reply as 24 kHz FLAC while Bratan synthesizes it. Players that don't declare FLAC announcements get the finished reply as a WAV file.
 
-After the wake word, Home Assistant holds up to 24 seconds of microphone audio while the connection to Bratan opens, so nothing said right after the wake word is lost. With `wake_audio` on, the integration also asks the device for the audio of its wake word and sends it to Bratan first, for the election and the wake word checks. A Voice PE that sends it lights up at once; with the Bratan firmware, it plays its wake sound only once Bratan accepts the word, so only the chosen speaker sounds.
+After the wake word, Home Assistant holds up to 24 seconds of microphone audio while the connection to Bratan opens, so nothing said right after the wake word is lost. With `wake_audio` on, the integration also asks the device for the audio of its wake word and sends it to Bratan first, for the election and the wake word checks. A Voice PE that sends it lights up at once; with the Bratan firmware, only the chosen speaker plays its wake sound.
 
 ## Speech detection
 

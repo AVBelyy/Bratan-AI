@@ -34,6 +34,7 @@ def bridge(monkeypatch):
 
 class Speaker:
     format = "flac"
+    early = opened = False
 
     def __init__(self):
         self.follow_ups = 0

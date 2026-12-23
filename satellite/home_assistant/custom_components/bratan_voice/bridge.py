@@ -34,6 +34,14 @@ BUFFER_SECONDS = CONNECT_TIMEOUT + READY_TIMEOUT + 1
 NATIVE_FOLLOW_UP_SECONDS = 1.5
 # Playback that ends this much before the reply's length was cut short on the device.
 EARLY_STOP_MS = 500
+# A player that already waits for the reply starts it this long after its first audio. Voice PE
+# reports playing 0.1 s after the first bytes of a reply it has just asked for.
+PLAYER_START_SECONDS = 0.1
+# A player that stops waiting for the reply was stopped by hand, unless the device continues the
+# conversation this soon: Voice PE does within 0.15 s when its player gives up.
+GAVE_UP_SECONDS = 0.5
+# How long a device may take to finish a reply that ends without audio.
+HUSH_SECONDS = 2
 # ESPHome's microWakeWord logs each detection at debug level, and each prediction that its voice
 # activity model vetoed, for as long as the prediction lasts.
 DETECTED = re.compile(r"Detected '(?P<word>.+)' with sliding average probability is "
@@ -126,15 +134,9 @@ class BridgeCall:
         self.phase = "announcing" if self.announcing else "listening"
         self.first_packet = False
         self.player_changes = 0
-        self.reply_at = None  # When Bratan announced the reply.
-        self.reply_bytes = 0
-        self.reply_complete = False
-        self.published = None
-        self.playing_at = None
-        # When a reply that played to its end stops sounding, if the player reported playing.
-        self.reply_end = None
-        # A word the device acted on while the reply played: it stopped the reply there.
-        self.reply_word = None
+        # The device finished a reply that ended without audio, or will not tell the bridge.
+        self.hushed = asyncio.Event()
+        self.expect_reply()
         self.vad_blocked_logged = {}
         self.follow_up_timer = None
         self.meters = (LevelMeter(), LevelMeter())
@@ -169,6 +171,24 @@ class BridgeCall:
                 cutoff=f"{wake_audio.probability_cutoff:.2f}",
             )
         self.mark("wake_received", **wake)
+
+    def expect_reply(self):
+        """Forget the reply before."""
+        self.reply_at = None  # When Bratan announced the reply.
+        self.reply_bytes = 0
+        self.reply_complete = False
+        self.published = None  # When its audio was there for the player.
+        self.player_ready = False  # The player has connected and waits for the audio.
+        self.playing_at = None
+        # When a reply that played to its end stops sounding, if the player reported playing.
+        self.reply_end = None
+        # A word the device acted on during the reply: it stopped the reply there.
+        self.reply_word = None
+
+    @property
+    def player_waits(self) -> bool:
+        """Whether the device has the URL of a reply whose audio is not there yet."""
+        return self.phase == "buffering" and self.speaker.opened
 
     @property
     def reply_ms(self) -> int:
@@ -276,12 +296,14 @@ class BridgeCall:
             self.speaker.request_follow_up(partial(self.mark, turn=self.turn))
 
     def publish(self):
-        self.phase = "playing"
+        """Enough of the reply's audio is there to play it, or all of it."""
+        waited, self.phase = self.player_waits, "playing"
         self.published = monotonic()
-        self.playing_at = None
-        self.reply_end = None
-        self.reply_word = None
-        if self.announcing:
+        if waited:
+            self.speaker.begin()
+            if self.player_ready:
+                self.note_playing(self.published + PLAYER_START_SECONDS)
+        elif self.announcing:
             # The device is idle: it plays the reminder unprompted, then opens its microphone.
             self.speaker.announce(partial(self.mark, turn=self.turn), self.announcement_failed)
         else:
@@ -298,19 +320,26 @@ class BridgeCall:
         self.audio.control("playback_failed")
 
     def player_state(self, state):
-        if self.phase == "playing" and state == "playing" and self.playing_at is None:
-            self.playing_at = monotonic()
-            if self.announcing:
-                # Heard at least in part, even if a stop word ends the call before it finishes.
-                self.audio.control("playback_started")
-            elif self.reply_at is not None:
-                # An app that does not know this report ignores it.
-                self.audio.control(json.dumps({
-                    "type": "reply_playing",
-                    "ms": round((self.playing_at - self.reply_at) * 1000)}))
-        if self.phase in ("playing", "follow_up") and self.player_changes < 8:
+        waits = self.player_waits
+        if (waits or self.phase in ("playing", "follow_up")) and self.player_changes < 8:
             self.player_changes += 1
             self.mark("player_state", phase=self.phase, state=state)
+        if state == "playing" and waits:
+            self.player_ready = True
+        elif state == "playing" and self.phase == "playing" and self.playing_at is None:
+            self.note_playing(monotonic())
+
+    def note_playing(self, at):
+        """The player plays the reply from this moment on."""
+        self.playing_at = at
+        if self.announcing:
+            # Heard at least in part, even if a stop word ends the call before it finishes.
+            self.audio.control("playback_started")
+        elif self.reply_at is not None:
+            ms = round((at - self.reply_at) * 1000)
+            self.mark("reply_playing", after_reply_ms=ms)
+            # An app that does not know this report ignores it.
+            self.audio.control(json.dumps({"type": "reply_playing", "ms": ms}))
 
     def device_word(self, detection):
         """Log a word that the device's wake word models heard during the call. Unless its voice
@@ -326,12 +355,16 @@ class BridgeCall:
         if self.phase == "playing" and self.playing_at is not None:
             fields["reply_ms"] = round((now - self.playing_at) * 1000)
         self.mark("device_word_vad_blocked" if detection.vad_blocked else "device_word", **fields)
-        if self.phase == "playing" and not detection.vad_blocked:
+        if (self.phase == "playing" or self.player_waits) and not detection.vad_blocked:
             self.reply_word = detection.word
 
     def playback_finished(self, success):
         self.mark("device_announcement_finished", phase=self.phase, success=success)
-        if self.phase != "playing":
+        if self.phase == "hushing":
+            self.speaker.release()
+            self.hushed.set()
+        waited = self.player_waits
+        if self.phase != "playing" and not waited:
             return
         if self.announcing:
             if not success:
@@ -343,7 +376,7 @@ class BridgeCall:
         self.audio.control("playback_finished")
         # ESPHome reports completion both after the end of the reply and after a local stop.
         audio_ms = self.reply_ms
-        played_ms = round((monotonic() - self.published) * 1000)
+        played_ms = 0 if waited else round((monotonic() - self.published) * 1000)
         if not success:
             self.request_follow_up("playback_failed")
         elif self.reply_word is not None:
@@ -356,7 +389,8 @@ class BridgeCall:
             # stopped does not continue the conversation; otherwise it reopens its microphone.
             self.mark("reply_cut_short", played_ms=played_ms, audio_ms=audio_ms)
             self.follow_up_timer = asyncio.get_running_loop().call_later(
-                NATIVE_FOLLOW_UP_SECONDS, self.end_unless_continued)
+                GAVE_UP_SECONDS if waited else NATIVE_FOLLOW_UP_SECONDS,
+                self.end_unless_continued)
         else:
             # Voice PE reports the end before its last audio has played (by 160–270 ms).
             if self.playing_at is not None:
@@ -370,6 +404,16 @@ class BridgeCall:
         if self.phase == "follow_up" and not self.stopped.is_set():
             self.mark("reply_stopped_on_device", word="none")
             self.stopped.set()
+
+    async def hush(self):
+        """The call ends while the player waits for the reply's audio. The device finishes the
+        reply first: an error in the middle of it would leave the device a timer that stops its
+        next conversation."""
+        self.phase = "hushing"
+        self.speaker.hush()
+        with suppress(TimeoutError):
+            async with asyncio.timeout(HUSH_SECONDS):
+                await self.hushed.wait()
 
     async def capture(self, socket):
         sent = 0
@@ -424,13 +468,15 @@ class BridgeCall:
                         self.speaker.processing()
                     case "reply":
                         self.phase = "buffering"
+                        self.expect_reply()
                         self.reply_at = monotonic()
-                        self.reply_bytes = 0
-                        self.reply_complete = False
                         self.mark("reply_received", format=self.speaker.format)
                         self.speaker.play(event["value"])
                     case "synthesizing" if self.phase == "buffering" and not self.announcing:
                         self.speaker.synthesizing()
+                        if self.speaker.early and not self.speaker.opened:
+                            # The reply's speech is on its way: let the player connect meanwhile.
+                            self.speaker.publish(partial(self.mark, turn=self.turn), early=True)
                     case "audio_end":
                         self.reply_complete = True
                         self.mark("reply_audio_complete", audio_ms=self.reply_ms)
@@ -537,5 +583,7 @@ class BridgeCall:
                 self.report_levels()
             if self.wake_clip is not None:
                 self.report_wake_clip()
+            if self.player_waits and not self.speaker.replaced:
+                await self.hush()
             self.mark("bridge_closed", phase=self.phase)
             self.speaker.finish()

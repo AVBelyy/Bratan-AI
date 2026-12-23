@@ -182,12 +182,15 @@ class Playback:
 
 
 class StreamingPlayback(Playback):
-    """Reply PCM that readers can stream while it is still arriving."""
+    """Reply PCM that readers can stream while it is still arriving. It is primed, ready to be
+    played, with prime_ms of audio or all of it."""
 
     streaming = True
 
-    def __init__(self):
+    def __init__(self, prime_ms: int = 0):
         super().__init__()
+        self.prime_ms = prime_ms
+        self.primed = asyncio.Event()
         self.finished = False
         self.updated = asyncio.Event()
 
@@ -199,11 +202,14 @@ class StreamingPlayback(Playback):
         if self.finished:
             raise ValueError("Bratan sent audio after the end of the reply")
         super().append(pcm)
+        if self.duration_ms >= self.prime_ms:
+            self.primed.set()
         self._signal()
 
     def finish(self) -> None:
         if not self.finished:
             self.finished = True
+            self.primed.set()
             self._signal()
 
     async def read(self, offset: int, timeout: float) -> bytes:
