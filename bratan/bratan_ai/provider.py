@@ -35,11 +35,20 @@ HTTP.trust_env = False
 IDLE_SECONDS = 50
 WARM_SECONDS = 20
 pool_used = pool_warmed = 0.0
-# Where each model round's timing line goes: a voice call's own log when it set one, else here.
+# Where the timing lines of an answer's steps go: a voice call's own log when it set one, else here.
 ROUND_LOG: ContextVar = ContextVar("round_log", default=None)
 # The first event of a successful response: what its headers said, for the round's timing.
 RESPONSE_HEADERS = "bratan.response_headers"
 ROUND_LOGGER = logging.getLogger("uvicorn.error").getChild("model")
+
+
+def log_step(step, **fields):
+    """The timing line of one step of an answer, a model round or a tool; it holds no content."""
+    if (mark := ROUND_LOG.get()) is not None:
+        mark(f"agent_{step}", **fields)
+    else:
+        ROUND_LOGGER.info("model event=%s%s", step,
+                          "".join(f" {key}={value}" for key, value in fields.items()))
 
 
 @dataclass(frozen=True)
@@ -104,12 +113,7 @@ class RoundClock:
                 f"{seconds(view['first_token_ms'])}, done {seconds(view['done_ms'])}")
 
     def log(self):
-        fields = self.view()
-        if (mark := ROUND_LOG.get()) is not None:
-            mark("agent_round", **fields)
-        else:
-            ROUND_LOGGER.info("model event=round%s",
-                              "".join(f" {key}={value}" for key, value in fields.items()))
+        log_step("round", **self.view())
 
 
 def readable(output: list[dict]) -> list[dict]:

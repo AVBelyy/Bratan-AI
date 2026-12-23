@@ -11,6 +11,7 @@ from . import prompts
 from .consent import ConsentEvaluator, entity_scope, proposal_plan
 from .context import catalog_context, entity_handle, entity_summary, local_reading
 from .controls import PERCENT, SIMPLE, action_label, capabilities, control_domain, desired_value
+from .diagnostics import diagnostic_token
 from .entities import Entity
 from .entity_search import rank
 from .errors import AppError
@@ -18,7 +19,7 @@ from .google_maps import HOME, MAPS_NAMES, MapsTurn, trace_result, validate_plac
 from .google_maps import result as maps_result
 from .history import HistoryAnalysis
 from .journal import HOUSEHOLD, utcnow
-from .provider import DebugFrame, RoundClock, RoundTiming
+from .provider import DebugFrame, RoundClock, RoundTiming, log_step
 from .setup import SETUP_WRITES, HomeSetup, SetupConfirmation
 from .store import Store
 from .tools import REGISTRY, TOOLS, WRITE_TOOLS
@@ -129,6 +130,13 @@ async def change_batch(home, store, batch, *, confirmed=False, message_approved=
         devices.setdefault(entity.identity, []).append(index)
     await asyncio.gather(*(dispatch(indexes) for indexes in devices.values()))
     return changes
+
+
+def device_count(arguments, result) -> int:
+    """How many devices a tool changed, read or found, or else how many its call names."""
+    lists = [result.get(key) for key in ("applied", "changes", "readings", "matches")]
+    return next((len(found) for found in (*lists, arguments.get("targets"))
+                 if isinstance(found, list)), 0)
 
 
 def camera_mode(store, camera):
@@ -571,13 +579,20 @@ class HomeTools:
             if self.on_write_wait:
                 self.on_write_wait(name)
             await self.write_gate.wait()
-        result = await self._run(name, arguments)
-        if (
-            self.proposal is not None
-            and name in {"control_home", "request_camera"}
-            and result.get("status") == "waiting_for_user_confirmation"
-        ):
-            result = await self.approve_proposal(result)
+        started, result, outcome = time.monotonic(), {}, "failed"
+        try:
+            result = await self._run(name, arguments)
+            if (
+                self.proposal is not None
+                and name in {"control_home", "request_camera"}
+                and result.get("status") == "waiting_for_user_confirmation"
+            ):
+                result = await self.approve_proposal(result)
+            outcome = "error" if "error" in result else diagnostic_token(result.get("status"))
+        finally:
+            log_step("tool", name=diagnostic_token(name), outcome=outcome or "ok",
+                     devices=device_count(arguments, result),
+                     ms=round((time.monotonic() - started) * 1000))
         if name not in {"recall_context", "web_search"} | MAPS_NAMES:
             self.observe(name, arguments, result)
         return result

@@ -314,6 +314,8 @@ def test_two_household_turns_stream_replies_and_ignore_echo(tmp_path, caplog):
                     await socket.event("processing")
                     await socket.event("reply")
                     await socket.event("audio_end")
+                    if number == 1:  # An earlier integration does not report the player's start.
+                        socket.put(command=json.dumps({"type": "reply_playing", "ms": 60_000}))
                     socket.speak()  # Leaked reply audio while the speaker owns playback.
                     socket.put(command="playback_finished")
                     socket.put(command="listen")
@@ -360,6 +362,9 @@ def test_two_household_turns_stream_replies_and_ignore_echo(tmp_path, caplog):
         summary = next(
             line for line in events if f"turn={number} " in line and "turn_summary" in line)
         assert "outcome=answered" in summary and "ttfu_ms=" in summary
+        # The player began a minute after the reply was announced, and that after the speech.
+        assert [int(ms) // 60_000 for ms in re.findall(r" playing_ms=(\d+)", summary)] == (
+            [1] if number == 1 else [])
     [closed] = [line for line in events if "event=closed" in line]
     assert " turn=2 " in closed
     assert "reason=idle outcomes=answered,answered first_onset_ms=" in closed

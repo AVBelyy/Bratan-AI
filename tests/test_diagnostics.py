@@ -4,10 +4,18 @@ import asyncio
 import socket
 import struct
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from bratan_ai.diagnostics import CallFailures, ConnectStages, LoopLag, tcp_fields, tcp_stats
+from bratan_ai.diagnostics import (
+    CallFailures,
+    ConnectStages,
+    LoopLag,
+    running,
+    tcp_fields,
+    tcp_stats,
+)
 
 
 def test_tcp_statistics_are_read_from_linux_tcp_info():
@@ -67,19 +75,39 @@ def test_a_refused_connection_fails_in_its_tcp_stage(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_the_loop_lag_is_the_longest_delay_of_a_short_timer():
+def test_the_loop_lag_is_the_longest_delay_of_a_short_timer_and_names_its_function():
+    def compare_words():
+        until = time.monotonic() + 0.3
+        while time.monotonic() < until:
+            pass
+
     async def scenario():
         lag = LoopLag()
         lag.start()
         await asyncio.sleep(0.12)
-        time.sleep(0.2)  # The loop is blocked.
+        compare_words()  # The loop is blocked.
         await asyncio.sleep(0.12)
-        peak = lag.take()
+        first = lag.take()
         await lag.stop()
-        return peak, lag.take()
+        return first, lag.take()
 
-    peak, after = asyncio.run(scenario())
-    assert 120 <= peak < 400 and after == 0
+    first, after = asyncio.run(scenario())
+    assert 220 <= first["loop_lag_ms"] < 600
+    assert first["loop_lag_in"].endswith("compare_words")
+    assert after == {"loop_lag_ms": 0}
+
+
+def test_a_held_up_loop_is_blamed_on_the_innermost_function_of_bratan():
+    """Not on the library it called, which every part of Bratan calls."""
+    def frame(module, function, back=None):
+        return SimpleNamespace(f_globals={"__name__": module}, f_back=back,
+                               f_code=SimpleNamespace(co_qualname=function))
+
+    loop = frame("asyncio.base_events", "BaseEventLoop._run_once", frame("__main__", "<module>"))
+    search = frame("bratan_ai.entity_search", "rank", frame("bratan_ai.assistant", "reply", loop))
+    assert running(frame("json.encoder", "JSONEncoder.encode", search)) == "entity_search.rank"
+    assert running(frame("selectors", "EpollSelector.select", loop)) == (
+        "selectors.EpollSelector.select")
 
 
 def test_failed_calls_are_kept_for_a_day_newest_first():

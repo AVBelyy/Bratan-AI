@@ -126,6 +126,7 @@ class BridgeCall:
         self.phase = "announcing" if self.announcing else "listening"
         self.first_packet = False
         self.player_changes = 0
+        self.reply_at = None  # When Bratan announced the reply.
         self.reply_bytes = 0
         self.reply_complete = False
         self.published = None
@@ -302,6 +303,11 @@ class BridgeCall:
             if self.announcing:
                 # Heard at least in part, even if a stop word ends the call before it finishes.
                 self.audio.control("playback_started")
+            elif self.reply_at is not None:
+                # An app that does not know this report ignores it.
+                self.audio.control(json.dumps({
+                    "type": "reply_playing",
+                    "ms": round((self.playing_at - self.reply_at) * 1000)}))
         if self.phase in ("playing", "follow_up") and self.player_changes < 8:
             self.player_changes += 1
             self.mark("player_state", phase=self.phase, state=state)
@@ -418,6 +424,7 @@ class BridgeCall:
                         self.speaker.processing()
                     case "reply":
                         self.phase = "buffering"
+                        self.reply_at = monotonic()
                         self.reply_bytes = 0
                         self.reply_complete = False
                         self.mark("reply_received", format=self.speaker.format)

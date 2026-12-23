@@ -79,12 +79,13 @@ as **Voice turn timing**.
 | Field | Meaning |
 | --- | --- |
 | `outcome` | `answered`, `stopped` (the reply was stopped), `not_delivered`, `commit_failed`, `no_speech` or `stop_command`; for a reminder, `announced`, `announcement_unconfirmed` or `announcement_failed` |
-| `ttfu_ms` | From the end of your speech to the first reply audio sent to the device. A speaker's player adds its own delay before you hear it. |
+| `ttfu_ms`, `playing_ms` | From the end of your speech to the first reply audio sent to the device, and to a speaker's player starting |
 | `stt` | `live`, `eleven_replay` (whole request), `upload` or `upload_after_live_failure` |
 | `stt_provider`, `stt_model`, `tts_provider`, `tts_model` | Effective providers and models that served this turn, including fallback |
 | `speculations`, `cancelled` | Speculative answers started, and how many were dropped |
 | `uploads`, `uploaded_ms` | Fallback transcriptions and the audio they sent, all of them billed |
 | `write_waits` | Changes and searches that waited for the turn to be confirmed |
+| `loop_lag_ms`, `loop_lag_in` | The longest time that something else kept the app from the call, and the function it ran then |
 | `speech_max`, `speech_ms` | The speech check's highest probability in the request, and its milliseconds at the threshold or above |
 | `*_ms` | Milestones after the end of speech: tentative end, transcript, first agent text, agent done, first speech audio, confirmation, last audio sent |
 
@@ -96,10 +97,10 @@ speaker call without an `answered` or `stopped` turn led to no request: counted 
 these point to false wakes.
 
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
-the background (`floor`); `stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_fallback`,
-`provider_blocked` and `tts_failed_midstream`; `write_gate_wait tool=<name>`; and
-`waiting_for_previous_answer`. ElevenLabs and Inworld add connection, first-result and finish
-times, audio, usage and cost (`stt_usage`, `tts_usage`).
+the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time;
+`stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_fallback`, `provider_blocked` and
+`tts_failed_midstream`; `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
+ElevenLabs and Inworld add connection, first-result and finish times, audio, usage and cost.
 
 The speech check runs Silero VAD on the microphone audio. Enforced, a sound without speech
 neither starts a turn, except the first after a wake word, nor resumes one (`speech_vetoed`).

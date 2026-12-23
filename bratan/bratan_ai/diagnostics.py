@@ -6,8 +6,10 @@ import asyncio
 import re
 import socket
 import struct
+import sys
+import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from functools import partial
 from time import monotonic
 from urllib.parse import urlsplit
@@ -144,32 +146,65 @@ class ConnectStages:
         return {"stage": self.stage, **(self.given_up or tcp_stats(self.sock))}
 
 
+def running(frame) -> str:
+    """The innermost function of Bratan on a thread's stack, or without one the innermost."""
+    stack = []
+    while frame is not None:
+        stack.append((frame.f_globals.get("__name__", ""), frame.f_code.co_qualname))
+        frame = frame.f_back
+    module, function = next((item for item in stack if item[0].startswith(__package__)), stack[0])
+    return f"{module.removeprefix(__package__ + '.')}.{function}"
+
+
 class LoopLag:
-    """How late the event loop runs a short timer while a call is open. A busy loop or a
-    starved CPU delays every socket read and timer by as much, whatever the network does."""
+    """How late the event loop runs a short timer while a call is open, and the function that
+    held it up the longest. A busy loop or a starved CPU delays every socket read and timer by as
+    much, whatever the network does."""
 
     INTERVAL = 0.05
 
     def __init__(self):
         self.peak = 0.0
+        self.held = 0.0, None  # The longest delay that the watching thread saw, and its function.
+        self.beat = 0.0  # When the timer last ran.
         self.task = None
+        self.stopped = threading.Event()
 
     def start(self):
+        self.beat = monotonic()
         self.task = asyncio.create_task(self.sample())
+        threading.Thread(target=self.watch, args=(threading.get_ident(),), daemon=True).start()
 
     async def sample(self):
-        loop = asyncio.get_running_loop()
         while True:
-            start = loop.time()
             await asyncio.sleep(self.INTERVAL)
-            self.peak = max(self.peak, loop.time() - start - self.INTERVAL)
+            now = monotonic()
+            self.peak = max(self.peak, now - self.beat - self.INTERVAL)
+            self.beat = now
 
-    def take(self) -> int:
-        """The largest lag since the last take, in milliseconds."""
+    def watch(self, loop_thread):
+        """While the timer is late, note what the loop's thread runs. A delay of 0.15 s or more
+        is always seen, a shorter one sometimes."""
+        beat, seen = None, Counter()
+        while not self.stopped.wait(self.INTERVAL):
+            if self.beat != beat:
+                beat, seen = self.beat, Counter()
+            late = monotonic() - beat - self.INTERVAL
+            frame = sys._current_frames().get(loop_thread) if late >= self.INTERVAL else None
+            if frame is not None:
+                seen[running(frame)] += 1
+                if late > self.held[0]:
+                    self.held = late, seen.most_common(1)[0][0]
+
+    def take(self) -> dict:
+        """The largest lag since the last take, as log fields."""
         peak, self.peak = self.peak, 0.0
-        return round(peak * 1000)
+        (_, function), self.held = self.held, (0.0, None)
+        lag = {"loop_lag_ms": round(peak * 1000)}
+        return {**lag, "loop_lag_in": function} if function else lag
 
     async def stop(self):
+        self.stopped.set()
         if self.task is not None:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)

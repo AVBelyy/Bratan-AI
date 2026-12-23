@@ -1219,9 +1219,13 @@ class VoiceSession(VoiceConversation):
             report = json.loads(text)
         except ValueError:
             return
-        if (isinstance(report, dict) and report.get("type") == "reply_tail"
-                and type(report.get("ms")) is int):
-            self.reply_tail_ms = report["ms"]
+        if not isinstance(report, dict) or type(ms := report.get("ms")) is not int:
+            return
+        if report.get("type") == "reply_tail":
+            self.reply_tail_ms = ms
+        elif report.get("type") == "reply_playing" and "reply_started" in self.timeline:
+            # The speaker counts from the reply's announcement, so a late report still counts.
+            self.timeline["client_playback_started"] = self.timeline["reply_started"] + ms
 
     def echo_mask_ms(self) -> int:
         """How long the start of the next turn may still hold the reply's own speech."""
@@ -1629,6 +1633,9 @@ class VoiceSession(VoiceConversation):
                       "tts_first_audio", "confirmed", "first_audio_sent", "audio_sent"):
             if end is not None and event in self.timeline:
                 values[f"{event}_ms"] = round(self.timeline[event] - end)
+        if end is not None and (playing := self.timeline.get("client_playback_started")):
+            # When the player began; Voice PE sounds PLAYBACK_DELAY_MS later.
+            values["playing_ms"] = round(playing - end)
         values["reply_audio_ms"] = speculation.pcm_bytes * 500 // SPEECH_RATE
         return values
 
@@ -1636,14 +1643,14 @@ class VoiceSession(VoiceConversation):
         timing = self.turn_timing(speculation)
         summary = {"outcome": outcome, "ttfu_ms": timing.pop("first_audio_sent_ms", "none"),
                    "cancelled": self.counts["speculation_cancelled"],
-                   "write_waits": self.counts["write_gate_wait"], "loop_lag_ms": self.lag.take(),
+                   "write_waits": self.counts["write_gate_wait"], **self.lag.take(),
                    **speculation.stats, **timing}
         self.end_turn(**summary)
         return summary
 
     def end_turn(self, outcome, **fields):
         if "loop_lag_ms" not in fields:
-            fields["loop_lag_ms"] = self.lag.take()
+            fields.update(self.lag.take())
         self.outcomes.append(outcome)
         self.mark("turn_summary", outcome=outcome, **fields)
 

@@ -55,6 +55,9 @@ class Speaker:
     def finish(self):
         pass
 
+    def play(self, text):
+        pass
+
     def publish(self, mark):
         self.handovers.append("reply")
 
@@ -469,6 +472,7 @@ class Bratan:
         self.protocol = protocol
         self.sent = []
         self.answers = asyncio.Queue()
+        self.events = asyncio.Queue()  # What Bratan says once it has accepted the call.
 
     async def send_json(self, payload):
         self.sent.append(payload)
@@ -487,7 +491,7 @@ class Bratan:
         return self
 
     async def __anext__(self):
-        await asyncio.Event().wait()  # Nothing else arrives in these calls.
+        return types.SimpleNamespace(type="text", data=json.dumps(await self.events.get()))
 
     async def close(self):
         pass
@@ -616,6 +620,38 @@ def test_bratan_the_bridge_and_the_reference_client_speak_one_protocol(bridge):
     client = module_from_spec(spec)
     spec.loader.exec_module(client)
     assert bridge.PROTOCOL == client.PROTOCOL == SUBPROTOCOL
+
+
+def test_the_speaker_reports_when_its_player_starts_the_reply(bridge, monkeypatch):
+    """Counted from the reply's announcement, which Bratan has the time of."""
+    monkeypatch.setattr(bridge.aiohttp, "ClientWSTimeout", lambda **_: None, raising=False)
+    monkeypatch.setattr(bridge.aiohttp, "ClientError", OSError, raising=False)
+    monkeypatch.setattr(bridge.aiohttp, "WSMsgType", types.SimpleNamespace(
+        TEXT="text", BINARY="binary", ERROR="error"), raising=False)
+    socket, clock = Bratan(bridge.PROTOCOL), [100.0]
+    monkeypatch.setattr(bridge, "monotonic", lambda: clock[0])
+
+    class Client:
+        async def ws_connect(self, url, **options):
+            return socket
+
+    async def scenario():
+        call = bridge.BridgeCall(Client(), "wss://example/audio", "t" * 43, None, Speaker(),
+                                 speaker_entity="assist_satellite.example", wake_word="Example")
+        run = asyncio.create_task(call.run())
+        await socket.answers.put({"type": "ready", "value": None})
+        await socket.events.put({"type": "reply", "value": "Hello"})
+        await asyncio.sleep(0.05)
+        call.phase = "playing"
+        for seconds, state in ((0.7, "idle"), (0.2, "playing"), (0.1, "paused"), (3, "playing")):
+            clock[0] += seconds
+            call.player_state(state)
+        await asyncio.sleep(0.05)
+        assert socket.sent[1:] == [{"type": "reply_playing", "ms": 900}]
+        call.stopped.set()
+        await run
+
+    asyncio.run(scenario())
 
 
 def test_the_speaker_reports_how_much_reply_was_left_when_it_reopens(bridge, monkeypatch):
