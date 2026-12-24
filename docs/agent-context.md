@@ -96,8 +96,8 @@ Before anything runs, Bratan validates every target and value. Groups expand to 
 devices, and missing members, truncated groups, contradictory changes and plans over 32 devices are
 refused. A confirmation card keeps that exact list of devices, so a later change to a group can't
 add devices to an approved request. Permissions apply to each device and are checked again just
-before it changes, along with its identity, availability and features. Changes to several devices
-are not atomic: each device reports its own result, and nothing is retried blindly.
+before it changes, with its identity, availability and features. Changes are not atomic: each device
+reports its own result and what it showed before; nothing is retried blindly.
 
 There is no tool for arbitrary service calls or code.
 

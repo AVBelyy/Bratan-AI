@@ -12,6 +12,8 @@ ENTITY_ID = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+\Z")
 READ_ATTRIBUTES = ("brightness", "current_position", "percentage", "current_temperature",
                    "temperature", "current_humidity", "humidity", "hvac_action", "preset_mode",
                    "fan_mode", "color_temp_kelvin")
+# Those that a device measures or does by itself, and brightness, which also comes in percent.
+NOT_SETTINGS = {"brightness", "current_temperature", "current_humidity", "hvac_action"}
 # These entities show temperatures of their own, in the unit that temperature_unit names or else
 # in that of Home Assistant's unit system.
 THERMAL = {"climate", "water_heater", "weather"}
@@ -102,13 +104,18 @@ class Entity:
         return {
             "name": self.name,
             "state": self.state if self.state not in UNAVAILABLE else None,
-            "availability": self.state not in UNAVAILABLE,
+            "availability": self.state != "unavailable",
             "unit": self.unit,
             "last_changed": self.changed,
             "ha_updated_at": self.updated,
             "observed_at": self.observed_at,
             "attributes": dict(self.values),
         }
+
+    def settings(self) -> dict:
+        """The state and the values that a later request may want back."""
+        return {"state": self.state, **{
+            name: value for name, value in self.values if name not in NOT_SETTINGS}}
 
 
 def entity_area(registry: dict | None, devices=None, areas=None) -> tuple[str, dict]:

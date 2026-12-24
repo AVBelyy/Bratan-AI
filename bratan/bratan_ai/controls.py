@@ -163,8 +163,11 @@ def checked(action: str, value):
         value = value.upper()
     else:
         value = None if number(value) is None else whole(value)
-        if UNITS[action] == "%" and not (type(value) is int and 0 <= value <= 100):
-            raise AppError("Choose an integer percentage from 0 to 100.")
+        if UNITS[action] == "%":
+            if value is None or not 0 <= value <= 100:
+                raise AppError("Choose an integer percentage from 0 to 100.")
+            # What a device showed can have a fraction, and its least light is not off.
+            value = max(round(value), int(value > 0))
         if value is None:
             raise AppError("Choose a number.")
     return value

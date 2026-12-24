@@ -168,9 +168,13 @@ def test_the_limits_of_a_thermostat_are_told_in_the_chosen_unit(row, units, limi
     (cooler(), "volume", 30, "This entity does not support that action."),
     (humidifier(), "humidity", 45, to("humidity", 45)),
     (humidifier(), "humidity", 90, "Choose a humidity from 30 to 80%."),
-    (humidifier(), "humidity", 45.5, "Choose an integer percentage from 0 to 100."),
+    (humidifier(), "humidity", 45.1, to("humidity", 45)),
     (player(), "volume", 30.0, to("volume", 30)),
     (player(), "volume", 101, "Choose an integer percentage from 0 to 100."),
+    (player(), "volume", 100.4, "Choose an integer percentage from 0 to 100."),
+    (player(), "volume", "30", "Choose an integer percentage from 0 to 100."),
+    (light(), "brightness", 0.4, to("brightness", 1)),
+    (light(), "brightness", 0, to("brightness", 0)),
     (player(), "pause", None, "paused"),
     (player(), "play", 1, "This action takes value=null; other settings stay unchanged."),
     (light(), "color", "#ff8800", to("color", "#FF8800")),
@@ -741,9 +745,58 @@ def test_a_plan_can_give_one_device_several_changes(tmp_path):
             {"targets": [ac], "action": "temperature", "value": 22},
             {"targets": [ac], "action": "mode", "value": "cool"}]}) == {"applied": [
                 {"name": "Example ac", "area": "", "target": "temperature 22 °C",
-                 **VERIFIED, "state": "cool"},
+                 **VERIFIED, "state": "cool",
+                 "before": {"state": "off", "temperature": 24, "temperature_unit": "°C"}},
                 {"name": "Example ac", "area": "", "target": "mode cool",
                  **VERIFIED, "state": "cool"}]}
+        core.home.stop()
+
+    asyncio.run(scenario())
+
+
+def test_a_changed_device_can_be_put_back_as_it_was(tmp_path):
+    async def scenario():
+        orange = light(brightness=115, color_mode="xy", rgb_color=[255, 161, 37])
+        core, tools, [lit, ac, damp, gone] = tools_for(
+            tmp_path, orange, cooler("cool", current_temperature=80, hvac_action="cooling"),
+            humidifier(current_humidity=52), lamp("on", "gone"))
+
+        async def change(*changes):
+            tools.action_issued = False
+            return (await tools.control_home({"changes": [
+                {"targets": [target], "action": action, "value": value}
+                for target, action, value in changes]}))["applied"]
+
+        core.show("light.example_gone", "unavailable")
+        on, bright, white, off, dry, refused = await change(
+            (lit, "turn_on", None), (lit, "brightness", 100), (lit, "color_temperature", 5000),
+            (ac, "turn_off", None), (damp, "humidity", 60), (gone, "turn_off", None))
+        # The first change that the device had to make tells all of it, without what it measures.
+        assert on["outcome"] == "already_set" and "before" not in on and "before" not in white
+        assert bright["before"] == {"state": "on", "brightness_pct": 45.1, "color": "#FFA125"}
+        assert off["before"] == {"state": "cool", "temperature": 24, "temperature_unit": "°C"}
+        assert dry["before"] == {"state": "on", "humidity": 40, "mode": "auto"}
+        assert refused["outcome"] == "blocked" and "before" not in refused  # It stays as it is.
+        back = await change((lit, "brightness", bright["before"]["brightness_pct"]),
+                            (lit, "color", bright["before"]["color"]))
+        assert core.sent[-1][2] == {"brightness_pct": 45, "rgb_color": [255, 161, 37]}
+        assert back[0]["before"] == {
+            "state": "on", "brightness_pct": 100, "color_temp_kelvin": 5000}
+        core.home.stop()
+
+    asyncio.run(scenario())
+
+
+def test_what_is_told_ahead_of_a_device_is_how_it_is_now(tmp_path):
+    async def scenario():
+        row = light(brightness=115)
+        core, tools, [lit] = tools_for(tmp_path, row)
+        await tools.catalog()  # The turn has read the home, and then the lamp is dimmed.
+        core.show(row["entity_id"], ("on", {"brightness": 51}))
+        call = {"changes": [{"targets": [lit], "action": "brightness", "value": 100}]}
+        told = await tools.expected_result({"name": "control_home", "arguments": json.dumps(call)})
+        assert told["applied"][0]["before"]["brightness_pct"] == 20
+        assert told == await tools.control_home(call)
         core.home.stop()
 
     asyncio.run(scenario())
@@ -920,6 +973,13 @@ def test_a_reading_shows_what_can_be_set():
     assert shown(humidifier())["mode"] == "auto"
     # An automation has a mode of another kind.
     assert shown(device("automation", "evening", "on", mode="single")) == {}
+
+
+@pytest.mark.parametrize(("state", "told"), [
+    ("Unwind", ("Unwind", True)), ("unknown", (None, True)), ("unavailable", (None, False))])
+def test_a_device_whose_state_is_unknown_is_still_there(state, told):
+    reading = entity(device("select", "scene", state, options=["Read", "Unwind"])).reading()
+    assert (reading["state"], reading["availability"]) == told
 
 
 def test_the_tool_offers_every_action_and_any_number():

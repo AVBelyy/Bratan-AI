@@ -98,9 +98,17 @@ def control_mode(store, batch, catalog=None):
     return max(modes, key=RESTRICTION.index, default="allow"), list(dict.fromkeys(blocked))
 
 
-def change_report(entity, desired, result) -> dict:
-    """One device's line in the result of a home change."""
-    return {"name": entity.name, "area": entity.area, "target": action_label(desired), **result}
+def change_reports(batch, results) -> list[dict]:
+    """The result of a home change, a line for each change of a device as it was until then. The
+    first that it had to make tells how it was, for a request to put it back."""
+    lines, told = [], set()
+    for (entity, desired), result in zip(batch, results, strict=True):
+        lines.append({"name": entity.name, "area": entity.area, "target": action_label(desired),
+                      **result})
+        if entity.identity not in told and result["outcome"] not in {"already_set", "blocked"}:
+            told.add(entity.identity)
+            lines[-1]["before"] = entity.settings()
+    return lines
 
 
 async def change_batch(home, store, batch, *, confirmed=False, message_approved=False):
@@ -126,8 +134,7 @@ async def change_batch(home, store, batch, *, confirmed=False, message_approved=
     if control_mode(store, fresh, catalog)[0] not in allowed:
         raise AppError("Home control permissions changed. Ask for the action again.", 403)
     results = await home.change(fresh, lambda: control_mode(store, fresh, catalog)[0] in allowed)
-    return [change_report(entity, desired, result)
-            for (entity, desired), result in zip(fresh, results, strict=True)]
+    return change_reports(fresh, results)
 
 
 def device_count(arguments, result) -> int:
@@ -583,8 +590,8 @@ class HomeTools:
             return None
         if None in results:
             return None
-        return {"applied": [change_report(entity, desired, result)
-                            for (entity, desired), result in zip(batch, results, strict=True)]}
+        return {"applied": change_reports(
+            [(self.home.current_value(entity), desired) for entity, desired in batch], results)}
 
     def observe(self, name, arguments, result):
         self.observations.append(

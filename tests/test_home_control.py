@@ -347,8 +347,9 @@ def test_a_plans_report_names_each_device_in_the_order_of_the_plan(tmp_path):
             (items[late["entity_id"]], "closed"), (items[rows[1]["entity_id"]], dim),
             (items[rows[0]["entity_id"]], "off")]) == [
             {"name": "Example shade", "area": "", "target": "closed", "outcome": "sent",
-             "state": "open"},
-            {"name": "Example lamp_1", "area": "", "target": "brightness 40%", **VERIFIED},
+             "state": "open", "before": {"state": "open", "current_position": 100}},
+            {"name": "Example lamp_1", "area": "", "target": "brightness 40%", **VERIFIED,
+             "before": {"state": "off"}},
             {"name": "Example lamp_0", "area": "", "target": "off", "outcome": "already_set",
              "state": "off"}]
         assert len(core.connections) == 1
