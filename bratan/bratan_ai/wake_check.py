@@ -23,6 +23,7 @@ import io
 import json
 import logging
 import lzma
+import os
 import re
 import sys
 import wave
@@ -595,15 +596,19 @@ class WakeClips:
             json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
         return name
 
-    def files(self) -> list[Path]:
-        if not self.directory.is_dir():
+    def names(self) -> list[str]:
+        """The names of the kept files, oldest first."""
+        try:
+            return sorted(name for name in os.listdir(self.directory) if CLIP_NAME.fullmatch(name))
+        except FileNotFoundError:
             return []
-        return sorted(path for path in self.directory.iterdir()
-                      if path.is_file() and CLIP_NAME.fullmatch(path.name))
+
+    def files(self) -> list[Path]:
+        return [self.directory / name for name in self.names()]
 
     def count(self) -> int:
         """How many wake words are kept."""
-        return sum(path.name.endswith(".json") for path in self.files())
+        return sum(name.endswith(".json") for name in self.names())
 
     def prune(self, retention: timedelta) -> int:
         """Delete the clips saved before the retention; returns how many wake words went."""

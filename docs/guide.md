@@ -164,7 +164,7 @@ What leaves your home:
   when searches use the home zone.
 
 Turns, chats, finished reminders, debug traces and wake word clips are kept for 30 days, and
-spending receipts for 365 days. The [app options](#app-options) change that.
+spending receipts for 90 days. The [app options](#app-options) change that.
 
 ## Spending
 
@@ -193,7 +193,7 @@ The app's **Configuration** tab in Home Assistant holds options you rarely need 
 | `satellite_listener` | `false` | The TLS listener for [room speakers](../satellite/README.md) |
 | `trace_ttl` | `30d` | How long debug traces are kept, in days or hours such as `12h` |
 | `conversation_ttl` | `30d` | How long turns, chats and finished reminders are kept, in days or hours |
-| `usage_ttl` | `365d` | How long spending receipts are kept, in days; at least `32d` |
+| `usage_ttl` | `90d` | How long spending receipts are kept, in days; at least `32d` |
 | `reply_speech_seconds` | `100` | The longest spoken reply, in seconds |
 | `tentative_pause_ms` | `600` | The pause after which Bratan starts preparing a voice answer |
 | `answer_timeout_seconds` | `25` | How long a spoken answer may take |

@@ -29,6 +29,9 @@ async def overview(request: Request) -> Response:
     app = runtime(request)
     current = app.store.settings()
     location = app.home.search_location.cached(app.store)
+    clips = app.satellites.clips
+    # A month of clips is thousands of files: a voice conversation does not wait for the list.
+    kept_clips = await asyncio.to_thread(clips.count) if clips else 0
     return JSONResponse({
         "demo": app.demo, "model": current["model"],
         "efforts": EFFORTS, "settings": current, "limits": bounds(),
@@ -43,7 +46,7 @@ async def overview(request: Request) -> Response:
         "call_failures": app.call_failures.view(),
         "usage": app.store.usage(),
         "costs": costs_view(app),
-        "wake_clips": app.satellites.clips.count() if app.satellites.clips else 0,
+        "wake_clips": kept_clips,
     })
 
 

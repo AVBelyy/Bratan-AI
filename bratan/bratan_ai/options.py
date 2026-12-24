@@ -28,7 +28,7 @@ class Options:
     # after its last turn and a reminder after it finished; and spending receipts.
     trace_ttl: timedelta = timedelta(days=30)
     conversation_ttl: timedelta = timedelta(days=30)
-    usage_ttl: timedelta = timedelta(days=365)
+    usage_ttl: timedelta = timedelta(days=90)
     # The longest spoken reply, in seconds of audio.
     reply_speech_seconds: int = 100
     # A pause this long starts answering speculatively; the voice pause setting confirms the turn.

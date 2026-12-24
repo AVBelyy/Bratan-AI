@@ -111,12 +111,12 @@ def test_finished_reminders_expire_and_upcoming_ones_stay(tmp_path):
     assert kept == {ids["scheduled"], ids["delivering"], ids["just_done"]}
 
 
-def test_spending_receipts_are_kept_for_a_year(tmp_path):
+def test_spending_receipts_are_kept_for_90_days(tmp_path):
     store = Store(tmp_path)
-    year_old, recent = store.reserve(), store.reserve()
+    old, recent = store.reserve(), store.reserve()
     with store.connect() as db:
-        db.execute("UPDATE usage SET created=? WHERE id=?", (days_ago(366), year_old))
-        db.execute("UPDATE usage SET created=? WHERE id=?", (days_ago(364), recent))
+        db.execute("UPDATE usage SET created=? WHERE id=?", (days_ago(91), old))
+        db.execute("UPDATE usage SET created=? WHERE id=?", (days_ago(89), recent))
     assert store.prune_usage(Options.usage_ttl) == 1
     assert count(store, "SELECT group_concat(id) FROM usage") == str(recent)
 

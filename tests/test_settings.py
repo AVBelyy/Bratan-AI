@@ -45,3 +45,30 @@ def test_speech_flag_defaults_off_and_roundtrips(tmp_path):
         assert Store(tmp_path).settings()[flag] is True
 
     asyncio.run(scenario())
+
+
+def test_the_status_lists_the_wake_clips_off_the_event_loop(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import threading
+
+    from bratan_ai.wake_check import WakeClips
+    from bratan_ai.web import create_app
+    from test_app import HTTP
+
+    listed_on = []
+
+    def count(clips):
+        listed_on.append(threading.current_thread())
+        return 3
+
+    monkeypatch.setattr(WakeClips, "count", count)
+
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            _, body = await HTTP(app).request("/api/status")
+        assert json.loads(body)["wake_clips"] == 3
+        assert listed_on and threading.current_thread() not in listed_on
+
+    asyncio.run(scenario())

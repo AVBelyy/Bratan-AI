@@ -31,7 +31,7 @@ options:
   satellite_listener: false
   trace_ttl: 30d
   conversation_ttl: 30d
-  usage_ttl: 365d
+  usage_ttl: 90d
   reply_speech_seconds: 100
   tentative_pause_ms: 600
   answer_timeout_seconds: 25

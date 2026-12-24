@@ -839,11 +839,12 @@ def test_a_wake_word_without_its_clip_is_kept_as_a_record(tmp_path):
 def test_the_clip_store_ignores_other_files(tmp_path):
     clips = WakeClips(tmp_path / "wake_clips")
     clips.directory.mkdir()
-    (clips.directory / "notes.txt").write_text("keep")
+    (clips.directory / "notes.json").write_text("keep")
     old = f"{datetime.now(UTC) - timedelta(days=40):%Y%m%dT%H%M%S}-{'c' * 16}.json"
     (clips.directory / old).write_text("{}")
+    assert clips.count() == 1
     assert clips.prune(timedelta(days=30)) == 1
-    assert [path.name for path in clips.directory.iterdir()] == ["notes.txt"]
+    assert [path.name for path in clips.directory.iterdir()] == ["notes.json"]
 
 
 def test_the_evaluation_judges_each_spoken_wake_word_once(tmp_path, capsys):
