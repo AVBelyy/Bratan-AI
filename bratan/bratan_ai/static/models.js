@@ -6,9 +6,11 @@ const modelSuggestions = {};  // Each suggestion route's values, loaded once the
 // Any other price was read from its provider's usage analytics.
 const sourceLabels = {
   openai_costs: "Costs API", manual: "Manual tariff", legacy_configured: "Previous configured tariff",
+  price_list: "List price",
 };
 const componentLabels = {
   stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", audio_llm: "Audio LLM",
+  google_answer: "Google answers",
 };
 const speechProvider = (provider) => configuration?.model_registry?.providers[provider];
 const providerLabel = (provider) => speechProvider(provider)?.label || provider;
@@ -119,35 +121,39 @@ function callFailureText(failure) {
   return "Failed " + failure.side + " call at " + time + ": " + (failure.summary || failure.reason);
 }
 
-function rateText(provider, model, rates) {
+function rateText(provider, model, rates, component) {
   if (!rates.length) return provider === "openai"
     ? "Awaiting reported prices · holds count toward limits"
-    : "No tariff · requests use fallback if enabled";
-  const first = rates[0];
-  const meter = provider !== "openai" && configuration.model_registry.meters[first.kind];
-  const amount = meter ? priceMoney.format(first.micro_usd * meter.amount / 1e6) + " / " + meter.unit
-    : priceSummary(first.model, rates);
-  return amount + " · " + (sourceLabels[first.source] || "Observed analytics") +
-    (first.model !== model ? " (" + first.model + ")" : "");
+    : configuration.model_registry.routes[component].fallback
+      ? "No tariff · requests use fallback if enabled" : "No price yet · holds count toward limits";
+  const billed = rates[0].model;
+  const amount = provider === "openai" ? priceSummary(billed, rates)
+    : Object.entries(configuration.model_registry.meters).map(([kind, { amount, unit }]) => {
+      const rate = rates.find((row) => row.kind === kind);
+      return rate && priceMoney.format(rate.micro_usd * amount / 1e6) + " / " + unit;
+    }).filter(Boolean).join(" · ");
+  const sources = new Set(rates.map(({ source }) => sourceLabels[source] || "Observed analytics"));
+  return amount + " · " + [...sources].sort().join(" and ") + (billed !== model ? " (" + billed + ")" : "");
 }
 
 function updateModelPrices() {
-  for (const control of modelPriceControls) {
-    const { provider, component, modelKey, status, input, clear, meter } = control;
+  for (const { provider, component, modelKey, status, meters } of modelPriceControls) {
     const model = effectiveModel(modelKey);
     const rates = modelRates(provider, component, model);
-    status.textContent = rateText(provider, model, rates);
+    status.textContent = rateText(provider, model, rates, component);
     if (rates.length && !(rates[0].source in sourceLabels) &&
         Date.now() - Date.parse(rates[0].observed) > 31 * 86400000) {
       status.textContent += " · No recent billed data";
     }
     status.title = rates[0]?.observed ? "Rate observed or entered: " + rates[0].observed : "";
-    if (input && input.dataset.model !== model) {
-      input.dataset.model = model || "";
-      input.value = rates.length ?
-        String(Number((rates[0].micro_usd * meter.amount / 1e6).toFixed(2))) : "";
+    for (const { kind, amount, input, clear } of meters) {
+      const rate = rates.find((row) => row.kind === kind);
+      if (input.dataset.model !== model) {
+        input.dataset.model = model || "";
+        input.value = rate ? String(Number((rate.micro_usd * amount / 1e6).toFixed(2))) : "";
+      }
+      clear.hidden = !speechProvider(provider).synced || rate?.source !== "manual";
     }
-    if (clear) clear.hidden = rates[0]?.source !== "manual";
   }
 }
 
@@ -155,23 +161,18 @@ function rateControls(component, provider, adapter) {
   const box = modelNode("div", "", "model-rate");
   const status = modelNode("p", "", "muted");
   box.append(status);
-  const control = { provider, component, modelKey: adapter.model, status };
-  modelPriceControls.push(control);
-  if (adapter.meter) {
-    const { synced, pricing_url: pricing } = speechProvider(provider);
-    control.meter = configuration.model_registry.meters[adapter.meter];
-    const unit = "USD / " + control.meter.unit;
-    const label = modelNode("label", unit);
+  const { synced, pricing_url: pricing } = speechProvider(provider);
+  const meters = (adapter.meters || []).map((kind) => {
+    const { amount, unit } = configuration.model_registry.meters[kind];
+    const label = modelNode("label", "USD / " + unit);
     const input = modelNode("input");
     input.type = "number"; input.min = "0"; input.max = "10000"; input.step = "0.01";
-    input.setAttribute("aria-label", unit);
+    input.setAttribute("aria-label", "USD / " + unit);
     label.append(input);
     const save = modelNode("button", synced ? "Override" : "Set tariff");
     save.type = "button";
     const clear = modelNode("button", "Use automatic");
-    clear.type = "button"; clear.hidden = true;
-    control.input = input;
-    if (synced) control.clear = clear;
+    clear.type = "button";
     async function changeRate(reset) {
       if (!reset && (!input.value || !input.checkValidity())) {
         showStatus("model", "Enter a valid tariff first."); return;
@@ -179,7 +180,7 @@ function rateControls(component, provider, adapter) {
       save.disabled = clear.disabled = true;
       try {
         const result = await post("provider-prices/" + provider, {
-          component, model: effectiveModel(adapter.model),
+          component, kind, model: effectiveModel(adapter.model),
           ...(reset ? { clear: true } : { amount: input.value }),
         });
         configuration.costs = await result.json();
@@ -192,15 +193,16 @@ function rateControls(component, provider, adapter) {
     save.addEventListener("click", () => changeRate(false));
     clear.addEventListener("click", () => changeRate(true));
     const row = modelNode("div", "", "model-rate-edit");
-    row.append(label, save);
-    if (synced) row.append(clear);
+    row.append(label, save, clear);
     box.append(row);
-    if (pricing) {
-      const link = modelNode("a", "Official pricing ↗");
-      link.href = pricing;
-      link.target = "_blank"; link.rel = "noopener noreferrer";
-      box.append(link);
-    }
+    return { kind, amount, input, clear };
+  });
+  modelPriceControls.push({ provider, component, modelKey: adapter.model, status, meters });
+  if (meters.length && pricing) {
+    const link = modelNode("a", "Official pricing ↗");
+    link.href = pricing;
+    link.target = "_blank"; link.rel = "noopener noreferrer";
+    box.append(link);
   }
   return box;
 }
@@ -218,6 +220,7 @@ function renderModelCards() {
     const heading = modelNode("div", "", "heading-row");
     heading.append(modelNode("h3", route.label));
     card.append(heading);
+    if (route.note) card.append(modelNode("p", route.note, "muted"));
     const row = modelNode("div", "", "setting-row");
     const label = modelNode("label", "Provider");
     const select = modelNode("select");

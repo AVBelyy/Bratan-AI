@@ -84,10 +84,9 @@ edits the system prompt and turns tools on or off.
 
 ## Web search
 
-When its home tools can't answer, Bratan can search the web through OpenAI, once per turn. The
-agent is instructed to keep private context out of public searches unless you ask it to share
-some; this is a model instruction, not a guaranteed filter. After a search, the turn can't
-change anything.
+When its home tools can't answer, Bratan searches the web through OpenAI, once per turn. After
+that, the turn can't change anything. The agent is told to keep private details out of searches
+unless you ask it to share some: an instruction, not a filter.
 
 With [Google Maps](google-maps.md) set up, places and weather come from there instead.
 
@@ -95,6 +94,35 @@ With [Google Maps](google-maps.md) set up, places and weather come from there in
 default: Bratan asks), the **Home Assistant home zone**, or a **manual location**. A search that
 names a place uses that place. **Units** are those in which Bratan reads devices, their history
 and the weather: as Home Assistant shows them, or all in °C or °F, and in metric or US units.
+
+### Answers by Google
+
+With the optional `google_answer` tool, Gemini searches Google and writes the reply itself. It is
+for one public question, such as a score or opening hours:
+
+- Google's words are the whole reply, read aloud as they are. The agent never sees them, and
+  debug traces leave them out. Follow-ups go to Google too, with its last five answers in the
+  conversation.
+- If you ask for something else too, such as a change at home, the agent does that first and then
+  searches through OpenAI.
+- If Google hasn't begun to answer within the time limit, Bratan says that search is unavailable.
+  If Google refuses the request, Bratan searches through OpenAI.
+
+To turn it on:
+
+1. In a Google Cloud project with billing, enable the [Agent Platform
+   API](https://console.cloud.google.com/apis/library/aiplatform.googleapis.com). In [Agent
+   Platform Studio](https://console.cloud.google.com/agent-platform/studio/settings/api-keys),
+   create a key restricted to that API. A Google Maps key doesn't work.
+2. Save the key in **Settings → Providers → Google Gemini**. Bratan tests it for free.
+3. For Google's prices, enable the [Cloud Billing
+   API](https://console.cloud.google.com/apis/library/cloudbilling.googleapis.com) and allow it on
+   your [Google Maps](google-maps.md) key: the Gemini key doesn't work there.
+4. Enable `google_answer` in **Settings → Prompt and tools → Tools and schemas**.
+
+**Settings → Models → Google answers** takes prices by hand and sets the time limit, 10 seconds by
+default, and the model: `gemini-3.8-flash`, or for example `gemini-3.5-flash-lite`, which is faster
+but more often wrong.
 
 ## Voice
 
@@ -166,6 +194,10 @@ What leaves your home:
 - **Inworld**, if it speaks for Bratan, gets the text of the replies.
 - **Google Maps**, if set up, gets place and weather searches, with the Home zone's exact
   coordinates for those near home.
+- **Google Gemini**, while `google_answer` is on, gets the question, its last answers in the
+  conversation, the local time, your units and, for local questions, the location set for
+  searches, with the Home zone's exact coordinates when they use it. Google may keep its searches
+  and this context for up to three days.
 - **Photon** (photon.komoot.io), a public geocoder, gets the Home zone rounded to about 100 m
   when searches use the home zone.
 
@@ -181,12 +213,14 @@ its own cost under its title. The prices come from different places:
 - **ElevenLabs**: its usage analytics or the price you entered, per hour of audio sent.
 - **Inworld**: the price you entered, per million characters.
 - **Google Maps**: its list prices, after the free monthly requests.
+- **Google Gemini**: Google's list prices, read every hour, or the ones you entered, per million
+  tokens. Discounts and the fee for more than 5,000 searches a month aren't counted.
 
 All but OpenAI's are estimates. A new price doesn't change past costs.
 
 Everything counts toward two limits, $1 per UTC day and $10 per UTC month by default. **Edit
 limit** changes them, and $0 pauses paid requests. A call sets some money aside until its cost is
-known. An OpenAI call without a price yet counts as 1¢, or 10¢ with a camera frame. The real bill
+known. A model call without a price yet counts as 1¢, or 10¢ with a camera frame. The real bill
 can still differ a little, so set a budget at the providers too.
 
 ## App options

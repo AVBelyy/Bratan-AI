@@ -358,7 +358,7 @@
         </div>
           <div class="heading-row"><p id="openai-price-status" class="muted"></p><button type="button" data-price-refresh="openai">Sync prices</button></div>
         </article>
-        <!-- An external speech provider's card: its id goes before each of these ids. -->
+        <!-- An external provider's card: its id goes before each of these ids. -->
         <template id="provider-card">
         <article class="panel provider-card">
           <h3></h3>
@@ -430,7 +430,7 @@
           </div>
           <div id="web-search-location-fields" hidden>
             <div id="web-search-home-fields" hidden>
-              <p class="muted">Local searches send the Home zone coordinates to the selected public lookup provider (OpenAI or Google Maps). Bratan finds the city and neighborhood with the public Photon geocoder (photon.komoot.io), sending it the Home zone rounded to about 100 m.</p>
+              <p class="muted">Local searches send the Home zone coordinates to the selected public lookup provider (OpenAI or Google). Bratan finds the city and neighborhood with the public Photon geocoder (photon.komoot.io), sending it the Home zone rounded to about 100 m.</p>
               <div class="setting-row">
                 <label for="web-search-home-landmark">Public landmark <small>Optional: an intersection or public place near home.</small></label>
                 <input id="web-search-home-landmark" type="text" maxlength="120" autocomplete="off">
@@ -448,7 +448,7 @@
               </details>
             </div>
             <div id="web-search-manual-fields" hidden>
-              <p class="muted">Enter a city or a public landmark. Local searches send these details to OpenAI.</p>
+              <p class="muted">Enter a city or a public landmark. Local searches send these details to OpenAI or Google.</p>
               <div class="setting-row">
                 <label for="web-search-city">City</label>
                 <input id="web-search-city" type="text" maxlength="120" autocomplete="off">

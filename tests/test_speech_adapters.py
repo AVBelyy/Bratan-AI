@@ -11,7 +11,7 @@ import pytest
 from bratan_ai import model_registry, settings, web_settings
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD
-from bratan_ai.model_registry import EXTERNAL, PROVIDERS, ROUTES, SPEECH_METERS
+from bratan_ai.model_registry import EXTERNAL, PROVIDERS, ROUTES
 from bratan_ai.reminders import synthesize
 from bratan_ai.runtime import SUPERVISOR_PEER
 from bratan_ai.settings import SETTINGS, Setting
@@ -157,11 +157,9 @@ def acme(monkeypatch):
     monkeypatch.setattr(Voice, "said", [], raising=False)
     for component, adapter, meter in (("stt", Recognition, "seconds"),
                                       ("tts", Voice, "characters")):
-        row = {"model": "acme_model", "meter": meter}
+        row = {"model": "acme_model", "meters": [meter]}
         monkeypatch.setitem(ROUTES[component]["adapters"], "acme", row)
         monkeypatch.setitem(EXTERNAL, ("acme", component), row)
-        monkeypatch.setitem(SPEECH_METERS, ("acme", component),
-                            (meter, model_registry.METERS[meter][0]))
         monkeypatch.setitem(ADAPTERS[component], "acme", adapter)
         selector = f"{component}_provider"
         monkeypatch.setitem(SETTINGS, selector, replace(

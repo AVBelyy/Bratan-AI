@@ -266,7 +266,7 @@ const BratanTrace = (() => {
     const heard = bubble("heard", "STT"), said = bubble("said", "TTS"), other = bubble("note", "");
     const input = bubble("model", "Text LLM input", "model"), output = bubble("model", "Text LLM output", "model");
     const frames = [], names = new Map(), calls = new Map(), rounds = [];
-    let voice, request, amount, drafted, seen = 0;
+    let voice, request, amount, drafted, finished = NaN, seen = 0;
     element.append(heard.element, input.element, steps, output.element, other.element, said.element);
     const events = () => [allEvents()];
     if (spoken) {
@@ -378,11 +378,14 @@ const BratanTrace = (() => {
         drafted = undefined;
       } else if (label === "OpenAI round timing") {
         // What follows a Google Maps result is not kept, only its timing.
-        if (data.round > rounds.length) rounds.push({ start: now - data.done_ms, end: now, seen: now, calls: [] });
+        if (data.round > rounds.length) {
+          rounds.push({ start: now - data.done_ms, end: now, calls: [] });
+          finished = now;
+        }
         rounds.at(-1).timing = data;
       } else if (label === "OpenAI Responses output" && rounds.length) {
         const round = rounds.at(-1), asked = data.filter((item) => item.type === "function_call");
-        round.seen = now;
+        finished = now;
         round.end = round.drafted && round.timing ? Math.min(now, round.start + round.timing.done_ms) : now;
         round.output = data;
         if (asked.length) addCalls(asked, round);
@@ -397,12 +400,12 @@ const BratanTrace = (() => {
         }
       } else if (label === "Voice turn timing") {
         // The agent's last output is on both clocks, so it tells when the speech ended on this one.
-        const spokenRounds = [...rounds], last = spokenRounds.findLast((round) => round.end)?.seen ?? NaN;
-        voice = { data, rounds: spokenRounds, zero: last - data.agent_finished_ms };
+        voice = { data, rounds: [...rounds], zero: finished - data.agent_finished_ms };
         showVoice(data);
       } else if (!QUIET.test(label)) {
         // An answer written while the devices still worked: its round began that much earlier.
         if (label.startsWith("Answer drafted") && data.outcome === "used") drafted = now - data.ahead_ms;
+        if (label === "Google answer timing") finished = now;  // Google wrote the end of this reply.
         const step = bubble("note", label);
         step.set("", typeof data?.approved === "boolean" ? { text: data.approved ? "approved" : "not approved" } :
           outcome(data ?? "", {}), 0, () => [part("Event", data)]);

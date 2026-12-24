@@ -54,8 +54,17 @@ class Tool:
     writes: bool = False
     # What a turn must have for the tool to be offered at all (HomeTools.capabilities).
     requires: tuple[str, ...] = ()
+    # Listed in requests only while the turn has all of that. The other tools are always listed,
+    # so that the cached prompt stays the same.
+    optional: bool = False
+    # Whether it works until Settings → Prompt and tools says otherwise.
+    on: bool = True
+    # Asks a public service: waits for a confirmed voice turn and runs alone.
+    public: bool = False
     # A lookup that takes seconds: a speaker says its `spoken` argument meanwhile.
     aside: bool = False
+    # Its text is the whole reply, which the model neither sees nor continues (assistant.reply).
+    final: bool = False
     output: dict = field(default_factory=lambda: OBJECT)  # Result schema for Settings → Tools.
 
     @property
@@ -63,5 +72,7 @@ class Tool:
         return self.definition["name"]
 
 
-def names(tools, *, writes: bool | None = None) -> frozenset[str]:
-    return frozenset(tool.name for tool in tools if writes is None or tool.writes == writes)
+def names(tools, **facts) -> frozenset[str]:
+    """The names of the tools with these facts, such as writes=True."""
+    return frozenset(tool.name for tool in tools
+                     if all(getattr(tool, fact) == value for fact, value in facts.items()))

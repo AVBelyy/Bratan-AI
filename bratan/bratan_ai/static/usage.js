@@ -44,12 +44,15 @@ function spendingLines(summary = {}) {
     { label: "STT", amount: sum("transcription_reported", "transcription_estimated") },
     { label: "Text LLM", amount: sum("text_reported", "text_estimated") },
     { label: "web_search", amount: sum("web_search_reported") },
+    { label: "Google answers", amount: sum("google_answer_reported") },
     { label: "Google Maps (estimated)", amount: sum("maps_estimated") },
     { label: "Reserved", reserved: true,
       amount: sum("live_reserved", "speech_reserved", "text_reserved", "transcription_reserved",
-        "web_search_reserved", "maps_reserved") },
+        "web_search_reserved", "google_answer_reserved", "maps_reserved") },
     { label: "web_search · awaiting OpenAI price", reserved: true, pending: true,
       amount: sum("web_search_unpriced") },
+    { label: "Google answers · awaiting price", reserved: true, pending: true,
+      amount: sum("google_answer_unpriced") },
     { label: "Awaiting OpenAI prices", reserved: true, pending: true, amount: sum("unpriced") },
   ].filter((line) => line.amount).sort((left, right) =>
     Boolean(left.reserved) - Boolean(right.reserved) || right.amount - left.amount);
@@ -59,7 +62,7 @@ const usageModelPalette = ["#1685ad", "#8664c5", "#c67917", "#258968", "#7c8433"
 const usageModelColors = new Map();
 
 const usageProviderLabel = (provider) => provider === "google_maps" ? "Google Maps" : providerLabel(provider);
-const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", audio_llm: "Audio LLM", maps: "Google Maps"};
+const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", google_answer: "Google answers", audio_llm: "Audio LLM", maps: "Google Maps"};
 let usageGroup = "model";
 let usageModelCollisions = new Set();
 
@@ -526,7 +529,7 @@ function loadUsage() {
     .then(([{ as_of, daily, monthly, receipts, metered_receipts, costs }]) => {
       const synced = costs?.synced;
       const external = Object.values(configuration?.model_registry?.providers || {}).filter(({ key }) => key)
-        .map((provider) => provider.label + " uses " + (provider.synced ? "observed rates" : "manual tariffs"));
+        .map(({ label, synced, rates }) => label + " uses " + (rates || (synced ? "observed rates" : "manual tariffs")));
       el("spending-prices").textContent = "OpenAI costs use its reported prices" +
         (synced ? ", read " + usageTime.format(new Date(synced)) + " UTC" : "") +
         "." + (external.length ? " " + external.join("; ") + "." : "") +

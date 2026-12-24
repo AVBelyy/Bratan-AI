@@ -117,7 +117,7 @@ MAPS_TOOLS = (
                 "spoken": ASIDE,
             },
         ),
-        requires=("google_maps",), aside=True,
+        requires=("google_maps",), optional=True, public=True, aside=True,
         output=output(
             object_schema(
                 {
@@ -139,7 +139,7 @@ MAPS_TOOLS = (
             "location; use '$home' for the configured default location. Cite sources.",
             {"location": STRING, "times": {"type": "array", "items": WHEN}},
         ),
-        requires=("google_maps",),
+        requires=("google_maps",), optional=True, public=True,
         output=output(
             object_schema(
                 {

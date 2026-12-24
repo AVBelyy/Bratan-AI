@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from . import traces
 from .errors import AppError
+from .google_answer import withheld
 
 HOUSEHOLD = "household"
 CONTEXT_BYTES = 12_000
@@ -353,6 +354,11 @@ class Journal:
             for row in db.execute("SELECT * FROM turn_observation WHERE turn_id=? ORDER BY id DESC",
                                   (turn["id"],)):
                 item = self._observation(row)
+                if item["source"] == "google_answer":
+                    turn["by_google"] = withheld(
+                        item["arguments"]["question"],
+                        turn["response"] if turn["status"] == "complete" else None)
+                    continue
                 content = item.pop("content", [])
                 encoded = json.dumps(item, ensure_ascii=False)
                 if len(encoded.encode()) > remaining:
@@ -373,7 +379,9 @@ class Journal:
         messages = []
         for turn in reversed(turns):
             messages.append({"role": "user", "content": turn["user_text"]})
-            if turn["response"]:
+            if "by_google" in turn:
+                messages.append(turn["by_google"])
+            elif turn["response"]:
                 messages.append({"role": "assistant", "content": turn["response"]})
             messages.extend(reversed(evidence.get(turn["id"], [])))
         return messages

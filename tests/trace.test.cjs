@@ -80,6 +80,30 @@ test("a spoken turn goes from speech to speech, with the model around the steps 
   assert.equal(result.textContent.includes('"Bedroom"'), true);
 });
 
+test("a turn that Google answers counts from the end of its answer", async () => {
+  const view = show([
+    request(.5), timing(1.4, 1), output(1.4, [call("ask", "google_answer", { question: "Who won?", spoken: null })]),
+    results(4.4, { ask: { status: "answered" } }),
+    frame("Google answer timing")(5, { outcome: "complete", model: "gemini-3.8-flash", first_text_ms: 3000, done_ms: 3600 }),
+    spoken(9, {
+      stt_model: "scribe", outcome: "answered", tentative_endpoint_ms: 200, stt_final_ms: 300, confirmed_ms: 1000,
+      agent_first_text_ms: 4400, agent_finished_ms: 5000, tts_model: "gpt-voice", tts_first_audio_ms: 4800, ttfu_ms: 4900,
+    }),
+  ]);
+  assert.deepEqual(lines(view), [
+    "STT scribe [0.1 s]",
+    "Text LLM input gpt-6-luna · low ← 20k tokens, 95% cached [0.2 s]",
+    "Google answer Who won? → answered [3.0 s]",
+    "Google answer timing → complete · gemini-3.8-flash · first text 3.0 s",
+    "Text LLM output 1 round [3.9 s]",
+    "TTS gpt-voice → first sound at 4.9 s [0.4 s]",
+  ]);
+  const said = bubbles(view).at(-1);
+  await said.unfold();
+  assert.deepEqual(said.querySelectorAll(".trace-row").map((row) => row.textContent),
+    ["Pause1.0 s", "STT0.1 s", "Input0.2 s", "Text LLM3.9 s", "TTS0.4 s"]);
+});
+
 test("a live turn waits for what comes next, and an ended one for nothing", () => {
   const view = show([request(0), output(1, [lamp])], { live: true, spoken: true });
   const input = "Text LLM input gpt-6-luna · low ← 140 B";

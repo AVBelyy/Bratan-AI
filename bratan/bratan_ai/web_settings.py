@@ -9,7 +9,9 @@ from starlette.responses import JSONResponse, Response
 from .costs import CostsError, check_key
 from .errors import AppError
 from .external_costs import RATE_SOURCES
-from .model_registry import EXTERNAL, METERS, PROVIDERS, ROUTES, model_registry
+from .google_answer import check_access
+from .model_registry import EXTERNAL, PROVIDERS, ROUTES, model_registry
+from .rates import METERS
 from .runtime import Runtime, json_body, runtime
 from .settings import CHECKED, EFFORTS, SETTINGS, Setting, bounds
 from .speech import check_voice
@@ -23,6 +25,7 @@ SEARCH_LOCATION = frozenset(f"web_search_{field}" for field in (
     "location", "city", "region", "country", "landmark",
     "home_landmark", "home_city", "home_region",
 ))
+[GOOGLE] = ROUTES["google_answer"]["adapters"]  # Writes the replies of the google_answer tool.
 
 
 async def overview(request: Request) -> Response:
@@ -80,6 +83,13 @@ async def check_speech_routes(app: Runtime, prior: dict, changed: dict) -> None:
         if reason := await ADAPTERS[component][provider].check(
                 app.store.speech_key(provider), proposed):
             raise AppError(f"{PROVIDERS[provider]['label']} refused these settings: {reason}")
+
+
+async def check_google(app: Runtime, model: str, *, key: str | None = None) -> None:
+    """Google must offer the model to the key: every answer would fail otherwise, and the search
+    would go to OpenAI. Without a key there is nothing to ask yet."""
+    if key or app.store.has_speech_key(GOOGLE):
+        await asyncio.to_thread(check_access, key or app.store.speech_key(GOOGLE), model)
 
 
 def costs_view(app: Runtime) -> dict:
@@ -180,6 +190,9 @@ async def settings(request: Request) -> Response:
                 raise AppError(f"Add the {provider} API key before selecting this provider.")
     if not app.demo:
         await check_speech_routes(app, prior, changed)
+    google_model = changed.get("google_answer_model", prior["google_answer_model"])
+    if new_google_model := not app.demo and google_model != prior["google_answer_model"]:
+        await check_google(app, google_model)
     if "model" in changed and changed["model"] != prior["model"]:
         changed["maps_llm_verified"] = 0
     app.store.save_settings(**changed)
@@ -197,6 +210,8 @@ async def settings(request: Request) -> Response:
     app.home.use_units(current)
     if update_location:
         await app.home.search_location.resolve(app.store)
+    if new_google_model:
+        await app.costs.refresh_provider(GOOGLE)  # Prices are read only for the model in use.
     return await overview(request)
 
 
@@ -225,7 +240,12 @@ async def speech_key(request: Request) -> Response:
     if body.get("clear") is True:
         app.store.clear_speech_key(provider)
     elif isinstance(key := body.get("key"), str):
-        app.store.replace_speech_key(provider, key.strip())
+        key = key.strip()
+        app.store.speech_vaults[provider].check(key)
+        if provider == GOOGLE:
+            await check_google(app, app.store.settings()["google_answer_model"], key=key)
+        app.store.replace_speech_key(provider, key)
+        await app.costs.refresh_provider(provider)
     else:
         raise AppError("Enter an API key.")
     app.speech_health.clear(provider)
@@ -301,18 +321,21 @@ async def provider_prices(request: Request) -> Response:
         if not isinstance(component, str) or (provider, component) not in EXTERNAL:
             raise AppError("Unknown provider meter.")
         adapter, label = EXTERNAL[provider, component], PROVIDERS[provider]["label"]
+        if (kind := body.get("kind", adapter["meters"][0])) not in adapter["meters"]:
+            raise AppError("Unknown provider meter.")
         model = SETTINGS[adapter["model"]].check(body.get("model"))
-        rate = Setting("usd", 0, f"Enter the {label} USD per {METERS[adapter['meter']][1]}.",
+        rate = Setting("usd", 0, f"Enter the {label} USD per {METERS[kind][1]}.",
                        0, 10_000_000_000)
         amount = None if body.get("clear") is True else rate.check(body.get("amount"))
         if amount is None and provider not in RATE_SOURCES:
             raise AppError(f"{label} needs an explicit model tariff.")
-        current = app.store.settings()
-        in_use = (current[ROUTES[component]["selector"]] == provider
+        current, selector = app.store.settings(), ROUTES[component]["selector"]
+        in_use = (current.get(selector, provider) == provider
                   and current[adapter["model"]] == model)
-        sources = {row["source"] for row in app.store.rate_rows(provider, component, model)}
-        if amount is None and in_use and sources == {"manual"}:
+        automatic = {row["kind"] for row in app.store.rate_rows(
+            provider, component, model, manual=False)}
+        if amount is None and in_use and kind not in automatic:
             raise AppError(f"There is no automatic rate for {model} yet: keep this tariff.")
-        app.store.manual_price(provider, component, model, amount)
+        app.store.manual_price(provider, component, model, amount, kind)
         app.speech_health.clear(provider)
     return JSONResponse(costs_view(app))

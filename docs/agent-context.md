@@ -67,13 +67,15 @@ have to convert times from UTC.
 | `analyze_history`, `read_history_result` | Answer questions about the past: see [history analysis](history.md) |
 | `create_reminder`, `update_reminder`, `list_reminders` | Schedule, change and list reminders |
 | `web_search` | Search the public web, once per turn |
+| `google_answer` | Let [Google answer](guide.md#answers-by-google) in the model's place; off by default |
 | `search_places`, `lookup_weather` | Find places and forecasts with [Google Maps](google-maps.md) |
 | `find_home_setup`, `update_device_setup`, `update_room_setup`, `inspect_automation` | Find and change devices and rooms, and read automations, through [MCP](#home-assistant-mcp) |
 
 Chat and voice send the same list of tools, so they share OpenAI's prompt cache. Not every tool
 works in every turn: saving memories needs a saved chat, and `recall_context` a chat with earlier
-turns. After a web or Maps search, the turn can't change anything. **Settings → Prompt and
-tools → Tools and schemas** turns a tool off at once, even in the middle of a turn.
+turns. After a web or Maps search, the turn can't change anything; an answer by Google ends it.
+**Settings → Prompt and tools → Tools and schemas** turns a tool off at once, even in the middle
+of a turn.
 
 ## Device changes
 

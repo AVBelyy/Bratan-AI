@@ -242,8 +242,8 @@ class Costs:
         async with self.external_locks[provider]:
             now = datetime.now(UTC)
             try:
-                key = self.store.speech_key(provider)
-                prices, metadata = await asyncio.to_thread(RATE_SOURCES[provider], key, now)
+                prices, metadata = await asyncio.to_thread(
+                    RATE_SOURCES[provider], self.store, now)
                 self.store.save_provider_prices(
                     provider, prices, now.isoformat(timespec="seconds"), metadata=metadata)
                 LOGGER.info("%s prices refreshed: %d rates", provider, len(prices))

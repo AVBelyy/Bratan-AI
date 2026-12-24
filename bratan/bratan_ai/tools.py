@@ -5,6 +5,7 @@ history declare their own. HomeTools (assistant.py) runs each with its method of
 """
 
 from .controls import ACTIONS
+from .google_answer import GOOGLE_ANSWER_TOOL
 from .google_maps import MAPS_TOOLS
 from .history import HISTORY_TOOLS
 from .reminders import REMINDER_TOOLS
@@ -136,10 +137,13 @@ CORE_TOOLS = (
 REGISTRY = {
     tool.name: tool
     for tool in (*CORE_TOOLS, *REMINDER_TOOLS, *HISTORY_TOOLS, WEB_SEARCH_TOOL,
-                 *SETUP_TOOLS, *MAPS_TOOLS)
+                 *SETUP_TOOLS, *MAPS_TOOLS, GOOGLE_ANSWER_TOOL)
 }
 TOOLS = [tool.definition for tool in REGISTRY.values()]
 WRITE_TOOLS = names(REGISTRY.values(), writes=True)
+PUBLIC_TOOLS = names(REGISTRY.values(), public=True)
+OPTIONAL_TOOLS = names(REGISTRY.values(), optional=True)
+FINAL_TOOLS = names(REGISTRY.values(), final=True)
 
 
 def tool_definitions() -> list[dict]:

@@ -109,6 +109,7 @@ test("usage loads categorized receipts for both charts and shows when prices wer
       openai: { label: "OpenAI", synced: true },
       elevenlabs: { label: "ElevenLabs", key: "an ElevenLabs API key", synced: true },
       inworld: { label: "Inworld", key: "an Inworld API key", synced: false },
+      gemini: { label: "Google Gemini", key: "a Google key", synced: true, rates: "list prices" },
     } } },
     firstStatus: Promise.resolve(),
   });
@@ -123,10 +124,10 @@ test("usage loads categorized receipts for both charts and shows when prices wer
     assert.deepEqual([...receipts[0]], [Date.parse(usage.receipts[0][0]), ...usage.receipts[0].slice(1)]);
   }
   const read = vm.runInContext('usageTime.format(new Date("2028-02-29T11:00:00Z"))', context);
-  assert.equal(prices.textContent, "OpenAI costs use its reported prices, read " + read + " UTC. ElevenLabs uses observed rates; Inworld uses manual tariffs. Holds are excluded from charts.");
+  assert.equal(prices.textContent, "OpenAI costs use its reported prices, read " + read + " UTC. ElevenLabs uses observed rates; Inworld uses manual tariffs; Google Gemini uses list prices. Holds are excluded from charts.");
   usage.costs = { admin_key: false, synced: null, unpriced: 2 };
   await context.loadUsage();
-  assert.equal(prices.textContent, "OpenAI costs use its reported prices. ElevenLabs uses observed rates; Inworld uses manual tariffs. Holds are excluded from charts.");
+  assert.equal(prices.textContent, "OpenAI costs use its reported prices. ElevenLabs uses observed rates; Inworld uses manual tariffs; Google Gemini uses list prices. Holds are excluded from charts.");
   assert.deepEqual([0, 499, 1_000, 67_756].map(context.formatUsageCost),
     ["$0.00", "<$0.001", "$0.001", "$0.068"]);
   assert.deepEqual([0, 0.0003, 0.067756, 0.25].map(context.formatUsagePercent),
@@ -179,6 +180,27 @@ test("usage scales both axes to the visible peak with matching ticks", () => {
   assert.ok(usageAxisScale(1_200_000, limit)[0].max > 1_200_000);
   assert.ok(usageAxisScale(0, limit)[0].max >= limit);
   assert.equal(usageAxisScale(0, 0)[1].show, false);
+});
+
+test("what Google answered has its own line and series, and its holds are apart", () => {
+  const context = vm.createContext({ window: { setInterval() {} }, providerLabel: (id) => id === "gemini" ? "Google Gemini" : id });
+  vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/usage.js"), "utf8"), context);
+  const lines = context.spendingLines({ text_reported: 300, google_answer_reported: 381, google_answer_reserved: 10_000,
+    web_search_reserved: 5_000, google_answer_unpriced: 20_000 });
+  assert.deepEqual(Array.from(lines, ({ label, amount, reserved }) => [label, amount, Boolean(reserved)]), [
+    ["Google answers", 381, false], ["Text LLM", 300, false],
+    ["Google answers · awaiting price", 20_000, true], ["Reserved", 15_000, true]]);
+  const receipts = [
+    [10, 381, 228, 56, "google_answer_reported", "gemini-3.8-flash", "gemini", "google_answer", "price_list"],
+    [11, 10_000, null, null, "google_answer_unpriced", "gemini-3.8-flash", "gemini", "google_answer", null],
+    [12, 10_000, null, null, "google_answer_reserved", "gemini-3.8-flash", "gemini", "google_answer", null],
+  ];
+  const labels = ["model", "component", "provider"].map((group) => {
+    const { amount, costs } = context.cumulativeUsage(receipts, 0, 20, group).at(-1);
+    assert.equal(amount, 381);
+    return Object.keys(costs).map((series) => context.usageSeriesStyle(series).label);
+  });
+  assert.deepEqual(labels.map((names) => Array.from(names)), [["gemini-3.8-flash"], ["Google answers"], ["Google Gemini"]]);
 });
 
 test("web search fees appear separately from model tokens in Usage and thread totals", () => {

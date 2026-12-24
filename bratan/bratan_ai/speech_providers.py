@@ -21,8 +21,8 @@ from websockets.exceptions import ConnectionClosedOK, InvalidStatus, WebSocketEx
 
 from .diagnostics import ConnectStages, connection_stats
 from .errors import AppError
-from .model_registry import PROVIDERS, ROUTES, SPEECH_METERS
-from .rates import price_row
+from .model_registry import EXTERNAL, PROVIDERS, ROUTES
+from .rates import METERS, price_row
 from .speech import (
     LOGGER,
     SEGMENT_TIMEOUT,
@@ -99,9 +99,9 @@ def tariff_snapshot(store, provider, component, model, tariff, snapshot):
     if tariff is None:
         return store.speech_tariff(provider, component, model)
     # Explicit tariffs are supported for legacy callers and transport fixtures.
-    kind, factor = SPEECH_METERS[provider, component]
-    return price_row(provider, component, model, kind, "legacy_configured", tariff / factor,
-                     datetime.now(UTC).isoformat(timespec="seconds"))
+    [kind] = EXTERNAL[provider, component]["meters"]
+    return price_row(provider, component, model, kind, "legacy_configured",
+                     tariff / METERS[kind][0], datetime.now(UTC).isoformat(timespec="seconds"))
 
 
 def priced(snapshot, quantity):

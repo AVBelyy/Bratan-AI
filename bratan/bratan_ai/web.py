@@ -320,7 +320,8 @@ async def knowledge_view(request: Request) -> Response:
             if row["entity_ref"]:
                 entity = entities.get(row["entity_ref"])
                 row["entity_name"] = entity.name if entity else "Unavailable entity"
-    data["tools"] = tool_definitions()
+    data["tools"] = [{**tool, "enabled": app.knowledge.enabled(tool["name"])}
+                     for tool in tool_definitions()]
     return JSONResponse(data)
 
 

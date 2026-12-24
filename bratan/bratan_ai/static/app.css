@@ -574,7 +574,7 @@ dialog::backdrop { background: #0008; }
 .model-rate { border-top: 1px solid var(--line); padding-block: .55rem; }
 .model-rate p { margin: .2rem 0; font-size: .85rem; overflow-wrap: anywhere; }
 .model-rate-edit { display: flex; flex-wrap: wrap; align-items: end; gap: .4rem; margin-top: .55rem; }
-.model-rate-edit label { display: grid; gap: .25rem; font-size: .8rem; color: var(--muted); }
+.model-rate-edit label { display: grid; gap: .25rem; min-width: 9.5rem; font-size: .8rem; color: var(--muted); }
 .model-rate-edit input { width: 8rem; }
 .model-rate a { font-size: .8rem; display: inline-block; margin-top: .4rem; }
 .model-health { margin: .4rem 0; padding: .45rem .6rem; border-left: 3px solid var(--review-line); background: var(--review); font-size: .85rem; overflow-wrap: anywhere; }

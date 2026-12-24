@@ -10,10 +10,11 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .errors import AppError
-from .model_registry import PROVIDERS, SPEECH_METERS
+from .model_registry import EXTERNAL, PROVIDERS
 from .prompts import TEXT_PROMPT
 from .rates import (
     MAPS_RATES,
+    METERS,
     READ_FROM_PROVIDER,
     SOURCE_ORDER,
     component_for,
@@ -42,8 +43,10 @@ CATEGORY = """CASE
     WHEN settled = 0 AND billing = 'transcription-reserved' THEN 'transcription_reserved'
     WHEN settled = 0 AND billing = 'google-maps' THEN 'maps_reserved'
     WHEN settled = 0 AND billing = 'web-search' THEN 'web_search_reserved'
+    WHEN settled = 0 AND billing = 'google-answer' THEN 'google_answer_reserved'
     WHEN settled = 0 THEN 'text_reserved'
     WHEN price_source IS NULL AND billing = 'web-search' THEN 'web_search_unpriced'
+    WHEN price_source IS NULL AND billing = 'google-answer' THEN 'google_answer_unpriced'
     WHEN price_source IS NULL THEN 'unpriced'
     WHEN billing = 'voice-estimate' THEN 'live_estimated'
     WHEN billing = 'speech' THEN 'speech_reported'
@@ -53,6 +56,7 @@ CATEGORY = """CASE
     WHEN billing = 'text-estimate' THEN 'text_estimated'
     WHEN billing = 'google-maps' THEN 'maps_estimated'
     WHEN billing = 'web-search' THEN 'web_search_reported'
+    WHEN billing = 'google-answer' THEN 'google_answer_reported'
     WHEN voice_seconds IS NOT NULL THEN 'live_reported'
     ELSE 'text_reported'
 END"""
@@ -317,9 +321,11 @@ class Store:
         setting = PROVIDERS.get(provider, {}).get("plan")
         return self.settings()[setting] if setting else None
 
-    def rate_rows(self, provider: str, component: str, model: str, *, plan=None) -> list[dict]:
+    def rate_rows(self, provider: str, component: str, model: str, *, plan=None,
+                  manual=True) -> list[dict]:
         """Select rates for the actual billing provider, component, model and account plan.
-        Only OpenAI dated snapshots may share a price with their exact alias."""
+        Only OpenAI dated snapshots may share a price with their exact alias. manual=False
+        leaves out those entered by hand."""
         if not model:
             return []
         if plan is None:
@@ -328,6 +334,7 @@ class Store:
             row for row in self._price_book()
             if row["provider"] == provider and row["component"] in (component, "*")
             and (not row["scope"] or row["scope"] == plan)
+            and (manual or row["source"] != "manual")
             and (row["model"] == model or (provider == "openai"
                  and dated_alias(row["model"]) == dated_alias(model)))
         ]
@@ -371,7 +378,7 @@ class Store:
 
     def speech_tariff(self, provider, component, model, *, plan=None):
         """A snapshot selected once per call, including the exact unit rate and provenance."""
-        kind, _ = SPEECH_METERS[provider, component]
+        [kind] = EXTERNAL[provider, component]["meters"]
         return next((dict(row) for row in self.rate_rows(provider, component, model, plan=plan)
                      if row["kind"] == kind), None)
 
@@ -392,13 +399,14 @@ class Store:
         self._changed("model_price", "setting")
         return self.reprice(provider)
 
-    def manual_price(self, provider, component, model, amount=None):
-        """A manual override belongs to exactly one model and meter. None restores automatic."""
-        kind, factor = SPEECH_METERS[provider, component]
+    def manual_price(self, provider, component, model, amount=None, kind=None):
+        """A manual override belongs to exactly one model and meter, by default the first of its
+        adapter. None restores automatic."""
+        kind = kind or EXTERNAL[provider, component]["meters"][0]
         scope = self.plan(provider) or ""
         if amount is not None:
             return self.save_provider_prices(provider, [price_row(
-                provider, component, model, kind, "manual", amount / factor,
+                provider, component, model, kind, "manual", amount / METERS[kind][0],
                 datetime.now(UTC).isoformat(timespec="seconds"), scope=scope,
             )])
         with self.connect() as db:

@@ -12,15 +12,16 @@ MAPS_RATES = {
     "Maps Grounding Essentials": (10_000, 7_000),
     "Maps Grounding Pro": (5_000, 14_000),
 }
-# What an external speech model is billed by: how many of them its tariff is for, in these words.
-METERS = {"seconds": (3600, "audio hour"), "characters": (1_000_000, "1M characters")}
+# What an external model is billed by: how many of them its tariff is for, in these words.
+METERS = {"seconds": (3600, "audio hour"), "characters": (1_000_000, "1M characters"),
+          "input": (1_000_000, "1M input tokens"), "output": (1_000_000, "1M output tokens")}
 
 
 def component_for(billing: str | None) -> str:
     if billing == "google-maps":
         return "maps"
-    if billing == "web-search":
-        return "web_search"
+    if billing in ("web-search", "google-answer"):
+        return billing.replace("-", "_")
     for prefix, component in (("transcription", "stt"), ("speech", "tts"), ("voice", "audio_llm")):
         if (billing or "").startswith(prefix):
             return component

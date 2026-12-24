@@ -1,5 +1,6 @@
 """Read-only rate adapters. Never fetch prices on a speech or text request's critical path."""
 
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta
 
@@ -10,6 +11,12 @@ from .rates import price_row, valid_rate
 ELEVEN_API = "https://api.elevenlabs.io/v1/"
 ELEVEN_ANALYTICS = "workspace/analytics/query/usage-by-product-over-time"
 TIMEOUT = (5, 20)
+# Google Cloud's price API. Its group of Gemini models has an entry for each endpoint and kind of
+# processing. Bratan uses those like "Gemini 3.8 Flash Global Text Input - Predictions".
+GOOGLE_PRICES = "https://cloudbilling.googleapis.com/v1beta/"
+GEMINI_GROUP = "skuGroups/5d5c5e81-0f88-48bc-9bbb-bf7edc9c8d6a/skus"
+GEMINI_ENTRY = re.compile(r"(Gemini .+) Global Text (Input|Output) - (?:Online )?Predictions")
+GOOGLE_PRICE_KEY = "Google's prices need a Google Maps key that allows the Cloud Billing API."
 
 
 class RateError(Exception):
@@ -55,8 +62,8 @@ def eleven_rates(body, now):
     return result
 
 
-def fetch_eleven(key, now):
-    headers = {"xi-api-key": key}
+def fetch_eleven(store, now):
+    headers = {"xi-api-key": store.speech_key("elevenlabs")}
     params = {
         "start_time": int((now - timedelta(days=31)).timestamp() * 1000),
         "end_time": int(now.timestamp() * 1000),
@@ -88,5 +95,39 @@ def fetch_eleven(key, now):
     return prices, metadata
 
 
-# The external providers whose prices are read, not entered: (key, now) -> price rows, metadata.
-RATE_SOURCES = {"elevenlabs": fetch_eleven}
+def google_prices(key, path, **params):
+    response = requests.get(GOOGLE_PRICES + path, headers={"x-goog-api-key": key}, params=params,
+                            timeout=TIMEOUT, allow_redirects=False)
+    if response.status_code in (400, 401, 403):
+        raise RateError(GOOGLE_PRICE_KEY)
+    return json_response(response, "Google's price API")
+
+
+def fetch_gemini(store, now):
+    """The list prices of the model in use. Google's price API refuses the Gemini key."""
+    key, model = store.maps_key(), store.settings()["google_answer_model"]
+    if not key:
+        raise RateError(GOOGLE_PRICE_KEY)
+    entries, page = {}, None
+    while page != "":
+        listed = google_prices(key, GEMINI_GROUP, pageSize=1000, pageToken=page)
+        for entry in listed["skuGroupSkus"]:
+            name = GEMINI_ENTRY.fullmatch(entry["displayName"])
+            if name and name[1].lower().replace(" ", "-") == model:
+                entries[name[2].lower()] = entry["skuId"]
+        page = listed.get("nextPageToken", "")
+    if entries.keys() != {"input", "output"}:
+        raise RateError(f"Google lists no prices for {model}: enter them in Settings → Models.")
+    prices = []
+    for kind, sku in entries.items():
+        rate = google_prices(key, f"skus/{sku}/price", currencyCode="USD")["rate"]
+        price = rate["tiers"][0]["listPrice"]
+        usd = int(price.get("units", 0)) + price.get("nanos", 0) / 1e9
+        prices.append(price_row("gemini", "google_answer", model, kind, "price_list",
+                                usd * 1e6 / int(rate["unitInfo"]["unitQuantity"]["value"]),
+                                now.date().isoformat()))
+    return prices, {"observed_models": 1}
+
+
+# The external providers whose prices are read, not entered: (store, now) -> price rows, metadata.
+RATE_SOURCES = {"elevenlabs": fetch_eleven, "gemini": fetch_gemini}

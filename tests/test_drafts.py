@@ -15,9 +15,11 @@ from bratan_ai.assistant import ONE_REQUEST, ROUNDS, HomeTools, entity_handle, r
 from bratan_ai.errors import AppError
 from bratan_ai.home_control import NOT_NOW, NOT_SENT
 from bratan_ai.journal import HOUSEHOLD
+from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import DebugFrame, ModelResult, RoundTiming
 from bratan_ai.speech import Notice
 from bratan_ai.store import Store
+from bratan_ai.tools import FINAL_TOOLS
 from bratan_ai.voice_session import VoiceSession
 from core_socket import SERVICES, Core, device, lamp, shade
 from test_speaker import SpeakerSocket, configure, logged, services, session_app, wait_for
@@ -257,11 +259,15 @@ def test_the_answer_is_written_while_the_devices_change(tmp_path, caplog):
     assert "outcome=used" in line
 
 
-def test_a_draft_sends_the_very_request_that_would_follow_the_change(tmp_path):
+@pytest.mark.parametrize("google", [False, True])
+def test_a_draft_sends_the_very_request_that_would_follow_the_change(tmp_path, google):
     async def requests(name, draft):
         core = Core(lamp("on"), shade("open", 100))
         model = Model(change(([lamp()], "turn_off", None), ([shade("")], "position", 30)))
+        model.google = SimpleNamespace(ready=lambda: google)
         tools = tools_for(tmp_path / name, core)
+        tools.knowledge = Knowledge(tools.store)
+        tools.knowledge.set_tool("google_answer", True)
         core.home.clock_context = lambda: {"now": "2028-01-01T00:00:00+00:00", "timezone": "UTC"}
         if not draft:
             tools.expected_result = AsyncMock(return_value=None)
@@ -272,7 +278,10 @@ def test_a_draft_sends_the_very_request_that_would_follow_the_change(tmp_path):
     async def scenario():
         with_draft, without = await requests("draft", True), await requests("plain", False)
         assert with_draft == without
-        assert not with_draft[1][1][1] & ONE_REQUEST  # The second request offers no other change.
+        first, second = (allowed for _, allowed in with_draft[1])
+        assert ("google_answer" in first) is google
+        # The second request offers no other change, and no reply that leaves the first one out.
+        assert not second & (ONE_REQUEST | FINAL_TOOLS)
 
     asyncio.run(scenario())
 

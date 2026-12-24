@@ -409,7 +409,7 @@ def test_a_search_that_outlasts_the_answers_time_ends_with_the_notice(tmp_path):
 
 def test_a_place_search_speaks_and_the_weather_does_not():
     spoken = {name for name, tool in REGISTRY.items() if tool.aside}
-    assert spoken == {"web_search", "search_places"}
+    assert spoken == {"web_search", "search_places", "google_answer"}
     for name in spoken:
         parameters = REGISTRY[name].definition["parameters"]
         assert parameters["properties"]["spoken"]["type"] == ["string", "null"]

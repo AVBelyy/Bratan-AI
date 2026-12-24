@@ -6,6 +6,7 @@ owns its parameters, and a route selects a supported adapter, not an arbitrary e
 
 Another speech provider is a row in PROVIDERS and ROUTES here, its settings in settings.py and its
 adapter in speech_providers.py. The calls, reminders, prices and Settings know none by name.
+Gemini writes the replies of one tool (google_answer.py).
 """
 
 from .external_costs import RATE_SOURCES
@@ -13,7 +14,7 @@ from .rates import METERS
 from .settings import SETTINGS
 
 # key: what Settings calls an external provider's own API key. plan: the setting that holds the
-# billing plan its tariffs belong to.
+# billing plan its tariffs belong to. rates: what its prices are, if not observed or manual.
 PROVIDERS = {
     "openai": {"label": "OpenAI"},
     "elevenlabs": {"label": "ElevenLabs", "key": "an ElevenLabs API key",
@@ -21,18 +22,22 @@ PROVIDERS = {
     "inworld": {"label": "Inworld", "key": "an Inworld API key",
                 "use": "Streaming reply speech (TTS).",
                 "plan": "inworld_plan", "pricing_url": "https://inworld.ai/pricing"},
+    "gemini": {"label": "Google Gemini",
+               "key": "a Google Cloud API key for the Agent Platform API",
+               "use": "Replies from Google Search. Takes a Google Cloud API key for the Agent "
+                      "Platform API.", "rates": "list prices"},
 }
 
 
 # component -> installed adapter -> stable setting IDs. Keep dormant adapter parameters when
 # switching. OpenAI's STT upload is a separate, buffered fallback, not its streaming model.
-# An external adapter names its meter, and the setting older dashboards still send its rate in.
+# An external adapter names its meters, and the setting older dashboards still send its rate in.
 ROUTES = {
     "stt": {
         "label": "Speech recognition (STT)", "selector": "stt_provider",
         "adapters": {
             "openai": {"model": "live_stt_model"},
-            "elevenlabs": {"model": "eleven_stt_model", "meter": "seconds",
+            "elevenlabs": {"model": "eleven_stt_model", "meters": ["seconds"],
                            "rate": "eleven_stt_rate"},
         },
         "fallback": {
@@ -54,7 +59,7 @@ ROUTES = {
             "inworld": {
                 "model": "inworld_tts_model",
                 "fields": ["inworld_voice", "inworld_native_streaming"],
-                "meter": "characters", "rate": "inworld_tts_rate",
+                "meters": ["characters"], "rate": "inworld_tts_rate",
             },
         },
         "fallback": {
@@ -71,13 +76,19 @@ ROUTES = {
                        "fields": ["web_search_effort", "web_search_max_output_tokens"]},
         },
     },
+    "google_answer": {
+        "label": "Google answers", "selector": None,
+        "note": "For the google_answer tool, which Prompt and tools turns on.",
+        "adapters": {
+            "gemini": {"model": "google_answer_model", "fields": ["google_answer_seconds"],
+                       "meters": ["input", "output"]},
+        },
+    },
 }
 
-# (provider, component) -> its external adapter, and what that adapter's model is billed by.
+# (provider, component) -> its external adapter.
 EXTERNAL = {(provider, component): adapter for component, route in ROUTES.items()
-            for provider, adapter in route["adapters"].items() if "meter" in adapter}
-SPEECH_METERS = {route: (adapter["meter"], METERS[adapter["meter"]][0])
-                 for route, adapter in EXTERNAL.items()}
+            for provider, adapter in route["adapters"].items() if "meters" in adapter}
 
 FIELDS = {
     "effort": ("Reasoning effort", "Provider default lets the model choose."),
@@ -90,6 +101,10 @@ FIELDS = {
     ),
     "web_search_effort": ("Reasoning effort", "Independent of the primary Text LLM."),
     "web_search_max_output_tokens": ("Output limit (tokens)", "Includes reasoning tokens."),
+    "google_answer_seconds": (
+        "Time limit (seconds)",
+        "If Google has not begun to answer by then, Bratan says that search is unavailable.",
+    ),
     "prompt_cache_minutes": (
         "Keep prompt cache (minutes)",
         "OpenAI keeps it 30 minutes after a request. Longer re-reads it with a small request "

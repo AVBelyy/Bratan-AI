@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from .errors import AppError
 from .journal import utcnow
+from .tools import REGISTRY
 
 SECRET = re.compile(
     r"\b(?:sk-[a-z0-9_-]{15,}|gh[pousr]_[a-z0-9_]{15,}|github_pat_[a-z0-9_]{15,})", re.I
@@ -33,11 +34,7 @@ class Knowledge:
             memory = db.execute(
                 "SELECT * FROM memory ORDER BY updated DESC,id",
             ).fetchall()
-            permissions = dict(db.execute("SELECT name, enabled FROM tool_permission"))
-        return {
-            "memories": [dict(row) for row in memory],
-            "permissions": permissions,
-        }
+        return {"memories": [dict(row) for row in memory]}
 
     def save(self, body: str, owner: str, source: str, *, approved=True, entity_ref=None) -> str:
         text = memory_text(body)
@@ -83,12 +80,13 @@ class Knowledge:
         self._permissions = None
 
     def enabled(self, name: str) -> bool:
+        """What Prompt and tools says of a tool, or else whether it is on by default."""
         permissions = self._permissions
         if permissions is None:
             with self.store.connect() as db:
                 permissions = dict(db.execute("SELECT name, enabled FROM tool_permission"))
             self._permissions = permissions
-        return bool(permissions.get(name, True))
+        return bool(permissions.get(name, REGISTRY[name].on))
 
     def for_turn(self, query: str, user: str, thread_id: str | None = None) -> dict:
         # No query-dependent filtering: a different language must not hide saved context.

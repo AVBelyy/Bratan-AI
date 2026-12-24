@@ -683,6 +683,84 @@ test("a speech provider's tariff is shown in the unit of its meter, for the plan
 });
 
 
+test("a model billed by tokens has a price for each kind, entered or automatic", async () => {
+  const sent = [], prices = { input: [0.75, "price_list"], output: [3.75, "price_list"] };
+  const costs = () => ({ providers: { acme: { prices: Object.entries(prices).reverse().map(([kind, [micro_usd, source]]) =>
+    ({ component: "answers", model: "acme-1", kind, micro_usd, source, scope: "", observed: "2026-12-24" })) } } });
+  const context = vm.createContext({
+    document: { createElement: (tag) => new Element(tag) },
+    showStatus() {}, showPrices: () => vm.runInContext("updateModelPrices()", context),
+    post: async (path, body) => {
+      sent.push([path, { ...body }]);
+      prices[body.kind] = body.clear ? [3.75, "price_list"] : [Number(body.amount), "manual"];
+      return { json: async () => costs() };
+    },
+    configuration: {
+      settings: {}, costs: costs(),
+      model_registry: {
+        meters: { input: { amount: 1e6, unit: "1M input tokens" }, output: { amount: 1e6, unit: "1M output tokens" } },
+        providers: { acme: { label: "Acme", key: "an Acme API key", synced: true } },
+        routes: { answers: {} },
+      },
+    },
+    priceMoney: { format: (amount) => "$" + amount.toFixed(2) },
+  });
+  vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8") + "; modelDraft = { acme_model: 'acme-1' };", context);
+  const box = vm.runInContext(
+    'rateControls("answers", "acme", { model: "acme_model", meters: ["input", "output"] })', context);
+  vm.runInContext("updateModelPrices()", context);
+  const [status, ...rows] = box.children;
+  const shown = () => rows.map(({ children: [label, save, clear] }) =>
+    [label.textContent, label.children[0].value, save.textContent, clear.hidden]);
+  assert.equal(status.textContent, "$0.75 / 1M input tokens · $3.75 / 1M output tokens · List price");
+  assert.deepEqual(shown(), [["USD / 1M input tokens", "0.75", "Override", true],
+    ["USD / 1M output tokens", "3.75", "Override", true]]);
+
+  const [label, save, clear] = rows[1].children, [input] = label.children;
+  input.checkValidity = () => true;
+  input.value = "7.5";
+  await save.dispatch("click");
+  assert.equal(status.textContent,
+    "$0.75 / 1M input tokens · $7.50 / 1M output tokens · List price and Manual tariff");
+  assert.deepEqual(shown().map(([, value, , automatic]) => [value, automatic]), [["0.75", true], ["7.5", false]]);
+  await clear.dispatch("click");
+  assert.deepEqual(shown().map(([, value, , automatic]) => [value, automatic]), [["0.75", true], ["3.75", true]]);
+  const target = { component: "answers", kind: "output", model: "acme-1" };
+  assert.deepEqual(sent, [["provider-prices/acme", { ...target, amount: "7.5" }],
+    ["provider-prices/acme", { ...target, clear: true }]]);
+
+  // No fallback answers in its place, so without a price the hold counts.
+  assert.equal(vm.runInContext('rateText("acme", "acme-2", [], "answers")', context),
+    "No price yet · holds count toward limits");
+});
+
+
+test("the tools page tells which tools are off and turns them on", async () => {
+  const nodes = new Map(), sent = [];
+  const get = (id) => nodes.get(id) ?? nodes.set(id, new Element("div")).get(id);
+  const tools = [{ name: "read_home", description: "Reads.", enabled: true },
+    { name: "google_answer", description: "Answers.", enabled: false }];
+  const context = vm.createContext({
+    document: { getElementById: get, createElement: (tag) => new Element(tag), querySelectorAll: () => [],
+      addEventListener() {} },
+    window: createWindow("https://example.test/"), URL, setInterval() {},
+    async fetch(path, options) {
+      if (options.method === "POST") sent.push([path, JSON.parse(options.body)]);
+      return { ok: true, async json() { return { memories: [], tools }; } };
+    },
+  });
+  for (const file of ["models.js", "app.js", "hold.js", "workspace.js"]) {
+    vm.runInContext(readFileSync(resolve(staticDir, file), "utf8"), context, { filename: file });
+  }
+  await vm.runInContext("loadKnowledge()", context);
+  const shown = get("tool-list").children.map(({ children: [name, , button] }) => [name.textContent, button]);
+  assert.deepEqual(shown.map(([name, button]) => [name, button.textContent]),
+    [["read_home", "Disable"], ["google_answer · off", "Enable"]]);
+  await shown[1][1].dispatch("click");
+  assert.deepEqual(sent, [["api/tools", { name: "google_answer", enabled: true }]]);
+});
+
+
 test("a paused speech provider says why and until when", () => {
   const context = vm.createContext({ document: { createElement: () => ({}) } });
   vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);

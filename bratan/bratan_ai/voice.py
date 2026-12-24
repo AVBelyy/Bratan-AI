@@ -18,6 +18,7 @@ from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from .assistant import HomeTools, reply
 from .errors import AppError
+from .google_answer import answered_question, withheld
 from .journal import HOUSEHOLD, utcnow
 from .provider import DebugFrame
 from .store import SPENDING, SpendingTab
@@ -305,7 +306,10 @@ class VoiceConversation:
                 response_sent_at=response_sent_at,
             )
         turn.work.result = turn.result
-        self.history.append({"role": "assistant", "content": turn.result[:6000]})
+        question = answered_question(tools.observations) if tools else None
+        self.history.append(
+            {"role": "assistant", "content": turn.result[:6000]} if question is None
+            else withheld(question, turn.result if turn.complete else None))
         # The durable backend answer is also the dashboard answer. It survives
         # interrupted/paraphrased speech and is available to the next request.
         await self.send(

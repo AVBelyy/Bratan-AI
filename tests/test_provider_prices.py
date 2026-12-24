@@ -5,7 +5,13 @@ from unittest.mock import Mock, patch
 
 import pytest
 from bratan_ai.costs import Costs
-from bratan_ai.external_costs import RATE_SOURCES, RateError, eleven_rates, fetch_eleven
+from bratan_ai.external_costs import (
+    RATE_SOURCES,
+    RateError,
+    eleven_rates,
+    fetch_eleven,
+    fetch_gemini,
+)
 from bratan_ai.rates import component_for, price_row
 from bratan_ai.store import Store
 
@@ -96,11 +102,90 @@ def test_ambiguous_analytics_columns_price_nothing(change):
 def test_elevenlabs_prices_come_from_its_analytics(tmp_path, post, get, metadata):
     store = Store(tmp_path)
     store.replace_speech_key("elevenlabs", "x" * 40)
-    with patch("bratan_ai.external_costs.requests.post", answers(*post)), \
+    with patch("bratan_ai.external_costs.requests.post", answers(*post)) as asked, \
             patch("bratan_ai.external_costs.requests.get", answers(*get)):
-        prices, found = fetch_eleven("key", NOW)
+        prices, found = fetch_eleven(store, NOW)
+    assert asked.call_args.kwargs["headers"] == {"xi-api-key": "x" * 40}
     assert [round(price["micro_usd"] * 3600 / 1e6, 2) for price in prices] == [.22]
     assert found == metadata
+
+
+# Google's price API, as it answered in December 2026.
+
+MAPS_KEY = "maps-key-" + "m" * 30
+OTHERS = ["Gemini 3.8 Flash " + name for name in (
+    "Regional Text Input - Predictions", "Cyber Global Text Input - Online Predictions",
+    "Global Text Input Priority - Predictions", "Global Text Input - Batch Predictions",
+    "Global Text Input Caching", "Global Audio Input - Predictions",
+)] + ["CodeMender Gemini 3.8 Flash Global Text Input - Predictions",
+      "Gemini 3.5 Flash Lite Tuned Global Text Output - Predictions"]
+
+
+def google_price_api(listed, status=200, tokens=1_000_000):
+    """Two pages of entries, with an entry's name as its ID, and the prices of those listed."""
+    first, *rest = listed
+    pages = {token: {"skuGroupSkus": [{"displayName": name, "skuId": name}
+                                      for name in (*OTHERS, *names, *OTHERS)], **more}
+             for token, names, more in ((None, rest, {"nextPageToken": "second"}),
+                                        ("second", [first], {}))}
+
+    def get(url, *, params, **_):
+        path = url.removeprefix("https://cloudbilling.googleapis.com/v1beta/")
+        body = pages[params["pageToken"]] if path.startswith("skuGroups/") else {"rate": {
+            "unitInfo": {"unit": "count", "unitQuantity": {"value": str(tokens)}},
+            "tiers": [{"startAmount": {"value": "0"}, "listPrice": {
+                "currencyCode": params["currencyCode"],
+                **listed[path.removeprefix("skus/").removesuffix("/price")]}}]}}
+        return SimpleNamespace(status_code=status, json=lambda: body)
+
+    return Mock(side_effect=get)
+
+
+def google_store(directory, model="gemini-3.8-flash", maps_key=MAPS_KEY):
+    store = Store(directory)
+    store.replace_speech_key("gemini", "gemini-key-" + "g" * 30)
+    if maps_key:
+        store.replace_maps_key(maps_key)
+    store.save_settings(google_answer_model=model)
+    return store
+
+
+@pytest.mark.parametrize(("model", "names", "tokens", "input", "output"), [
+    ("gemini-3.8-flash", "Gemini 3.8 Flash Global Text {} - Predictions", 1_000_000,
+     ({"units": "1", "nanos": 500_000_000}, 1.5), ({"units": "7", "nanos": 500_000_000}, 7.5)),
+    ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite Global Text {} - Predictions", 1_000_000,
+     ({"nanos": 300_000_000}, .3), ({"units": "2", "nanos": 500_000_000}, 2.5)),
+    ("gemini-4-neon", "Gemini 4 Neon Global Text {} - Online Predictions", 1_000,
+     ({"nanos": 3_000_000}, 3), ({"units": "1"}, 1000))])
+def test_google_tells_the_maps_key_what_the_model_in_use_costs(
+        tmp_path, model, names, tokens, input, output):
+    api = google_price_api({names.format("Input"): input[0], names.format("Output"): output[0]},
+                           tokens=tokens)
+    with patch("bratan_ai.external_costs.requests.get", api):
+        prices, metadata = fetch_gemini(google_store(tmp_path, model), NOW)
+    assert {row["kind"]: (row["micro_usd"], row["model"], row["source"], row["observed"])
+            for row in prices} == {
+        kind: (pytest.approx(amount), model, "price_list", "2026-12-19")
+        for kind, amount in (("input", input[1]), ("output", output[1]))}
+    assert metadata == {"observed_models": 1}
+    assert api.call_count == 4  # Two pages and two prices.
+    for call in api.call_args_list:
+        assert call.kwargs["headers"] == {"x-goog-api-key": MAPS_KEY}
+        assert "key" not in call.args[0] + str(call.kwargs["params"])
+
+
+@pytest.mark.parametrize(("store", "status", "error", "requests"), [
+    ({"maps_key": None}, 200, "need a Google Maps key that allows the Cloud Billing API", 0),
+    ({}, 403, "need a Google Maps key that allows the Cloud Billing API", 1),
+    ({}, 503, "Google's price API returned HTTP 503", 1),
+    ({"model": "gemini-9"}, 200, "Google lists no prices for gemini-9: enter them", 2),
+    ({}, 200, "Google lists no prices for gemini-3.8-flash", 2)])  # Only that of its input.
+def test_without_googles_prices_the_page_says_why(tmp_path, store, status, error, requests):
+    api = google_price_api({"Gemini 3.8 Flash Global Text Input - Predictions": {}}, status)
+    with patch("bratan_ai.external_costs.requests.get", api), \
+            pytest.raises(RateError, match=error):
+        fetch_gemini(google_store(tmp_path, **store), NOW)
+    assert api.call_count == requests
 
 
 @pytest.mark.parametrize(("read", "error"), [
@@ -130,7 +215,8 @@ def test_an_invalid_price_is_never_saved(tmp_path):
 
 
 @pytest.mark.parametrize(("billing", "component"), [
-    ("google-maps", "maps"), ("web-search", "web_search"), ("transcription-reserved", "stt"),
+    ("google-maps", "maps"), ("web-search", "web_search"), ("google-answer", "google_answer"),
+    ("transcription-reserved", "stt"),
     ("speech", "tts"), ("voice-reserved", "audio_llm"), (None, "llm")])
 def test_each_kind_of_bill_belongs_to_a_component(billing, component):
     assert component_for(billing) == component

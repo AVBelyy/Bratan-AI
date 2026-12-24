@@ -17,7 +17,14 @@ from bratan_ai.assistant import (
 from bratan_ai.entities import Entity
 from bratan_ai.errors import AppError
 from bratan_ai.store import Store
-from bratan_ai.tools import REGISTRY, TOOLS, WRITE_TOOLS
+from bratan_ai.tools import (
+    FINAL_TOOLS,
+    OPTIONAL_TOOLS,
+    PUBLIC_TOOLS,
+    REGISTRY,
+    TOOLS,
+    WRITE_TOOLS,
+)
 from test_discovery import Home, plan
 
 
@@ -33,6 +40,7 @@ def test_a_turn_with_every_capability_is_offered_every_tool(tmp_path):
         enabled=lambda name: True), journal=object(), reminders=object(), admin_setup=True)
     tools.search = object()
     tools.maps = object()
+    tools.google = SimpleNamespace(ready=lambda: True)
     tools.store.replace_maps_key("fixture-google-maps-key-not-real")
     tools.store.save_settings(maps_llm_verified=1)
     assert tools.available() == set(REGISTRY)
@@ -47,6 +55,10 @@ def test_tools_keep_one_order_and_names():
         "update_device_setup", "update_room_setup", "control_home", "request_camera",
         "propose_memory", "create_reminder", "update_reminder",
     }
+    assert PUBLIC_TOOLS == {"web_search", "search_places", "lookup_weather", "google_answer"}
+    assert OPTIONAL_TOOLS == {"search_places", "lookup_weather", "google_answer"}
+    assert FINAL_TOOLS == {"google_answer"} == {
+        name for name, tool in REGISTRY.items() if not tool.on}
 
 
 def test_the_log_names_each_tool_with_its_devices_and_time_but_not_its_content(tmp_path, caplog):

@@ -656,10 +656,9 @@ async function loadKnowledge() {
   el("tool-list").replaceChildren(...data.tools.map((tool) => {
     const details = document.createElement("details");
     const summary = document.createElement("summary");
-    summary.textContent = tool.name;
-    const enabled = data.permissions[tool.name] !== 0;
-    details.append(summary, paragraph(tool.description), makeButton(enabled ? "Disable" : "Enable",
-      () => knowledgeMutation("tools", { name: tool.name, enabled: !enabled }, "Tool updated.")));
+    summary.textContent = tool.name + (tool.enabled ? "" : " · off");
+    details.append(summary, paragraph(tool.description), makeButton(tool.enabled ? "Disable" : "Enable",
+      () => knowledgeMutation("tools", { name: tool.name, enabled: !tool.enabled }, "Tool updated.")));
     for (const key of ["input", "output"]) {
       const title = document.createElement("h3");
       const schema = document.createElement("pre");

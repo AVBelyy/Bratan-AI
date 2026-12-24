@@ -812,7 +812,7 @@ keyForm("admin-key", "costs", "Admin key", "Checking the key with OpenAI…");
 const priceSync = (button) => button.addEventListener("click", () => syncModelPrices(button));
 document.querySelectorAll("[data-price-refresh]").forEach(priceSync);
 
-// The card of an external speech provider: its key, billing plan and prices.
+// The card of an external provider: its key, billing plan and prices.
 function addProviderCard(id, { label, use, synced, plan, pricing_url: pricing }) {
   const template = el("provider-card");
   const card = template.content.firstElementChild.cloneNode(true);
@@ -824,7 +824,7 @@ function addProviderCard(id, { label, use, synced, plan, pricing_url: pricing })
   card.querySelector("h3").textContent = label;
   card.querySelector("p").textContent = use;
   card.querySelector("form label").textContent = "New " + label + " key";
-  keyForm(id + "-key", "secrets", label + " key", "", "speech-key/" + id);
+  keyForm(id + "-key", "secrets", label + " key", "Saving the key and reading prices…", "speech-key/" + id);
   const status = el(id + "-price-status").parentNode, link = card.querySelector("a");
   if (synced) {
     const button = status.querySelector("button");

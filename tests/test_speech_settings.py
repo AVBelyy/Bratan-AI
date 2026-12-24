@@ -2,9 +2,12 @@
 
 import asyncio
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from bratan_ai.costs import Costs
+from bratan_ai.external_costs import RATE_SOURCES, RateError
+from bratan_ai.rates import price_row
 from bratan_ai.runtime import SUPERVISOR_PEER
 from bratan_ai.web import create_app
 from test_app import HTTP
@@ -35,7 +38,11 @@ def scenario(tmp_path, test, *, demo=False):
             runtime.store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
             await test(Admin(app, SUPERVISOR_PEER) if not demo else Admin(app), runtime)
 
-    asyncio.run(run())
+    # Prices are read only when a request asks for it, and there are none.
+    unread = Mock(side_effect=RateError("Tests read no prices."))
+    with (patch.dict(RATE_SOURCES, dict.fromkeys(RATE_SOURCES, unread)),
+          patch.object(Costs, "run", AsyncMock())):
+        asyncio.run(run())
 
 
 FLASH = {"tts_provider": "inworld", "inworld_tts_model": "inworld-tts-2-flash"}
@@ -157,6 +164,13 @@ def test_the_only_tariff_of_the_selected_model_cannot_be_cleared(tmp_path):
         assert (await http.post("/api/provider-prices/elevenlabs",
                                 {**clear, "model": "scribe_v2_realtime"}))[0] == 200
         assert runtime.store.speech_tariff("elevenlabs", "stt", "scribe_v2_realtime") is None
+        # An automatic rate waits under the tariff.
+        runtime.store.save_provider_prices("elevenlabs", [price_row(
+            "elevenlabs", "stt", "scribe_v3_live", "seconds", "eleven_usage", 61, "2026-12-19")])
+        assert (await http.post("/api/provider-prices/elevenlabs",
+                                {**clear, "model": "scribe_v3_live"}))[0] == 200
+        tariff = runtime.store.speech_tariff("elevenlabs", "stt", "scribe_v3_live")
+        assert tariff["source"] == "eleven_usage"
 
     scenario(tmp_path, test)
 

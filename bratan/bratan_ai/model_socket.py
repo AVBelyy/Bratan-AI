@@ -49,7 +49,7 @@ def failure(event: dict) -> str:
 
 
 class Lane:
-    """One request's events, as provider.EventStream gives those of a response over HTTP."""
+    """One request's events, as event_stream.EventStream gives those of a response over HTTP."""
 
     def __init__(self, connection):
         self.connection = connection
