@@ -73,19 +73,27 @@ def _percentile(ordered, percent):
     return ordered[low] + (ordered[high] - ordered[low]) * (position - low)
 
 
-def wake_levels(pcm: bytes) -> tuple[float, float] | None:
-    """The wake word and the background in a clip, in dB of full scale: the 90th and the 10th
-    percentile of its 20 ms frames' levels, the measure Home Assistant's Voice Support app uses to
-    pick the satellite that heard a wake word best. None for less than ten frames."""
+def frame_levels(pcm: bytes) -> list[float]:
+    """The RMS of each whole 20 ms frame."""
     values = samples(pcm)
-    frames = len(values) // FRAME
-    if frames < 10:
+    return [sqrt(sumprod(frame, frame) / FRAME)
+            for frame in (values[start:start + FRAME]
+                          for start in range(0, len(values) // FRAME * FRAME, FRAME))]
+
+
+def wake_levels(frames: list[float]) -> tuple[float, float] | None:
+    """The wake word and the background in the RMS of 20 ms frames, in dB of full scale: the 90th
+    and the 10th percentile, the measure Home Assistant's Voice Support app uses to pick the
+    satellite that heard a wake word best. None for less than ten frames."""
+    if len(frames) < 10:
         return None
-    levels = sorted(
-        20 * log10(sqrt(sumprod(frame, frame) / FRAME) / 32768 + 1e-9)
-        for frame in (values[start:start + FRAME] for start in range(0, frames * FRAME, FRAME))
-    )
+    levels = sorted(20 * log10(rms / 32768 + 1e-9) for rms in frames)
     return _percentile(levels, 90), _percentile(levels, 10)
+
+
+def rise(levels: tuple[float, float] | None) -> float | None:
+    """How far a wake word rose over its background, in dB: the louder and closer, the more."""
+    return levels[0] - levels[1] if levels is not None else None
 
 
 def _number(value, highest=1):
@@ -142,12 +150,7 @@ class WakeWord:
     def background(self) -> list[float]:
         """The RMS of each 20 ms block of the clip on the channel the conversation hears: the
         room before and during the wake word, for the first turn's background level."""
-        if self.clip is None:
-            return []
-        values = samples(self.clip[0])
-        return [sqrt(sumprod(block, block) / FRAME)
-                for block in (values[start:start + FRAME]
-                              for start in range(0, len(values) // FRAME * FRAME, FRAME))]
+        return frame_levels(self.clip[0]) if self.clip is not None else []
 
     def header(self, text: str) -> bool:
         """Read a wake_clip message: how many bytes of each channel follow."""
@@ -179,7 +182,8 @@ class WakeWord:
             data = data[count:]
         if all(len(channel) == size for channel, size in zip(self.channels, self.sizes,
                                                              strict=True)):
-            self.levels = [wake_levels(bytes(channel)) for channel in self.channels]
+            self.levels = [wake_levels(frame_levels(bytes(channel)))
+                           for channel in self.channels]
             self.clip_ms = round((monotonic() - self.started) * 1000)
             self.clip_done.set()
             if self.awaited is not None:
@@ -216,15 +220,18 @@ class WakeWord:
 
     @property
     def clarity(self) -> float | None:
-        """How far the word rose over the background on the channel before automatic gain
-        control (Voice PE's second), in dB; the louder and closer, the more. As the device
-        measured it, or else from the clip, once that is here."""
+        """The word's rise on the channel before automatic gain control (Voice PE's second). As
+        the device measured it, or else from the clip, once that is here."""
         if self.own_clarity is not None:
             return self.own_clarity
-        if not self.levels or self.levels[-1] is None:
-            return None
-        wake, background = self.levels[-1]
-        return wake - background
+        return rise(self.levels[-1]) if self.levels else None
+
+    @property
+    def heard_clarity(self) -> float | None:
+        """Its rise on the channel the conversation hears, to compare with a speaker that is in
+        one; `clarity` until the clip is here."""
+        heard = rise(self.levels[0]) if self.levels else None
+        return self.clarity if heard is None else heard
 
     def summary(self) -> dict:
         """The wake word's measurements, for the election log and the saved record."""
@@ -236,7 +243,7 @@ class WakeWord:
             values["clip_arrived_ms"] = self.clip_ms
             for channel, levels in enumerate(self.levels):
                 if levels is not None:
-                    values[f"ch{channel}_clarity_db"] = round(levels[0] - levels[1], 1)
+                    values[f"ch{channel}_clarity_db"] = round(rise(levels), 1)
         elif self.clip_expected:
             values["clip"] = "missing"
         for name in ("average", "peak"):

@@ -1435,6 +1435,15 @@ def test_the_wake_sound_neither_starts_a_turn_nor_sets_the_background():
     assert TurnDetector(2000, 600).feed(chime)[0] == "onset"
 
 
+def test_the_latest_levels_are_those_that_the_turn_itself_has_heard():
+    before = TurnDetector(2000, 600)
+    before.feed(background(300, 100))
+    detector = TurnDetector(2000, 600, before.levels, wake_sound_ms=700)
+    assert detector.latest(2000) == []
+    detector.feed(background(2000, 35) + background(90, 50))  # The wake sound, then the room.
+    assert detector.latest(2000) == [90] * 50 and detector.latest(200) == [90] * 10
+
+
 def test_a_speaker_can_tune_its_speech_detection():
     from bratan_ai.voice_session import Endpointing
 

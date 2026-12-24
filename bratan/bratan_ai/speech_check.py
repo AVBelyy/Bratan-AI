@@ -115,8 +115,13 @@ class SpeechCheck:
         """Whether the audio scored so far has speech for a sound at this sample: 32 ms at the
         threshold or above, from LEAD_MS before it on. A check that failed hears speech
         everywhere, so that it vetoes nothing."""
-        values = self.window(at - LEAD_MS * MS, self.scored)[1]
-        return self.failed or any(value >= self.threshold for value in values)
+        return self.failed or self.began(at) is not None
+
+    def began(self, at: int) -> int | None:
+        """The sample at which speech was first heard for a sound at this one; None before that."""
+        first, values = self.window(at - LEAD_MS * MS, self.scored)
+        return next(((first + index) * CHUNK_SAMPLES for index, value in enumerate(values)
+                     if value >= self.threshold), None)
 
     def heard_past(self, at: int, ms: int) -> bool:
         """Whether the audio up to this long after the sample is scored."""

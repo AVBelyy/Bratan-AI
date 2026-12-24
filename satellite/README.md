@@ -4,12 +4,12 @@ Bratan talks through ESPHome voice speakers such as Home Assistant Voice PE. The
 
 ## How a speaker is chosen
 
-Every speaker that hears the wake word calls in. Bratan collects the calls of the first 0.22 seconds, gives the conversation to the speaker that heard the word best, and sends the others back to idle:
+Every speaker that hears the wake word calls in. Of those that call in the first 0.22 seconds, the one that heard the word best gets the conversation, and the others go back to idle:
 
 - The clearest word on the unprocessed microphone channel wins. The Bratan firmware measures it; other Voice PE firmware (from 26.11) sends the word's audio, which takes up to 0.8 seconds. Speakers within 1.5 dB of it are ranked by their wake word model's probability, then by arrival. An enforced [check](#wake-word-checks) takes up to 1.2 seconds in all.
 - If a speaker offers neither, the highest reported confidence wins, then the first to arrive.
 
-A wake word takes the conversation over from another speaker that only waits for a follow-up; during any other conversation it is ignored.
+A wake word takes the conversation over from another speaker that only waits for a follow-up, unless that one heard it better; otherwise it is ignored.
 
 ## Set up an ESPHome speaker
 

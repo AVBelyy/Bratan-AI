@@ -59,9 +59,10 @@ def test_a_start_of_speech_gets_its_probabilities_once_the_second_after_it_is_he
     feed(check, audio((441, True)))
     assert lines == [("speech_check", {
         "kind": "onset", "gen": 0, "event_ms": 1234, "speech": "0.90/keep",
-        # The first chunk with speech ends 36 ms before the onset: speech starts in its middle.
+        # The first chunk with speech, 31, ends 36 ms before the onset: speech starts in its middle.
         "first_ms": -36,
         "trace": "/".join(["0.10"] * 4 + ["0.90"] * 11)})]
+    assert check.began(1060 * 16) == 31 * CHUNK_SAMPLES
 
 
 def test_a_sound_without_speech_would_be_vetoed(model):
@@ -71,6 +72,7 @@ def test_a_sound_without_speech_would_be_vetoed(model):
     assert lines == [("speech_check", {"kind": "resume", "gen": 2, "event_ms": 5,
                                        "speech": "0.10/veto", "first_ms": "none",
                                        "trace": "/".join(["0.10"] * 15)})]
+    assert check.began(800 * 16) is None
 
 
 def test_an_enforced_note_waits_for_its_decision_and_the_call_counts_vetoes(model):

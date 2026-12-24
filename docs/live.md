@@ -116,7 +116,7 @@ reason=<reason> decided_ms=<n> candidates=[...]`. The reason is `clarity`, `prob
 `first_arrival`, `highest_confidence`, `only_candidate` or `no_eligible_candidate`. Each
 candidate shows its speaker, score and arrival, and the clarity of its wake word: as it measured it
 (`clarity_db`) and in its audio (`ch0_clarity_db`, `ch1_clarity_db`), or `clip=missing` before that
-came. During a call, a winner logs `speaker handover` or `speaker skipped … reason=voice_active`.
+came. During a call, a winner then logs `speaker handover`, `speaker keeps` or `speaker skipped`.
 
 Each wake word gets a line from the [wake word
 checks](../satellite/README.md#wake-word-checks): `wake check call=<id> speaker=<entity>

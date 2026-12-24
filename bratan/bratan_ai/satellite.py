@@ -7,7 +7,8 @@ the wake word audio it sends, which the election waits for up to 0.8 s. The judg
 give a second opinion: once an enforced one accepts the word in any speaker's audio, it was said.
 
 The home has one voice conversation at a time. While a speaker only waits for a follow-up, a wake
-word that another speaker hears moves the conversation there; a busy one keeps it.
+word that another speaker hears moves the conversation there, unless the first one, to which the
+word is speech like any other, heard it clearly better. A busy one keeps the conversation.
 """
 
 import asyncio
@@ -31,7 +32,7 @@ from websockets.exceptions import ConnectionClosed
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .voice_session import Endpointing, VoiceSession
-from .wake_check import WakeCheck, WakeWord
+from .wake_check import WakeCheck, WakeWord, rise, wake_levels
 
 AUTH_PREFIX = "Bearer "
 LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
@@ -114,9 +115,6 @@ class SpeakerCall:
     since: float  # Event-loop time when its wake word, or its reminder's call, came.
     socket: object
     session: VoiceSession | None = None
-
-    def waits(self) -> bool:
-        return self.session is not None and self.session.waits_for_speech()
 
 
 def rank(candidates: dict, eligible: list) -> tuple:
@@ -258,9 +256,29 @@ class Satellites:
                 return
             await asyncio.sleep(0.01)
 
-    async def choose_winner(self, waiting: SpeakerCall | None = None):
-        """Decide the election. A call that only waited for speech when the wake word came, or
-        does so by now, hands the conversation over to the winner."""
+    def offer(self, leader: WakeCandidate, heard: tuple | None):
+        """Move the conversation to the speaker that won the wake word, from one that only waited
+        for speech when the word came, or does so by now. If that one heard the word clearly
+        better, it keeps the conversation: the user is talking to it, wake word or not."""
+        rival = self.active
+        if rival is None:
+            return
+        frames = heard[1] if heard is not None and heard[0] is rival else None
+        if frames is None and (frames := rival.session.hearing()) is None:
+            return  # Busy, when the word came and now.
+        there = rise(wake_levels(frames))
+        here = leader.wake.heard_clarity if leader.wake is not None else None
+        if None not in (here, there) and there >= here + CLARITY_MARGIN_DB:
+            LOGGER.info("speaker keeps call=%s from=%s clarity_db=%.1f from_clarity_db=%.1f",
+                        rival.call_id, leader.call_id, there, here)
+        elif rival.session.hand_over():
+            LOGGER.info("speaker handover call=%s from=%s clarity_db=%s from_clarity_db=%s",
+                        leader.call_id, rival.call_id,
+                        *(value and f"{value:.1f}" for value in (here, there)))
+
+    async def choose_winner(self, heard: tuple | None = None):
+        """Decide the election, and offer its winner the conversation that another speaker has.
+        `heard`: that speaker's call and what it had heard when the wake word came."""
         await self.settle()
         candidates, self.candidates = self.candidates, {}
         self.election_task = None
@@ -293,10 +311,7 @@ class Satellites:
                     json.dumps(summary, ensure_ascii=False))
         if leader is not None:
             self.won_at = first
-            rival = self.active
-            if (rival is not None and (rival is waiting or rival.waits())
-                    and rival.session.hand_over()):
-                LOGGER.info("speaker handover call=%s from=%s", leader.call_id, rival.call_id)
+            self.offer(leader, heard)
         for identifier, entry in candidates.items():
             if not entry.result.done():
                 entry.report.update(
@@ -321,8 +336,9 @@ class Satellites:
         if self.election_task is None:
             # Asked now: the speaker in the conversation hears this wake word, and what the user
             # says after it, too.
-            waiting = self.active if self.active is not None and self.active.waits() else None
-            self.election_task = asyncio.create_task(self.choose_winner(waiting))
+            rival = self.active
+            heard = (rival, rival.session.hearing()) if rival is not None else None
+            self.election_task = asyncio.create_task(self.choose_winner(heard))
         try:
             return await result
         finally:

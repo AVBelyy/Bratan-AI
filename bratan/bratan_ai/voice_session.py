@@ -74,8 +74,8 @@ PLAYBACK_DELAY_MS = 240
 ECHO_MARGIN_MS = 120
 MAX_ECHO_MS = 1000
 # Speech that began no longer ago than this can be the wake word that another speaker has just
-# heard: its device reports the word once it ends.
-WAKE_WORD_MS = 1200
+# heard, whatever the word: devices report it once it ends, and keep two seconds of audio for it.
+WAKE_WORD_MS = 2000
 QUIET_FRAME = SPEECH_RATE * 2 // 100  # 10 ms of reply PCM
 
 
@@ -285,7 +285,7 @@ class TurnDetector:
         self.tentative_blocks = min(max(1, (tentative_ms + 19) // 20), self.pause_blocks)
         # The speaker's wake sound plays over the start of the stream: it neither starts a turn
         # nor counts as background, but speech over it stays in the recording.
-        self.wake_sound_blocks = (wake_sound_ms + 19) // 20
+        self.masked_blocks = self.wake_sound_blocks = (wake_sound_ms + 19) // 20
         self.lead_in = deque(maxlen=LEAD_IN_BLOCKS + self.wake_sound_blocks)
         self.remainder = bytearray()
         self.audio = bytearray()
@@ -323,6 +323,11 @@ class TurnDetector:
         """The median RMS of the turn's loud blocks before its first tentative end."""
         levels = sorted(self.speech_levels)
         return levels[len(levels) // 2] if levels else 0.0
+
+    def latest(self, ms: int) -> list[float]:
+        """The RMS of the last blocks, up to this long, that the turn itself has heard."""
+        blocks = min(ms // BLOCK_MS, self.blocks - self.masked_blocks)
+        return list(self.levels)[-blocks:] if blocks > 0 else []
 
     def trimmed(self) -> bytes:
         """The utterance with at most TAIL_BLOCKS of trailing quiet."""
@@ -894,8 +899,14 @@ class Utterance:
         return (self.offset + self.detector.blocks * (MIC_BLOCK // 2) - at) * 1000 // MIC_RATE
 
     def speech_ms(self) -> int:
-        """How long ago its speech began, 0 before it does."""
-        return self.since(self.sample("onset")) if self.detector.speaking else 0
+        """How long ago its speech began, 0 before it does. With the speech check, steps and
+        other sounds are not speech."""
+        if not self.detector.speaking:
+            return 0
+        at, check = self.sample("onset"), self.session.check
+        if check and not check.failed:
+            at = check.began(at)
+        return 0 if at is None else self.since(at)
 
     async def stream(self):
         """Send new speech to live transcription, up to the next tentative endpoint."""
@@ -1066,11 +1077,16 @@ class VoiceSession(VoiceConversation):
         self.mark("reply_echo", tail_ms=tail, quiet_ms=self.reply_quiet_ms, mask_ms=mask)
         return mask
 
-    def waits_for_speech(self) -> bool:
-        """Whether the call only listens and nobody has begun a request. Speech that has just
-        begun can be the wake word that another speaker heard."""
-        return (self.phase == "listening" and self.utterance is not None
-                and self.utterance.speech_ms() < WAKE_WORD_MS)
+    def hearing(self) -> list[float] | None:
+        """What a call that only listens has heard of the wake word that another speaker reports
+        now: the RMS of each 20 ms of that time, or an empty list if it heard no speech. None if
+        the call is busy: it does not listen, or it hears a request that began before the word."""
+        if self.phase != "listening" or self.utterance is None:
+            return None
+        speech_ms = self.utterance.speech_ms()
+        if speech_ms >= WAKE_WORD_MS:
+            return None
+        return self.utterance.detector.latest(WAKE_WORD_MS) if speech_ms else []
 
     def hand_over(self) -> bool:
         """End the call, which only listens, for a speaker that has heard the wake word."""

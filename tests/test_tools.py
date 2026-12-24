@@ -60,6 +60,8 @@ def test_the_log_names_each_tool_with_its_devices_and_time_but_not_its_content(t
         await tools.run("read_home", {"targets": plan(lamps[0])["changes"][0]["targets"],
                                       "room": None, "entity_type": None})
         await tools.run("web_search", {"query": "Secret"})  # Not offered to this turn.
+        tools._run = AsyncMock(return_value={"status": "partial", "error": None, "data": {}})
+        await tools.run("search_places", {"query": "Secret"})
 
     with caplog.at_level(logging.INFO, logger="uvicorn.error.model"):
         asyncio.run(scenario())
@@ -67,4 +69,5 @@ def test_the_log_names_each_tool_with_its_devices_and_time_but_not_its_content(t
     assert lines == ["model event=tool name=control_home outcome=failed devices=0 ms=",
                      "model event=tool name=control_home outcome=ok devices=2 late=1 ms=",
                      "model event=tool name=read_home outcome=ok devices=1 ms=",
-                     "model event=tool name=web_search outcome=error devices=0 ms="]
+                     "model event=tool name=web_search outcome=error devices=0 ms=",
+                     "model event=tool name=search_places outcome=partial devices=0 ms="]

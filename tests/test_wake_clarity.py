@@ -9,7 +9,8 @@ from pathlib import Path
 from random import Random
 
 import pytest
-from bratan_ai.wake_check import samples, wake_levels
+from bratan_ai.voice_session import WAKE_WORD_MS
+from bratan_ai.wake_check import frame_levels, rise, samples, wake_levels
 
 FIRMWARE = Path(__file__).resolve().parents[1] / "satellite/voice_pe"
 MAIN = """#include "bratan_wake_clarity.h"
@@ -65,10 +66,11 @@ def microphone(channel, other=0) -> array:
     return raw
 
 
-def wake_word_audio(channel) -> bytes:
-    """The channel as the device sends it: louder by its gain, in 16 bits, cut at full scale."""
-    return array("h", (max(-32768, min(32767, (value * 16 + 0x8000) >> 16))
-                       for value in channel)).tobytes()
+def app_clarity(channel) -> float:
+    """What the app measures in the channel as the device sends it: louder by its gain, in 16
+    bits, cut at full scale."""
+    sent = array("h", (max(-32768, min(32767, (value * 16 + 0x8000) >> 16)) for value in channel))
+    return rise(wake_levels(frame_levels(sent.tobytes())))
 
 
 def speech(seconds, *, quiet=300_000, loud=30_000_000, seed=1) -> list:
@@ -85,16 +87,14 @@ def speech(seconds, *, quiet=300_000, loud=30_000_000, seed=1) -> list:
 ])
 @pytest.mark.parametrize("chunk", [2048, 4096, 1000])
 def test_the_device_measures_a_word_as_the_app_does(device, channel, chunk):
-    wake, background = wake_levels(wake_word_audio(channel))
     assert device(microphone(channel, other=2**30), chunk) == pytest.approx(
-        wake - background, abs=0.02)
+        app_clarity(channel), abs=0.02)
 
 
 def test_only_the_last_two_seconds_count(device):
     word = speech(2, seed=2)
     before = speech(3.4, quiet=5_000_000, loud=5_000_000)
-    wake, background = wake_levels(wake_word_audio(word))
-    assert device(microphone(before + word)) == pytest.approx(wake - background, abs=0.02)
+    assert device(microphone(before + word)) == pytest.approx(app_clarity(word), abs=0.02)
 
 
 def test_a_device_that_just_started_says_nothing(device):
@@ -105,5 +105,5 @@ def test_the_window_is_the_audio_that_the_device_sends():
     header = (FIRMWARE / "bratan_wake_clarity.h").read_text()
     overlay = (FIRMWARE / "bratan-voice-pe.yaml").read_text()
     [window] = re.findall(r"WINDOW_MS = (\d+);", header)
-    assert re.findall(r"buffer_duration: (\d+)ms", overlay) == [window]
+    assert re.findall(r"buffer_duration: (\d+)ms", overlay) == [window] == [str(WAKE_WORD_MS)]
     assert samples(b"\x01\x00") == array("h", [1])

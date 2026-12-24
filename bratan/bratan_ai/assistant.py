@@ -614,7 +614,7 @@ class HomeTools:
                 and result.get("status") == "waiting_for_user_confirmation"
             ):
                 result = await self.approve_proposal(result)
-            outcome = "error" if "error" in result else diagnostic_token(result.get("status"))
+            outcome = "error" if result.get("error") else diagnostic_token(result.get("status"))
         finally:
             if aside is not None:
                 aside.end()

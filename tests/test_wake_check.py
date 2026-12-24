@@ -29,6 +29,7 @@ from bratan_ai.wake_check import (
     WakeChecker,
     WakeClips,
     WakeWord,
+    frame_levels,
     samples,
     wake_levels,
 )
@@ -630,6 +631,7 @@ def test_a_clip_is_read_ahead_and_the_command_after_it_reaches_the_session_in_or
         received = [(await audio.receive())["bytes"] for _ in command]
         assert received == command
         assert round(wake.clarity, 1) == round(20 * log10(300 / 20), 1)
+        assert round(wake.heard_clarity, 1) == 40  # The first channel: 2000 against 20.
 
     asyncio.run(scenario())
 
@@ -659,6 +661,7 @@ def test_a_nomination_says_what_the_device_knows_of_its_wake_word(value, expecte
     wake = WakeWord.from_payload(value)
     assert (wake.word, wake.average, wake.peak, wake.cutoff, wake.clip_expected,
             wake.clarity) == expected
+    assert wake.heard_clarity == wake.clarity  # Until its clip is here.
     assert WakeWord.from_payload(None) is None
 
 
@@ -820,9 +823,9 @@ def test_kept_clips_are_a_stereo_recording_with_the_command_after_the_word(tmp_p
 
 
 def test_the_levels_are_the_voice_support_arbitration_measure():
-    wake, background = wake_levels(frames(*[10] * 5, *[1000] * 25))
+    wake, background = wake_levels(frame_levels(frames(*[10] * 5, *[1000] * 25)))
     assert (round(wake, 2), round(background, 2)) == (-30.31, -70.31)
-    assert wake_levels(frames(*[1000] * 9)) is None
+    assert wake_levels(frame_levels(frames(*[1000] * 9))) is None
 
 
 def test_a_wake_word_without_its_clip_is_kept_as_a_record(tmp_path):
