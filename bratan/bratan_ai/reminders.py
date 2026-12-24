@@ -9,7 +9,7 @@ Each due reminder gets a short delivery task of its own:
   sentence the agent wrote for it in the conversation's language. The speaker's microphone then
   stays open, so the listener can postpone or finish the reminder,
   and a quiet push keeps a record. A reminder that is an hour late, a speaker that is offline,
-  busy for two minutes or cannot play, a recipient who is away, or failed speech synthesis sends
+  busy for a minute or cannot play, a recipient who is away, or failed speech synthesis sends
   a push with sound instead.
 
 Logs carry reminder ids and outcomes, never reminder text.

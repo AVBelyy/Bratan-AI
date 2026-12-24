@@ -2,8 +2,8 @@
 
 How to install, set up and use Bratan on Home Assistant OS. The [README](../README.md) gives the
 overview. These docs go deeper: [voice conversations](live.md), [room
-speakers](../satellite/README.md), [explicit consent](consent.md), [history analysis](history.md)
-and [agent context](agent-context.md).
+speakers](../satellite/README.md), [explicit consent](consent.md), [history
+analysis](history.md), [Google Maps](google-maps.md) and [agent context](agent-context.md).
 
 ## Install
 
@@ -19,21 +19,26 @@ through [MCP](#home-assistant-mcp), raw history in [history analysis](history.md
 
 1. Start the app and turn on **Watchdog** on its page: Home Assistant restarts it if it hangs.
    Open its **Web UI** (administrators only): **Devices → Inventory** fills in by itself.
-2. In **Settings → Models & keys**, save your OpenAI API key. The same page picks the models, reasoning
-   effort, reply limit and prompt cache time. For speech, choose the STT and TTS providers independently:
-   - ElevenLabs STT: create a restricted API key with Speech to Text access, save it in the
-     ElevenLabs key panel and choose ElevenLabs with model ID `scribe_v3_live`.
-   - Inworld TTS: in Manage → API Keys, create a Standard key (no Voice or Router write
-     permissions needed), copy its Base64 credential as-is, save it in the Inworld key panel
-     and choose Inworld with model ID `inworld-tts-2` and a voice ID such as `Lev`.
-   - Keep the OpenAI fallback toggles on for reliability.
-   - Credentials are encrypted at rest; configured tariff changes apply to future calls.
+2. In **Settings → Providers**, save your OpenAI API key. The defaults in **Settings → Models**
+   are fine to start with.
 3. Add an OpenAI Admin key there too, so that **Usage** shows what OpenAI charged. An
    organization owner creates it on the OpenAI platform under **Settings → Organization → Admin
    keys**, with **Restricted** permissions: **Read** for **Usage API**, **None** for the rest.
 4. Open **Chat** and ask away. Over HTTPS, **Start voice** starts a voice conversation.
 5. To talk to Bratan from speakers around the house, set up [room
    speakers](../satellite/README.md).
+
+### Other speech providers
+
+OpenAI hears you and speaks by default. ElevenLabs can do the hearing and Inworld the speaking:
+save the key in **Settings → Providers**, then choose the provider and enter its price in
+**Settings → Models**. Keep the OpenAI fallback on, so that a failure there doesn't cost you the
+answer.
+
+- **ElevenLabs**: a restricted API key with Speech to Text access. If the key can also read your
+  workspace's usage analytics, Bratan takes the price from there once you have some usage.
+- **Inworld**: a Standard key from Manage → API Keys, without write permissions. Copy its Base64
+  credential as it is.
 
 ## Permissions and cameras
 
@@ -70,8 +75,8 @@ note for Bratan without changing Home Assistant, and your edits follow it throug
 ## Conversations
 
 Chat and voice use the same agent. A chat keeps its turns, tool results and camera frames, so
-follow-ups can build on them. Deleted chats go to **Trash**, where you can restore them until
-they expire.
+follow-ups can build on them. Hold the trash icon for a second to move a chat to **Trash**, where
+you can restore it until it expires.
 
 Memories hold nicknames, preferences and routines, shared by Chat and voice. Ask Bratan to
 remember something, or edit memories in **Settings → Memories**. **Settings → Prompt and tools**
@@ -84,8 +89,7 @@ agent is instructed to keep private context out of public searches unless you as
 some; this is a model instruction, not a guaranteed filter. After a search, the turn can't
 change anything.
 
-In **Settings → Models**, **Web search output limit** sets the token budget for the search,
-including reasoning.
+With [Google Maps](google-maps.md) set up, places and weather come from there instead.
 
 **Settings → Location and units** sets where local searches look, as for the weather: **Off** (the
 default: Bratan asks), the **Home Assistant home zone**, or a **manual location**. A search that
@@ -132,10 +136,10 @@ reaches it with its own app access and needs no extra key.
 - With the integration's main URL set to **Device control** and **Read-only**, Bratan can ask it
   for a summary of the exposed entities in a room or of a type. Exact readings and all device
   changes go through Bratan's own path.
-- On Home Assistant 2026.12 or newer, Chat can also move or rename devices, add existing labels to
+- On Home Assistant 2026.12 or newer, Bratan can also move or rename devices, add existing labels to
   them, and create, rename or add aliases to rooms, when you ask explicitly. It can read an
-  automation's configuration and recent runs to explain why it did or didn't run. Speakers can
-  do neither.
+  automation's configuration and recent runs to explain why it did or didn't run. On a speaker,
+  Bratan says such a change back and waits for your "yes".
 
 See [agent context](agent-context.md#home-assistant-mcp) for the tools Bratan uses.
 
@@ -154,12 +158,14 @@ clips** is on, it keeps about two seconds of audio for each wake word.
 
 What leaves your home:
 
-- **The selected STT provider** (OpenAI or ElevenLabs) gets your speech from half a second
-  before you start to the end of each request; OpenAI also receives it on STT fallback.
-- **Inworld**, when selected for TTS, gets only the text to synthesize.
-- **OpenAI** gets, with every model call, the system prompt, home catalog, memories, conversation and tool
-  results; the camera frames you allow; and web searches with their location, including the
-  Home zone's exact coordinates when searches use it.
+- **OpenAI** gets, with every model call, the system prompt, home catalog, memories, conversation
+  and tool results; the camera frames you allow; and web searches with their location, including
+  the Home zone's exact coordinates when searches use it.
+- **OpenAI or ElevenLabs**, whichever hears you, gets your speech from half a second before you
+  start to the end of each request. OpenAI also gets it when ElevenLabs is slow or fails.
+- **Inworld**, if it speaks for Bratan, gets the text of the replies.
+- **Google Maps**, if set up, gets place and weather searches, with the Home zone's exact
+  coordinates for those near home.
 - **Photon** (photon.komoot.io), a public geocoder, gets the Home zone rounded to about 100 m
   when searches use the home zone.
 
@@ -168,21 +174,20 @@ spending receipts for 90 days. The [app options](#app-options) change that.
 
 ## Spending
 
-**Usage** shows spending per UTC day and month, by kind of usage, and each chat shows its own
-cost under its title, including a by-model breakdown. Every hour Bratan reads your organization's
-OpenAI charges with the Admin key and prices OpenAI calls from them. ElevenLabs STT is estimated
-from audio seconds sent and its configured USD/hour tariff; Inworld TTS uses the provider's
-processed-character count and configured USD/million-character tariff (sent characters are
-estimated on interrupted calls without complete usage). A receipt keeps its historical price
-when rates change later. These external-provider amounts are estimates of monetary charges, not
-a reconciliation with the vendor's invoices.
+**Usage** shows spending per UTC day and month, by model, provider or component. Each chat shows
+its own cost under its title. The prices come from different places:
 
-One shared ledger counts all providers toward the $1 per UTC day and $10 per UTC month defaults.
-Change them with **Edit limit** on the Usage page; $0 pauses paid requests. Calls reserve a
-budget before sending, then replace that hold with their measured or estimated cost (including
-speculation and fallback). OpenAI calls without prices retain their hold: 1¢, or 10¢ with a
-camera frame. Already-started work, rate differences and vendor billing rounding can cause
-actual bills to differ; use provider-side budgets as a second line of defense.
+- **OpenAI**: what it charged your organization, read every hour with the Admin key.
+- **ElevenLabs**: its usage analytics or the price you entered, per hour of audio sent.
+- **Inworld**: the price you entered, per million characters.
+- **Google Maps**: its list prices, after the free monthly requests.
+
+All but OpenAI's are estimates. A new price doesn't change past costs.
+
+Everything counts toward two limits, $1 per UTC day and $10 per UTC month by default. **Edit
+limit** changes them, and $0 pauses paid requests. A call sets some money aside until its cost is
+known. An OpenAI call without a price yet counts as 1¢, or 10¢ with a camera frame. The real bill
+can still differ a little, so set a budget at the providers too.
 
 ## App options
 

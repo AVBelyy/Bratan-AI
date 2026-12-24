@@ -67,13 +67,13 @@ have to convert times from UTC.
 | `analyze_history`, `read_history_result` | Answer questions about the past: see [history analysis](history.md) |
 | `create_reminder`, `update_reminder`, `list_reminders` | Schedule, change and list reminders |
 | `web_search` | Search the public web, once per turn |
+| `search_places`, `lookup_weather` | Find places and forecasts with [Google Maps](google-maps.md) |
 | `find_home_setup`, `update_device_setup`, `update_room_setup`, `inspect_automation` | Find and change devices and rooms, and read automations, through [MCP](#home-assistant-mcp) |
 
-All channels share the same enabled tool definitions for prompt caching. Only working, permitted
-tools are callable: saving memories needs a saved chat, and `recall_context` a chat with earlier
-turns. Turning a tool off in **Settings → Prompt and tools → Tools and schemas** removes its
-definition from subsequent model requests and blocks execution, even within an ongoing turn.
-Changing the enabled tool set can invalidate the cached prefix.
+Chat and voice send the same list of tools, so they share OpenAI's prompt cache. Not every tool
+works in every turn: saving memories needs a saved chat, and `recall_context` a chat with earlier
+turns. After a web or Maps search, the turn can't change anything. **Settings → Prompt and
+tools → Tools and schemas** turns a tool off at once, even in the middle of a turn.
 
 ## Device changes
 
@@ -110,14 +110,12 @@ server or key.
 - On the main URL, Bratan calls only the read-only `GetLiveContext` tool. `read_home` with no
   targets uses it for a summary of the exposed entities in a room or of a type, and says that the
   summary covers exposed entities only. Exact readings use the registry and include entities that
-  aren't exposed. If MCP is off or failing, Bratan waits a minute before trying it again and reads
-  the registry instead.
+  aren't exposed. If MCP is off or failing, or you chose your own units, Bratan reads the
+  registry instead.
 - The setup tools use a fixed list of Home Assistant's own configuration, automation and trace
   tools on its administrative MCP endpoint, with fewer arguments than Home Assistant allows. Each
-  change needs an explicit request and the [consent check](consent.md). Administrative dashboard
-  sessions are authenticated by Home Assistant. Paired household speakers require a separate
-  spoken confirmation of the exact proposed change, within that voice session; they do not
-  authenticate the person speaking.
+  change needs an explicit request and the [consent check](consent.md); on a speaker, also a
+  [spoken confirmation](consent.md#short-replies).
 
 Device control never goes through MCP: Home Assistant's own intents pick targets by name and
 room, and can't check an exact plan first.

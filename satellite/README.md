@@ -55,7 +55,7 @@ Each speaker entry takes these options:
 
 The `bratan_voice.reload` action applies changed settings without a restart; a speaker whose settings changed reconnects, which ends its open call. Restart Home Assistant after updating the integration's files.
 
-Bratan answers "what's the temperature in here?" for the room of the speaker's `assist_satellite` entity, or else of its device: set the room in Home Assistant. Renaming the device or moving it to another room keeps its pairing. A new `assist_satellite` entity ID needs a new token.
+Bratan answers "what's the temperature in here?" for the room of the speaker's `assist_satellite` entity, or else of its device, and prefers that room when you name none: set it in Home Assistant. Renaming the device or moving it to another room keeps its pairing. A new `assist_satellite` entity ID needs a new token.
 
 Other ESPHome speakers work if they send microphone audio over the ESPHome API, have a separate announcement media player, and report when an announcement has finished.
 

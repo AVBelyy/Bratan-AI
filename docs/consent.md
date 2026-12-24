@@ -5,8 +5,7 @@ Some actions run only when the message that asks for them clearly consents:
 - changes to a type of device set to **Accept explicit consent in chat or voice** in **Devices →
   Permissions**;
 - a new camera frame, by default, and switching a camera on;
-- Home Assistant setup changes;
-- a web search that would share private details from your home.
+- Home Assistant setup changes.
 
 ## How the check works
 
@@ -22,8 +21,8 @@ plan runs, Bratan checks again that its devices and permissions haven't changed.
 evidence is saved with the conversation.
 
 If the check is unsure, fails or takes more than 12 seconds, a device or camera change gets a
-confirmation card instead, and a setup change or private search isn't made. The check is one more
-model call, counted in the spending caps. It is a model's judgment: the quotes and the hash prove
+confirmation card instead, and a setup change isn't made. The check is one more model call,
+counted in the spending caps. It is a model's judgment: the quotes and the hash prove
 what it approved, not that it understood you.
 
 ## Short replies
@@ -31,10 +30,9 @@ what it approved, not that it understood you.
 "Yes, go ahead" can approve only the single confirmation card from your previous turn in the same
 chat, within its 90 seconds. Earlier requests never count as new consent.
 
-On a paired household speaker, a setup write first proposes the exact change and asks for a
-separate spoken confirmation. The next utterance in the same voice session must authorize that
-unchanged plan within 90 seconds. A changed target or configuration requires a new proposal;
-an interrupted response or unrelated turn clears it. This verifies consent, not speaker identity.
+On a speaker, Bratan first says the exact setup change and asks you to confirm it. Your next
+words in the same conversation must approve that same change within 90 seconds; anything else
+drops it. This checks consent, not who is speaking.
 
 ## Cameras
 

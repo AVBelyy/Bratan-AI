@@ -32,10 +32,10 @@ wake word takes it over from another speaker that only waits for a follow-up, or
 A shorter pause answers complete requests sooner, but cuts off people who stop to think.
 
 With fallback enabled, a slow or failed ElevenLabs request also goes to OpenAI's upload model,
-and the first transcript wins. If Inworld fails before reply audio, OpenAI says the reply as it
-is written; once audio has started, nothing is retried. OpenAI also says local notices, in the
+and the first transcript wins. If Inworld is slow to connect or fails before reply audio, OpenAI
+says the reply; once audio has started, nothing is retried. OpenAI also says local notices, in the
 request's language. A refused key, model or voice, or a missing tariff, pauses the provider for
-10 minutes or until its settings change; **Settings → Models & keys** shows why.
+10 minutes or until its settings change; **Settings → Models** shows why.
 
 ## Settings and limits
 
