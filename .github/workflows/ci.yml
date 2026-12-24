@@ -25,7 +25,7 @@ jobs:
       - name: Set up Python and install development dependencies
         run: |
           uv venv --python 3.15
-          uv pip install -r requirements-dev.in
+          uv pip install -r bratan/requirements-dev.in
       - name: Review public Git history
         run: .venv/bin/python scripts/check_public.py --history
       - name: Lint Python

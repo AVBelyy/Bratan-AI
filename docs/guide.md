@@ -210,7 +210,7 @@ checks from the repository root:
 
 ```sh
 uv venv --python 3.15
-uv pip install -r requirements-dev.in
+uv pip install -r bratan/requirements-dev.in
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check .
 node --test tests/*.test.cjs

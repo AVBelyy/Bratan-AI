@@ -223,11 +223,12 @@ def test_the_weather_and_walks_come_in_the_chosen_units():
     metric = {"temperature_c": 20, "rain_water_equivalent_mm": 25.4, "wind_speed_kmh": 16.09,
               "pressure_hpa": 1013.2, "humidity_pct": 40, "source": None}
     us = {"temperature_f": 68, "rain_water_equivalent_in": 1, "wind_speed_mph": 10,
-          "pressure_inhg": 29.919, "humidity_pct": 40, "source": None}
+          "pressure_inhg": 29.919, "humidity_pct": 40}
+    us = {name: pytest.approx(value, rel=1e-3) for name, value in us.items()} | {"source": None}
     for body in (weather((20, "CELSIUS"), (25.4, "MILLIMETERS"), (16.09, "KILOMETERS_PER_HOUR")),
                  weather((68, "FAHRENHEIT"), (1, "INCHES"), (10, "MILES_PER_HOUR"))):
         assert weather_value(body, None, METRIC) == metric
-        assert weather_value(body, None, US) == pytest.approx(us, rel=1e-3)
+        assert weather_value(body, None, US) == us
         mixed = weather_value(body, None, Units(CELSIUS, "us"))
         assert mixed["temperature_c"] == 20 and "wind_speed_mph" in mixed
     assert (metric.keys() | us.keys()) <= WEATHER_FIELDS.keys()

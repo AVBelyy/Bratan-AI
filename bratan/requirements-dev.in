@@ -1,0 +1,3 @@
+-r requirements.in
+pytest
+ruff==0.17.0

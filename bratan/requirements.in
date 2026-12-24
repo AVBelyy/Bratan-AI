@@ -1,10 +1,10 @@
-babel==2.19.0
-cryptography==51.0.1
-numpy==2.5.5
-pymicro-features==2.0.2
-pymicro-wakeword==2.5.0
-pysilero-vad==3.4.1
-requests==2.34.2
-starlette==1.6.0
-uvicorn==0.52.4
-websockets==17.1
+babel
+cryptography
+numpy
+pymicro-features
+pymicro-wakeword>=2.3.0  # The first with process_streaming_prob.
+pysilero-vad>=3.0.1  # The speech thresholds were measured with the scores of version 3.
+requests
+starlette
+uvicorn>=0.44.0  # The first that sends keepalive pings with websockets-sansio.
+websockets>=15.0  # The first with connect(proxy=None).

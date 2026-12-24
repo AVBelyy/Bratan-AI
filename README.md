@@ -69,7 +69,7 @@ then run from the repository root:
 
 ```sh
 uv venv --python 3.15
-uv pip install -r requirements-dev.in
+uv pip install -r bratan/requirements-dev.in
 PYTHONPATH=bratan .venv/bin/python -m bratan_ai --demo
 ```
 
