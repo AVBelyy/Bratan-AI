@@ -114,7 +114,7 @@ async def wake_clips(request: Request) -> Response:
         with os.fdopen(handle, "wb") as target:
             await asyncio.to_thread(clips.archive, target)
     except BaseException:
-        path.unlink(missing_ok=True)
+        path.unlink(missing_ok=True)  # noqa: ASYNC240 - quick, and the request is ending
         raise
     return FileResponse(path, media_type="application/zip", filename="wake-clips.zip",
                         background=BackgroundTask(path.unlink, missing_ok=True))

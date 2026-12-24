@@ -162,7 +162,7 @@ class Connection:
         except Refused as error:
             self.put({"id": number, "type": "result", "success": False,
                       "error": {"code": str(error)}})
-        except Exception as error:  # A wrong test fails rather than waits for an answer.
+        except Exception as error:  # noqa: BLE001 - a wrong test fails rather than waits
             self.messages.put_nowait(error)
         else:
             self.put({"id": number, "type": "result", "success": True, "result": result})

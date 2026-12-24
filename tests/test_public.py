@@ -62,7 +62,7 @@ def test_history_names_a_removed_leak_once(tmp_path):
 
     def check(*args):
         return subprocess.run([sys.executable, SCRIPT, *args], cwd=tmp_path, capture_output=True,
-                              text=True)
+                              text=True, check=False)
 
     git("init")
     notes = tmp_path / "notes.md"

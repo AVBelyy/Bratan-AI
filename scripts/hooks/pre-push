@@ -1,0 +1,11 @@
+#!/bin/sh
+# Lint what is being pushed, as CI does: an error stops the push.
+ruff="$(git rev-parse --path-format=absolute --git-common-dir)/../.venv/bin/ruff"
+failed=0
+while read -r _ commit _; do
+    case $commit in *[!0]*) ;; *) continue ;; esac  # All zeros: a branch is being deleted.
+    tree=$(mktemp -d) || exit 1
+    git archive "$commit" | tar -x -C "$tree" && (cd "$tree" && "$ruff" check --no-cache .) || failed=1
+    rm -rf "$tree"
+done
+exit $failed

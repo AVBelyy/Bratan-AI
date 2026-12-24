@@ -7,4 +7,26 @@ target-version = "py315"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP"]
+# Rules that find mistakes. Those about taste alone stay off.
+select = [
+    "E", "W", "F",  # pycodestyle and Pyflakes
+    "I", "UP",  # the order of imports, current Python
+    "B", "PLE", "PLW",  # likely bugs
+    "ASYNC",  # calls that hold up the event loop
+    "BLE",  # `except Exception` without a reason
+    "DTZ",  # times without a time zone
+    "G", "LOG",  # logging
+    "T10",  # breakpoints
+    "PGH", "RUF100",  # a noqa that names no rule or is no longer needed
+    "RUF006",  # tasks that nothing keeps
+]
+ignore = [
+    "ASYNC109",  # A timeout parameter is fine.
+    "B027",  # So is a method that does nothing until a subclass has a use for it,
+    "PLW0603",  # a global that a function sets,
+    "PLW2901",  # and a loop variable set again.
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ASYNC110"]  # Tests poll.
+"scripts/*" = ["ASYNC240"]  # Nothing else runs on a script's event loop.

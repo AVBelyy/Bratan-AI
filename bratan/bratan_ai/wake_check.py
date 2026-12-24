@@ -454,7 +454,7 @@ class WakeChecker:
                     scores[key] = self.speech(clip[1] if key == "speech_ch1" else clip[0])
             except NoModel:
                 scores[key] = "no_model"
-            except Exception as error:  # A model that cannot run abstains; the call goes on.
+            except Exception as error:  # noqa: BLE001 - a model that cannot run abstains
                 if key not in self.failed:
                     self.failed.add(key)
                     LOGGER.warning("wake check %s failed (%s)", key, type(error).__name__)
@@ -475,7 +475,7 @@ class WakeChecker:
             if self.modes["speech"] != "off":
                 self.speech(silence)
                 loaded.append("silero")
-        except Exception as error:  # The judges load again, and fail, on the first wake word.
+        except Exception as error:  # noqa: BLE001 - they load again on the first wake word
             LOGGER.warning("wake check models not loaded (%s)", type(error).__name__)
             return
         LOGGER.info("wake check models loaded in %d ms: %s",

@@ -1,3 +1,4 @@
 -r requirements.in
 pytest
-ruff==0.17.0
+# The pre-push hook and CI must agree, and a new release can bring new rules.
+ruff==0.17.8

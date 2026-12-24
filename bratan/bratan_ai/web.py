@@ -439,7 +439,7 @@ async def chat(request: Request) -> Response:
             yield packet("error", str(error), **error.details)
         except TimeoutError:
             yield packet("error", "The assistant timed out. You can send a shorter request.")
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - the page shows that the request failed
             LOGGER.warning("Chat failed (%s)", type(error).__name__)
             yield packet("error", "The assistant could not complete the request.")
         finally:

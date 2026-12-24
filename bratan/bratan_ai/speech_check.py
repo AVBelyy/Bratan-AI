@@ -100,7 +100,7 @@ class SpeechCheck:
                 self.probabilities.append(self.model(bytes(self.pending[:CHUNK_BYTES])))
                 del self.pending[:CHUNK_BYTES]
                 self.chunks += 1
-        except Exception:  # The check never fails a call.
+        except Exception:  # noqa: BLE001 - the check never fails a call
             self.fail()
             return
         finally:
@@ -108,7 +108,8 @@ class SpeechCheck:
         self.report()
 
     def fail(self):
-        LOGGER.exception("Speech check failed; it is off for the rest of this call.")
+        LOGGER.exception(  # noqa: LOG004 - the callers are handling it
+            "Speech check failed; it is off for the rest of this call.")
         self.failed = True
 
     def hears(self, at: int) -> bool:
@@ -159,7 +160,7 @@ class SpeechCheck:
                 self.notes.remove(note)
                 self.mark("speech_check", kind=note.kind, **note.fields, **self.verdict(note.at),
                           **(note.decision or {}))
-        except Exception:
+        except Exception:  # noqa: BLE001 - as above
             self.fail()
 
     def window(self, start: int, end: int) -> tuple[int, list[float]]:

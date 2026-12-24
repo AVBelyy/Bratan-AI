@@ -11,9 +11,9 @@ from time import monotonic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bratan"))
 
-from bratan_ai.errors import AppError  # noqa: E402
-from bratan_ai.google_maps import GoogleMaps, MapsTurn  # noqa: E402
-from bratan_ai.store import Store  # noqa: E402
+from bratan_ai.errors import AppError
+from bratan_ai.google_maps import GoogleMaps, MapsTurn
+from bratan_ai.store import Store
 
 
 async def check(key_file: Path) -> bool:

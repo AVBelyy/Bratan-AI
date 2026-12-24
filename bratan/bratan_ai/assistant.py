@@ -1210,7 +1210,7 @@ class Draft:
                 if (self.outcome is None and self.ahead is not None
                         and isinstance(event, ModelResult) and not function_calls(event)):
                     self.ahead.end()
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - raised again if the draft stands
             self.failure = error
         self.rest.put_nowait(None)
 

@@ -240,7 +240,7 @@ class VoiceConversation:
             turn.result = "The request was interrupted. Check saved action results before retrying."
             turn.notice = True
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - the caller hears that the request failed
             turn.result = "The backend request failed. Check its debug trace before retrying."
             turn.notice = True
             frame = DebugFrame("Voice backend error", {"type": "backend_failed"})

@@ -211,14 +211,15 @@ checks from the repository root:
 ```sh
 uv venv --python 3.15
 uv pip install -r bratan/requirements-dev.in
+git config core.hooksPath scripts/hooks
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check .
 node --test tests/*.test.cjs
 .venv/bin/python scripts/check_public.py --history
 ```
 
-The last command checks the whole Git history for private data. GitHub Actions runs these checks
-on every push to `main` and builds the container. A tag `v<version>` that matches the version in
+The hooks stop commits with private data and pushes with lint errors. GitHub Actions runs these
+checks on every push to `main` and builds the container. A tag `v<version>` that matches
 `bratan/config.yaml` publishes images for `aarch64` and `amd64` and a GitHub release with the
 install button.
 

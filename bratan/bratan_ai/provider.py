@@ -263,7 +263,7 @@ class EventStream:
                 if self.stopped.is_set():
                     break
                 self.put((event, None))
-        except Exception as error:  # Raised again on the event loop.
+        except Exception as error:  # noqa: BLE001 - raised again on the event loop
             self.put((None, error))
         finally:
             self.events.close()
