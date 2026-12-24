@@ -193,7 +193,7 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
       return { ok: true, async json() { return responses[path]; } };
     },
   });
-  for (const file of ["models.js", "app.js", "usage.js", "voice.js", "workspace.js"]) {
+  for (const file of ["models.js", "app.js", "usage.js", "voice.js", "hold.js", "workspace.js"]) {
     const source = readFileSync(resolve(staticDir, file), "utf8");
     vm.runInContext(source, context, { filename: file });
   }
@@ -351,7 +351,7 @@ test("saved traces stay through a redraw, and only a turn that goes on is read a
       return { ok: true, async json() { return structuredClone(responses[path]); } };
     },
   });
-  for (const file of ["models.js", "debug.js", "trace.js", "app.js", "usage.js", "voice.js", "workspace.js"]) {
+  for (const file of ["models.js", "debug.js", "trace.js", "app.js", "usage.js", "voice.js", "hold.js", "workspace.js"]) {
     vm.runInContext(readFileSync(resolve(staticDir, file), "utf8"), context, { filename: file });
   }
   const run = async (source) => {

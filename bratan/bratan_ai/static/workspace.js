@@ -308,7 +308,7 @@ el("thread-archived").addEventListener("click", () => threadAction(async () => {
   viewingTrash = !viewingTrash;
   await openHistoryList();
 }, "pushState"));
-el("thread-archive").addEventListener("click", () => threadAction(async () => {
+holdToRun(el("thread-archive"), el("thread-archive-hint"), () => threadAction(async () => {
   await post("threads/" + activeThreadId, { operation: "delete" });
   threadData = null;
   activeThreadId = null;

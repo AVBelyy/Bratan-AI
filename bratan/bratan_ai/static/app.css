@@ -89,6 +89,27 @@ main > section { padding-bottom: 1.2rem; }
 .icon-button:hover { color: var(--ink); }
 .icon-button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .icon-button svg { width: 22px; height: 22px; fill: currentColor; }
+/* Hold to confirm: the ring is wider than a fingertip, so it stays visible on a phone. */
+.icon-actions { position: relative; }
+#thread-archive { --danger: var(--error-color, #db4437); touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+#thread-archive.holding { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+.icon-button .hold-ring {
+  position: absolute; z-index: 2; inset: 50% auto auto 50%; width: 52px; height: 52px; fill: none; stroke-width: 5; pointer-events: none;
+  opacity: 0; transform: translate(-50%, -50%) scale(.75) rotate(-90deg); transition: opacity .2s, transform .2s;
+}
+.hold-ring circle { stroke: color-mix(in srgb, var(--danger) 22%, var(--surface)); }
+.hold-ring circle + circle { stroke: var(--danger); stroke-linecap: round; stroke-dasharray: 1 2; stroke-dashoffset: 1; transition: stroke-dashoffset .2s; }
+.holding .hold-ring { opacity: 1; transform: translate(-50%, -50%) rotate(-90deg); }
+.holding .hold-ring circle + circle { stroke-dashoffset: 0; transition: stroke-dashoffset var(--hold-ms) linear; }
+.hold-hint {
+  position: absolute; z-index: 3; top: calc(100% + 8px); inset-inline-end: 0; padding: .4rem .7rem; border-radius: 8px;
+  background: var(--ink); color: var(--surface); font-size: .85rem; white-space: nowrap; pointer-events: none; opacity: 0; visibility: hidden; transition: opacity .15s, visibility .15s;
+}
+.hold-hint.visible { opacity: 1; visibility: visible; }
+@media (pointer: coarse) {
+  .icon-actions { margin-inline-end: 0; }  /* Room for the ring at the edge of the screen. */
+  .icon-button .hold-ring { width: 70px; height: 70px; stroke-width: 4; }
+}
 #messages {
   display: flex;
   flex: 1;
