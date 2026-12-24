@@ -362,13 +362,14 @@ def test_a_reply_whose_voice_is_in_trouble_keeps_its_connection(tmp_path, troubl
     class Troubled(Voices):
         def __init__(self):
             super().__init__()
+            self.connected = connected = asyncio.Event()
 
             class Speech(self.Speech):
                 async def open(self):
-                    if self.number == 0 and trouble != "paused":
-                        await asyncio.sleep(0.03 if trouble == "still connecting" else 0)
-                        if trouble == "failed":
-                            raise AppError("No connection.", 502)
+                    if self.number == 0 and trouble == "still connecting":
+                        await connected.wait()
+                    if self.number == 0 and trouble == "failed":
+                        raise AppError("No connection.", 502)
 
             self.Speech = Speech
 
@@ -381,6 +382,7 @@ def test_a_reply_whose_voice_is_in_trouble_keeps_its_connection(tmp_path, troubl
                     blocked=lambda: {"code": "refused"})
             call.socket.speak()
             await wait_for(lambda: model.searches)
+            voices.connected.set()
             await asyncio.sleep(0.05)
             model.found.set()
             await call.socket.event("audio_end")
