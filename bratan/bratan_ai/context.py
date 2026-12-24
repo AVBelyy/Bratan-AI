@@ -181,3 +181,18 @@ def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
         data["secondary"] = short
         data["secondary_note"] = SECONDARY_NOTE
     return data
+
+
+def catalog_text(entities, store, profile) -> str:
+    """The catalog as the model reads it. A profile keeps its text: of what the catalog shows,
+    only the entities that Home Assistant has now, their units and the default devices can change
+    while the profile stays."""
+    shows = [(entity.id, entity.unit) for entity in entities], store.default_targets()
+    if profile and profile.catalog and profile.catalog[0] == shows:
+        return profile.catalog[1]
+    text = json.dumps(
+        catalog_context(entities, store, rooms=profile.rooms.values() if profile else ()),
+        ensure_ascii=False, separators=(",", ":"))
+    if profile:
+        profile.catalog = shows, text
+    return text

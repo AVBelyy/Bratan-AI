@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from . import prompts
 from .consent import ConsentEvaluator, entity_scope, proposal_plan
-from .context import catalog_context, entity_handle, entity_summary, local_reading
+from .context import catalog_text, entity_handle, entity_summary, local_reading
 from .controls import (
     ACTIONS,
     action_label,
@@ -995,14 +995,10 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
         profile = await tools.home.discovery_profile()
         if tools.speaker_entity:
             speaker_room = tools.home.speaker_room(tools.speaker_entity)
-        data = catalog_context(
-            entities, tools.store, rooms=profile.rooms.values() if profile else ()
-        )
         context.append(
             {
                 "role": "developer",
-                "content": prompts.CATALOG
-                + json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                "content": prompts.CATALOG + catalog_text(entities, tools.store, profile),
             }
         )
     except AppError as error:

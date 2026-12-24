@@ -140,6 +140,7 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         self._admins: dict[str, float] = {}
         self._profile = None
         self._catalog: list[Entity] = []
+        self._current: dict[str, tuple] = {}  # What current_value() made, and of what.
         self._fresh = 0.0
         self._watching = False
         self._snapshot_lock = asyncio.Lock()
@@ -322,6 +323,7 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         self._inventory_write = None
         self._catalog = self.catalog_snapshot()
         self._profile = DiscoveryProfile(self._catalog, areas=self._areas.values())
+        self._current = {}
         if self.inventory:
             try:
                 self.inventory.update(self.inventory_snapshot(), self._profile.export())
@@ -512,13 +514,20 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         return self._devices, self._areas, {row["label_id"]: row for row in entries}
 
     def current_value(self, item):
+        """The entity as it is now. A new state is always a new row, so the same row, entity and
+        units give the same result: a turn reads the whole home, and most of it has not changed."""
         state = self._states[item.id]
+        row, units, source, current = self._current.get(item.id, (None,) * 4)
+        if row is state and units == self.units and (item is source or item is current):
+            return current
         attrs = state.get("attributes", {})
-        return replace(item, **measurements(state, self.units),
-                       changed=state.get("last_changed"), updated=state.get("last_updated"),
-                       observed_at=next((attrs[key]
-                                         for key in ("measurement_timestamp", "measured_at")
-                                         if isinstance(attrs.get(key), str)), None))
+        current = replace(item, **measurements(state, self.units),
+                          changed=state.get("last_changed"), updated=state.get("last_updated"),
+                          observed_at=next((attrs[key]
+                                            for key in ("measurement_timestamp", "measured_at")
+                                            if isinstance(attrs.get(key), str)), None))
+        self._current[item.id] = state, self.units, item, current
+        return current
 
     def clock_context(self):
         zone, timezone = time_zone(self._config.get("time_zone", "UTC"))

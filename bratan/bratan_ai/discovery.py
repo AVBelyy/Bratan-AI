@@ -6,6 +6,7 @@ from .controls import control_domain
 class DiscoveryProfile:
     def __init__(self, entities, *, areas=()):
         self.entities = entities
+        self.catalog = None  # What context.catalog_text() made of it, and for what.
         self.rooms = {
             row["name"]: {"name": row["name"], "aliases": tuple(row.get("aliases") or ())}
             for row in areas
