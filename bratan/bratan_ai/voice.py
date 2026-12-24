@@ -59,6 +59,8 @@ class SpokenTurn:
         self.text = work.text
         self.gate = asyncio.Event()
         self.frames = []  # Debug frames not yet saved, each with the time it was made.
+        self.unseen = deque()  # The same for the dashboard, when it shows them.
+        self.showing = asyncio.Lock()
         self.writer = None
         self.thread_id = None
         self.new_thread = False
@@ -168,11 +170,19 @@ class VoiceConversation:
 
     async def capture(self, turn: SpokenTurn, frame) -> None:
         """Keep a debug frame with its turn; frames before commit wait for the turn to exist."""
-        turn.frames.append((utcnow(), frame))
+        created = utcnow()
+        turn.frames.append((created, frame))
+        if self.debug:
+            turn.unseen.append({"created": created, **frame})
         if turn.committed:
             self.save_frames(turn)
-            if self.debug:
-                await self.send("debug", frame)
+            await self.show_frames(turn)
+
+    async def show_frames(self, turn: SpokenTurn) -> None:
+        """Send the waiting frames in order: a large one takes a while, and more come meanwhile."""
+        async with turn.showing:
+            while turn.unseen:
+                await self.send("debug", turn.unseen.popleft())
 
     def save_frames(self, turn: SpokenTurn) -> None:
         """Save the waiting frames in order on another thread: packing a turn's model requests
@@ -258,12 +268,10 @@ class VoiceConversation:
             recent([*self.history, {"role": "user", "content": turn.text}]), maxlen=100
         )
         turn.gate.set()
-        early = [frame for _, frame in turn.frames]
         self.save_frames(turn)
-        await self.send("input", {"id": work.id, "text": turn.text, "created": work.created})
-        if self.debug:
-            for frame in early:
-                await self.send("debug", frame)
+        async with turn.showing:  # The frames come after the words that they are about.
+            await self.send("input", {"id": work.id, "text": turn.text, "created": work.created})
+        await self.show_frames(turn)
 
     async def finish(self, turn: SpokenTurn) -> None:
         """Save the completed (or interrupted) answer and report it to the client."""

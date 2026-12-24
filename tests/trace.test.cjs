@@ -1,0 +1,138 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { resolve } = require("node:path");
+const vm = require("node:vm");
+const { Element } = require("./dom.cjs");
+
+const context = vm.createContext({
+  document: { createElement: (tag) => new Element(tag), body: new Element("body") },
+  window: { matchMedia: () => ({ matches: false }) }, navigator: {}, TextEncoder,
+});
+for (const file of ["debug.js", "trace.js"]) {
+  vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static", file), "utf8"), context);
+}
+const trace = vm.runInContext("BratanTrace", context);
+
+// Frames of a turn whose user stopped speaking at 0 s.
+const frame = (label) => (seconds, data) =>
+  ({ created: new Date(Date.UTC(2026, 11, 24) + seconds * 1000).toISOString(), label, data });
+const requestFrame = frame("OpenAI Responses request"), resultFrame = frame("Home Assistant tool results");
+const output = frame("OpenAI Responses output"), spoken = frame("Voice turn timing");
+const request = (seconds) => requestFrame(seconds, {
+  model: "gpt-6-luna", reasoning: { effort: "low" }, tools: [{ name: "read_home" }],
+  input: [{ role: "system", content: 'Home: [["light_0123456789ab","Lamp","on"]]' }, { role: "user", content: "Light?" }],
+});
+const timing = (seconds, round) => frame("OpenAI round timing")(seconds, {
+  round, done_ms: 900, input_tokens: 20_000, cached_tokens: 19_000, output_tokens: 40, reasoning_tokens: 10,
+});
+const call = (id, name, args) => ({ type: "function_call", call_id: id, name, arguments: JSON.stringify(args) });
+const results = (seconds, values) => resultFrame(seconds, Object.entries(values).map(([id, value]) =>
+  ({ type: "function_call_output", call_id: id, output: JSON.stringify(value) })));
+const reply = { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] };
+const lamp = call("lamp", "control_home", { changes: [{ targets: ["light_0123456789ab"], action: "turn_on", value: null }] });
+
+function show(frames, options) {
+  const view = trace.create(options);
+  for (const item of frames) view.append(item);
+  return view;
+}
+const bubbles = ({ element }) => element.querySelectorAll(".trace").filter((item) => !item.hidden);
+// What a closed bubble says, after "!" when it wants attention, with the time that it took.
+function line(bubble) {
+  const [summary] = bubble.children, time = summary.querySelector(".trace-time").textContent;
+  const parts = summary.querySelector(".trace-line").children.map((part) => part.textContent);
+  return (bubble.classes.includes("attention") ? "! " : "") + parts.join(" ") + (time && " [" + time + "]");
+}
+const lines = (view) => bubbles(view).map(line);
+
+test("a spoken turn goes from speech to speech, with the model around the steps it took", async () => {
+  const view = show([
+    request(.5), timing(1.4, 1), output(1.4, [call("read", "read_home", { targets: ["sensor_0123456789ab"] }), lamp]),
+    results(1.6, { read: { readings: [{ name: "Bedroom", state: 21, unit: "°C" }] }, lamp: { applied: [{ name: "Lamp", outcome: "verified" }] } }),
+    request(1.6), timing(2.5, 2), output(2.5, [reply]),
+    spoken(6, {
+      summary: ["STT: ElevenLabs live", "TTS: OpenAI"], stt_model: "scribe", speech_ms: 1200, outcome: "answered",
+      tentative_endpoint_ms: 200, stt_final_ms: 300, confirmed_ms: 1000, agent_first_text_ms: 2300, agent_finished_ms: 2500,
+      tts_model: "gpt-voice", tts_first_audio_ms: 2700, ttfu_ms: 2800, playing_ms: 3100, reply_audio_ms: 2000,
+    }),
+  ]);
+  assert.deepEqual(lines(view), [
+    "STT scribe · 1.2 s of speech [0.1 s]",
+    "Text LLM input gpt-6-luna · low ← 20k tokens, 95% cached [0.2 s]",
+    "Read home → Bedroom 21 °C [0.2 s]",
+    "Control home Lamp · turn on → verified [0.2 s]",
+    "Text LLM output 2 rounds [2.0 s]",
+    "TTS gpt-voice · 2.0 s of speech → first sound at 3.1 s [0.4 s]",
+  ]);
+  // Both steps share the dot of the round that asked for them.
+  assert.equal(view.element.querySelectorAll(".trace-round").length, 1);
+  const [, , step, , model, said] = bubbles(view);
+  await model.unfold();
+  assert.deepEqual(model.querySelectorAll(".trace-row").map((row) => row.textContent),
+    ["1Read home, Control home1.1 s", "2Reply0.9 s"]);
+  await said.unfold();
+  assert.deepEqual(said.querySelectorAll(".trace-row").map((row) => row.textContent),
+    ["Pause1.0 s", "STT0.1 s", "Input0.2 s", "Text LLM2.0 s", "TTS0.4 s", "Speaker0.3 s"]);
+  await step.unfold();
+  const [args, result] = step.querySelectorAll(".debug-token-key").map((token) => token.parent);
+  assert.deepEqual(JSON.parse(args.textContent), { targets: ["sensor_0123456789ab"] });
+  assert.equal(result.textContent.includes('"Bedroom"'), true);
+});
+
+test("a live turn waits for what comes next, and an ended one for nothing", () => {
+  const view = show([request(0), output(1, [lamp])], { live: true, spoken: true });
+  const input = "Text LLM input gpt-6-luna · low ← 140 B";
+  assert.deepEqual(lines(view), ["STT", input, "Control home Lamp · turn on → …", "Text LLM output …", "TTS …"]);
+  view.end();
+  assert.deepEqual(lines(view), [input, "! Control home Lamp · turn on → no result", "Text LLM output 1 round [1.0 s]"]);
+});
+
+test("a written turn has no speech, and what went wrong stands out", () => {
+  const steps = [call("a", "read_home", {}), call("b", "control_home", {}), call("c", "web_search", { query: "News" })];
+  assert.deepEqual(lines(show([
+    request(0), output(1, steps),
+    results(2, { a: { error: "Unavailable." }, b: { applied: [{ outcome: "verified" }, { outcome: "blocked" }] }, c: { answer: "**Nothing** new." } }),
+    frame("Request error")(3, { error: "OpenAI could not complete the response." }),
+  ])).slice(1), [
+    "! Read home → Unavailable. [1.0 s]",
+    "! Control home → 1 verified, 1 blocked [1.0 s]",
+    "Web search News → Nothing new. [1.0 s]",
+    "! Request error → OpenAI could not complete the response.",
+    "Text LLM output 1 round [2.0 s]",
+  ]);
+});
+
+test("a round that only left its timing counts too", () => {
+  // After a Google Maps result, neither the request nor the output is kept.
+  assert.equal(lines(show([request(0), output(1, [call("map", "search_places", { query: "Coffee" })]),
+    results(1.5, { map: { status: "ok" } }), timing(2.5, 2)])).at(-1), "Text LLM output 2 rounds [2.5 s]");
+  assert.deepEqual(lines(show([timing(1, 1)])), ["Text LLM output 1 round [0.9 s]"]);
+  assert.deepEqual(lines(show([frame("Agent context")(0, {})])), ["1 event"]);
+});
+
+test("a bubble that is open stays as it is while the turn goes on", async () => {
+  const view = show([request(0)], { live: true });
+  const [input] = bubbles(view);
+  await input.unfold();
+  const [detail] = input.querySelectorAll(".trace-detail"), [catalog] = detail.children;
+  await catalog.unfold();
+  assert.deepEqual(catalog.querySelectorAll(".debug-token-string").map((token) => token.textContent),
+    ['"light_0123456789ab"', '"Lamp"', '"on"']);
+  view.append(output(1, [reply]));
+  assert.equal(input.querySelector(".trace-detail"), detail);
+  assert.equal(catalog.open, true);
+});
+
+test("words from the home and the web are never HTML", async () => {
+  const text = '<img src=x onerror="alert(1)">';
+  const view = show([request(0), output(1, [call("a", "web_search", { query: text })]), results(2, { a: { answer: "Found " + text } }),
+    frame(text)(3, { text })]);
+  for (const bubble of bubbles(view)) await bubble.unfold();
+  assert.equal(lines(view)[1], "Web search " + text + " → Found " + text + " [1.0 s]");
+  assert.equal(lines(view)[2], text + " → " + text);
+  const written = (node) => [...(node.html === undefined ? [] : [node.html]), ...node.children.flatMap(written)];
+  for (const html of written(view.element)) {
+    assert.match(html, /^<svg viewBox="0 0 24 24" aria-hidden="true"><path d="[^"<>]+"\/><\/svg>$/);
+  }
+});

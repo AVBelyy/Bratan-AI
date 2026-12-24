@@ -1234,7 +1234,8 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
                         order = [kinds.index(kind) for kind in
                                  ("processing", "input", "reply", "bytes", "audio_end")]
                         assert order == sorted(order)
-                        assert "debug" in kinds  # debug frames follow their saved turn
+                        # Debug frames follow their turn's words; the last comes after its reply.
+                        assert "debug" in kinds[kinds.index("input"):]
                         timestamps.append((turn["created"], result["response_sent_at"]))
                         question()  # Echo before the explicit return to listening is discarded.
                         command("playback_started")

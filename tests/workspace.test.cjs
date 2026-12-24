@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { resolve } = require("node:path");
 const vm = require("node:vm");
+const { Element } = require("./dom.cjs");
 
 const staticDir = resolve(__dirname, "../bratan/bratan_ai/static");
 
@@ -316,6 +317,120 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   const count = requests.length;
   await toggle.listeners.get("click")();
   assert.equal(requests.length, count);
+});
+
+test("saved traces stay through a redraw, and only a turn that goes on is read again", async () => {
+  const nodes = new Map(), requests = [];
+  const get = (id) => {
+    if (!nodes.has(id)) {
+      const node = Object.assign(new Element("div"), { page: true, focus() {}, getBoundingClientRect: () => ({ top: 0 }) });
+      nodes.set(id, node);
+    }
+    return nodes.get(id);
+  };
+  const thread = { id: "a", title: "Lamp", updated: "2026-12-24T03:00:00Z", last_channel: "voice", owner: "household" };
+  const turn = { user_text: "Turn on the lamp", response: "Done.", created: thread.updated, status: "complete", channel: "voice" };
+  const events = [{ created: thread.updated, label: "OpenAI Responses request", data: { model: "gpt-6-luna", input: [] } }];
+  const responses = {
+    "api/threads": [thread],
+    "api/threads/a": { thread, reviews: [], turns: [
+      { ...turn, id: 1, debug_events: 1 }, { ...turn, id: 2, debug_events: 0 },
+      { ...turn, id: 3, debug_events: 1, response: "", status: "running" },
+    ] },
+    "api/threads/a/trace/1": events, "api/threads/a/trace/3": events,
+  };
+  const context = vm.createContext({
+    document: {
+      getElementById: get, createElement: (tag) => new Element(tag), addEventListener() {},
+      querySelectorAll: (selector) => selector.startsWith(".trace-slot") ? get("messages").querySelectorAll(selector) : [],
+    },
+    URL, window: createWindow("https://example.test/#chat/a"), queueMicrotask, setInterval() {}, TextEncoder,
+    renderMarkdown(node, text) { node.textContent = text; },
+    async fetch(path) {
+      requests.push(path);
+      return { ok: true, async json() { return structuredClone(responses[path]); } };
+    },
+  });
+  for (const file of ["models.js", "debug.js", "trace.js", "app.js", "usage.js", "voice.js", "workspace.js"]) {
+    vm.runInContext(readFileSync(resolve(staticDir, file), "utf8"), context, { filename: file });
+  }
+  const run = async (source) => {
+    requests.length = 0;
+    await vm.runInContext(source, context);
+    await new Promise(setImmediate);
+    return requests.filter((path) => path.includes("/trace/")).map((path) => path.at(-1));
+  };
+  const slots = () => get("messages").children.filter((node) => node.className === "trace-slot");
+  const shown = () => slots().map((slot) => slot.querySelectorAll(".trace").filter((item) => !item.hidden)
+    .map((item) => item.querySelector(".trace-line").textContent.split("←")[0]).join(", ") || slot.textContent);
+
+  assert.deepEqual(await run('openThread("a")'), [], "traces are read only when they are shown");
+  await run("refreshVisibleHistory()");
+  assert.deepEqual(requests, ["api/threads", "api/threads/a"], "the reply of a running turn is still to come");
+  assert.deepEqual(await run('el("debug").dispatch("click")'), ["1", "3"]);
+  assert.equal(get("debug").attributes["aria-pressed"], "true");
+  assert.deepEqual(shown(), ["Text LLM input gpt-6-luna, Text LLM output 1 round", "No trace saved",
+    "STT, Text LLM input gpt-6-luna, Text LLM output …, TTS …"]);
+
+  const [first] = slots(), [trace] = first.children;
+  assert.deepEqual(await run("refreshVisibleHistory()"), []);
+  assert.equal(slots()[0], first, "nothing changed, so nothing is drawn again");
+  Object.assign(responses["api/threads/a"].turns[2], { response: "It is on.", status: "complete", debug_events: 2 });
+  assert.deepEqual(await run("refreshVisibleHistory()"), ["3"]);
+  assert.notEqual(slots()[0], first);
+  assert.equal(slots()[0].children[0], trace);
+  assert.equal(shown()[2], "Text LLM input gpt-6-luna, Text LLM output 1 round");
+
+  await run('el("debug").dispatch("click"); refreshVisibleHistory()');
+  assert.deepEqual(requests, ["api/threads"], "nothing more is read for a finished turn without traces");
+  await run('el("debug").dispatch("click")');
+
+  // A trace that could not be read is read again at the next look.
+  Object.assign(responses["api/threads/a"].turns[2], { debug_events: 3 });
+  responses["api/threads/a/trace/3"] = [{ label: "OpenAI Responses request" }];
+  assert.deepEqual(await run("refreshVisibleHistory()"), ["3"]);
+  assert.equal(slots()[2].querySelectorAll(".retry").length, 1);
+  responses["api/threads/a/trace/3"] = events;
+  assert.deepEqual(await run("refreshVisibleHistory()"), ["3"]);
+  assert.equal(slots()[2].querySelectorAll(".retry").length, 0);
+});
+
+test("traces come and go without moving what the reader looks at", () => {
+  // A list 100 high, 50 below the top of the page: messages of 60 with traces of 200 between them.
+  const list = {
+    rows: [], scrollTop: 0, clientHeight: 100,
+    get scrollHeight() { return this.rows.reduce((sum, row) => sum + row.offsetHeight, 0); },
+    getBoundingClientRect: () => ({ top: 50 }),
+    querySelectorAll: (selector) => list.rows.filter((row) => row.message || selector.includes(".trace-group")),
+  };
+  const row = (message) => ({
+    message, isConnected: true, offsetHeight: message ? 60 : 0, matches: () => message,
+    getBoundingClientRect() {
+      const above = list.rows.slice(0, list.rows.indexOf(this)).reduce((sum, { offsetHeight }) => sum + offsetHeight, 0);
+      return { top: 50 + above - list.scrollTop, bottom: 50 + above - list.scrollTop + this.offsetHeight };
+    },
+  });
+  const draw = () => {
+    for (const old of list.rows) old.isConnected = false;
+    list.rows = [true, false, true, true, false, true].map(row);
+  };
+  const traces = (height) => () => { for (const item of list.rows) if (!item.message) item.offsetHeight = height; };
+  const context = vm.createContext({ document: { getElementById: (id) => id === "messages" ? list : new Element(id),
+    addEventListener() {}, querySelectorAll: () => [] }, window: createWindow("https://example.test/"), setInterval() {} });
+  vm.runInContext(readFileSync(resolve(staticDir, "app.js"), "utf8"), context);
+  const keepPlace = vm.runInContext("keepPlace", context), top = (index) => list.rows[index].getBoundingClientRect().top;
+  draw();
+  list.scrollTop = 70;  // The second message begins 10 above the list.
+  keepPlace(traces(200));
+  assert.deepEqual([top(2), list.scrollTop], [40, 270]);
+  keepPlace(() => { draw(); traces(200)(); });
+  assert.equal(top(2), 40, "the same message of a redrawn conversation");
+  list.scrollTop = 160;  // In the middle of the first trace.
+  keepPlace(traces(0));
+  assert.equal(top(2), 50, "what followed the trace that went away");
+  list.scrollTop = 140;
+  keepPlace(traces(200));
+  assert.equal(list.scrollTop, list.scrollHeight, "a reader at the end stays there");
 });
 
 test("dashboard routes use the Home Assistant address bar and restore subtabs on navigation", async () => {

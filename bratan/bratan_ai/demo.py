@@ -35,9 +35,16 @@ class DemoProvider:
     """A deterministic demo using the same tool loop with synthetic devices."""
 
     async def stream(self, items: list[dict], allowed=None, *, definitions, debug=False):
-        del allowed, definitions
-        if debug:
-            yield DebugFrame("Demo request", {"input": items})
+        del allowed
+        if debug:  # The frames of a real round, so that the dashboard shows the same trace.
+            yield DebugFrame("OpenAI Responses request",
+                             {"model": "demo", "input": items, "tools": definitions})
+        for event in self.script(items):
+            if debug and isinstance(event, ModelResult):
+                yield DebugFrame("OpenAI Responses output", event.output)
+            yield event
+
+    def script(self, items):
         prompt = next(item["content"] for item in reversed(items) if item.get("role") == "user")
         prompt = prompt.casefold()
         last = items[-1]

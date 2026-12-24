@@ -1,6 +1,7 @@
 "use strict";
 
-// The stored trace stays intact. Only its presentation is condensed here.
+// Every raw event of a debug trace, for the side sheet that trace.js opens. The stored trace stays
+// intact. Only its presentation is condensed here.
 const BratanDebug = (() => {
   const json = (value) => JSON.stringify(value, null, 2) ?? String(value);
   const parse = (value) => {
@@ -15,8 +16,7 @@ const BratanDebug = (() => {
     return { common, added: current.slice(common) };
   }
 
-  function tokens(value) {
-    const source = json(value);
+  function tokens(value, source = json(value)) {
     const result = [];
     const pattern = /"(?:\\.|[^"\\])*"\s*:|"(?:\\.|[^"\\])*"|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
     let offset = 0;
@@ -64,12 +64,27 @@ const BratanDebug = (() => {
     return details;
   }
 
+  // Browsers offer the Clipboard API only over HTTPS. The helper stays near the button, because an
+  // open dialog lets nothing outside it be selected.
+  async function copyText(text, near) {
+    if (navigator.clipboard) return navigator.clipboard.writeText(text);
+    const area = node("textarea", "copy-source");
+    area.value = text;
+    area.readOnly = true;
+    near.append(area);
+    area.select();
+    area.setSelectionRange(0, text.length);
+    const copied = document.execCommand("copy");
+    area.remove();
+    if (!copied) throw new Error("Copy unavailable");
+  }
+
   function copyButton(value, label = "Copy JSON") {
     const button = node("button", "debug-copy", label);
     button.type = "button";
     button.addEventListener("click", async () => {
       try {
-        await navigator.clipboard.writeText(typeof value === "string" ? value : json(value));
+        await copyText(typeof value === "string" ? value : json(value), button.parentNode);
         button.textContent = "Copied";
       } catch {
         button.textContent = "Copy unavailable · select the text";
@@ -159,7 +174,7 @@ const BratanDebug = (() => {
   }
 
   function create() {
-    const root = node("div", "debug-frame debug-trace");
+    const root = node("div", "debug-frame");
     const toolbar = node("div", "debug-toolbar");
     const count = node("strong", "debug-caption", "Trace");
     const search = node("input", "debug-search");
@@ -183,7 +198,7 @@ const BratanDebug = (() => {
     const copyTrace = node("button", "debug-copy", "Copy trace");
     copyTrace.type = "button";
     copyTrace.addEventListener("click", async () => {
-      try { await navigator.clipboard.writeText(json(frames)); copyTrace.textContent = "Copied"; }
+      try { await copyText(json(frames), toolbar); copyTrace.textContent = "Copied"; }
       catch { copyTrace.textContent = "Copy unavailable"; }
     });
     toolbar.append(count, search, copyTrace);
@@ -246,5 +261,5 @@ const BratanDebug = (() => {
     }
     return { element: root, append };
   }
-  return { create, requestDelta, tokens };
+  return { create, requestDelta, tokens, copyText, node, parse };
 })();

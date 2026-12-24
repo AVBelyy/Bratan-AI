@@ -153,7 +153,7 @@ function renderThread() {
   el("empty").textContent = !thread && viewingTrash ? "Trash is empty." : "Ask about your home.";
   for (const turn of threadData?.turns ?? []) {
     addMessage("user", turn.user_text, turn.created);
-    renderSavedTrace(thread.id, turn);
+    el("messages").append(traceSlot(turn));
     if (turn.response) {
       if (turn.response_sent_at) addMessage("assistant", turn.response, turn.response_sent_at);
       else addMessage("assistant", turn.response, turn.created, "Turn started · ");
@@ -173,37 +173,51 @@ function renderThread() {
     }
   }
   syncComposer();
+  showSavedTraces();
 }
 
-function renderSavedTrace(threadId, turn) {
-  if (!turn.debug_events) {
-    const note = paragraph("No saved debug trace for this turn.");
-    note.className = "debug-frame";
-    el("messages").append(note);
-    return;
-  }
-  const section = document.createElement("details");
-  const heading = document.createElement("summary");
-  section.className = "debug-frame";
-  heading.textContent = "Saved debug trace · " + turn.debug_events;
-  section.append(heading);
-  section.addEventListener("toggle", async () => {
-    if (!section.open || section.dataset.loading) return;
-    section.dataset.loading = "true";
+// The open conversation's traces. A redrawn conversation gets the same bubbles back, so what the
+// reader opened stays open. A turn that still goes on gets new ones as it grows.
+const savedTraces = new Map();
+const traceKey = (turn) => [turn.id, turn.status, turn.debug_events].join();
+
+// The place of a turn's trace, between its two messages.
+function traceSlot(turn) {
+  const slot = document.createElement("div"), known = savedTraces.get(traceKey(turn));
+  slot.className = "trace-slot";
+  slot.turn = turn;
+  if (known) slot.append(known);
+  return slot;
+}
+
+async function savedTrace(threadId, turn) {
+  let missing = "No trace saved";
+  if (turn.debug_events) {
     try {
       const events = await (await api("threads/" + threadId + "/trace/" + turn.id)).json();
-      const trace = createDebugTrace(null, section);
+      const live = turn.status === "running";
+      const trace = BratanTrace.create({ live, spoken: live && turn.channel === "voice" });
       for (const event of events) trace.append(event);
-    } catch (error) {
-      section.append(paragraph(error.message));
-      delete section.dataset.loading;
-    }
-  });
-  el("messages").append(section);
+      savedTraces.set(traceKey(turn), trace.element);
+      return trace.element;
+    } catch (error) { missing = error.message; }
+  }
+  const note = paragraph(missing);
+  note.className = turn.debug_events ? "trace-none retry" : "trace-none";
+  return note;
+}
+
+// Fill the empty places all at once, so the conversation moves once.
+async function showSavedTraces() {
+  if (!debugTraces) return;
+  const slots = [...document.querySelectorAll(".trace-slot:empty, .trace-slot:has(> .retry)")];
+  const traces = await Promise.all(slots.map(({ turn }) => savedTrace(activeThreadId, turn)));
+  if (slots[0]?.isConnected) keepPlace(() => slots.forEach((slot, index) => slot.replaceChildren(traces[index])));
 }
 
 async function openThread(id) {
   threadData = await (await api("threads/" + id)).json();
+  if (id !== activeThreadId) savedTraces.clear();
   activeThreadId = id;
   threadArchived = Boolean(threadData.thread.archived);
   viewingTrash = threadArchived;
@@ -213,21 +227,25 @@ async function openThread(id) {
 
 async function refreshOpenThread() {
   const id = activeThreadId;
-  if (!id || composerBusy()) return;
+  if (!id) return;
+  if (composerBusy()) return showSavedTraces();
   const latest = await (await api("threads/" + id)).json();
   if (id !== activeThreadId || composerBusy()) return;
-  const messages = el("messages");
-  const distanceFromBottom = messages.scrollHeight - messages.clientHeight - messages.scrollTop;
   const turns = new Map([...(threadData?.turns ?? []), ...latest.turns].map((turn) => [turn.id, turn]));
-  threadData = { ...latest, before: threadData?.before ?? latest.before, turns: [...turns.values()] };
-  renderThread();
-  messages.scrollTop = Math.max(0, messages.scrollHeight - messages.clientHeight - distanceFromBottom);
+  const next = { ...latest, before: threadData?.before ?? latest.before, turns: [...turns.values()] };
+  if (JSON.stringify(next) === JSON.stringify(threadData)) return showSavedTraces();
+  threadData = next;
+  keepPlace(renderThread);
 }
 
 async function refreshVisibleHistory() {
   const rows = await refreshThreads();
   const active = rows?.find((row) => row.id === activeThreadId);
-  if (active?.owner === "household" && active.last_channel === "voice" && active.updated !== threadData?.thread.updated) {
+  if (!active) return;
+  // A turn that was read while it ran gets its reply later, and a speaker's turn then its timing.
+  const running = threadData?.turns.at(-1)?.status === "running";
+  const fromSpeaker = active.owner === "household" && active.last_channel === "voice";
+  if (running || fromSpeaker && (debugTraces || active.updated !== threadData?.thread.updated)) {
     await refreshOpenThread();
   }
 }
@@ -291,7 +309,6 @@ el("thread-archived").addEventListener("click", () => threadAction(async () => {
   await openHistoryList();
 }, "pushState"));
 el("thread-archive").addEventListener("click", () => threadAction(async () => {
-  el("thread-actions").open = false;
   await post("threads/" + activeThreadId, { operation: "delete" });
   threadData = null;
   activeThreadId = null;

@@ -415,10 +415,13 @@ async def chat(request: Request) -> Response:
                                 kind, value, created=created, response_sent_at=response_sent_at,
                             )
                             continue
-                    elif kind == "debug" and turn_id is not None:
-                        app.journal.append_trace(turn_id, value)
-                    if kind != "debug" or show_trace:
-                        yield packet(kind, value)
+                    elif kind == "debug":
+                        if turn_id is not None:
+                            app.journal.append_trace(turn_id, value)
+                        if not show_trace:
+                            continue
+                        value = {"created": utcnow(), **value}
+                    yield packet(kind, value)
                 if tools.proposal:
                     yield packet("review", app.journal.add_review(tools.proposal, turn_id))
                 completed = True
@@ -473,7 +476,7 @@ async def describe_frame(app, frame, question, *, debug=False, turn_id=None, cam
             if turn_id is not None:
                 app.journal.append_trace(turn_id, event)
             if debug:
-                trace.append(event)
+                trace.append({"created": utcnow(), **event})
     return {"text": "".join(answer), **({"debug": trace} if debug else {})}
 
 

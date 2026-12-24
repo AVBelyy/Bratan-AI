@@ -63,6 +63,23 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event["type"] for event in events], ["delta", "delta", "done"])
         self.assertIn("22.5 °C", "".join(event["value"] for event in events[:-1]))
 
+    async def test_debug_frames_are_saved_and_stream_with_their_time_when_asked_for(self):
+        _, raw = await self.http.post("/api/threads", {})
+        thread = "/api/threads/" + json.loads(raw)["id"]
+        for debug in (True, False):
+            _, raw = await self.http.post("/api/chat", {
+                "thread_id": thread.rpartition("/")[2], "request_id": f"debug-{debug}",
+                "text": "What is the temperature?", "debug": debug,
+            })
+            events = [json.loads(line) for line in raw.splitlines()]
+            shown = [event["value"] for event in events if event["type"] == "debug"]
+            _, saved = await self.http.request(f"{thread}/trace/{events[-1]['value']['turn_id']}")
+            saved = json.loads(saved)
+            self.assertIn("Home Assistant tool results", [frame["label"] for frame in saved])
+            self.assertEqual([frame["label"] for frame in shown],
+                             [frame["label"] for frame in saved] if debug else [])
+            self.assertTrue(all(frame["created"] for frame in shown))
+
     async def test_assets_carry_their_version_and_a_versioned_asset_is_kept(self):
         _, html = await self.http.request("/")
         self.assertEqual(self.http.headers[b"cache-control"], b"no-store")

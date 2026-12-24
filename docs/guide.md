@@ -142,7 +142,7 @@ See [agent context](agent-context.md#home-assistant-mcp) for the tools Bratan us
 ## Debug traces
 
 Each saved turn keeps a debug trace: the model's input and output, and every tool call and
-result. To see them, turn on **Show debug traces** under **Conversation options** (⋯) in Chat.
+result. To see them, turn on **Debug traces**, the bug icon at the top of a chat.
 
 ## Data and privacy
 

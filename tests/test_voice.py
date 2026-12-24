@@ -369,6 +369,9 @@ def test_home_changes_and_the_reply_do_not_wait_for_a_turns_traces(tmp_path):
                 await session.capture(turn, {"label": "third"})
                 disk.set()
                 await session.frames_saved(turn)
+            # A dashboard that does not show traces gets the words alone.
+            assert [sent.args[0]["type"] for sent in session.browser.send_json.mock_calls] == [
+                "input"]
             with runtime.store.connect() as db:
                 rows = db.execute("SELECT created, payload FROM trace_event WHERE turn_id=? "
                                   "ORDER BY id", (turn.turn_id,)).fetchall()
@@ -376,6 +379,38 @@ def test_home_changes_and_the_reply_do_not_wait_for_a_turns_traces(tmp_path):
                 "first", "second", "third"]
             # A frame keeps the time it was made, not the time the turn was confirmed.
             assert [row["created"] for row in rows[:2]] == made
+
+    asyncio.run(scenario())
+
+
+def test_a_slow_dashboard_gets_the_words_first_and_then_every_frame_in_order(tmp_path):
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            sent, ready = [], asyncio.Event()
+
+            async def send(message):
+                sent.append(message)
+                await ready.wait()
+
+            page = browser()
+            page.send_json = send
+            thread = runtime.journal.create("reader")["id"]
+            session = VoiceConversation(page, runtime, "reader", thread_id=thread, debug=True)
+            turn = session.begin(VoiceTurn(text="Turn on the light"))
+            await session.capture(turn, {"label": "early"})
+            [(made, _)] = turn.frames
+            commit = asyncio.create_task(session.commit(turn))
+            await asyncio.sleep(0)
+            later = asyncio.create_task(session.capture(turn, {"label": "later"}))
+            await asyncio.sleep(0)
+            assert [message["type"] for message in sent] == ["input"]
+            ready.set()
+            await asyncio.gather(commit, later)
+            assert [message["value"].get("label") for message in sent] == [None, "early", "later"]
+            assert sent[1]["value"]["created"] == made
+            await session.frames_saved(turn)
 
     asyncio.run(scenario())
 

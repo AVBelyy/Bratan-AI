@@ -12,6 +12,7 @@ let requestController;
 let voiceBusy = false;
 let voiceActive = false;
 let voiceReplyPlaying = false;
+let debugTraces = false;
 
 const priceMoney = new Intl.NumberFormat("en-US", {
   style: "currency", currency: "USD", maximumFractionDigits: 6,
@@ -257,6 +258,31 @@ function scrollConversation() {
   el("messages").scrollTop = el("messages").scrollHeight;
 }
 
+function conversationAtEnd() {
+  const list = el("messages");
+  return list.scrollHeight - list.clientHeight - list.scrollTop < 4;
+}
+
+// Change what the conversation shows without moving what the reader looks at: the first message or
+// trace in view stays where it is, and a reader at the end stays at the end.
+function keepPlace(change) {
+  const list = el("messages"), top = list.getBoundingClientRect().top, atEnd = conversationAtEnd();
+  const messages = () => [...list.querySelectorAll(".message:not([hidden])")];
+  const items = [...list.querySelectorAll(".message:not([hidden]), .trace-group")]
+    .filter((item) => item.offsetHeight && item.getBoundingClientRect().bottom > top);
+  const anchor = items[0], before = anchor?.getBoundingClientRect().top;
+  const index = messages().indexOf(items.find((item) => item.matches(".message")));
+  change();
+  if (atEnd) return scrollConversation();
+  // A redrawn conversation has new messages in the same order. Where a trace went away, the message
+  // after it takes its place.
+  const stays = anchor?.isConnected && anchor.offsetHeight, now = stays ? anchor : messages()[index];
+  if (!now) return;
+  const place = stays || anchor.matches(".message") ? before : Math.max(before, top);
+  const moved = now.getBoundingClientRect().top - place;
+  if (moved) list.scrollTop += moved;  // Any write ends the scrolling that a finger started.
+}
+
 function addMessage(role, text, timestamp, timestampLabel) {
   el("empty").hidden = true;
   const container = document.createElement("article");
@@ -293,16 +319,24 @@ function addMessage(role, text, timestamp, timestampLabel) {
   return { container, setText, setTimestamp, appendText: (delta) => setText(source + delta) };
 }
 
-function createDebugTrace(anchor, target = el("messages")) {
+// A trace that grows above its reply while the events come. Without events there is none.
+function createDebugTrace(anchor, options) {
   let trace;
-  return { append(frame) {
-    if (!trace) {
-      trace = BratanDebug.create();
-      if (anchor) anchor.before(trace.element);
-      else target.append(trace.element);
-    }
-    trace.append(frame);
-  } };
+  function draw(change) {
+    const atEnd = conversationAtEnd();
+    try { change(); } catch (error) { console.error(error); }  // It must not stop the reply itself.
+    if (atEnd) scrollConversation();
+  }
+  return {
+    append: (frame) => draw(() => {
+      if (!trace) {
+        trace = BratanTrace.create(options);
+        anchor.before(trace.element);
+      }
+      trace.append(frame);
+    }),
+    end: () => draw(() => trace?.end()),
+  };
 }
 
 function describeReceipt(review) {
@@ -349,7 +383,7 @@ function addReview(review, target = el("messages")) {
     confirmButton.disabled = true;
     cancelButton.disabled = true;
     try {
-      const response = await (await post("review", { id: review.id, confirm, debug: el("debug").checked })).json();
+      const response = await (await post("review", { id: review.id, confirm, debug: debugTraces })).json();
       if (response.outcome === "batch") summary.textContent = batchResult(response.changes);
       else if (response.outcome === "camera") {
         renderMarkdown(summary, response.text);
@@ -367,6 +401,7 @@ function addReview(review, target = el("messages")) {
     }
     confirmButton.remove();
     cancelButton.remove();
+    if (!card.isConnected) refreshOpenThread().catch(() => {});  // Redrawn meanwhile, so show the result there.
   };
   const confirmButton = makeButton(review.camera ? "Confirm and analyze" : "Confirm change", () => respond(true), true);
   const cancelButton = makeButton("Decline", () => respond(false));
@@ -383,7 +418,7 @@ async function sendMessage(text) {
   showStatus("chat", "Waiting for reply…");
   const input = addMessage("user", text, new Date());
   const output = addMessage("assistant", "");
-  const trace = createDebugTrace(output.container);
+  const debug = debugTraces, trace = createDebugTrace(output.container, { live: true });
   let finalText = "";
   let completed = false;
 
@@ -413,7 +448,7 @@ async function sendMessage(text) {
       thread_id: activeThreadId, text,
       request_id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
         byte.toString(16).padStart(2, "0")).join(""),
-      channel: "text", debug: el("debug").checked,
+      channel: "text", debug,
     }, controller.signal);
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
@@ -437,9 +472,11 @@ async function sendMessage(text) {
     showStatus("chat", error.name === "AbortError" ? "Reply stopped." : error.message, error.code);
   } finally {
     requestController = undefined;
+    trace.end();
     syncComposer();
     refreshStatus().catch(() => {});
     if (activeThreadId) refreshThreads().catch(() => {});
+    if (completed && debugTraces && !debug) refreshOpenThread().catch(() => {});  // Switched on during the reply.
   }
 }
 
@@ -632,10 +669,11 @@ el("message").addEventListener("keydown", (event) => {
     el("composer").requestSubmit();
   }
 });
-el("debug").addEventListener("change", () => {
-  const enabled = el("debug").checked;
-  el("messages").classList.toggle("debug-visible", enabled);
-  if (enabled) refreshOpenThread().catch((error) => showStatus("thread", error.message));
+el("debug").addEventListener("click", () => {
+  debugTraces = !debugTraces;
+  el("debug").setAttribute("aria-pressed", debugTraces);
+  keepPlace(() => el("messages").classList.toggle("debug-visible", debugTraces));
+  if (debugTraces) refreshOpenThread().catch((error) => showStatus("thread", error.message));
 });
 el("mic").addEventListener("click", () => {
   if (voiceActive) return endVoice();

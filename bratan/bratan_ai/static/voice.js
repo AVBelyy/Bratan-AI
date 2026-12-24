@@ -100,16 +100,9 @@ function playVoiceAudio(call) {
 }
 
 function showVoiceResult(call, { id, text, response_sent_at: responseSentAt }) {
-  const turn = call.turn;
-  if (turn?.id !== id) return;
-  if (!turn.output) {
-    turn.output = addMessage("assistant", text, responseSentAt);
-    turn.input.container.after(turn.output.container);
-    const trace = createDebugTrace(turn.output.container);
-    for (const frame of turn.frames) trace.append(frame);
-  } else {
-    turn.output.setText(text);
-  }
+  if (call.turn?.id !== id) return;
+  call.turn.output.setText(text);
+  call.turn.output.setTimestamp(responseSentAt);
   scrollConversation();
 }
 
@@ -125,10 +118,12 @@ function clearVoice(call, message, code = "") {
   call.node?.disconnect();
   if (call.socket && call.socket.readyState < WebSocket.CLOSING) call.socket.close();
   call.context?.close().catch(() => {});
+  call.turn?.trace.end();
   syncComposer();
   showStatus("chat", message, code);
   refreshStatus().catch(() => {});
   refreshThreads().catch(() => {});
+  if (debugTraces && !call.debug) refreshOpenThread().catch(() => {});  // Switched on during the call.
 }
 
 function endVoice() {
@@ -161,10 +156,13 @@ function handleVoiceEvent(call, { type, value, code }) {
       setVoicePhase(call, "processing");
       showStatus("chat", "Processing your request…");
       break;
-    case "input":
-      call.turn = { id: value.id, input: addMessage("user", value.text, value.created), frames: [] };
-      scrollConversation();
+    case "input": {
+      call.turn?.trace.end();
+      addMessage("user", value.text, value.created);
+      const output = addMessage("assistant", "");
+      call.turn = { id: value.id, output, trace: createDebugTrace(output.container, { live: true, spoken: true }) };
       break;
+    }
     case "turn_result":
       showVoiceResult(call, value);
       break;
@@ -183,7 +181,7 @@ function handleVoiceEvent(call, { type, value, code }) {
       refreshThreads().catch(() => {});  // The reply's speech is paid for now.
       break;
     case "debug":
-      call.turn?.frames.push(value);
+      call.turn?.trace.append(value);  // The last one comes after the reply.
       break;
     case "review":
       addReview(value);
@@ -207,7 +205,7 @@ async function startVoice() {
     showStatus("chat", "Open Home Assistant over HTTPS to use your microphone.");
     return;
   }
-  const call = { sources: new Set(), phase: "connecting" };
+  const call = { sources: new Set(), phase: "connecting", debug: debugTraces };
   voiceCall = call;
   voiceActive = true;
   setVoicePhase(call, "connecting");
@@ -241,7 +239,7 @@ async function startVoice() {
     await context.audioWorklet.addModule("static/recorder.js");
     if (voiceCall !== call) return;
     const { ticket } = await (await post("voice-ticket", {
-      thread_id: activeThreadId, debug: el("debug").checked,
+      thread_id: activeThreadId, debug: call.debug,
     })).json();
     if (voiceCall !== call) return;
 

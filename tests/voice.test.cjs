@@ -11,7 +11,7 @@ function loadVoice(overrides = {}) {
     syncComposer() {},
     showStatus() {},
     scrollConversation() {},
-    createDebugTrace() { return { append() {} }; },
+    debugTraces: false,
     refreshThreads: async () => {},
     ...overrides,
   });
@@ -19,26 +19,38 @@ function loadVoice(overrides = {}) {
   return context;
 }
 
-test("the same turn result updates its reply without a duplicate bubble", () => {
-  const messages = [];
+test("a turn's trace grows between its words and its reply, and a stale result changes nothing", () => {
+  const messages = [], traces = [];
   const context = loadVoice({
     addMessage(role, text) {
-      const message = { container: {}, text, setText(value) { this.text = value; } };
+      const message = { role, text, container: {}, setText(value) { this.text = value; }, setTimestamp() {} };
       messages.push(message);
       return message;
     },
+    createDebugTrace(anchor, options) {
+      const trace = { anchor, live: options.live, frames: [], append(frame) { this.frames.push(frame); }, end() { this.live = false; } };
+      traces.push(trace);
+      return trace;
+    },
+    call: {},
   });
-  const placements = [];
-  const call = { turn: {
-    id: "first", frames: [], input: { container: { after: (node) => placements.push(node) } },
-  } };
-  const show = vm.runInContext("showVoiceResult", context);
-  show(call, { id: "first", text: "Saved." });
-  show(call, { id: "older", text: "Stale." });
-  show(call, { id: "first", text: "Saved the preference." });
-  assert.equal(messages.length, 1);
-  assert.equal(messages[0].text, "Saved the preference.");
-  assert.deepEqual(placements, [messages[0].container]);
+  const receive = (type, value) => {
+    context.event = { type, value };
+    vm.runInContext("voiceCall = call; handleVoiceEvent(call, event);", context);
+  };
+  receive("input", { id: "first", text: "Remember it" });
+  receive("debug", "request");
+  assert.deepEqual(messages.map(({ role, text }) => [role, text]), [["user", "Remember it"], ["assistant", ""]]);
+  assert.equal(traces[0].anchor, messages[1].container);
+  assert.deepEqual(traces[0].frames, ["request"], "shown before the reply");
+  receive("turn_result", { id: "first", text: "Saved." });
+  receive("turn_result", { id: "older", text: "Stale." });
+  assert.equal(messages[1].text, "Saved.");
+  receive("turn_result", { id: "first", text: "Saved the preference." });
+  receive("debug", "timing");
+  receive("input", { id: "second", text: "Thanks" });
+  assert.deepEqual(messages.map(({ text }) => text), ["Remember it", "Saved the preference.", "Thanks", ""]);
+  assert.deepEqual(traces.map(({ frames, live }) => [frames, live]), [[["request", "timing"], false], [[], true]]);
 });
 
 test("stopping playback gates the microphone until the same session resumes", () => {

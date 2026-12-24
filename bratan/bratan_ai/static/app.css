@@ -80,6 +80,15 @@ main > section { padding-bottom: 1.2rem; }
 .thread-meta:has(.thread-source:empty):has(.thread-cost[hidden]) { display: none; }
 .thread-source:not(:empty) + .thread-cost::before { content: " · "; }
 #thread-cost { cursor: help; }
+.icon-actions { display: flex; gap: .25rem; margin-inline-end: -.4rem; }
+.icon-button {
+  position: relative; display: grid; place-items: center; flex: none; width: 40px; height: 40px;
+  margin: 0; padding: 0; border-color: transparent; border-radius: 50%; background: transparent; color: var(--muted);
+}
+.icon-button::after { content: ""; position: absolute; inset: -5px -2px; }
+.icon-button:hover { color: var(--ink); }
+.icon-button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.icon-button svg { width: 22px; height: 22px; fill: currentColor; }
 #messages {
   display: flex;
   flex: 1;
@@ -88,6 +97,7 @@ main > section { padding-bottom: 1.2rem; }
   padding: clamp(.8rem, 2.8vw, 1.6rem);
   min-height: 0;
   overflow: auto;
+  overflow-anchor: none;  /* keepPlace() does it, also in Safari. */
 }
 #empty { margin: auto; }
 .message {
@@ -214,7 +224,7 @@ td:first-child, th:first-child { text-align: left; }
 }
 .thread-list button:hover { background: var(--soft); }
 .thread-list button[aria-current] { background: var(--selected, var(--soft)); border-color: var(--line); }
-.thread-label { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.thread-label, #thread-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .thread-list small { grid-column: 1 / -1; }
 .thread-list small, .thread-list time, details summary small { display: block; color: var(--muted); font-size: .8rem; }
 .thread-list time, .thread-cost { white-space: nowrap; }
@@ -341,14 +351,19 @@ dialog::backdrop { background: #0008; }
 .usage-tooltip-categories .usage-swatch::before { margin-right: .35rem; vertical-align: middle; }
 @media (max-width: 660px) {
   .shell { width: calc(100% - 20px); }
-  .header > nav { justify-content: space-between; }
-  .header > nav button { padding-inline: .55rem; }
-  .chat-layout { display: block; height: auto; min-height: 0; }
-  .conversation { min-height: 460px; height: calc(100dvh - 130px); }
+  .header { margin-bottom: .6rem; }
+  .header > nav { justify-content: space-between; gap: 0; }
+  .header > nav button { min-height: 44px; padding-inline: .32rem; font-size: .92rem; }
+  /* The conversation takes what the header leaves, so the message field stays on the screen. */
+  body:has(> main > #chat:not([hidden])) { display: flex; flex-direction: column; height: 100dvh; min-height: 28rem; }
+  body:has(> main > #chat:not([hidden])) > main { flex: 1; min-height: 0; }
+  #chat { height: 100%; padding-bottom: .6rem; }
+  .chat-layout { display: block; height: 100%; min-height: 0; }
+  .conversation { height: 100%; }
+  .conversation-header { gap: .3rem; padding-inline: .1rem .35rem; }
   .mobile-history { display: block; }
   .thread-sidebar { display: none; border: 0; }
-  .thread-list { max-height: 53dvh; }
-  .history-open .thread-sidebar { display: flex; }
+  .history-open .thread-sidebar { display: flex; height: 100%; }
   .history-open .conversation { display: none; }
   .inventory-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .inventory-filters input { grid-column: 1 / -1; }
@@ -367,16 +382,127 @@ dialog::backdrop { background: #0008; }
 }
 #household-reviews { display: grid; gap: .5rem; margin: .6rem 1rem; max-height: 10rem; overflow: auto; }
 
-.debug-frame {
-  display: none;
-  align-self: stretch;
-  min-width: 0;
-  padding: .65rem .85rem;
-  border: 1px solid var(--line);
-  border-radius: .65rem;
-  background: var(--canvas);
+/* A trace step: the assistant's bubble shape, outlined instead of filled, one size smaller. */
+.trace-slot, .trace-group { display: none; }
+.debug-visible .trace-slot { display: block; }  /* With :not(:empty), Safari keeps a filled one hidden. */
+.trace-group { --trace-gap: .3rem; min-width: 0; }
+.trace-group, .trace-steps, .trace-round { grid-template-columns: minmax(0, 1fr); gap: var(--trace-gap); justify-items: start; }
+.debug-visible .trace-group { display: grid; }
+.trace-none { margin: 0; color: var(--muted); font-size: .8rem; }
+.trace {
+  min-width: 0; width: fit-content; max-width: min(88%, 720px); padding: 0;
+  border: 1px solid var(--line); border-radius: 12px 12px 12px 4px; color: var(--muted); font-size: .85rem; line-height: 1.4;
 }
-.debug-visible .debug-frame { display: block; }
+.trace[open] { width: 100%; }
+.trace > summary { position: relative; display: flex; align-items: center; gap: .45rem; padding: .4rem .7rem .4rem .55rem; border-radius: inherit; list-style: none; }
+.trace[open] > summary { align-items: flex-start; }
+.trace > summary::-webkit-details-marker, .trace-item > summary::-webkit-details-marker { display: none; }
+.trace > summary:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); }
+.trace > summary:focus-visible { outline-offset: -2px; }
+.trace-icon { display: grid; flex: none; }
+.trace-icon svg { width: 1.2em; height: 1.2em; fill: currentColor; }
+.trace[open] .trace-icon { margin-top: .1em; }
+/* The result keeps its own line when both do not fit in one. */
+.trace-line { display: flex; flex: 1; flex-wrap: wrap; column-gap: .35em; min-width: 0; }
+.trace-line > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trace[open] .trace-line > span { white-space: normal; overflow-wrap: anywhere; }
+.trace-line b { color: var(--ink); font-weight: 500; }
+.trace-main { color: var(--ink); }
+/* How long the step itself took: apart from the numbers in the text. */
+.trace-time {
+  flex: none; padding: 0 .45rem; border-radius: 99px; background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: color-mix(in srgb, var(--ink) 70%, var(--muted)); font-size: .78rem; line-height: 1.5; font-variant-numeric: tabular-nums;
+}
+.trace-time:empty { display: none; }
+.trace.attention, .trace.model { color: color-mix(in srgb, var(--ink) 75%, var(--muted)); }
+.trace.attention { background: var(--review); border-color: color-mix(in srgb, var(--review-line) 45%, transparent); }
+.trace.attention .trace-icon { color: var(--review-line); }
+
+/* The Text LLM opens and closes the group. The line between the two holds the steps it took: a dot
+   is one decision of the model, so steps that share a dot ran at the same time. */
+.trace.model { background: color-mix(in srgb, var(--accent) 9%, transparent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+.trace.model .trace-icon { color: var(--accent); }
+.trace.model .trace-line b { font-weight: 600; }
+.trace-steps + .trace.model { border-radius: 4px 12px 12px 12px; }
+.trace-steps, .trace-round { display: grid; width: 100%; }
+.trace-steps:empty { display: none; }
+.modelled .trace-steps {
+  display: grid; width: calc(100% - 17px); min-height: calc(3 * var(--trace-gap)); margin: calc(-1 * var(--trace-gap)) 0 calc(-1 * var(--trace-gap)) 17px;
+  padding: var(--trace-gap) 0 var(--trace-gap) 14px; border-inline-start: 2px solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.trace-round { position: relative; }
+.trace-round > i { position: absolute; inset-inline-start: -19px; top: 13px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--surface); }
+
+.trace-detail { padding: .1rem .7rem .6rem; }
+.trace-part { display: flex; align-items: center; justify-content: space-between; min-height: 32px; font-size: .78rem; }
+.trace-part .icon-button { width: 32px; height: 32px; }
+.trace-part svg { width: 16px; height: 16px; }
+.trace-detail pre {
+  margin: 0; max-height: 19rem; overflow: auto; padding: .6rem .7rem; color: var(--ink);
+  font: .76rem/1.5 ui-monospace, monospace;
+}
+.trace-row { display: grid; grid-template-columns: 1.4rem minmax(0, 2fr) minmax(0, 3fr) 3.2rem; gap: .5rem; align-items: center; padding: .2rem 0; }
+.trace-row > :last-child { text-align: end; font-variant-numeric: tabular-nums; }
+.trace-row > span:nth-child(2) { color: var(--ink); overflow-wrap: anywhere; }
+.trace-row.turn { grid-template-columns: 4.4rem minmax(0, 1fr) 3.2rem; }
+.trace-row.turn > :first-child { color: var(--ink); }
+.trace-bar { position: relative; height: 6px; border-radius: 3px; background: color-mix(in srgb, var(--ink) 8%, transparent); }
+.trace-bar i { position: absolute; inset-block: 0; min-width: 3px; border-radius: 3px; background: var(--accent); }
+.trace-bar i.other, .trace-key.other::before { background: #727272; }  /* Apart from the accent in both themes. */
+.trace-facts { display: flex; flex-wrap: wrap; gap: .2rem .9rem; margin: .5rem 0; }
+.trace-key::before { content: ""; display: inline-block; width: .6rem; height: 6px; margin-inline-end: .35rem; border-radius: 3px; vertical-align: middle; background: var(--accent); }
+.trace-route { margin: .4rem 0 0; color: var(--ink); overflow-wrap: anywhere; }
+/* The model's input: a line for each message, its size at the end. */
+.trace-item { padding: 0; border-bottom: 1px solid var(--line); }
+.trace-item > summary { display: grid; grid-template-columns: 5rem minmax(0, 1fr) auto; gap: .6rem; align-items: center; padding: .35rem 0; list-style: none; }
+.trace-item > summary > b { color: var(--ink); font-weight: 500; }
+.trace-item > summary > :nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trace-item > summary > :last-child { font-variant-numeric: tabular-nums; }
+.trace-item > pre { margin-bottom: .6rem; }
+.trace-item > p { margin: .2rem 0 .4rem; overflow-wrap: anywhere; }
+.trace-all { margin-top: .3rem; padding: .35rem .8rem; border-radius: 99px; font-size: .82rem; }
+.trace-detail > .trace-all { margin-top: .7rem; }
+
+/* Every raw event of the turn, in a side sheet. */
+.trace-sheet { width: min(760px, 100%); max-width: none; height: 100dvh; max-height: none; margin: 0 0 0 auto; padding: 0; border-width: 0 0 0 1px; border-radius: 16px 0 0 16px; }
+.trace-sheet[open] { display: flex; flex-direction: column; }
+.trace-sheet > header { display: flex; align-items: center; justify-content: space-between; padding: .7rem .8rem .7rem 1.2rem; border-bottom: 1px solid var(--line); }
+.trace-sheet > header h2 { margin: 0; }
+.trace-sheet > div { flex: 1; overflow: auto; overscroll-behavior: contain; padding: .4rem 1.2rem 1.2rem; }
+.copy-source { position: fixed; inset: 0 auto auto 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; font-size: 16px; }
+
+/* A touch leaves :hover behind on iOS, and a button that was just switched off would look on. */
+.icon-button, .trace > summary, .trace-all { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.icon-button:not([aria-pressed="true"]):active, .trace > summary:active { background: var(--soft); }
+@media (hover: none) {
+  .icon-button:not([aria-pressed="true"]):not(:active):hover { background: transparent; color: var(--muted); }
+  .trace > summary:not(:active):hover { background: none; }
+}
+/* Fingers need 44 points, on a phone held either way and on a tablet. */
+@media (max-width: 660px), (pointer: coarse) {
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+  .trace-group { --trace-gap: 6px; }
+  .trace > summary { min-height: 36px; }  /* 38 with the border; the gaps around it make 44. */
+  .trace > summary::after { content: ""; position: absolute; inset: -4px 0; }
+  .trace-item > summary { min-height: 40px; }
+  .trace[open] > summary { padding-top: .7rem; }
+  .trace-part { min-height: 44px; }
+  .trace-part .icon-button { width: 44px; height: 44px; margin-inline-end: -.6rem; }
+  .trace-part .icon-button::after { content: none; }
+  .trace-all { min-height: 44px; padding-inline: 1rem; }
+  .trace-sheet .debug-copy { min-height: 44px; }
+  .trace-sheet .debug-toolbar .debug-search { font-size: 16px; }  /* iOS zooms into a field with smaller text. */
+  .trace-sheet .debug-disclosure > summary { padding-block: .45rem; }
+}
+@media (max-width: 660px) {
+  .trace { max-width: 96%; }
+  .trace-steps .trace { max-width: 100%; }
+  .trace-row { grid-template-columns: 1rem minmax(0, 6fr) minmax(0, 5fr) 2.8rem; }
+  .trace-row.turn { grid-template-columns: 3.9rem minmax(0, 1fr) 2.8rem; }
+  .trace-item > summary { grid-template-columns: 4.3rem minmax(0, 1fr) auto; gap: .4rem; }
+  .trace-sheet { border-radius: 0; border: 0; }
+}
+
 .debug-frame pre {
   max-height: 22rem;
   overflow: auto;
@@ -386,8 +512,6 @@ dialog::backdrop { background: #0008; }
   font-size: .81rem;
   line-height: 1.45;
 }
-.debug-trace { padding: .6rem; }
-.debug-frame .debug-trace { border: 0; padding: .6rem 0 0; }
 .debug-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: .65rem; }
 .debug-toolbar .debug-search { min-width: 7rem; width: 8rem; flex: 1; padding: .35rem .5rem; font-size: .8rem; }
 .debug-copy { font-size: .75rem; padding: .3rem .5rem; margin: 0; }
@@ -411,11 +535,11 @@ dialog::backdrop { background: #0008; }
 .debug-frame .debug-prose { margin: .35rem 0; padding: .35rem; background: transparent; white-space: pre-wrap; }
 .debug-frame .debug-code { white-space: pre; overflow-wrap: normal; tab-size: 2; }
 .debug-code code { font-family: ui-monospace, monospace; }
-.debug-token-key { color: var(--accent); }
-.debug-token-string { color: var(--ink); }
-.debug-token-number, .debug-token-literal { color: var(--muted); font-weight: 650; }
+.debug-token-key { color: light-dark(#0b6e8f, #6cc7e6); }
+.debug-token-string { color: light-dark(#2e7d32, #9ccc8f); }
+.debug-token-number { color: light-dark(#b3540c, #f0a868); }
+.debug-token-literal { color: light-dark(#7b4bb3, #c3a1ee); }
 @media (max-width: 500px) {
-  .debug-frame { padding: .5rem; }
   .debug-field { grid-template-columns: minmax(0, 1fr); gap: .15rem; }
 }
 #inventory-more { margin-top: .7rem; }
