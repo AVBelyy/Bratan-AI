@@ -237,6 +237,35 @@ def test_the_wake_word_the_device_logged_joins_its_call(bridge, monkeypatch, cap
     assert bridge.heard_wake_word(heard, "Эй Братан") is None
 
 
+def test_a_garbled_probability_is_unknown(bridge):
+    heard = bridge.device_detection(logged(
+        "Detected 'Example' with sliding average probability is 0.9.1 and max probability is 0.97"))
+    call = bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, Speaker(),
+                             speaker_entity="assist_satellite.example", wake_word="Example",
+                             wake_detection=heard)
+    assert call.wake == {"word": "Example", "average": None, "peak": 0.97}
+
+
+def test_microphone_audio_stops_where_the_request_ends(bridge):
+    sent = []
+
+    async def scenario():
+        call = bridge.BridgeCall(None, "wss://example/audio", "t" * 43, None, Speaker(),
+                                 speaker_entity="assist_satellite.example")
+
+        async def send_bytes(data):
+            sent.append(len(data))
+            call.phase = "processing"
+
+        call.feed(bytes(3 * bridge.AUDIO_MESSAGE_BYTES))
+        capture = asyncio.create_task(call.capture(types.SimpleNamespace(send_bytes=send_bytes)))
+        await asyncio.sleep(0.01)
+        capture.cancel()
+
+    asyncio.run(scenario())
+    assert sent == [bridge.AUDIO_MESSAGE_BYTES]
+
+
 def test_the_device_says_how_clearly_it_heard_the_word(bridge):
     wake = bridge.device_detection(WAKE_HEARD)
     for line in (b"[D][bratan:028]: Wake word clarity nan dB", b"\xff\xfe not text", WAKE_HEARD):
@@ -391,6 +420,9 @@ def test_level_meter_reports_half_second_rms_without_audio(bridge):
     meter.add(bytes(16_000))
     assert meter.report() == "1000/0"
     assert meter.report() == "-"
+    for _ in range(meter.LIMIT + 1):
+        meter.add(bytes(16_000))
+    assert meter.report() == "/".join("0" * meter.LIMIT)
 
 
 def controls(call):
@@ -426,6 +458,7 @@ def test_a_reminder_plays_as_an_announcement_and_continues_as_a_call(bridge, mon
         assert speaker.handovers == ["announcement"]
         call.player_state("playing")
         call.playback_finished(True)
+        speaker.failed("TimeoutError")  # An acknowledgement that is late changes nothing.
         assert call.phase == "follow_up"
         assert call.resume()  # start_conversation: the device opens its microphone itself
         assert controls(call) == ["playback_started", "playback_finished", "listen"]

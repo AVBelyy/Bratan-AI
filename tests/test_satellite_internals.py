@@ -45,6 +45,26 @@ class EsphomeMediaPlayer:
     pass
 
 
+class Events:
+    """ESPHome's voice assistant events; each is its own short name."""
+
+    def __getattr__(self, name):
+        return name.removeprefix("VOICE_ASSISTANT_")
+
+
+class WebResponse:
+    """aiohttp's Response, and the failure of the connection that it goes out on, if any."""
+
+    failure = None
+
+    def __init__(self, *, body, content_type, headers):
+        self.body = body
+
+    async def write_eof(self, data=b""):
+        if self.failure is not None:
+            raise self.failure
+
+
 def stub_modules(monkeypatch, **overrides):
     """Install stub Home Assistant, aiohttp and aioesphomeapi modules; returns the helpers."""
     helpers = SimpleNamespace(
@@ -58,7 +78,7 @@ def stub_modules(monkeypatch, **overrides):
     )
     vars(helpers).update(overrides)
     web = types.ModuleType("aiohttp.web")
-    web.Response = type("Response", (), {})
+    web.Response = WebResponse
     web.StreamResponse = type("StreamResponse", (), {})
     web.HTTPNotFound = type("HTTPNotFound", (Exception,), {})
     modules = {
@@ -97,6 +117,7 @@ def stub_modules(monkeypatch, **overrides):
     }
     modules["aiohttp"].web = web
     modules["aioesphomeapi"].APIConnectionError = type("APIConnectionError", (Exception,), {})
+    modules["aioesphomeapi"].VoiceAssistantEventType = Events()
     names = {
         "homeassistant.components.assist_satellite.const": {"DATA_COMPONENT": "assist_satellite"},
         "homeassistant.components.esphome.assist_satellite":
@@ -285,6 +306,10 @@ class Hass:
         self.http = SimpleNamespace(register_view=MagicMock())
         self.services = SimpleNamespace(async_register=MagicMock())
         self.bus = SimpleNamespace(async_listen_once=MagicMock())
+
+    @property
+    def loop(self):
+        return asyncio.get_running_loop()
 
     async def async_add_executor_job(self, target, *args):
         return target(*args)

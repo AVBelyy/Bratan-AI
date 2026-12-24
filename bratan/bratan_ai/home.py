@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -57,7 +58,7 @@ class RecorderGate:
         self.rest_until = monotonic() + self.REST_SECONDS
 
 
-class HomeBase:
+class HomeBase(ABC):
     """What the assistant uses of a home. The defaults describe a home without Home Assistant's
     optional services, such as the demo; HomeAssistant provides every one of them."""
 
@@ -86,8 +87,9 @@ class HomeBase:
     def home_country(self) -> str:
         return ""
 
+    @abstractmethod
     async def catalog(self) -> list[Entity]:
-        raise NotImplementedError
+        """Every entity that the assistant may know of."""
 
     async def refresh(self, *, force=False) -> None:
         """Read the home again; force skips the freshness checks."""
@@ -101,7 +103,6 @@ class HomeBase:
 
     def expected_change(self, entity: Entity, desired) -> dict | None:
         """What change() returns if the device does as it is told; None when that is unclear."""
-        return None
 
     def clock_context(self) -> dict:
         now = datetime.now(UTC)

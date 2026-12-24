@@ -356,8 +356,6 @@ class Speaker:
 
     def handover(self, mark):
         """Serve the reply at a capability URL: streamed FLAC early, or a complete WAV."""
-        if self.playback is None or self.key is not None:
-            raise ValueError("Bratan published a reply without audio")
         playback = self.playback
         pcm_bytes = len(playback.buffer)
         if playback.streaming:

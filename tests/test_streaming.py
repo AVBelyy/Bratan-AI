@@ -4,16 +4,18 @@ import asyncio
 import base64
 import json
 from array import array
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from bratan_ai import prompts
+import requests
+from bratan_ai import prompts, provider
 from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.diagnostics import ConnectStages
 from bratan_ai.errors import AppError
 from bratan_ai.knowledge import Knowledge
-from bratan_ai.provider import OpenAIProvider
+from bratan_ai.provider import CacheOptionsRejected, DebugFrame, EventStream, OpenAIProvider
 from bratan_ai.speech import (
     NOTICE_INSTRUCTIONS,
     SPEECH_INSTRUCTIONS,
@@ -26,6 +28,7 @@ from bratan_ai.streaming import LiveTranscriber, Resampler, SentenceChunker
 from bratan_ai.tools import TOOLS
 from openai_prices import price
 from test_consent import Home
+from urllib3.exceptions import ProtocolError
 
 
 class Socket:
@@ -68,6 +71,7 @@ def test_resampler_keeps_length_and_continuity_across_chunks():
     resampler = Resampler(16_000, 24_000)
     ramp = array("h", range(0, 3200, 10)).tobytes()  # 320 samples, 20 ms
     first, second = resampler.convert(ramp[:300]), resampler.convert(ramp[300:])
+    assert resampler.convert(b"") == b""
     out = array("h", first + second)
     assert abs(len(out) - 480) <= 1
     assert all(b >= a for a, b in zip(out, out[1:], strict=False))  # no jump at the boundary
@@ -572,10 +576,6 @@ class PooledResponse:
 
 
 def test_model_requests_retry_only_a_pooled_connection_the_server_closed(monkeypatch):
-    import requests
-    from bratan_ai import provider
-    from urllib3.exceptions import ProtocolError
-
     attempts = []
 
     def post(url, **kwargs):
@@ -602,9 +602,9 @@ def test_model_requests_retry_only_a_pooled_connection_the_server_closed(monkeyp
     assert len(attempts) == 1
 
 
-def test_agent_warmup_opens_an_unauthenticated_connection_once_in_a_while(monkeypatch, tmp_path):
-    from bratan_ai import provider
-
+@pytest.mark.parametrize("offline", [False, True])
+def test_agent_warmup_opens_an_unauthenticated_connection_once_in_a_while(
+        monkeypatch, tmp_path, offline):
     class Closable:
         def close(self):
             pass
@@ -620,6 +620,8 @@ def test_agent_warmup_opens_an_unauthenticated_connection_once_in_a_while(monkey
 
     def head(url, **options):
         heads.append((url, options))
+        if offline:
+            raise requests.ConnectionError("offline")
         return Closable()
 
     monkeypatch.setattr(provider.HTTP, "head", head)
@@ -729,3 +731,180 @@ def test_round_timings_reach_the_trace_even_after_a_maps_lookup():
     assert timing["data"]["round"] == 1
     assert timing["data"]["summary"] == [
         "accepted 0.40 s (OpenAI 0.30 s), first token 2.10 s, done 7.00 s"]
+
+
+HEARD = "conversation.item.input_audio_transcription."
+COMMITTED = {"type": "input_audio_buffer.committed", "item_id": "item"}
+
+
+@pytest.mark.parametrize(("events", "error"), [
+    ([COMMITTED, {"type": HEARD + "failed", "item_id": "item"}], "transcription failed"),
+    ([COMMITTED, {"type": HEARD + "completed", "item_id": "item", "transcript": "x" * 6001}],
+     "invalid result"),
+    ([{"type": "error", "error": {"code": "buffer_empty"}}], "rejected audio"),
+    ([COMMITTED], "timed out"), ("{", "unavailable")],
+    ids=["failed", "too long", "rejected", "silent", "broken"])
+def test_a_live_commit_without_a_transcript_fails(tmp_path, monkeypatch, events, error):
+    monkeypatch.setattr("bratan_ai.streaming.COMMIT_TIMEOUT", 0.05)
+
+    async def scenario():
+        socket = Socket(lambda event: events if event["type"].endswith("commit") else ())
+        if events == "{":
+            socket.respond = None
+            socket.events.put_nowait(events)
+        with patch("bratan_ai.streaming.connect", connected(socket)):
+            live = LiveTranscriber(Store(tmp_path), "fixture", lambda *a, **f: None)
+            await live.open()
+            with pytest.raises(AppError, match=error):
+                await live.commit()
+            await live.close()
+
+    asyncio.run(scenario())
+
+
+def test_live_transcription_that_cannot_connect_is_unavailable(tmp_path):
+    live = LiveTranscriber(Store(tmp_path), "fixture", lambda *a, **f: None)
+    with patch("bratan_ai.streaming.connect", AsyncMock(side_effect=OSError("offline"))):
+        asyncio.run(live.open())
+    assert live.failure == "connect:OSError" and not live.available
+
+
+@pytest.mark.parametrize(("session", "reason"), [
+    (OSError("offline"), "could not be reached"), (None, "closed the connection")])
+def test_a_check_without_an_answer_is_an_error_not_a_refusal(session, reason):
+    from bratan_ai.speech import check_voice
+
+    socket = MagicMock(recv=AsyncMock(), send=AsyncMock())  # Sends no event of its own.
+    connect = MagicMock(side_effect=session)
+    connect.return_value.__aenter__.return_value = socket
+    with patch("bratan_ai.speech.connect", connect), pytest.raises(AppError, match=reason):
+        asyncio.run(check_voice("fixture", "cedar"))
+
+
+def spoken_audio(pcm):
+    return {"type": "response.output_audio.delta", "delta": base64.b64encode(pcm).decode()}
+
+
+@pytest.mark.parametrize(("event", "reason"), [
+    (spoken_audio(b"odd"), "invalid audio frame"),
+    (spoken_audio(bytes(48_002)), "too much audio"),
+    ({"type": "response.done", "response": {"status": "failed"}}, "did not finish"),
+    (None, "closed before the reply was complete")])
+def test_speech_that_breaks_off_is_an_error(tmp_path, event, reason):
+    marks = []
+
+    async def scenario():
+        socket = Socket()
+        socket.events.put_nowait(event and json.dumps(event))
+        socket.close = AsyncMock(side_effect=ConnectionResetError(54, "gone"))
+        with patch("bratan_ai.speech.connect", connected(socket)):
+            stream = SpeechStream(Store(tmp_path), "fixture", lambda e, **f: marks.append((e, f)),
+                                  max_seconds=1)
+            await stream.open()
+            with pytest.raises(AppError, match=reason):
+                await stream.speak("Привет.", AsyncMock())
+            await stream.close()
+
+    asyncio.run(scenario())
+    assert marks[-1][0] == "tts_close_failed" and marks[-1][1]["errno"] == 54
+    assert Store(tmp_path).usage()["unsettled"] == 0
+
+
+CLOSED = requests.ConnectionError(ProtocolError("Connection aborted.", OSError()))
+REFUSED = requests.ConnectionError(OSError("refused"))
+
+
+@pytest.mark.parametrize("method", ["get", "post"])
+@pytest.mark.parametrize(("failures", "answered"), [
+    ([CLOSED], True), ([CLOSED, CLOSED], False), ([REFUSED], False)])
+def test_a_request_is_sent_again_once_when_its_pooled_connection_was_closed(
+        monkeypatch, method, failures, answered):
+    send = Mock(side_effect=[*failures, PooledResponse()])
+    monkeypatch.setattr(provider.HTTP, method, send)
+    monkeypatch.setattr(provider.HTTP, "get_adapter", Mock(return_value=None))
+    with nullcontext() if answered else pytest.raises(requests.ConnectionError):
+        getattr(provider, f"{method}_openai")("https://example.org", "key")
+    assert send.call_count == len(failures) + answered
+
+
+def test_events_after_the_event_loop_has_closed_are_dropped():
+    async def reading():
+        return EventStream(event for event in ())
+
+    stream = asyncio.run(reading())
+    stream.put(({}, None))
+    assert stream.stopped.is_set()
+
+
+def answering(*events):
+    """OpenAI's events, in place of the connection."""
+    def respond(key, body):
+        for event in events:
+            if isinstance(event, Exception):
+                raise event
+            yield event
+    return respond
+
+
+def streamed(tmp_path, events, items=(), **options):
+    """What the provider makes of these events, and the error that ended them."""
+    async def scenario():
+        made, provider = [], OpenAIProvider(Store(tmp_path))
+        with (patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+              patch.object(provider, "_events", events)):
+            try:
+                async for event in provider.stream(list(items), definitions=[], **options):
+                    made.append(event)
+            except AppError as error:
+                return made, str(error)
+        return made, None
+    return asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("event", "error"), [
+    ({"type": "response.incomplete", "response": {}}, "The response hit its output limit"),
+    ({"type": "response.failed", "response": {}}, "OpenAI could not complete the response"),
+    ({"type": "error"}, "OpenAI stopped the response"),
+    ({"type": "response.created"}, "OpenAI ended the connection")])
+def test_a_response_that_does_not_complete_is_an_error(tmp_path, event, error):
+    assert streamed(tmp_path, answering(event))[1].startswith(error)
+
+
+def test_a_conversation_that_outgrows_a_request_is_refused_before_it_is_sent(tmp_path):
+    made, error = streamed(tmp_path, answering(), [{"role": "user", "content": "x" * 256_000}])
+    assert not made and error.startswith("The conversation is too long")
+
+
+def test_a_model_without_explicit_caching_answers_a_second_request(tmp_path):
+    completed = {"type": "response.completed", "response": {"output": []}}
+
+    def events(key, body):
+        if "prompt_cache_options" in body:
+            raise CacheOptionsRejected
+        yield {"type": "response.function_call_arguments.delta"}
+        yield {"type": "response.output_text.delta", "delta": "Warm \ue200unfinished"}
+        yield completed
+
+    made, error = streamed(tmp_path, events, [{"role": "developer", "content": [
+        {"type": "input_text", "text": "Rules", "prompt_cache_breakpoint": {}}]}], debug=True)
+    assert error is None
+    assert "".join(event for event in made if isinstance(event, str)) == "Warm unfinished"
+    assert [event.label for event in made if isinstance(event, DebugFrame)] == [
+        "OpenAI Responses request", "OpenAI Responses request", "OpenAI Responses output"]
+
+
+@pytest.mark.parametrize(("events", "billing"), [
+    ([{"type": "error"}], "text-estimate"), ([AppError("OpenAI rejected the API key.")], None)])
+def test_a_cache_renewal_that_openai_stops_costs_at_most_its_prompt(tmp_path, events, billing):
+    store = Store(tmp_path)
+
+    async def scenario():
+        provider = OpenAIProvider(store)
+        with (patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+              patch.object(provider, "_events", answering(*events)), pytest.raises(AppError)):
+            await provider.renew_cache({"model": "gpt-6-luna", "input": []})
+
+    asyncio.run(scenario())
+    with store.connect() as db:
+        [(settled, input_tokens)] = db.execute("SELECT settled, input_tokens FROM usage")
+    assert settled and bool(input_tokens) == (billing is not None)

@@ -31,6 +31,8 @@ OTHER = "https://example.org/a_(b)?x=1;y=2"
     (f"Нет, дождя не будет.{END}", "Нет, дождя не будет.", "Нет, дождя не будет."),
     (f"Это {START}entity{SEPARATOR}Тони{END} сегодня.", "Это Тони сегодня.", "Это Тони сегодня."),
     (f"{START}cite{SEPARATOR}{LINK}{END}", f"({LINK})", ""),
+    # A start character before plain words is no markup.
+    (f"Да {START}здесь.", "Да здесь.", "Да здесь."),
     # A citation without references, closed or cut off at the end of the reply.
     (f"Да. {START}cite{END}", "Да. ", "Да."),
     (f"Да. {START}cite", "Да. ", "Да."),

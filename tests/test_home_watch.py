@@ -1,7 +1,11 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import pytest
+import requests
 from bratan_ai.entities import entity_from_state
 from bratan_ai.errors import AppError
 from bratan_ai.home import HomeAssistant
@@ -188,3 +192,186 @@ def test_a_confirmed_administrator_is_trusted_for_a_while():
         assert len(reads) == 5
 
     asyncio.run(scenario())
+
+
+class Refused(Exception):
+    """Home Assistant answers a command with this error code."""
+
+
+class Wire:
+    """Home Assistant's WebSocket: its greeting, an answer to each command, then its events."""
+
+    def __init__(self, answers=(), events=(), greeting="auth_required", auth="auth_ok"):
+        self.answers, self.events = dict(answers), events
+        self.opening, self.asked = ({"type": greeting}, {"type": auth}), []
+
+    async def recv(self):
+        return json.dumps(self.messages.pop(0))
+
+    async def send(self, text):
+        message = json.loads(text)
+        if message["type"] == "auth":
+            return
+        self.asked.append(message)
+        answer = self.answers.get(message["type"], [])
+        refused = isinstance(answer, Refused)
+        self.messages.append({
+            "id": message["id"], "type": "result", "success": not refused,
+            **({"error": {"code": str(answer)}} if refused else {"result": answer})})
+
+    async def __aiter__(self):
+        for event in self.events:
+            yield json.dumps({"type": "event", **event})
+        await asyncio.Event().wait()
+
+    async def close(self):
+        pass
+
+
+def dialed(*wires):
+    """Home Assistant answers one connection after another; the last wire stays."""
+    waiting = list(wires)
+
+    async def connect(*_, **__):
+        wire = waiting.pop(0) if len(waiting) > 1 else waiting[0]
+        wire.messages = [*wire.opening]
+        return wire
+
+    return patch("bratan_ai.home.connect", connect)
+
+
+@pytest.mark.parametrize(("wire", "refusal"), [
+    ({"greeting": "hello"}, "authentication is unavailable"),
+    ({"auth": "auth_invalid"}, "authentication failed"),
+    ({"answers": {"config/auth/list": Refused("unauthorized")}}, "declined a request")])
+def test_a_home_assistant_that_refuses_the_app_says_so(wire, refusal):
+    with dialed(Wire(**wire)), pytest.raises(AppError, match=refusal) as refused:
+        asyncio.run(HomeAssistant("fixture").is_admin("admin"))
+    assert refused.value.status == 503
+
+
+def test_the_watcher_follows_states_registries_and_dashboards():
+    async def scenario():
+        home = HomeAssistant("fixture")
+        home.after_events = Mock()
+        states = {"get_states": [lamp("off", "10:00:01")], "get_services": SERVICES,
+                  "get_config": {"country": "Example"}}
+        news = {"entity_id": "light.example_lamp", "new_state": lamp("on", "10:00:02")}
+        watcher = Wire({"subscribe_events": None}, [
+            {}, {"event": {"event_type": "state_changed", "data": news}},
+            {"event": {"event_type": "area_registry_updated"}},
+            {"event": {"event_type": "lovelace_updated"}}])
+        with dialed(watcher, Wire(states)):
+            watching = asyncio.create_task(home.watch())
+            async with asyncio.timeout(20):
+                while home.after_events.call_count < 2:
+                    await asyncio.sleep(0.001)
+            assert home.watching and home.entity_state("light.example_lamp") == "on"
+            watching.cancel()
+            await asyncio.gather(watching, return_exceptions=True)
+        assert not home.watching
+        assert [call.args for call in home.after_events.call_args_list] == [
+            ("registries",), ("dashboards",)]
+        assert len(watcher.asked) == 7
+        assert home.home_country() == "" and home.home_coordinates() is None
+        home.stop()
+
+    asyncio.run(scenario())
+
+
+def test_what_cannot_be_read_again_stays_known(tmp_path):
+    async def scenario():
+        inventory = Inventory(Store(tmp_path))
+        home = HomeAssistant("fixture", inventory)
+        home._services = SERVICES
+        unavailable = Refused("unknown_command")
+        with dialed(Wire({"get_states": [lamp("off", "10:00:01"), lamp("on", "1") | {
+                              "entity_id": "not an entity"}],
+                          "get_services": unavailable, "get_config": unavailable,
+                          "lovelace/dashboards/list": unavailable})):
+            await home.refresh(force=True)
+            await home.refresh_dashboards(force=True)
+        assert home.service_available("light", "turn_on")
+        assert not home._dashboard_known
+        assert [row["entity_id"] for row in home.inventory_snapshot()] == ["light.example_lamp"]
+        inventory.update = Mock(side_effect=OSError("disk full"))
+        home.publish_inventory()
+        assert home._inventory_write is not None  # It is tried again.
+        home.stop()
+
+    asyncio.run(scenario())
+
+
+def test_a_removed_device_leaves_the_snapshot_unless_the_news_is_old():
+    async def scenario():
+        home = HomeAssistant("fixture")
+        home._states = {"light.example_lamp": lamp("on", "10:00:02")}
+        removed = {"entity_id": "light.example_lamp", "new_state": None}
+        home.apply_state_event({})
+        home.apply_state_event({**removed, "old_state": lamp("off", "10:00:01")})
+        assert home.entity_state("light.example_lamp") == "on"
+        home.apply_state_event({**removed, "old_state": lamp("on", "10:00:02")})
+        assert home.entity_state("light.example_lamp") is None
+        home.stop()
+
+    asyncio.run(scenario())
+
+
+def test_rooms_speakers_labels_and_actions_come_from_home_assistant():
+    async def scenario():
+        home = HomeAssistant("fixture")
+        wire = Wire({
+            "get_states": [lamp("off", "10:00:01")], "get_services": SERVICES, "get_config": {},
+            "config/entity_registry/list": [
+                {"entity_id": "light.example_lamp", "id": "lamp-id", "area_id": "study",
+                 "hidden_by": "user"},
+                {"entity_id": "assist_satellite.example_browser", "platform": "browser"}],
+            "config/area_registry/list": [
+                {"area_id": "study", "name": "Study", "aliases": ["Office", " ", None]}],
+            "config/label_registry/list": [{"label_id": "security", "name": "Security"}]})
+        with dialed(wire):
+            _, areas, labels = await home.setup_metadata(labels=True, force=True)
+            await home.call_service("light", "turn_on", target={"entity_id": "all"})
+        assert (list(areas), list(labels)) == (["study"], ["security"])
+        assert home.room_names("light.example_lamp") == ["Study", "Office"]
+        assert wire.asked[-1] == {
+            "id": 1, "type": "call_service", "domain": "light", "service": "turn_on",
+            "service_data": {}, "target": {"entity_id": "all"}}
+        home._watching = True
+        assert await home.voice_speakers() == [] and await home.catalog() == []
+        gone = entity_from_state(lamp("off", "1"), {"id": "gone"}, services=SERVICES)
+        home._states.clear()
+        assert await home.read(gone) is None
+        home.stop()
+
+    asyncio.run(scenario())
+
+
+JPEG = b"\xff\xd8\xff frame"
+
+
+@pytest.mark.parametrize(("identity", "state", "answer", "status"), [
+    ("camera-id", "idle", {"body": JPEG}, 200),
+    ("other-id", "idle", {}, 404), ("camera-id", "unavailable", {}, 409),
+    ("camera-id", "idle", {"body": JPEG, "code": 500}, 503),
+    ("camera-id", "idle", {"error": requests.ConnectionError("offline")}, 503),
+    ("camera-id", "idle", {"body": bytes(1_000_001)}, 413),
+    ("camera-id", "idle", {"body": JPEG, "mime": "text/html"}, 502),
+    ("camera-id", "idle", {"body": b"no picture"}, 502)])
+def test_a_camera_frame_is_a_whole_picture_or_a_reason(identity, state, answer, status):
+    home = HomeAssistant("fixture")
+    home.refresh = AsyncMock()
+    home._registry = {"camera.example": {"id": "camera-id"}}
+    home._states = {"camera.example": {"state": state}}
+    body = answer.get("body", b"")
+    response = MagicMock(status_code=answer.get("code", 200), headers={
+        "Content-Type": answer.get("mime", "image/jpeg; charset=binary")})
+    response.__enter__.return_value = response
+    response.iter_content.return_value = [body[:5], body[5:]]
+    home.http = SimpleNamespace(get=Mock(return_value=response, side_effect=answer.get("error")))
+    if status == 200:
+        assert asyncio.run(home.snapshot(identity)) == (JPEG, "image/jpeg")
+    else:
+        with pytest.raises(AppError) as refused:
+            asyncio.run(home.snapshot(identity))
+        assert refused.value.status == status

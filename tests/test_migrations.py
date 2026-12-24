@@ -5,6 +5,7 @@ import json
 import sqlite3
 from contextlib import closing
 
+import pytest
 from bratan_ai import schema
 from bratan_ai.journal import Journal
 from bratan_ai.store import Store
@@ -89,3 +90,39 @@ def test_the_unused_grants_table_is_dropped(tmp_path):
         db.execute("INSERT INTO write_grant VALUES ('lamp')")
     with Store(tmp_path).connect() as db:
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='write_grant'").fetchone() is None
+
+
+def test_the_size_of_saved_results_is_counted_once_when_its_column_is_added(tmp_path):
+    with closing(sqlite3.connect(tmp_path / "bratan.sqlite3")) as db, db:
+        db.execute("CREATE TABLE history_result (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, "
+                   "created TEXT NOT NULL, query TEXT NOT NULL, data TEXT NOT NULL)")
+        db.execute("INSERT INTO history_result VALUES ('r', 't', 'now', '{}', 'восемь12')")
+    with Store(tmp_path).connect() as db:
+        assert db.execute("SELECT data_bytes FROM history_result").fetchone()[0] == 14
+
+
+def test_a_configured_speech_rate_becomes_the_price_of_that_model(tmp_path):
+    with closing(earlier(tmp_path, schema.provider_prices)) as db, db:
+        db.executemany("INSERT INTO setting VALUES (?, ?)", [
+            ("tts_provider", "inworld"), ("inworld_tts_model", "inworld-tts-2"),
+            ("inworld_tts_rate", "25000000")])
+    store = Store(tmp_path)
+    tariff = store.speech_tariff("inworld", "tts", "inworld-tts-2")
+    assert (tariff["micro_usd"], tariff["source"]) == (25, "legacy_configured")
+    assert store.speech_tariff("inworld", "tts", "inworld-tts-2-flash") is None
+
+
+def test_a_migration_that_fails_leaves_the_database_as_it_was(tmp_path, monkeypatch):
+    def broken(db):
+        db.execute("CREATE TABLE half (done)")
+        raise RuntimeError("disk full")
+
+    Store(tmp_path)
+    monkeypatch.setattr(schema, "MIGRATIONS", [*schema.MIGRATIONS, broken])
+    with closing(sqlite3.connect(tmp_path / "bratan.sqlite3")) as db:
+        db.isolation_level = None
+        version = db.execute("PRAGMA user_version").fetchone()
+        with pytest.raises(RuntimeError, match="disk full"):
+            schema.migrate(db)
+        assert db.execute("PRAGMA user_version").fetchone() == version
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='half'").fetchone()

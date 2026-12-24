@@ -1,6 +1,20 @@
 [tool.pytest.ini_options]
 pythonpath = ["bratan"]
 testpaths = ["tests"]
+# The tests mostly wait, so they run side by side; -n 0 runs them in one process.
+addopts = "-n auto --dist worksteal"
+# A test that hangs fails with a traceback of where, and the others go on.
+faulthandler_timeout = 120
+faulthandler_exit_on_timeout = true
+
+[tool.coverage.run]
+source = ["bratan/bratan_ai", "satellite", "scripts"]
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true
+skip_covered = true
+exclude_also = ['if __name__ == "__main__":']
 
 [tool.ruff]
 target-version = "py315"

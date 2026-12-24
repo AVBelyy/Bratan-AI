@@ -16,7 +16,7 @@ from bratan_ai.errors import AppError
 from bratan_ai.home import HomeBase
 from bratan_ai.inventory import Inventory
 from bratan_ai.journal import Journal
-from bratan_ai.provider import ModelResult
+from bratan_ai.provider import DebugFrame, ModelResult
 from bratan_ai.store import Store
 
 
@@ -492,3 +492,29 @@ def test_authorization_is_durable_before_dispatch_even_if_execution_is_interrupt
         home.snapshot.assert_not_awaited()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", [
+    {"name": "another_tool"}, {"arguments": {"approved": "yes"}}, {"arguments": {"quotes": "yes"}},
+    {"arguments": {"plan_hash": "another"}}, {"arguments": {"reason": "x" * 2001}}])
+def test_a_malformed_decision_is_no_consent(change):
+    class Odd(Judge):
+        async def stream(self, *args, **options):
+            async for result in super().stream(*args, **options):
+                [call] = result.output
+                changed = {**json.loads(call["arguments"]), **change.get("arguments", {})}
+                yield DebugFrame("Provider request", {})
+                yield ModelResult([{**call, **change, "arguments": json.dumps(changed)}])
+
+    evaluator = ConsentEvaluator(Odd(), "reader", "Yes, do it.")
+    grant, decision = asyncio.run(evaluator.evaluate({"actions": []}))
+    assert grant is None and decision["reason"] == "Consent check unavailable."
+    assert [trace["label"] for trace in evaluator.traces] == ["Consent check · Provider request"]
+
+
+@pytest.mark.parametrize(("text", "checks"), [(" ", 0), ("Yes, do it.", 2)])
+def test_silence_and_a_third_check_ask_no_model(text, checks):
+    judge = Judge()
+    evaluator = ConsentEvaluator(judge, "reader", text)
+    evaluator.checks = checks
+    assert asyncio.run(evaluator.evaluate({"actions": []}))[0] is None and judge.inputs == []

@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+from contextlib import closing
 from unittest.mock import AsyncMock
 
 import pytest
@@ -165,7 +166,7 @@ def test_only_an_edited_prompt_is_stored_and_tool_optouts_survive_a_restart(tmp_
     # A tool switched off under its old name stays off after an upgrade and a restart.
     legacy = tmp_path / "legacy"
     legacy.mkdir()
-    with sqlite3.connect(legacy / "bratan.sqlite3") as db:
+    with closing(sqlite3.connect(legacy / "bratan.sqlite3")) as db, db:
         db.execute("CREATE TABLE tool_permission (name TEXT PRIMARY KEY, enabled INTEGER NOT NULL)")
         db.execute("INSERT INTO tool_permission VALUES ('home_request', 0)")
     assert not Knowledge(Store(legacy)).enabled("control_home")

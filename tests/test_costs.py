@@ -4,12 +4,14 @@ import asyncio
 import json
 import sqlite3
 from contextlib import closing
-from unittest.mock import patch
+from datetime import UTC, datetime
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
 from bratan_ai import costs, schema
 from bratan_ai.costs import Costs, CostsError, fetch_costs, openai_message, prices_from
+from bratan_ai.errors import AppError
 from bratan_ai.speech import speech_usage, transcription_usage
 from bratan_ai.store import Store, price_kinds
 from bratan_ai.streaming import LiveTranscriber
@@ -214,7 +216,6 @@ class Page:
 
 
 def test_costs_are_read_page_by_page_and_errors_never_show_the_key():
-    from datetime import UTC, datetime
     calls = []
     first, second = (int(datetime(2026, 12, day, tzinfo=UTC).timestamp()) for day in (1, 2))
     pages = iter([
@@ -309,6 +310,9 @@ def test_openai_usage_reports_become_quantities_by_kind():
         "type": "tokens", "input_tokens": 30, "output_tokens": 7,
         "input_token_details": {"audio_tokens": 25, "text_tokens": 5},
     }) == {"audio_input": 25, "text_input": 5, "text_output": 7}
+    assert transcription_usage({"type": "tokens", "input_tokens": 30, "output_tokens": 7}) == {
+        "audio_input": 30, "text_input": 0, "text_output": 7}
+    assert transcription_usage({"type": "tokens", "input_tokens": 30}) is None
     assert transcription_usage({"type": "duration", "seconds": True}) is None
     assert transcription_usage(None) is None
 
@@ -337,3 +341,73 @@ def test_live_transcription_is_priced_from_openai_report_when_it_sends_one(tmp_p
         assert store.spending_history()["daily_breakdown"] == {"transcription_reported": 567}
 
     asyncio.run(scenario())
+
+
+class Unreadable(Page):
+    def json(self):
+        raise ValueError("no JSON")
+
+
+@pytest.mark.parametrize("page", [Unreadable(None, 502, "Bad Gateway"),
+                                  Page(["no", "object"], 502, "Bad Gateway")])
+def test_an_error_page_that_is_no_json_object_shows_its_status(page):
+    assert openai_message(page) == "OpenAI's Costs API answered 502: Bad Gateway"
+
+
+def test_prices_with_no_end_of_pages_are_not_read_forever():
+    endless = Page({"data": [], "has_more": True, "next_page": "again"})
+    with patch("bratan_ai.costs.get_openai", lambda *args, **kwargs: endless), \
+            pytest.raises(CostsError, match="more pages than expected"):
+        costs.check_key(ADMIN_KEY)
+
+
+def test_searches_are_counted_by_day():
+    day = 1_796_000_000 // 86_400 * 86_400
+    page = Page({"data": [{"start_time": day, "results": [
+        {"num_requests": 3}, {"num_requests": 2}, {"num_requests": None}]}]})
+    with patch("bratan_ai.costs.get_openai", lambda *args, **kwargs: page):
+        assert costs.fetch_search_counts(ADMIN_KEY, datetime.fromtimestamp(day, UTC)) == {
+            datetime.fromtimestamp(day, UTC).date().isoformat(): 5}
+
+
+def test_a_charge_for_an_unknown_kind_of_token_prices_nothing():
+    unknown = charge("gpt-6-luna, dreams", "gpt-6-luna", "dreams", 10, 1)
+    assert prices_from([("2026-12-14", unknown)]) == []
+
+
+@pytest.mark.parametrize(("counts", "result", "error"), [
+    ({"2026-12-14": 4}, {"calls"}, None),
+    (requests.ConnectionError("offline"), set(), None),
+    ({"2026-12-14": "four"}, set(), "OpenAI returned invalid price data; cached rates kept."),
+])
+def test_a_search_fee_without_a_count_takes_it_from_the_usage_api(tmp_path, counts, result, error):
+    store = Store(tmp_path)
+    store.replace_admin_key(ADMIN_KEY)
+    fee = {"line_item": "web search tool calls", "amount": {"value": 0.04}}
+    read = Mock(side_effect=counts) if isinstance(counts, Exception) else Mock(return_value=counts)
+    with patch("bratan_ai.costs.fetch_costs", lambda key, start: [("2026-12-14", fee)]), \
+            patch("bratan_ai.costs.fetch_search_counts", read):
+        asyncio.run(Costs(store).refresh())
+    status = store.prices()
+    assert {row["kind"] for row in status["prices"]} == result and status["error"] == error
+
+
+def test_a_hold_grows_only_while_its_call_is_open(tmp_path):
+    store = Store(tmp_path)
+    receipt = store.reserve(1_000)
+    for amount in (5_000, 2_000):  # A smaller hold does not shrink it.
+        store.grow_reservation(receipt, amount)
+        assert store.usage()["daily"] == 5_000
+    with pytest.raises(AppError, match="no longer available"):
+        store.grow_reservation(receipt + 1, 6_000)
+
+
+def test_nothing_measured_and_nothing_asked_has_no_price(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    store = Store(tmp_path)
+    price(store)
+    assert store.rate_rows("openai", "text", "") == []
+    assert store.quote("openai", "text", "gpt-6-luna", {"input": 100, "output": 0})[0] == 10
+    assert store.settle_usage(7, "gpt-6-luna", {"input": 100}) is None
+    with pytest.raises(AppError, match="Add an OpenAI API key"):
+        store.require_key()

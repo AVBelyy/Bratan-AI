@@ -574,3 +574,125 @@ def test_paired_voice_session_confirms_setup_on_next_utterance(tmp_path):
             assert len(judge.plans) == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("tool", "arguments", "refusal"), [
+    ("find_home_setup", {"kind": "floor"}, "Choose device, room or label"),
+    ("find_home_setup", {"kind": "device", "query": " "}, "nonempty name"),
+    ("find_home_setup", {"kind": "device", "offset": -1}, "nonnegative page offset"),
+    ("update_device_setup", {"device": "fixture-camera"}, "Choose a new device name"),
+    ("update_device_setup", {"device": AUTOMATION, "new_name": "Shades"}, "no registered"),
+    ("update_room_setup", {"operation": "delete", "room": "зал"}, "Create a named room"),
+    ("inspect_automation", {"operation": "trace", "automation": AUTOMATION, "trace_id": "?"},
+     "Use a trace ID"),
+    ("inspect_automation", {"operation": "config", "automation": AUTOMATION, "trace_id": TRACE},
+     "only when reading a particular run"),
+    ("inspect_automation", {"operation": "config"}, "Choose an automation")])
+def test_setup_refuses_what_it_cannot_do(tmp_path, tool, arguments, refusal):
+    home = HomeFixture()
+    with pytest.raises(AppError, match=refusal):
+        asyncio.run(tools_for(home, tmp_path).run(tool, arguments))
+    assert not home.setup_mcp.writes
+
+
+def test_a_long_automation_is_not_shown_whole(tmp_path):
+    home = HomeFixture()
+    home.setup_mcp.call = AsyncMock(return_value={
+        "entity_id": AUTOMATION, "config": {"action": ["wait"] * 9000}})
+    answer = asyncio.run(tools_for(home, tmp_path).run(
+        "inspect_automation", {"operation": "config", "automation": AUTOMATION}))
+    assert answer["status"] == "needs_narrowing"
+
+
+@pytest.mark.parametrize(("name", "answer", "reason"), [
+    ("config__update_device_settings", {"result": "done"}, "unexpected setup settings"),
+    ("config__update_device_settings", {"result": {"device_id": "other"}}, "target ID"),
+    ("config__update_device_settings", {"result": {"device_id": "fixture-lamp"}},
+     "did not confirm the requested settings")])
+def test_a_change_home_assistant_does_not_confirm_is_unverified(tmp_path, name, answer, reason):
+    home = HomeFixture()
+    native = home.setup_mcp.call
+
+    async def call(tool, arguments):
+        return answer if tool == name else await native(tool, arguments)
+
+    home.setup_mcp.call = call
+    outcome = asyncio.run(tools_for(home, tmp_path).run(
+        "update_device_setup", {"device": "fixture-lamp", "new_name": "Desk lamp"}))
+    assert outcome["status"] == "unverified" and reason in outcome["reason"]
+
+
+def test_settings_home_assistant_does_not_give_stop_the_change(tmp_path):
+    home = HomeFixture()
+    home.setup_mcp.call = AsyncMock(return_value={"result": None})
+    with pytest.raises(AppError, match="unexpected setup settings"):
+        asyncio.run(tools_for(home, tmp_path).run(
+            "update_device_setup", {"device": "fixture-lamp", "new_name": "Desk lamp"}))
+
+
+def test_a_setup_change_needs_a_request_and_outlives_an_interrupted_reply(tmp_path):
+    async def scenario():
+        home, change = HomeFixture(), {"device": "fixture-lamp", "new_name": "Desk lamp"}
+        tools = tools_for(home, tmp_path)
+        tools.consent = None
+        with pytest.raises(AppError, match="requires an explicit request"):
+            await tools.run("update_device_setup", change)
+
+        native, started, release = home.setup_mcp.call, asyncio.Event(), asyncio.Event()
+
+        async def call(tool, arguments):
+            if tool in ADMIN_WRITES:
+                started.set()
+                await release.wait()
+            return await native(tool, arguments)
+
+        home.setup_mcp.call = call
+        reply_task = asyncio.create_task(
+            tools_for(home, tmp_path).run("update_device_setup", change))
+        await started.wait()
+        reply_task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await reply_task
+        assert home._devices["fixture-lamp"]["name_by_user"] == "Desk lamp"
+
+    asyncio.run(scenario())
+
+
+def test_a_speakers_confirmation_can_end_while_the_change_is_checked(tmp_path):
+    async def scenario():
+        home, store = HomeFixture(), Store(tmp_path)
+        args = {"device": "глазок", "room": "зал"}
+        first = HomeTools(home, store, HOUSEHOLD, household_setup=True, request_text="Да")
+        first.consent = ConsentEvaluator(Judge(), first.user, first.request_text)
+        await first.run("update_device_setup", args)
+        pending = first.next_setup_confirmation
+        second = HomeTools(home, store, HOUSEHOLD, household_setup=True, request_text="Да")
+        second.pending_setup = pending
+        second.consent = ConsentEvaluator(Judge(during_check=lambda: setattr(
+            pending, "expires", time.monotonic() - 1)), second.user, second.request_text)
+        with pytest.raises(AppError, match="confirmation expired or changed"):
+            await second.run("update_device_setup", args)
+        with pytest.raises(AppError, match="confirmation expired or changed"):
+            pending.claim("update_room_setup", pending.change, "request")
+        assert not home.setup_mcp.writes
+
+    asyncio.run(scenario())
+
+
+def test_a_tool_disabled_while_the_home_is_read_again_changes_nothing(tmp_path):
+    async def scenario():
+        home = HomeFixture()
+        tools = tools_for(home, tmp_path, knowledge=Knowledge(Store(tmp_path)))
+
+        async def refresh(*, force=False):
+            if home.setup_lock.locked():  # The last check before the write.
+                tools.knowledge.set_tool("update_device_setup", False)
+
+        home.refresh = refresh
+        with pytest.raises(AppError, match="no longer enabled"):
+            await tools.run("update_device_setup", {"device": "глазок", "room": "зал"})
+        assert not home.setup_mcp.writes
+
+    asyncio.run(scenario())

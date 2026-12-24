@@ -1,4 +1,6 @@
 -r requirements.in
 pytest
+pytest-cov
+pytest-xdist
 # The pre-push hook and CI must agree, and a new release can bring new rules.
 ruff==0.17.8

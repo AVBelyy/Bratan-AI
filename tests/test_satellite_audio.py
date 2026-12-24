@@ -136,11 +136,14 @@ class StreamingAudioTest(unittest.IsolatedAsyncioTestCase):
             stream += encoder.encode(pcm[start:start + 777])
         stream += encoder.encode(b"", final=True)
         self.assertEqual(decode_flac(stream), (24_000, 1, pcm))
-        stereo = audio.FlacEncoder(48_000, 2)
-        body = stereo.header() + stereo.encode(pcm[:600], final=True)
-        rate, channels, decoded = decode_flac(body)
-        self.assertEqual((rate, channels), (48_000, 2))
-        self.assertEqual(decoded[:4], pcm[:2] * 2)
+        for size in (400, 600):  # Up to 256 samples, and more: their count is coded differently.
+            stereo = audio.FlacEncoder(48_000, 2)
+            body = stereo.header() + stereo.encode(pcm[:size], final=True)
+            rate, channels, decoded = decode_flac(body)
+            self.assertEqual((rate, channels), (48_000, 2))
+            self.assertEqual(decoded[:4], pcm[:2] * 2)
+        with self.assertRaises(ValueError):
+            audio.FlacEncoder(48_000, 3)
 
     def test_frame_numbers_use_multi_byte_coding(self):
         self.assertEqual(audio._coded_number(0x7F), b"\x7f")

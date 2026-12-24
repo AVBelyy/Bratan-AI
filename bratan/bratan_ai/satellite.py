@@ -480,12 +480,7 @@ class Satellites:
             "yes" if wake.clip is not None else "missing" if wake.clip_expected else "none",
             result.scores() if result is not None else f"peak={wake.peak}",
             ",".join(outcome["outcomes"]) or outcome["reason"] if outcome else "none")
-        if self.clips is None:
-            return
-        try:
-            if not app.store.settings()["save_wake_clips"]:
-                return
-        except (AttributeError, KeyError, OSError):
+        if self.clips is None or not app.store.settings()["save_wake_clips"]:
             return
         record = {
             "version": 2, "call": call_id, "speaker": speaker_entity, "word": wake.word,

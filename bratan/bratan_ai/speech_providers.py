@@ -34,7 +34,7 @@ from .speech import (
     speech_parts,
 )
 from .store import CALL_HOLD
-from .streaming import LiveTranscriber, Resampler
+from .streaming import LiveTranscriber
 
 ELEVEN_SOCKET = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
 INWORLD_SOCKET = "wss://api.inworld.ai/tts/v1/voice:streamBidirectional"
@@ -153,15 +153,14 @@ class ProviderHealth:
 class ElevenTranscriber:
     """One manual-commit STT connection per call; never commit an abandoned buffer twice."""
 
-    def __init__(self, store, key, mark, *, model, tariff=None, snapshot=None, rate=16000,
+    def __init__(self, store, key, mark, *, model, tariff=None, snapshot=None,
                  health=None, context=""):
         self.store, self.key, self.mark, self.health = store, key, mark, health
         self.context = context  # Goes with the stream's first audio; ElevenLabs takes it once.
-        self.model, self.rate = model, rate
+        self.model = model
         self.snapshot = tariff_snapshot(store, "elevenlabs", "stt", model, tariff, snapshot)
         self.tariff = self.snapshot["micro_usd"] * 3600 if self.snapshot else None
         self.socket = self.reader = self.failure = self.receipt = self.pending = None
-        self.resampler = Resampler(rate, ELEVEN_RATE) if rate != ELEVEN_RATE else None
         self.buffer = bytearray()
         self.streamed_bytes = 0
         self.backlog = 0  # Bytes of this request sent faster than real time.
@@ -290,16 +289,12 @@ class ElevenTranscriber:
         self.streamed_bytes = self.backlog = 0
         self.first_partial = False
         self.started, self.commit_at = monotonic(), None
-        if self.resampler is not None:
-            self.resampler = Resampler(self.rate, ELEVEN_RATE)
         # Hold enough for the bounded utterance (25s plus lead-in and tentative pause).
         self.receipt = self.store.reserve(
             max(CALL_HOLD, priced(self.snapshot, 42) or 0), billing="transcription-reserved",
             provider="elevenlabs", model=self.model)
 
     async def send(self, pcm, *, commit=False):
-        if not self.available:
-            return
         event = {"message_type": "input_audio_chunk",
                  "audio_base_64": base64.b64encode(pcm).decode("ascii"),
                  "sample_rate": ELEVEN_RATE, "commit": commit}
@@ -316,7 +311,7 @@ class ElevenTranscriber:
     async def append(self, pcm):
         if not self.available or not pcm:
             return
-        self.buffer.extend(self.resampler.convert(pcm) if self.resampler else pcm)
+        self.buffer.extend(pcm)
         while len(self.buffer) >= ELEVEN_CHUNK and self.available:
             size = min(len(self.buffer) - len(self.buffer) % ELEVEN_CHUNK, ELEVEN_BURST)
             chunk = bytes(self.buffer[:size])
@@ -715,13 +710,17 @@ class InworldNativeSpeech(InworldSpeech):
         # Count an uncertain send conservatively: it could have reached the provider.
         self.submitted = total
 
+    def check_open(self):
+        """Raise what ended the context, if it has ended."""
+        if self.reader is not None and self.reader.done():
+            self.reader.result()
+            raise AppError("Inworld speech context closed early.", 502)
+
     async def speak(self, script, emit):
         """Enqueue the exact filtered fragment; no inserted spaces or per-fragment flushes."""
         if not script:
             return 0
-        if self.reader is not None and self.reader.done():
-            self.reader.result()
-            raise AppError("Inworld speech context closed early.", 502)
+        self.check_open()
         text = str(script).translate(INWORLD_BRACKETS)
         if self.reader is None:
             # Inworld says nothing for text without a letter or digit, so a reply's start waits
@@ -751,10 +750,9 @@ class InworldNativeSpeech(InworldSpeech):
         pending = asyncio.create_task(queue.get())
         try:
             await asyncio.wait((pending, self.reader), return_when=asyncio.FIRST_COMPLETED)
-            if pending.done():
-                return pending.result()
-            self.reader.result()
-            raise AppError("Inworld speech context closed early.", 502)
+            if not pending.done():
+                self.check_open()
+            return await pending
         finally:
             if not pending.done():
                 pending.cancel()
@@ -797,9 +795,7 @@ class InworldNativeSpeech(InworldSpeech):
             # No spoken fragments (e.g. a stop command or empty response).
             await super().finish()
             return
-        if self.reader.done():
-            self.reader.result()
-            raise AppError("Inworld speech context closed early.", 502)
+        self.check_open()
         self.closing = True
         await self.send({"closeContext": {}})
         # Shield so interruption can still send cancelContext and drain usage acknowledgements.

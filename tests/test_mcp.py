@@ -4,7 +4,13 @@ import json
 
 import pytest
 from bratan_ai.errors import AppError
-from bratan_ai.mcp import MAX_BYTES, ReadOnlyMCPClient
+from bratan_ai.mcp import (
+    MAX_BYTES,
+    HomeContextMCP,
+    HomeSetupMCP,
+    ReadOnlyMCPClient,
+    SetupMCPClient,
+)
 from bratan_ai.provider import OpenAIProvider
 from bratan_ai.store import Store
 
@@ -166,3 +172,91 @@ def test_model_adapter_uses_only_explicit_native_definitions(tmp_path, monkeypat
     assert captured[0]["tools"] == [native]
     assert captured[1]["tools"] == []
     assert provider.store.usage()["unsettled"] == 0
+
+
+def server(*pages, answer=None, version="2025-03-26"):
+    """Home Assistant's MCP server: its catalog page by page, and what each tool answers."""
+    listed = iter(pages)
+    return Session(lambda body: {
+        "initialize": lambda: {"protocolVersion": version},
+        "notifications/initialized": lambda: Response(b"", 202),
+        "tools/list": lambda: next(listed),
+    }.get(body["method"], lambda: answer)())
+
+
+@pytest.mark.parametrize(("pages", "refusal"), [
+    ([{"tools": {}}], "Invalid MCP tool catalog"), ([{"tools": ["read"]}], "tool definition"),
+    ([{"tools": [READ, READ]}], "duplicate"),
+    ([{"tools": [{**READ, "name": str(n)} for n in range(513)]}], "catalog exceeds its budget"),
+    ([{"tools": [], "nextCursor": str(page)} for page in range(8)], "pagination exceeded")])
+def test_a_catalog_that_breaks_the_protocol_is_refused(pages, refusal):
+    with pytest.raises(AppError, match=refusal):
+        ReadOnlyMCPClient("fixture", session=server(*pages)).discover()
+
+
+def test_a_client_keeps_to_the_protocol_and_its_deadline():
+    session = server({"tools": []}, version="1999-01-01")
+    client = ReadOnlyMCPClient("fixture", session=session)
+    with pytest.raises(AppError, match="Unsupported MCP protocol version"):
+        client.initialize()
+    with pytest.raises(AppError, match="Unsupported MCP method"):
+        client.rpc("resources/list")
+    with pytest.raises(AppError, match="explicit read-only annotation"):
+        client.call_readonly(READ["name"])
+    session.handler = lambda _: []
+    with pytest.raises(AppError, match="Invalid MCP result"):
+        client.rpc("tools/list")
+
+    def late(_):
+        client.deadline = 0
+        return {}
+
+    session.handler = late
+    for _ in range(2):  # While the answer arrives, then before the next request.
+        with pytest.raises(AppError, match="deadline exceeded"):
+            client.rpc("tools/list")
+    with pytest.raises(AppError, match="Invalid Home Assistant setup arguments"):
+        SetupMCPClient("fixture", session=session).rpc("tools/call", {"name": "any"})
+
+
+SETTINGS = {"name": "config__get_area_settings", "annotations": {"readOnlyHint": True},
+            "inputSchema": {"properties": {"area_id": {}}}}
+
+
+@pytest.mark.parametrize(("answer", "status"), [
+    ({"isError": True}, 409), ({"content": []}, 502),
+    ({"content": [{"type": "text", "text": "[]"}]}, 502),
+    ({"content": [{"type": "text", "text": '{"result": 1}'}]}, 200)])
+def test_setup_takes_only_a_whole_answer(answer, status):
+    setup = HomeSetupMCP("fixture")
+    setup.http = server({"tools": [SETTINGS]}, answer=answer)
+    call = setup.call(SETTINGS["name"], {"area_id": "study"})
+    if status == 200:
+        assert asyncio.run(call) == {"result": 1}
+    else:
+        with pytest.raises(AppError) as refused:
+            asyncio.run(call)
+        assert refused.value.status == status
+
+
+CONTEXT = {"name": "homeassistant__GetLiveContext", "annotations": {"readOnlyHint": True},
+           "inputSchema": {"properties": {"area": {}}}}
+
+
+@pytest.mark.parametrize(("tool", "filters", "answer", "status", "state"), [
+    (CONTEXT, {"area": "Study"}, {"content": ["on"]}, 200, "available"),
+    (CONTEXT, {"area": "Study"}, {"isError": True}, 404, "available"),
+    (CONTEXT, {"floor": "1"}, {}, 503, "unavailable"),
+    ({**CONTEXT, "annotations": {}}, {}, {}, 503, "unavailable")])
+def test_the_homes_live_context_is_read_when_home_assistant_offers_it(
+        tool, filters, answer, status, state):
+    context = HomeContextMCP("fixture")
+    context.http = server({"tools": [tool]}, answer=answer)
+    if status == 200:
+        for _ in range(2):  # The second read knows the catalog.
+            assert asyncio.run(context.read(filters))["context"] == ["on"]
+    else:
+        with pytest.raises(AppError) as refused:
+            asyncio.run(context.read(filters))
+        assert refused.value.status == status
+    assert context.state == state

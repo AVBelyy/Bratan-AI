@@ -3,7 +3,6 @@
 import asyncio
 import base64
 import json
-import sys
 from array import array
 from time import monotonic
 
@@ -54,8 +53,6 @@ class Resampler:
     def convert(self, pcm: bytes) -> bytes:
         samples = array("h")
         samples.frombytes(pcm)
-        if sys.byteorder != "little":
-            samples.byteswap()
         if not samples:
             return b""
         if self.previous is None:
@@ -70,8 +67,6 @@ class Resampler:
             position += step
         self.position = position - limit
         self.previous = data[limit]
-        if sys.byteorder != "little":
-            out.byteswap()
         return out.tobytes()
 
 
@@ -158,8 +153,9 @@ class LiveTranscriber:
                     if not future.done():
                         future.set_result(transcript)
                 elif kind == "conversation.item.input_audio_transcription.failed":
-                    future = self.transcripts.get(event.get("item_id"))
-                    if future and not future.done():
+                    future = self.transcripts.setdefault(
+                        event.get("item_id"), asyncio.get_running_loop().create_future())
+                    if not future.done():
                         future.set_exception(AppError("The live transcription failed.", 502))
                         future.exception()
                 elif kind == "error":

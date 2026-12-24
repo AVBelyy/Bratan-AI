@@ -1,18 +1,36 @@
 """Historical calculations, resource admission and corrections preserve their evidence."""
 
 import asyncio
+import io
 import json
+import resource
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from bratan_ai.assistant import HomeTools, entity_handle, reply
 from bratan_ai.entities import Entity
 from bratan_ai.errors import AppError
-from bratan_ai.history import ComputeWorker, HistoryAnalysis, resolve_period
-from bratan_ai.history_compute import AnalysisError, compute
+from bratan_ai.history import (
+    ComputeWorker,
+    HistoryAnalysis,
+    resolve_period,
+    validate_request,
+)
+from bratan_ai.history_compute import (
+    FRAME,
+    AnalysisError,
+    answer,
+    bounds,
+    compute,
+    matches,
+    number,
+    serve,
+    timestamp,
+    transform,
+)
 from bratan_ai.home import HomeAssistant, HomeBase
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.knowledge import Knowledge
@@ -25,6 +43,15 @@ from bratan_ai.web import create_app
 from test_voice import spoken_turn
 
 FIRST = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def calculate_here(monkeypatch):
+    """Calculations run in this process: `monkeypatch.undo()` gives them their own again."""
+    async def run(self, body):
+        return answer(body)
+
+    monkeypatch.setattr(ComputeWorker, "run", run)
 
 
 def interval(days=10):
@@ -807,6 +834,8 @@ def test_all_available_adapter_preserves_the_requested_as_of_cutoff():
 
 
 def test_cancelling_a_calculation_kills_and_reaps_its_worker(tmp_path, monkeypatch):
+    monkeypatch.undo()
+
     async def scenario():
         entered = asyncio.Event()
 
@@ -835,6 +864,8 @@ def test_cancelling_a_calculation_kills_and_reaps_its_worker(tmp_path, monkeypat
 
 
 def test_one_worker_process_serves_calculations_until_it_fails(tmp_path, monkeypatch):
+    monkeypatch.undo()
+
     async def scenario():
         worker = ComputeWorker()
         engine = HistoryAnalysis(Home(), None, "reader", None, worker=worker)
@@ -874,7 +905,9 @@ def test_one_worker_process_serves_calculations_until_it_fails(tmp_path, monkeyp
     asyncio.run(scenario())
 
 
-def test_the_app_ends_its_calculation_worker_when_it_stops(tmp_path):
+def test_the_app_ends_its_calculation_worker_when_it_stops(tmp_path, monkeypatch):
+    monkeypatch.undo()
+
     async def scenario():
         app = create_app(tmp_path, demo=True)
         async with app.router.lifespan_context(app):
@@ -1031,3 +1064,291 @@ def test_missing_compiled_extrema_can_fall_back_but_not_change_mean_semantics(tm
         assert home.analysis_segments.await_count == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("unit", "start", "end"), [
+    ("hour", "2026-12-09T11:00", "2026-12-09T12:00"),
+    ("week", "2026-11-30T00:00", "2026-12-07T00:00")])
+def test_the_hour_and_the_week_before_this_one(unit, start, end):
+    wednesday = datetime(2026, 12, 9, 12, 30, tzinfo=UTC)
+    resolved = resolve_period(
+        {"type": "calendar", "unit": unit, "offset": -1, "timezone": None}, "UTC", wednesday)
+    assert (resolved["start"][:16], resolved["end"][:16]) == (start, end)
+
+
+@pytest.mark.parametrize("period", [
+    {"type": "interval", "start": "yesterday", "end": None}, interval(0),
+    {"type": "calendar", "unit": "day", "offset": -1, "timezone": "Mars/Olympus"}])
+def test_a_period_that_is_none_is_refused(period):
+    with pytest.raises(AnalysisError, match="Use valid timezone-aware dates"):
+        resolve_period(period, "UTC")
+
+
+@pytest.mark.parametrize(("changes", "refusal"), [
+    ({"targets": []}, "one to four distinct"), ({"targets": ["e" * 6000]}, "too large"),
+    ({"allow_approximation": 1}, "boolean accuracy"),
+    ({"period": "today"}, "structured history operation"),
+    ({"period": {"type": "rolling"}}, "Use the fields defined"),
+    ({"period": {"type": "rolling", "hours": "1"}}, "Invalid value for history field hours"),
+    ({"period": {"type": "rolling", "hours": 0}}, "outside the allowed range"),
+    ({"period": {"type": "interval", "start": "x" * 161, "end": None}}, "short strings"),
+    ({"analysis": {"type": "aggregate", "metrics": []}}, "supported numeric metrics"),
+    ({"analysis": {"type": "aggregate", "metrics": ["last", "mean"]}}, "separately"),
+    ({"analysis": {"type": "duration", "predicate": {"op": "lt", "value": "on", "unit": None}}},
+     "eq and ne only"),
+    ({"transforms": ranking(1) * 5}, "at most eight")])
+def test_a_history_request_that_cannot_be_calculated_is_refused(changes, refusal):
+    with pytest.raises(AnalysisError, match=refusal):
+        validate_request({**query("e"), **changes}, {})
+
+
+def day(number, **fields):
+    """A row of the saved base result: one day of January."""
+    return {"target": "a", "name": "A", "unit": "°C",
+            "start": (FIRST + timedelta(days=number)).isoformat(),
+            "end": (FIRST + timedelta(days=number + 1)).isoformat(), "max": number, **fields}
+
+
+@pytest.mark.parametrize(("rows", "operation", "refusal"), [
+    ([day(1)], {"op": "difference", "column": "max", "as": "Max!"}, "short new numeric column"),
+    ([day(1, spread=1)], {"op": "difference", "column": "max", "as": "spread"}, "overwrite"),
+    ([day(1)], {"op": "sort", "by": "spread", "order": "ascending"}, "column is absent"),
+    ([day(1), day(2, unit="°F")],
+     {"op": "filter", "column": "max", "op_compare": "gt", "value": 1}, "comparable units"),
+    ([day(1, start=None)], {"op": "difference", "column": "max", "as": "step"}, "a time series"),
+    ([day(1)], {"op": "compare", "column": "max", "left": "a", "right": "b", "as": "gap"},
+     "two present targets"),
+    ([day(1)], {"op": "guess"}, "Unsupported history transformation")])
+def test_a_transformation_that_makes_no_sense_is_refused(rows, operation, refusal):
+    with pytest.raises(AnalysisError, match=refusal):
+        transform(rows, [operation])
+
+
+def test_a_difference_starts_again_after_a_gap():
+    rows = transform([day(1), day(2), day(4)],
+                     [{"op": "difference", "column": "max", "as": "step"}])
+    assert [row["step"] for row in rows] == [None, 1, None]
+
+
+@pytest.mark.parametrize(("state", "op", "value", "matched"), [
+    ("on", "eq", "on", True), ("21", "gte", 21, True), ("unknown", "lt", 40, None),
+    ("inf", "gt", 40, None)])
+def test_a_state_is_compared_as_the_predicate_asks(state, op, value, matched):
+    assert matches(state, {"op": op, "value": value}) == matched
+
+
+def test_buckets_numbers_and_moments_are_exact():
+    december = datetime(2026, 12, 9, 12, tzinfo=UTC).timestamp()
+    assert bounds(december, "month", "UTC") == (
+        datetime(2026, 12, 1, tzinfo=UTC).timestamp(), datetime(2027, 1, 1, tzinfo=UTC).timestamp())
+    with pytest.raises(AnalysisError, match="month bucket"):
+        bounds(december, "year", "UTC")
+    with pytest.raises(AnalysisError, match="invalid numeric value"):
+        number("5")
+    with pytest.raises(ValueError, match="must have a timezone"):
+        timestamp("2026-01-01T00:00:00")
+
+
+def calculation(kind, analysis, *records, transforms=(), approximate=False, days=2, targets=1):
+    """What the worker is given for the first days of January."""
+    return {
+        "kind": kind, "records": [
+            {"entity_id": "sensor.example_n0", "start": FIRST.timestamp() + first * 3600,
+             "end": FIRST.timestamp() + last * 3600, **fields} for first, last, fields in records],
+        "targets": [{"entity_id": f"sensor.example_n{index}", "handle": str(index), "name": "Meter",
+                     "unit": "°C"} for index in range(targets)],
+        "period": {**interval(days), "timezone": "UTC"},
+        "request": {"analysis": analysis, "transforms": list(transforms),
+                    "allow_approximation": approximate}}
+
+
+HIGHEST = {"type": "aggregate", "metrics": ["max"]}
+DAILY = {"type": "series", "bucket": "day", "metrics": ["max"]}
+
+
+@pytest.mark.parametrize(("payload", "refusal"), [
+    (calculation("statistics", HIGHEST, targets=5), "exceeds its record budget"),
+    (calculation("statistics", DAILY, days=9), "Too many output buckets"),
+    (calculation("statistics", HIGHEST, (0, 2, {"max": 1}), (1, 3, {"max": 2})), "overlap"),
+    (calculation("statistics", HIGHEST, (47, 49, {"max": 1})), "Requested boundaries cut")])
+def test_a_calculation_with_unusable_sources_is_refused(monkeypatch, payload, refusal):
+    monkeypatch.setattr("bratan_ai.history_compute.MAX_ROWS", 8)
+    assert refusal in json.loads(answer(json.dumps(payload).encode()))["reason"]
+
+
+def test_a_result_too_large_to_send_is_refused(monkeypatch):
+    monkeypatch.setattr("bratan_ai.history_compute.MAX_BYTES", 10)
+    payload = calculation("statistics", HIGHEST, (0, 48, {"max": 7}))
+    assert "byte limit" in json.loads(answer(json.dumps(payload).encode()))["reason"]
+
+
+def test_a_calculation_uses_only_what_lies_in_the_period():
+    cut = compute(calculation("statistics", HIGHEST, (47, 49, {"max": 7}), (50, 51, {"max": 9}),
+                              approximate=True))
+    assert cut["approximate"] and cut["rows"][0]["max"] == 7
+    endless = compute(calculation("segments", HIGHEST, (0, 1, {"state": "inf"})))
+    assert endless["rows"][0]["max"] is None
+    changes = compute(calculation(
+        "segments", {"type": "transitions", "from_state": None, "to_state": None}))
+    assert changes["rows"][0]["count"] is None
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("hard", [resource.RLIM_INFINITY, 1])
+def test_the_worker_answers_each_calculation_within_its_limits(monkeypatch, platform, hard):
+    def framed(body):
+        return len(body).to_bytes(FRAME, "big") + body
+
+    asked = [json.dumps(calculation("statistics", HIGHEST, (0, 48, {"max": 7}))).encode(), b"{"]
+    stdin = io.BytesIO(b"".join(map(framed, asked)) + (2**30).to_bytes(FRAME, "big") + b"rest")
+    stdout, limits = io.BytesIO(), []
+    monkeypatch.setattr("bratan_ai.history_compute.sys", SimpleNamespace(
+        platform=platform, stdin=SimpleNamespace(buffer=stdin),
+        stdout=SimpleNamespace(buffer=stdout)))
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (0, hard))
+    monkeypatch.setattr(resource, "setrlimit", lambda *limit: limits.append(limit))
+    serve()
+    assert stdout.getvalue() == b"".join(framed(answer(body)) for body in asked)
+    assert stdin.read() == b"rest"  # One too large ends the worker.
+    kinds = [kind for kind, _ in limits]
+    assert kinds == [resource.RLIMIT_AS] * (platform == "linux") + [resource.RLIMIT_CPU] * 2
+    if hard == 1:
+        assert limits[-1][1] == (1, 1)
+
+
+async def analyzed(tmp_path, home=None, engine=None, **request):
+    """The answer to one query about the first thermometer."""
+    home, journal, thread, handles = setup(tmp_path, home=home)
+    engine = engine or HistoryAnalysis(home, journal, "reader", thread)
+    return await engine.analyze(query(next(iter(handles)), **request), handles)
+
+
+def segment(first, last, state="21"):
+    return {"start": (FIRST + timedelta(minutes=first)).isoformat(),
+            "end": (FIRST + timedelta(minutes=last)).isoformat(), "state": state}
+
+
+def minutes(first, last):
+    return {"type": "interval", "start": segment(first, last)["start"],
+            "end": segment(first, last)["end"]}
+
+
+THERMOMETER = "sensor.example_temperature"
+
+
+@pytest.mark.parametrize(("request_changes", "home_changes", "refusal"), [
+    ({"period": {"type": "all_available"}}, {}, "Give an explicit period"),
+    ({"period": minutes(30, 90), "analysis": {"type": "series", "bucket": "hour",
+                                             "metrics": ["change"]}}, {}, "hour-aligned dates"),
+    ({"period": minutes(30, 150), "analysis": HIGHEST},
+     {"unit": "°F", "segments": [segment(30, 60)]}, "Boundary history and statistics use"),
+    ({"analysis": HIGHEST}, {"unit": "°F", "segments": [segment(30, 60)]},
+     "Recent history and statistics have"),
+    ({}, {"rows": [{"entity_id": "sensor.example_unrelated", "start": 0, "end": 3_600_000}]},
+     "unrelated entity"),
+    ({}, {"rows": []}, "No applicable records"),
+    ({"analysis": {"type": "transitions", "from_state": None, "to_state": None}},
+     {"segments": [segment(0, 1)] * 1002}, "bounded source limit"),
+    ({"analysis": {"type": "transitions", "from_state": None, "to_state": None}},
+     {"segments": [segment(0, 2), segment(1, 3)]}, "overlapping raw history"),
+])
+def test_history_that_cannot_answer_says_why(tmp_path, request_changes, home_changes, refusal):
+    home = Home()
+    plain = home.statistics
+
+    async def statistics(*arguments, **options):
+        found = await plain(*arguments, **options)
+        if "rows" in home_changes:
+            found["rows"] = home_changes["rows"]
+        for row in found["metadata"]:
+            row["unit"] = home_changes.get("unit", row["unit"])
+        return found
+
+    home.analysis_statistics.side_effect = statistics
+    home.analysis_segments.return_value = {THERMOMETER: home_changes.get("segments", [])}
+    result = asyncio.run(analyzed(tmp_path, home, **request_changes))
+    assert result["status"] in ("needs_narrowing", "insufficient_data")
+    assert refusal in result["reason"]
+
+
+@pytest.mark.parametrize(("period", "highest"), [(minutes(10, 20), 21), (interval(1), 31)])
+def test_what_statistics_do_not_hold_yet_comes_from_raw_history(tmp_path, period, highest):
+    home = Home()
+    home.analysis_segments.return_value = {THERMOMETER: [
+        segment(0, 5, "unavailable"), segment(10, 20, "21"), segment(1390, 1440, "31")]}
+    result = asyncio.run(analyzed(tmp_path, home, period=period, analysis=HIGHEST))
+    assert result["status"] == "ok" and result["rows"][0]["max"] == highest
+
+
+@pytest.mark.parametrize(("limit", "value", "refusal"), [
+    ("fetches", 12, "query budget is exhausted"), ("MAX_BYTES", 100, "record or byte budget")])
+def test_a_history_query_keeps_to_its_budget(tmp_path, monkeypatch, limit, value, refusal):
+    home, journal, thread, _ = setup(tmp_path)
+    engine = HistoryAnalysis(home, journal, "reader", thread)
+    if limit == "fetches":
+        engine.fetches = value
+    else:
+        monkeypatch.setattr("bratan_ai.history.MAX_BYTES", value)
+    result = asyncio.run(analyzed(tmp_path / "other", engine=engine))
+    assert refusal in result["reason"]
+    with pytest.raises(AnalysisError, match="local byte budget"):
+        monkeypatch.setattr("bratan_ai.history.MAX_BYTES", 1)
+        asyncio.run(engine.calculate({}))
+
+
+def test_an_approximate_result_does_not_answer_an_exact_question(tmp_path):
+    async def scenario():
+        home, _, _, handles = setup(tmp_path)
+        engine = HistoryAnalysis(home, None, "reader", None)
+        rough = await engine.analyze(query(
+            next(iter(handles)), period=minutes(30, 150), allow_approximation=True), handles)
+        assert rough["status"] == "ok", rough
+        exact = await engine.analyze(
+            follow(rough["result_ref"], allow_approximation=False), handles)
+        assert not exact["execution"]["cache_hit"]
+        for arguments in ({"result_ref": rough["result_ref"], "offset": -1}, {"result_ref": 7}):
+            with pytest.raises(AppError):
+                engine.read(arguments)
+        home.analysis_statistics.side_effect = AppError("Not allowed.", 403)
+        with pytest.raises(AppError, match="Not allowed"):
+            await engine.analyze(query(next(iter(handles))), handles)
+
+    asyncio.run(scenario())
+
+
+def test_a_live_session_keeps_only_recent_results():
+    engine = HistoryAnalysis(Home(), None, "reader", None)
+    first = engine.save({}, {"rows": "x" * 7_000_000})
+    second = engine.save({}, {"rows": "x" * 7_000_000})
+    assert engine.memory[first] == ({}, None) and engine.memory[second][1]
+    for _ in range(40):
+        engine.save({}, None)
+    assert len(engine.memory) == 40 and first not in engine.memory
+
+
+@pytest.mark.parametrize("closing", [False, True])
+def test_a_worker_that_answers_too_much_or_does_not_end_is_killed(monkeypatch, closing):
+    monkeypatch.undo()
+
+    async def scenario():
+        ended = asyncio.Event()
+        process = SimpleNamespace(
+            returncode=None, kill=ended.set, wait=ended.wait,
+            stdin=SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock()),
+            stdout=SimpleNamespace(readexactly=AsyncMock(return_value=b"\xff" * FRAME)))
+        worker = ComputeWorker(0.01)
+        worker.process = process
+        if closing:
+            await worker.close()
+        else:
+            with pytest.raises(AnalysisError, match="exceeds its byte limit"):
+                await worker.run(b"{}")
+        assert ended.is_set() and worker.process is None
+
+    asyncio.run(scenario())
+
+
+def test_a_result_that_was_never_saved_cannot_be_read(tmp_path):
+    tools = HomeTools(Home(), Store(tmp_path), "reader")
+    with pytest.raises(AppError):
+        asyncio.run(tools.read_history_result({"result_id": "gone"}))

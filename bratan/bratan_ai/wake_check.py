@@ -25,7 +25,6 @@ import logging
 import lzma
 import os
 import re
-import sys
 import wave
 import zipfile
 from array import array
@@ -61,8 +60,6 @@ MAX_SOUND_WINDOW_MS = 4000
 def samples(pcm: bytes) -> array:
     values = array("h")
     values.frombytes(pcm[:len(pcm) // 2 * 2])
-    if sys.byteorder != "little":
-        values.byteswap()
     return values
 
 
@@ -582,8 +579,6 @@ class WakeClips:
                     first.extend([0] * (len(second) - len(first)))
                     both = array("h", bytes(4 * len(first)))
                     both[0::2], both[1::2] = first, second
-                    if sys.byteorder != "little":
-                        both.byteswap()
                     output.writeframes(both.tobytes())
             (self.directory / f"{name}.wav.xz").write_bytes(lzma.compress(wav.getvalue(), preset=6))
             audio = {"file": f"{name}.wav.xz", "rate": MIC_RATE,

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 from contextlib import asynccontextmanager
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -12,6 +13,7 @@ from bratan_ai.errors import AppError
 from bratan_ai.journal import Journal
 from bratan_ai.options import Options
 from bratan_ai.reply_speech import ReplySpeech
+from bratan_ai.speech import Notice
 from bratan_ai.speech_providers import (
     BLOCK_SECONDS,
     ElevenTranscriber,
@@ -22,14 +24,17 @@ from bratan_ai.speech_providers import (
     check_eleven,
     check_inworld,
     eleven_context,
+    eleven_replay,
     eleven_request_timeout,
+    inworld_voices,
     speech_route,
 )
 from bratan_ai.store import SpendingTab, Store, charged_to
+from bratan_ai.streaming import LiveTranscriber
 from bratan_ai.voice_session import Aside, Speculation
 from test_streaming import Socket, connected
 from websockets.datastructures import Headers
-from websockets.exceptions import ConnectionClosedOK, InvalidStatus
+from websockets.exceptions import ConnectionClosedOK, InvalidStatus, WebSocketException
 from websockets.frames import Close
 from websockets.http11 import Response
 
@@ -352,49 +357,78 @@ def test_native_async_failure_wakes_waiting_consumer(tmp_path):
     asyncio.run(scenario())
 
 
-def reply_speech(native, stream=None, fallback=None):
-    """A reply's speech whose voice and OpenAI fallback open these streams."""
-    def voice(provider, stream, native):
-        return SimpleNamespace(
-            provider=provider, model="fixture", native=native, literal=native, fallback=True,
-            open_limit=1, blocked=lambda: None, stream=lambda mark: stream)
+def call_with(native, stream, openai, **options):
+    """A call whose voice and OpenAI fallback open these streams."""
+    def voice(provider, stream, native, **options):
+        def opened(mark):
+            stream.mark = mark
+            return stream
 
+        return SimpleNamespace(**{
+            "provider": provider, "model": "fixture", "native": native, "literal": native,
+            "fallback": True, "open_limit": 1, "blocked": lambda: None, "stream": opened,
+            **options})
+
+    return SimpleNamespace(
+        household=False, options=SimpleNamespace(reply_speech_seconds=10),
+        voice=voice("inworld" if native else "openai", stream, native, **options),
+        openai_voice=voice("openai", openai, False))
+
+
+def reply_speech(native, stream=None, fallback=None):
+    """A reply's speech over open connections."""
     async def next_segment(queue):
         return await queue.get()
 
     stream = stream or SimpleNamespace(speak=AsyncMock(), finish=AsyncMock())
     stream.open, stream.close, stream.next_segment = AsyncMock(), AsyncMock(), next_segment
-    return ReplySpeech(SimpleNamespace(
-        household=False, options=SimpleNamespace(reply_speech_seconds=10),
-        voice=voice("inworld" if native else "openai", stream, native),
-        openai_voice=voice("openai", fallback, False)), Mock())
+    return ReplySpeech(call_with(native, stream, fallback), Mock())
 
 
-def test_native_fallback_retains_all_fragments_after_end_of_text():
+class Voiced:
+    """A speech connection that opens after some seconds, or fails then."""
+
+    def __init__(self, opens=0, error=None):
+        self.opens, self.error, self.said, self.closed = opens, error, [], False
+
+    async def open(self):
+        self.mark("tts_connect_start")
+        await asyncio.sleep(self.opens)
+        if self.error:
+            raise self.error
+
+    async def speak(self, script, emit):
+        self.said.append(script)
+        await emit(b"ab")
+
+    async def finish(self):
+        pass
+
+    async def close(self):
+        self.closed = True
+
+
+FAILED = AppError("failed", 502)
+NOTICE = Notice("The request timed out.", "Привет")
+
+
+@pytest.mark.parametrize(("parts", "stream", "said"), [
+    (["Да, ", "свет ", "выключен."], {"finish": AsyncMock(side_effect=FAILED)},
+     ["Да, свет выключен."]),  # Every fragment, in sentences again.
+    (["Да, свет ", NOTICE], {"speak": AsyncMock(side_effect=FAILED)}, ["Да, свет", NOTICE]),
+    (["Да, свет ", NOTICE], {}, [NOTICE]),  # Inworld would say it in the wrong language.
+], ids=["the end fails", "the start fails", "a notice"])
+def test_openai_says_what_a_native_provider_left_unsaid(parts, stream, said):
     async def scenario():
-        retried = []
-
-        class Retry:
-            async def open(self):
-                pass
-
-            async def speak(self, script, emit):
-                retried.append(script)
-                return 0
-
-            async def close(self):
-                pass
-
+        openai = Voiced()
         speech = reply_speech(True, SimpleNamespace(
-            speak=AsyncMock(), finish=AsyncMock(side_effect=AppError("failed", 502))), Retry())
+            **{"speak": AsyncMock(), "finish": AsyncMock(), **stream}), openai)
         speech.start()
-        for part in ("Да, ", "свет ", "выключен."):
+        for part in parts:
             speech.add(part)
         speech.end()
-        await asyncio.wait_for(speech.task, 1)
-        assert retried == ["Да, свет выключен."]  # Every fragment, in sentences again.
-        assert speech.voice.provider == "openai"
-        assert await speech.pcm.get() is None
+        await speech.task
+        assert openai.said == said and speech.voice.provider == "openai"
 
     asyncio.run(scenario())
 
@@ -414,8 +448,8 @@ def test_native_capability_is_provider_and_model_scoped(tmp_path, provider, mode
     assert speech_route("tts", app, app.store.settings()).native is expected
 
 
-@pytest.mark.parametrize("native", [True, False])
-def test_streamed_answer_routes_filtered_text_with_or_without_chunker(native):
+def said_of(native, answer, **turn):
+    """What the speech is given to say of a committed turn that the agent answers so."""
     async def scenario():
         spec = Speculation.__new__(Speculation)
         spec.speech, spec.replaced = reply_speech(native), None
@@ -423,28 +457,56 @@ def test_streamed_answer_routes_filtered_text_with_or_without_chunker(native):
         spec.prepared = asyncio.Event()
         spec.answering = asyncio.Event()
         spec.mark = Mock()
-        spec.turn = SimpleNamespace(
-            notice=False, text="fixture", result="Да. Свет выключен.", complete=True,
-            work=SimpleNamespace(answer_source="model"))
+        spec.turn = SimpleNamespace(**{
+            "notice": False, "text": "fixture", "complete": True, "committed": True,
+            "work": SimpleNamespace(answer_source="model"), **turn})
         consumed = []
-
-        async def answer(turn, on_delta, ahead):
-            await on_delta("Да. ")
-            await asyncio.sleep(0)
-            assert consumed == (["Да. "] if native else [])
-            await on_delta("Свет выключен.")
 
         async def speak(segments):
             while (part := await segments.get()) is not None:
                 consumed.append(part)
 
-        spec.session = SimpleNamespace(answer=answer)
+        spec.session = SimpleNamespace(call_id="fixture", answer=partial(answer, consumed))
         spec.speech.speak = speak
         await spec.answer()
-        assert consumed == (["Да. ", "Свет ", "выключен."] if native else
-                            ["Да. Свет выключен."])
+        return consumed
 
-    asyncio.run(scenario())
+    return asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_streamed_answer_routes_filtered_text_with_or_without_chunker(native):
+    async def answer(consumed, turn, on_delta, ahead):
+        await on_delta("Да. ")
+        await asyncio.sleep(0)
+        assert consumed == (["Да. "] if native else [])
+        await on_delta("Свет выключен.")
+
+    assert said_of(native, answer, result="Да. Свет выключен.") == (
+        ["Да. ", "Свет ", "выключен."] if native else ["Да. Свет выключен."])
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("notice", [True, False])
+def test_an_error_after_the_first_words_is_said_after_them(native, notice):
+    async def answer(consumed, turn, on_delta, ahead):
+        await on_delta("Да. ")
+
+    result = "It stopped."
+    said = said_of(native, answer, result=result, notice=notice)
+    assert said == ["Да. " if native else "Да.", " " * native + result]
+    assert isinstance(said[-1], Notice) == notice
+
+
+@pytest.mark.parametrize(("error", "said"), [
+    (RuntimeError("private"), "The backend request failed. Check its debug trace."),
+    (asyncio.CancelledError(), "It was stopped.")])
+def test_an_answer_that_crashes_or_is_stopped_is_still_said(caplog, error, said):
+    async def answer(consumed, turn, on_delta, ahead):
+        raise error
+
+    assert said_of(False, answer, result="It was stopped.", notice=True) == [said]
+    assert ("agent crashed" in caplog.text) == isinstance(error, RuntimeError)
 
 
 def refusing(error):
@@ -596,23 +658,28 @@ def inworld_refusal(code, message):
 
 
 @pytest.mark.parametrize("native", [False, True], ids=["manual", "native"])
-@pytest.mark.parametrize(("socket", "code", "message"), [
-    (lambda: inworld_refusal(5, "Unknown voice: Lev2 not found!"), "not_found",
+@pytest.mark.parametrize(("connect", "code", "message"), [
+    (lambda: connected(inworld_refusal(5, "Unknown voice: Lev2 not found!")), "not_found",
      "Unknown voice: Lev2 not found!"),
-    (lambda: inworld_refusal(3, "model_id: inworld-tts-9 is not supported."), "invalid_argument",
-     "model_id: inworld-tts-9 is not supported."),
-    (lambda: ClosingSocket(1000), "closed", "Check the API key"),
-    (lambda: ClosingSocket(1001), None, None),
-    (lambda: inworld_refusal(14, "Unavailable."), None, None),
-], ids=["voice", "model", "key", "going_away", "unavailable"])
-def test_inworld_refusals_at_open_pause_inworld(tmp_path, native, socket, code, message):
+    (lambda: connected(inworld_refusal(3, "model_id: inworld-tts-9 is not supported.")),
+     "invalid_argument", "model_id: inworld-tts-9 is not supported."),
+    (lambda: connected(ClosingSocket(1000)), "closed", "Check the API key"),
+    (lambda: connected(ClosingSocket(1001)), None, None),
+    (lambda: connected(inworld_refusal(14, "Unavailable.")), None, None),
+    (lambda: connected(scripted(create=[{}])), None, "did not create"),
+    (lambda: connected(scripted(create=[{"contextId": "other"}])), None, "unexpected context"),
+    (lambda: refusing(http_error(401)), "http_401", "HTTP 401"),
+    (lambda: refusing(http_error(503)), None, None),
+], ids=["voice", "model", "key", "going_away", "unavailable", "no_context", "other_context",
+        "refused", "down"])
+def test_inworld_refusals_at_open_pause_inworld(tmp_path, native, connect, code, message):
     async def scenario():
         health = ProviderHealth()
         adapter = InworldNativeSpeech if native else InworldSpeech
         speech = adapter(Store(tmp_path), "fixture", model="inworld-tts-2", voice="Lev2",
                          tariff=20_000_000, max_seconds=10, health=health)
-        with patch("bratan_ai.speech_providers.connect", connected(socket())):
-            with pytest.raises((AppError, ConnectionClosedOK)) as failed:
+        with patch("bratan_ai.speech_providers.connect", connect()):
+            with pytest.raises((AppError, WebSocketException)) as failed:
                 await speech.open()
             await speech.close()
         assert can_fallback(failed.value)
@@ -763,13 +830,15 @@ def test_check_eleven_starts_a_session_without_audio(connect, reason):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("check", [
-    lambda: check_eleven("fixture", "scribe_v3_live"),
-    lambda: check_inworld("fixture", "inworld-tts-2", "Lev"),
-], ids=["elevenlabs", "inworld"])
-def test_an_unreachable_provider_check_is_an_error_not_a_refusal(check):
+@pytest.mark.parametrize(("check", "connect"), [
+    (lambda: check_eleven("fixture", "scribe_v3_live"), checked(error=OSError("unreachable"))),
+    (lambda: check_inworld("fixture", "inworld-tts-2", "Lev"),
+     checked(error=OSError("unreachable"))),
+    (lambda: check_inworld("fixture", "inworld-tts-2", "Lev"), checked(ClosingSocket(1001))),
+], ids=["elevenlabs", "inworld", "inworld going away"])
+def test_an_unreachable_provider_check_is_an_error_not_a_refusal(check, connect):
     async def scenario():
-        with patch("bratan_ai.speech_providers.connect", checked(error=OSError("unreachable"))):
+        with patch("bratan_ai.speech_providers.connect", connect):
             with pytest.raises(AppError, match="could not be reached"):
                 await check()
 
@@ -812,3 +881,251 @@ def test_an_eleven_commit_beyond_its_timeout_is_used_only_without_a_ceiling(tmp_
         assert not any(event == "stt_live_result" for event, _ in marks)
     else:
         assert result == "Привет" and not late
+
+
+def eleven(store, mark=lambda event, **fields: None):
+    return ElevenTranscriber(store, "fixture", mark, model="scribe_v3_live", tariff=220_000)
+
+
+@pytest.mark.parametrize(("event", "failure"), [
+    ('{"message_type": "committed_transcript", "text": null}', "invalid_transcript"),
+    ('{"message_type": "committed_transcript", "text": "Unasked"}', "unexpected_commit"),
+    ("{", "read:JSONDecodeError"), (None, "closed")])
+def test_an_eleven_stream_that_breaks_hears_no_more(tmp_path, event, failure):
+    async def scenario():
+        socket, stt = greeting({"message_type": "session_started"}), eleven(Store(tmp_path))
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await stt.open()
+            await stt.begin()
+            socket.events.put_nowait(event)
+            await stt.reader
+            await stt.append(bytes(6400))
+            with pytest.raises(AppError, match="unavailable"):
+                await stt.commit()
+            await stt.close()
+        assert stt.failure == failure and not socket.sent
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("transcriber", [
+    eleven, lambda store: LiveTranscriber(store, "fixture", lambda event, **fields: None)],
+    ids=["elevenlabs", "openai"])
+def test_a_transcription_connection_lost_while_sending_is_unavailable(tmp_path, transcriber):
+    async def scenario():
+        socket, stt = greeting({"message_type": "session_started"}), transcriber(Store(tmp_path))
+        with (patch("bratan_ai.speech_providers.connect", connected(socket)),
+              patch("bratan_ai.streaming.connect", connected(socket))):
+            await stt.open()
+            await stt.begin()
+            socket.send = socket.close = AsyncMock(side_effect=ConnectionResetError(54, "gone"))
+            await stt.append(bytes(6400))
+            assert stt.failure == "send:ConnectionResetError" and not stt.available
+            await stt.append(bytes(6400))
+            await stt.begin()
+            socket.send.assert_awaited_once()
+            await stt.close()
+
+    asyncio.run(scenario())
+    assert Store(tmp_path).usage()["unsettled"] == 0
+
+
+def test_a_replay_needs_a_connection(tmp_path):
+    with (patch("bratan_ai.speech_providers.connect", refusing(OSError("offline"))),
+          pytest.raises(AppError, match="unavailable")):
+        asyncio.run(eleven_replay(Store(tmp_path), "fixture", bytes(3200), Mock(),
+                                  model="scribe_v3_live", tariff=220_000))
+
+
+@pytest.mark.parametrize(("answer", "voices"), [
+    ({"voices": [{"voiceId": "lev", "displayName": "Lev", "languages": ["ru", 7]},
+                 {"voiceId": "ann"}, {"displayName": "Nobody"}, 7]},
+     [{"id": "lev", "name": "Lev", "languages": ["ru"]},
+      {"id": "ann", "name": "ann", "languages": []}]),
+    ({}, []), ([], None)])
+def test_inworld_lists_the_voices_of_a_key(answer, voices):
+    with patch("bratan_ai.speech_providers.requests.get") as get:
+        get.return_value.json.return_value = answer
+        if voices is None:
+            with pytest.raises(AppError, match="could not be loaded"):
+                inworld_voices("fixture")
+        else:
+            assert inworld_voices("fixture") == voices
+
+
+def inworld(store, native=False):
+    return (InworldNativeSpeech if native else InworldSpeech)(
+        store, "fixture", model="inworld-tts-2", voice="Lev", tariff=20_000_000, max_seconds=10)
+
+
+def scripted(**answers):
+    """Inworld, answering each kind of request with these results."""
+    answers = {"create": [{"contextCreated": {}}], **answers}
+    return RealtimeSocket(lambda event: [
+        {"result": result} for kind in event for result in answers.get(kind, [])])
+
+
+ODD = {"audioChunk": {"audioContent": base64.b64encode(b"odd").decode()}}
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["manual", "native"])
+@pytest.mark.parametrize(("results", "reason"), [
+    ([ODD], "invalid or excessive audio"),
+    ([{"flushCompleted": {}}, {"contextClosed": {}}], "returned no audio")])
+def test_inworld_speech_without_usable_audio_fails(tmp_path, native, results, reason):
+    async def scenario():
+        speech = inworld(Store(tmp_path), native)
+        socket = scripted(**{"closeContext" if native else "flushContext": results})
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await speech.open()
+            with pytest.raises(AppError, match=reason):
+                await speech.speak("Привет", AsyncMock())
+                await speech.finish()
+            await speech.close()
+
+    asyncio.run(scenario())
+    assert Store(tmp_path).usage()["unsettled"] == 0
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["manual", "native"])
+def test_inworld_ends_a_reply_without_text_once(tmp_path, native):
+    async def scenario():
+        speech = inworld(Store(tmp_path), native)
+        socket = scripted(closeContext=[{}, {"contextClosed": {}}])
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await speech.open()
+            for _ in range(2):
+                await speech.finish()
+            await speech.close()
+        assert [list(event)[1] for event in socket.sent] == ["create", "closeContext"]
+
+    asyncio.run(scenario())
+
+
+def test_inworld_that_does_not_confirm_the_end_still_ends(tmp_path):
+    async def scenario():
+        marks = []
+        speech, socket = inworld(Store(tmp_path)), scripted()
+        speech.mark = lambda event, **fields: marks.append(event)
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await speech.open()
+            socket.send = socket.close = AsyncMock(side_effect=ConnectionResetError(54, "gone"))
+            await speech.finish()
+            await speech.close()
+        assert marks[-4:] == ["tts_context_close_unconfirmed", "tts_context_finished",
+                              "tts_close_failed", "tts_closed"]
+
+    asyncio.run(scenario())
+
+
+def test_a_native_context_that_closes_early_takes_no_more_text(tmp_path):
+    async def scenario():
+        speech, output = inworld(Store(tmp_path), native=True), AsyncMock()
+        waiting = asyncio.Queue()
+        waiting.put_nowait("first")
+        with patch("bratan_ai.speech_providers.connect", connected(
+                scripted(sendText=[{"contextClosed": {}}]))):
+            await speech.open()
+            assert await speech.speak("", output) == 0
+            assert await speech.next_segment(waiting) == "first"
+            await speech.speak("Привет", output)
+            waiting.put_nowait("queued")
+            assert await speech.next_segment(waiting) == "queued"
+            for late in (speech.next_segment(waiting), speech.speak("Ещё", output),
+                         speech.finish()):
+                with pytest.raises(AppError, match="closed early"):
+                    await late
+            await speech.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_native_reply_given_up_takes_no_more_text(tmp_path):
+    async def scenario():
+        speech, socket = inworld(Store(tmp_path), native=True), scripted()
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await speech.open()
+            await speech.speak("Привет", AsyncMock())
+            socket.respond = lambda event: [{"result": {"contextClosed": {}}}]
+            await speech.close()
+            with pytest.raises(AppError, match="closed early"):
+                await speech.speak("Ещё", AsyncMock())
+
+    asyncio.run(scenario())
+
+
+def test_a_native_reply_on_a_lost_connection_closes_unacknowledged(tmp_path):
+    async def scenario():
+        marks = {}
+        speech, socket = inworld(Store(tmp_path), native=True), scripted()
+        speech.mark = lambda event, **fields: marks.update({event: fields})
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await speech.open()
+            await speech.speak("Привет", AsyncMock())
+            socket.send = AsyncMock(side_effect=ConnectionResetError(54, "gone"))
+            await speech.close()
+        assert marks["tts_native_cancelled"]["acknowledged"] is False
+
+    asyncio.run(scenario())
+
+
+def test_inworld_says_finished_text_in_parts(tmp_path):
+    async def scenario():
+        app = SimpleNamespace(store=Store(tmp_path), options=Options(),
+                              speech_health=ProviderHealth())
+        app.store.replace_speech_key("inworld", "fixture-inworld-" + "b" * 24)
+        app.store.manual_price("inworld", "tts", "inworld-tts-2", 20_000_000)
+        app.store.save_settings(tts_provider="inworld", inworld_tts_model="inworld-tts-2")
+        socket, output = inworld_socket(), AsyncMock()
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await speech_route("tts", app, app.store.settings()).say(
+                "The washing machine has finished. " * 40, output)
+        assert len([event for event in socket.sent if "sendText" in event]) > 1
+        assert output.await_count and socket.closed
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("provider", "openai", "fallback", "winner"), [
+    (Voiced(0.01), Voiced(9), True, "provider"), (Voiced(0.01), Voiced(9), False, "provider"),
+    (Voiced(0.08), Voiced(9), True, "provider"), (Voiced(9), Voiced(0.12), True, "openai"),
+    (Voiced(0.08, FAILED), Voiced(0, FAILED), True, None),
+], ids=["in time", "without a fallback", "first of the two", "too slow", "neither"])
+def test_the_first_connection_to_open_says_the_reply(
+        monkeypatch, provider, openai, fallback, winner):
+    monkeypatch.setattr("bratan_ai.reply_speech.TTS_HEDGE", 0.05)
+
+    async def scenario():
+        speech = ReplySpeech(
+            call_with(False, provider, openai, fallback=fallback, open_limit=0.1), Mock())
+        speech.start()
+        speech.add("Готово.")
+        speech.end()
+        await speech.task
+        assert provider.said == ["Готово."] * (winner == "provider")
+        assert openai.said == ["Готово."] * (winner == "openai")
+        assert bool(speech.failure) == (winner is None) and provider.closed
+
+    asyncio.run(scenario())
+
+
+def test_a_reply_without_text_waits_for_no_connection():
+    async def scenario():
+        provider = Voiced(9)
+        speech = ReplySpeech(call_with(False, provider, None), Mock())
+        speech.start()
+        speech.end()
+        await speech.task
+        assert speech.opening.cancelled() and provider.closed and await speech.pcm.get() is None
+
+    asyncio.run(scenario())
+
+
+def test_a_reply_has_a_longest_length():
+    async def scenario():
+        speech = reply_speech(False)
+        with pytest.raises(AppError, match="too long to play"):
+            await speech.emit(bytes(10 * 48_000 + 2))
+        await speech.close()
+
+    asyncio.run(scenario())

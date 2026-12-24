@@ -360,11 +360,15 @@ def test_a_draft_that_fails_leaves_the_round_as_it_was(tmp_path, caplog):
         model = Model(change(([lamp()], "turn_off", None)), answer=lambda items, number:
                       ["The lamp", AppError("OpenAI stopped the response.", 502)]
                       if number == 1 else [told(items)])
-        running = asyncio.create_task(answered(model, tools_for(tmp_path, core), ahead=ahead))
+        running = asyncio.create_task(
+            answered(model, tools_for(tmp_path, core), debug=True, ahead=ahead))
         await wait_for(lambda: len(model.requests) == 2 and not model.running)
         core.ready.set()
-        assert (await running)[0] == "Example lamp verified off."
+        words, frames = await running
+        assert words == "Example lamp verified off."
         assert ahead.heard == ["The lamp", "<drop>"] and len(model.requests) == 3
+        assert [(frame["data"]["outcome"], frame["data"]["error"]) for frame in frames
+                if frame["label"].startswith("Answer drafted")] == [("failed", "AppError")]
         core.home.stop()
 
     with caplog.at_level(logging.INFO, "uvicorn.error"):
@@ -832,5 +836,23 @@ def test_a_draft_whose_speech_fails_is_said_by_another_connection(tmp_path):
             assert len(call.voices) == 2 and len(model.requests) == 2
             call.socket.put(command="playback_finished")
             call.socket.put(command="listen")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("events", "error"), [
+    (["Well"], "OpenAI did not complete the response."),
+    ([ModelResult([call("find_entities", query="lamp")])], "reached its tool-call limit")])
+def test_a_reply_that_never_ends_is_an_error(tmp_path, events, error):
+    class Endless:
+        async def stream(self, *_, **__):
+            for event in events:
+                yield event
+
+    async def scenario():
+        core = Core(lamp("on"))
+        with pytest.raises(AppError, match=error):
+            await answered(Endless(), tools_for(tmp_path, core))
+        core.home.stop()
 
     asyncio.run(scenario())

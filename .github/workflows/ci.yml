@@ -31,7 +31,7 @@ jobs:
       - name: Lint Python
         run: .venv/bin/ruff check .
       - name: Run Python tests
-        run: .venv/bin/python -m pytest -q
+        run: .venv/bin/python -m pytest -q --cov
       - name: Check browser scripts
         run: |
           for file in bratan/bratan_ai/static/*.js; do

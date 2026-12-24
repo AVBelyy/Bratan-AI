@@ -5,10 +5,11 @@ import json
 import logging
 import re
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from struct import pack
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -476,7 +477,7 @@ def test_the_agents_sentence_stays_until_the_text_changes(tmp_path):
 
 def test_reminders_stored_before_spoken_sentences_still_play(tmp_path):
     # A database from the release before `spoken`, which had no schema version.
-    with sqlite3.connect(tmp_path / "bratan.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "bratan.sqlite3")) as db, db:
         db.execute("""CREATE TABLE reminder (
             id TEXT PRIMARY KEY, text TEXT NOT NULL, due TEXT NOT NULL,
             person TEXT NOT NULL, person_name TEXT NOT NULL, speaker TEXT, room TEXT,
@@ -575,13 +576,16 @@ def test_a_push_falls_back_to_the_plain_notify_entity_and_reports_failures(tmp_p
     ({"busy": True}, "speaker_busy"),
     ({"announce_fails": True}, "speaker_unavailable"),
     ({"no_callback": True}, "no_callback"),
+    ({"speech": OSError("offline")}, "speech_failed"),
+    ({"speech": sqlite3.OperationalError("locked")}, "error_OperationalError"),
 ])
 def test_a_speaker_that_cannot_say_a_reminder_hands_it_to_the_phone_with_sound(
         tmp_path, monkeypatch, change, reason):
     async def scenario():
         monkeypatch.setattr("bratan_ai.reminders.SPEAKER_WAIT", 0.05)
         monkeypatch.setattr("bratan_ai.reminders.CALLBACK_SECONDS", 0.05)
-        monkeypatch.setattr("bratan_ai.reminders.synthesize", AsyncMock(return_value=b"\0\0"))
+        monkeypatch.setattr("bratan_ai.reminders.synthesize", AsyncMock(
+            return_value=b"\0\0", side_effect=change.get("speech")))
         reminders, store, home = book(tmp_path)
         if change.get("service") is False:
             home.services.clear()
@@ -869,5 +873,122 @@ def test_the_dashboard_lists_reminders_and_saves_delivery_settings(tmp_path):
                             {"reminder_urgency_limit": "critical"},
                             {"reminder_after_speaker": "loud"}):
                 assert (await request(app, "/api/settings", invalid))[0] == 400
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("changes", "refusal"), [
+    ({"text": " "}, "Write the reminder in"),
+    ({"urgency": "huge"}, "valid urgency and delivery"),
+    ({"room": "x" * 81}, "at most 80 characters"),
+    ({"person": " "}, "Name the person to remind"),
+    ({"when": when(date="2026-02-31", time="09:00")}, "Use a local date")])
+def test_a_reminder_with_a_field_that_makes_no_sense_is_refused(tmp_path, changes, refusal):
+    reminders, *_ = book(tmp_path)
+    with pytest.raises(AppError, match=refusal):
+        asyncio.run(created_id(reminders, **changes))
+
+
+@pytest.mark.parametrize(("changes", "refusal"), [
+    ({"id": 7}, "by its id"), ({"operation": "postpone"}, "Choose change, done or cancel"),
+    ({"text": ""}, "Write the reminder in"), ({"urgency": "huge"}, "quiet, normal or urgent"),
+    ({"room": "x" * 81}, "at most 80 characters"), ({"delivery": "letter"}, "push or speaker"),
+    ({}, "Give the fields to change")])
+def test_a_change_that_makes_no_sense_leaves_the_reminder(tmp_path, changes, refusal):
+    async def scenario():
+        reminders, store, _ = book(tmp_path)
+        identifier = await created_id(reminders)
+        before = row(store, identifier)
+        with pytest.raises(AppError, match=refusal):
+            await reminders.update({"id": identifier, "operation": "change", **changes},
+                                   user="user-alex")
+        assert row(store, identifier) == before
+        with pytest.raises(AppError, match="upcoming or recent"):
+            reminders.list({"scope": "all"})
+
+    asyncio.run(scenario())
+
+
+def test_a_reminder_gets_more_urgent_and_asks_which_speaker_to_use(tmp_path):
+    async def scenario():
+        reminders, store, _ = book(tmp_path)
+        change = {"id": await created_id(reminders), "operation": "change"}
+        await reminders.update({**change, "urgency": "quiet"}, user="user-alex")
+        assert row(store, change["id"])["urgency"] == "quiet"
+        question = await reminders.update({**change, "delivery": "speaker"}, user="user-alex")
+        assert question["status"] == "needs_room"
+        assert row(store, change["id"])["speaker"] is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("home", "speakers", "changes", "answer"), [
+    ({"people": ()}, None, {}, "needs_person"),
+    ({}, Speakers(enabled=False), {"delivery": "speaker"}, "no_speakers"),
+    ({}, Speakers(), {"delivery": "speaker"}, "no_speakers"),
+    ({}, Speakers(STUDY["entity_id"]), {"delivery": "speaker"}, "scheduled")])
+def test_a_home_without_a_choice_needs_no_question(tmp_path, home, speakers, changes, answer):
+    reminders, *_ = book(tmp_path, FakeHome(**home), speakers)
+    result = asyncio.run(reminders.create(create_arguments(**changes), user="user-alex"))
+    assert result["status"] == answer
+
+
+def test_only_so_many_reminders_wait_each_under_its_own_id(tmp_path, monkeypatch):
+    reminders, *_ = book(tmp_path)
+    monkeypatch.setattr("bratan_ai.reminders.secrets.choice", lambda letters: letters[0])
+    asyncio.run(created_id(reminders))
+    with pytest.raises(AppError, match="could not be saved"):
+        asyncio.run(created_id(reminders))
+    monkeypatch.setattr("bratan_ai.reminders.MAX_UPCOMING", 1)
+    with pytest.raises(AppError, match="too many upcoming reminders"):
+        asyncio.run(created_id(reminders))
+
+
+@pytest.mark.parametrize(("people", "failure"), [
+    (AppError("Offline.", 503), "home_unavailable"), ([], "person_missing"),
+    ([person("person.alex", "Alex", phones=())], "no_phone"),
+    ([person("person.alex", "Alex", phones=({**PHONE, "entity": None},))], "notify_failed"),
+    (RuntimeError("defect"), "error_RuntimeError")])
+def test_a_push_that_reaches_no_phone_says_why(tmp_path, monkeypatch, people, failure):
+    async def scenario():
+        monkeypatch.setattr("bratan_ai.reminders.PUSH_RETRY_SECONDS", 0)
+        reminders, store, home = book(tmp_path)
+        identifier = await created_id(reminders)
+        make_due(store, identifier)
+        [claimed] = reminders.claim_due(datetime.now(UTC))
+        home.failing = {("notify", "mobile_app_alex_phone")}
+        home.people = AsyncMock(**{
+            "side_effect" if isinstance(people, Exception) else "return_value": people})
+        await Courier(SimpleNamespace(store=store, home=home, reminders=reminders)).deliver(claimed)
+        stored = row(store, identifier)
+        assert stored["status"] == "failed"
+        assert json.loads(stored["outcome"])["push_failure"] == failure
+
+    asyncio.run(scenario())
+
+
+def test_the_courier_outlives_a_locked_database_and_ends_its_deliveries(tmp_path):
+    async def scenario():
+        reminders, store, home = book(tmp_path)
+        courier = Courier(SimpleNamespace(store=store, home=home, reminders=reminders))
+        reminders.claim_due = Mock(
+            side_effect=[sqlite3.OperationalError("database is locked"), [{"id": "r_example"}]])
+        started, ended = asyncio.Event(), asyncio.Event()
+
+        async def deliver(_):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                ended.set()
+
+        courier.deliver = deliver
+        running = asyncio.create_task(courier.run())
+        await asyncio.sleep(0)
+        courier.poke()  # Rather than wait for its next try.
+        await started.wait()
+        running.cancel()
+        await courier.close()
+        assert ended.is_set()
 
     asyncio.run(scenario())

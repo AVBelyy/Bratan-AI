@@ -1,8 +1,10 @@
 import asyncio
 import json
 import sqlite3
-from unittest.mock import patch
+from contextlib import closing
+from unittest.mock import AsyncMock, patch
 
+import pytest
 from bratan_ai import prompt_cache
 from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.model_registry import model_registry
@@ -82,7 +84,7 @@ def test_renewals_follow_the_last_agent_request_and_charge_no_conversation(tmp_p
     prefix = agent[-1]["input"][:next(i for i, item in enumerate(agent[-1]["input"])
                                       if marked(item)) + 1]
     assert all(body["input"][:-1] == prefix for body in renewals)
-    with sqlite3.connect(store.path) as db:
+    with closing(sqlite3.connect(store.path)) as db, db:
         rows = db.execute("SELECT thread_id, turn_id, settled FROM usage ORDER BY id").fetchall()
     assert rows[0][:2] == ("thread-1", 7)
     assert rows[-len(renewals):] == [(None, None, 1)] * len(renewals)
@@ -92,3 +94,21 @@ def test_the_text_llm_card_offers_the_setting():
     fields = model_registry()["routes"]["llm"]["adapters"]["openai"]["fields"]
     setting = next(field for field in fields if field["key"] == "prompt_cache_minutes")
     assert (setting["min"], setting["max"], setting["kind"]) == (30, 720, "number")
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("provider down"), asyncio.CancelledError()])
+def test_a_failed_renewal_is_tried_again_and_a_cancelled_one_ends(monkeypatch, caplog, failure):
+    monkeypatch.setattr(prompt_cache, "RETRY_SECONDS", 0)
+    keeper = CacheKeeper(None, lambda: 60)
+    keeper.body = {}
+    due = iter([0.0, 0.0, None])
+    keeper.due = lambda now: next(due)
+    keeper.renew = AsyncMock(side_effect=[failure, None])
+    if isinstance(failure, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(keeper.run())
+        assert keeper.renew.await_count == 1
+    else:
+        asyncio.run(keeper.run())
+        assert keeper.renew.await_count == 2
+        assert "prompt cache renewal failed: provider down" in caplog.text

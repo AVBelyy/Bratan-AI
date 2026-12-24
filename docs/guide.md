@@ -212,16 +212,16 @@ checks from the repository root:
 uv venv --python 3.15
 uv pip install -r bratan/requirements-dev.in
 git config core.hooksPath scripts/hooks
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -q --cov
 .venv/bin/ruff check .
 node --test tests/*.test.cjs
 .venv/bin/python scripts/check_public.py --history
 ```
 
 The hooks stop commits with private data and pushes with lint errors. GitHub Actions runs these
-checks on every push to `main` and builds the container. A tag `v<version>` that matches
-`bratan/config.yaml` publishes images for `aarch64` and `amd64` and a GitHub release with the
-install button.
+checks on every push to `main`, fails if a line of code has no test, and builds the container. A
+tag `v<version>` that matches `bratan/config.yaml` publishes images for `aarch64` and `amd64` and
+a GitHub release with the install button.
 
 The [demo](../README.md#try-it-without-home-assistant) runs a synthetic home with scripted
 replies, without voice or paid calls. `tests/test_live_model.py` checks the agent and the consent

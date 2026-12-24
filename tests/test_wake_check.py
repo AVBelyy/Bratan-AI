@@ -13,9 +13,10 @@ import zipfile
 from datetime import UTC, datetime, timedelta
 from math import log10
 from pathlib import Path
+from runpy import run_path
 from struct import pack
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pymicro_wakeword
 import pytest
@@ -23,6 +24,8 @@ from bratan_ai.options import Options
 from bratan_ai.satellite import SUBPROTOCOL, AudioSocket, Satellites
 from bratan_ai.store import Store
 from bratan_ai.wake_check import (
+    BYTES_PER_MS,
+    TAIL_MS,
     NoModel,
     Verdict,
     WakeCheck,
@@ -847,35 +850,86 @@ def test_the_clip_store_ignores_other_files(tmp_path):
     assert [path.name for path in clips.directory.iterdir()] == ["notes.json"]
 
 
-def test_the_evaluation_judges_each_spoken_wake_word_once(tmp_path, capsys):
-    from importlib.util import module_from_spec, spec_from_file_location
-
-    spec = spec_from_file_location("wake_eval", Path(__file__).parents[1] / "scripts/wake_eval.py")
-    evaluation = module_from_spec(spec)
-    spec.loader.exec_module(evaluation)
+@pytest.mark.parametrize("zipped", [True, False])
+def test_the_evaluation_judges_each_spoken_wake_word_once(tmp_path, capsys, zipped):
+    evaluate = run_path(str(Path(__file__).parents[1] / "scripts/wake_eval.py"))["main"]
     clips = WakeClips(tmp_path / "wake_clips")
     wake = WakeWord(word="Hey Example", clip_expected=True)
     wake.header(header(clip(2000, seconds=1)))
     wake.take(clip(2000, seconds=1))
     answered = {"reason": "idle", "outcomes": ["answered"], "first_onset_ms": 700}
     nobody = {"reason": "idle", "outcomes": [], "first_onset_ms": None}
-    # A real wake word that two speakers heard, then a false one that one speaker heard, and a
-    # real one that a judge declined, with only a label to say it was real.
+    stopped = {"reason": "stop_command", "outcomes": ["stop_command"], "first_onset_ms": 700}
+    # A real wake word that two speakers heard, then a false one that one speaker heard, a real
+    # one that a judge declined, with only a label to say it was real, another that nothing was
+    # decided on, and one that was followed only by a stop word.
     for call, result, peak, server, outcome in (
             ("a", "won", 0.9, 0.2, answered), ("b", "lost", 0.5, None, None),
-            ("c", "won", 0.4, 0.3, nobody), ("d", "rejected", 0.3, 0.45, None)):
+            ("c", "won", 0.4, 0.3, nobody), ("d", "rejected", 0.3, 0.45, None),
+            ("e", "busy", 0.6, None, None), ("f", "won", 0.7, None, stopped)):
         clips.save({"call": call * 16, "device": {"peak": peak},
                     "election": {"winner": (call if result != "lost" else "a") * 16,
                                  "result": result},
                     "checks": {"peak": {"score": peak, "server": server}}, "outcome": outcome},
                    wake)
-    (tmp_path / "labels.csv").write_text("# id,label\n" + "d" * 16 + ",real\n")
-    assert evaluation.main([str(clips.directory), "--wav", str(tmp_path / "wav"),
-                            "--labels", str(tmp_path / "labels.csv")]) == 0
+    (tmp_path / "labels.csv").write_text(f"# id,label\n{'d' * 16},real\n{'e' * 16},real\n")
+    source = clips.directory
+    if zipped:
+        source = tmp_path / "wake-clips.zip"
+        with source.open("wb") as target:
+            clips.archive(target)
+    assert evaluate([str(source), "--wav", str(tmp_path / "wav"),
+                     "--labels", str(tmp_path / "labels.csv")]) == 0
     printed = capsys.readouterr().out
-    assert "3 wake words: 2 real, 1 false, 0 left out" in printed
-    assert "Decisions: TP 1, FP 1, TN 0, FN 1, not decided 0" in printed
+    assert "5 wake words: 3 real, 1 false, 1 left out" in printed
+    assert "Decisions: TP 1, FP 1, TN 0, FN 1, not decided 1" in printed
     # peak takes the higher of the device's and the server model's probabilities.
     [row] = [line for line in printed.splitlines() if line.startswith("peak         0.45")]
-    assert row.split()[2:5] == ["2/2", "1/1", "1.000"]
-    assert len(list((tmp_path / "wav").glob("*.wav"))) == 4
+    assert row.split()[2:5] == ["3/3", "1/1", "1.000"]
+    assert len(list((tmp_path / "wav").glob("*.wav"))) == 6
+    (tmp_path / "empty").mkdir()
+    assert evaluate([str(tmp_path / "empty")]) == 1
+
+
+def test_the_command_after_the_clip_is_kept_only_up_to_its_limit():
+    wake = WakeWord.from_payload({"clip": True})
+    wake.add_tail(b"a" * TAIL_MS * BYTES_PER_MS * 2)
+    assert wake.tail_done.is_set() and len(wake.tail) == TAIL_MS * BYTES_PER_MS
+    wake.add_tail(b"b")
+    assert b"b" not in wake.tail
+
+
+def test_models_that_do_not_load_are_tried_again_on_the_first_wake_word(tmp_path, caplog):
+    models = word_models(tmp_path / "mww")
+    (models / "broken.json").write_text("{")
+    (models / "gone.json").write_text(json.dumps(
+        {"type": "micro", "wake_word": "Hey Gone", "model": "gone.tflite"}))
+    checker = WakeChecker(Options(), models=models)
+    try:
+        with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+            checker.warm()
+        assert [path.stem for path, _ in checker.manifests()] == ["gone", "hey_jarvis"]
+        assert checker.word_model("hey jarvis") is not None
+    finally:
+        checker.close()
+    assert "wake check models not loaded (NoModel)" in caplog.text
+
+
+@pytest.mark.parametrize(("kept", "change"), [
+    (1, "check"), (0, "clips"), (0, "setting"), (0, "disk")])
+def test_a_wake_word_is_recorded_as_far_as_it_can_be(household, monkeypatch, caplog, kept, change):
+    satellites, study, _, app = household()
+    clips = satellites.clips
+    if change == "check":
+        monkeypatch.setattr(WakeChecker, "complete", AsyncMock(side_effect=RuntimeError("defect")))
+    elif change == "clips":
+        satellites.clips = None
+    elif change == "setting":
+        app.store.save_settings(save_wake_clips=0)
+    else:
+        monkeypatch.setattr(WakeClips, "save", Mock(side_effect=OSError("disk full")))
+    asyncio.run(calls(satellites, app, wake_call(
+        study, "assist_satellite.study", "a" * 16, clip(2000), clip(400), frames(*[300] * 50))))
+    assert clips.count() == kept
+    assert ("failed" in caplog.text) == (change == "check")
+    assert ("not saved (OSError)" in caplog.text) == (change == "disk")

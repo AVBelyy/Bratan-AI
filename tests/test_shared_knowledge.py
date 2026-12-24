@@ -3,9 +3,10 @@
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
-from bratan_ai.assistant import HomeTools, reply
+from bratan_ai.assistant import HomeTools, reply, turn_context
 from bratan_ai.context import entity_handle
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD, Journal
@@ -18,7 +19,7 @@ from test_agent_context import Home
 
 def test_upgrade_migrates_aliases_once_and_retires_skill_context(tmp_path):
     # A database from a release with separate alias and skill tables and no schema version.
-    with sqlite3.connect(tmp_path / "bratan.sqlite3") as db:
+    with closing(sqlite3.connect(tmp_path / "bratan.sqlite3")) as db, db:
         db.executescript("""
             CREATE TABLE alias (name TEXT PRIMARY KEY, label TEXT, identity TEXT);
             CREATE TABLE skill (name TEXT PRIMARY KEY, description TEXT, markdown TEXT,
@@ -100,3 +101,76 @@ def test_every_agent_receives_legacy_and_new_memories_without_private_threads(tm
 def test_memory_tool_has_no_skill_selector():
     read = next(tool for tool in tool_definitions() if tool["name"] == "read_knowledge")
     assert set(read["input"]["properties"]) == {"reference", "offset"}
+
+
+@pytest.mark.parametrize(("act", "refusal"), [
+    (lambda known, memory: known.save(" ", "reader", "requested"), "between 1 and 2,000"),
+    (lambda known, memory: known.save("Key sk-" + "x" * 20, "reader", "requested"), "secrets page"),
+    (lambda known, memory: known.save("Fine", "reader", "requested", entity_ref="x" * 256),
+     "Invalid entity reference"),
+    (lambda known, memory: known.update("unknown", "reader", "forget"), "Memory is unavailable"),
+    (lambda known, memory: known.update(memory, "reader", "edit", "Another"), "already saved"),
+    (lambda known, memory: known.update(memory, "reader", "archive"), "Choose an action"),
+    (lambda known, memory: known.read("reader", offset=-1), "nonnegative"),
+    (lambda known, memory: known.read("reader", "x" * 101), "saved knowledge reference"),
+    (lambda known, memory: known.read("reader", thread_id="unknown"), "conversation"),
+])
+def test_what_cannot_be_remembered_or_read_says_why(tmp_path, act, refusal):
+    store = Store(tmp_path)
+    Journal(store)
+    knowledge = Knowledge(store)
+    memory = knowledge.save("One", "reader", "requested")
+    knowledge.save("Another", "reader", "requested")
+    with pytest.raises(AppError, match=refusal):
+        act(knowledge, memory)
+    assert {row["body"] for row in knowledge.view("reader")["memories"]} == {"One", "Another"}
+
+
+def test_an_imported_memory_is_read_once_approved(tmp_path):
+    knowledge = Knowledge(Store(tmp_path))
+    memory = knowledge.save("Imported", "reader", "imported", approved=False)
+    assert knowledge.read("reader")["items"] == []
+    knowledge.update(memory, "reader", "approve")
+    assert [item["text"] for item in knowledge.read("reader")["items"]] == ["Imported"]
+
+
+@pytest.mark.parametrize(("act", "refusal"), [
+    (lambda k, _: k.save(" ", "reader", "requested"), "between 1 and 2,000"),
+    (lambda k, _: k.save("sk-" + "x" * 40, "reader", "requested"), "separate secrets page"),
+    (lambda k, _: k.save("One", "reader", "requested", entity_ref=7), "Invalid entity reference"),
+    (lambda k, _: k.update("gone", "reader", "edit", "Two"), "Memory is unavailable"),
+    (lambda k, memory: k.update(memory, "reader", "edit", "Two"), "already saved"),
+    (lambda k, memory: k.update(memory, "reader", "polish"), "Choose an action"),
+    (lambda k, _: k.read("reader", offset=-1), "nonnegative memory offset"),
+    (lambda k, _: k.read("reader", "x" * 101), "saved knowledge reference")])
+def test_a_memory_that_cannot_be_kept_or_found_is_refused(tmp_path, act, refusal):
+    knowledge = Knowledge(Store(tmp_path))
+    memory = knowledge.save("One", "reader", "requested")
+    knowledge.save("Two", "reader", "requested")
+    with pytest.raises(AppError, match=refusal):
+        act(knowledge, memory)
+    assert len(knowledge.view("reader")["memories"]) == 2
+
+
+def test_an_approved_memory_is_told_in_the_readers_own_conversation(tmp_path):
+    store = Store(tmp_path)
+    knowledge, thread = Knowledge(store), Journal(store).create("reader")["id"]
+    memory = knowledge.save("One", "other", "imported", approved=False)
+    assert not knowledge.read("reader", thread_id=thread)["items"]
+    knowledge.update(memory, "reader", "approve")
+    assert [item["text"] for item in knowledge.read("reader", thread_id=thread)["items"]] == ["One"]
+    with pytest.raises(AppError):
+        knowledge.read("other", thread_id=thread)
+
+
+def test_a_memory_about_a_device_reaches_the_model_with_its_handle(tmp_path):
+    async def scenario():
+        home, knowledge = Home(), Knowledge(Store(tmp_path))
+        device, *_ = await home.catalog()
+        knowledge.save("Needs a minute", "reader", "requested", entity_ref=device.identity)
+        tools = HomeTools(home, knowledge.store, "reader", knowledge=knowledge)
+        context = await turn_context(object(), tools, [{"role": "user", "content": "Hi"}])
+        return json.dumps(context), entity_handle(device)
+
+    context, handle = asyncio.run(scenario())
+    assert "Needs a minute" in context and f'\\"entity_handle\\": \\"{handle}\\"' in context

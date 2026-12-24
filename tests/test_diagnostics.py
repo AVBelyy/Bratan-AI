@@ -121,3 +121,49 @@ def test_failed_calls_are_kept_for_a_day_newest_first():
     view = failures.view()
     assert [entry["call_id"] for entry in view["stt"]] == ["5", "4", "3", "2", "1"]
     assert "tts" not in view
+
+
+class Linux:
+    """A socket with Linux's TCP statistics, or with the error that asking for them gives."""
+
+    def __init__(self, answer, number=3):
+        self.answer, self.number = answer, number
+
+    def fileno(self):
+        return self.number
+
+    def getsockopt(self, *_):
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+@pytest.mark.parametrize(("sock", "state"), [
+    (Linux(bytes([1]) + bytes(103)), "established"), (Linux(b"", number=-1), None),
+    (Linux(OSError("not connected")), None)])
+def test_linux_tells_the_state_of_an_open_connection(monkeypatch, sock, state):
+    monkeypatch.setattr("bratan_ai.diagnostics.TCP_INFO", 11)
+    assert tcp_stats(sock).get("tcp_state") == state
+
+
+def test_a_cancelled_dial_closes_its_socket(monkeypatch):
+    monkeypatch.undo()
+
+    async def scenario():
+        loop, socks = asyncio.get_running_loop(), []
+
+        async def wait(sock, address):
+            socks.append(sock)
+            await asyncio.Event().wait()
+
+        stages = ConnectStages(lambda event, **fields: None, "stt")
+        with patch.object(loop, "sock_connect", wait):
+            dialing = asyncio.create_task(stages.dial("ws://127.0.0.1:1/"))
+            while not socks:
+                await asyncio.sleep(0.001)
+            dialing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await dialing
+        assert [sock.fileno() for sock in socks] == [-1]
+
+    asyncio.run(scenario())

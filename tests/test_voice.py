@@ -9,9 +9,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from bratan_ai.provider import ModelResult
+import requests
+from bratan_ai.assistant import Proposal
+from bratan_ai.errors import AppError
+from bratan_ai.provider import DebugFrame, ModelResult
+from bratan_ai.speech import transcribe
 from bratan_ai.store import Store, charged_to
-from bratan_ai.voice import VoiceConversation, VoiceTurn
+from bratan_ai.voice import VoiceConversation, VoiceTurn, recent
 from bratan_ai.web import create_app
 from openai_prices import price
 from starlette.websockets import WebSocket, WebSocketState
@@ -51,6 +55,7 @@ def test_voice_settings_are_validated_and_survive_restart(tmp_path):
                         "live_idle_seconds": 3,
                         "live_max_seconds": 600,
                         "live_pause_ms": 4000,
+                        "reply_voice": " Marin ",
                     },
                 )
             )[0] == 200
@@ -67,6 +72,7 @@ def test_voice_settings_are_validated_and_survive_restart(tmp_path):
         assert Store(tmp_path).settings()["live_idle_seconds"] == 3
         assert Store(tmp_path).settings()["live_max_seconds"] == 600
         assert Store(tmp_path).settings()["live_pause_ms"] == 4000
+        assert Store(tmp_path).settings()["reply_voice"] == "marin"
 
     asyncio.run(scenario())
 
@@ -523,3 +529,84 @@ def test_check_voice_asks_openai_without_requesting_audio(reply, reason):
         assert asyncio.run(check_voice("fixture", "onyx")) == reason
     assert [event["type"] for event in socket.sent] == ["session.update"]
     assert socket.sent[0]["session"]["audio"]["output"]["voice"] == "onyx"
+
+
+def test_an_unsaved_call_forgets_its_oldest_exchange_first():
+    said = [{"role": role, "content": str(number) * 9_000}
+            for number, role in enumerate(["user", "assistant"] * 2)]
+    assert recent(said) == said[2:] and recent(said[:2]) == said[:2]
+
+
+@pytest.mark.parametrize(("case", "status", "said"), [
+    ("silent", "complete", "No answer was returned. Please try again."),
+    ("unclear", "complete", "Which one?"),
+    ("deleted before", "interrupted", "This conversation is unavailable."),
+    ("deleted during", "interrupted", "This conversation was deleted during the request."),
+    ("untraced", "complete", "Done."),
+])
+def test_what_a_spoken_turn_reports_when_something_goes_wrong(
+        tmp_path, caplog, case, status, said):
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            thread = runtime.journal.create("reader")["id"]
+            session = VoiceConversation(browser(), runtime, "reader", thread_id=thread, debug=True)
+
+            class Model:
+                async def stream(self, *_, **__):
+                    if case == "unclear":
+                        turn.tools.clarification = {"question": said}
+                    elif case == "deleted during":
+                        turn.tools.proposal = Proposal(Home().power, "on", "reader", 0)
+                        runtime.journal.edit(thread, "reader", "delete")
+                    yield DebugFrame("OpenAI Responses output", [])
+                    if case != "silent":
+                        yield said
+                    yield ModelResult([])
+
+            runtime.home, runtime.provider = Home(), Model()
+            if case == "deleted before":
+                runtime.journal.edit(thread, "reader", "delete")
+            elif case == "untraced":
+                runtime.journal.append_traces = Mock(side_effect=OSError("full"))
+            turn = session.begin(VoiceTurn(text="Turn it on"))
+            for _ in range(2):  # Only the first counts.
+                await session.commit(turn)
+            await session.answer(turn)
+            await session.finish(turn)
+            await session.frames_saved(turn)
+            [result] = [call.args[0]["value"] for call in session.browser.send_json.call_args_list
+                        if call.args[0]["type"] == "turn_result"]
+            assert (result["status"], result["text"]) == (status, said)
+            if case == "unclear":
+                assert runtime.journal.latest_home_clarification(thread, "reader")
+
+    asyncio.run(scenario())
+    assert ("Could not save" in caplog.text) == (case == "untraced")
+
+
+def uploaded(status, body):
+    response = requests.Response()
+    response.status_code, response._content = status, json.dumps(body).encode()
+    response._content_consumed = True
+    return response
+
+
+@pytest.mark.parametrize(("response", "heard", "cost"), [
+    (uploaded(200, {"text": " Hi ", "usage": {"type": "duration", "seconds": 2}}), "Hi", 150),
+    (uploaded(200, {"text": None}), "returned an invalid result", 75),
+    (uploaded(401, {}), "could not transcribe", 0),
+    (requests.ConnectionError("offline"), "could not transcribe", 75)])
+def test_an_upload_costs_what_openai_reports_and_nothing_when_refused(
+        tmp_path, response, heard, cost):
+    store = Store(tmp_path)
+    price(store)
+    with patch("bratan_ai.speech.post_openai", side_effect=[response]):
+        upload = transcribe(store, "fixture", bytes(32_000), 16_000)  # One second.
+        if heard == "Hi":
+            assert asyncio.run(upload) == heard
+        else:
+            with pytest.raises(AppError, match=heard):
+                asyncio.run(upload)
+    assert store.usage()["daily"] == cost and store.usage()["unsettled"] == 0

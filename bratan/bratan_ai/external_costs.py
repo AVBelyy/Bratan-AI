@@ -81,7 +81,7 @@ def fetch_eleven(key, now):
             else:
                 metadata["plan"] = str(data.get("tier") or "")[:50]
                 metadata["currency"] = str(data.get("currency") or "")[:10]
-        except (RateError, requests.RequestException, ValueError, TypeError):
+        except (RateError, requests.RequestException, ValueError, TypeError, AttributeError):
             # Model/subscription access is optional and must not prevent analytics pricing.
             metadata[name + "_status"] = f"Could not read {name}; check {permission} access."
     metadata["observed_models"] = len(prices)

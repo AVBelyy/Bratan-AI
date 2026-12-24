@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -180,7 +180,7 @@ async def ready(provider):
 
 
 def receipts(provider):
-    with sqlite3.connect(provider.store.path) as db:
+    with closing(sqlite3.connect(provider.store.path)) as db, db:
         return db.execute("SELECT input_tokens, output_tokens, billing, settled, thread_id "
                           "FROM usage ORDER BY id").fetchall()
 

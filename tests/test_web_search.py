@@ -676,3 +676,31 @@ def test_web_search_allows_respelled_brand_and_numbers(tmp_path):
         tools.search.assert_awaited_once_with(query, location=None)
 
     asyncio.run(scenario())
+
+
+def test_only_the_answer_and_its_web_sources_are_returned():
+    source = {"type": "url_citation", "url": "https://example.org/a"}
+    result = public_result([{"type": "reasoning"}, {"type": "message", "content": [
+        {"type": "refusal", "refusal": "No."},
+        {"type": "output_text", "text": "Yes.", "annotations": [
+            {"type": "file_citation"}, {**source, "url": "https://[broken"},
+            {**source, "url": "ftp://example.org/b"}, source]}]}])
+    assert result["answer"] == "Yes."
+    assert [item["url"] for item in result["sources"]] == ["https://example.org/a"]
+
+
+@pytest.mark.parametrize(("events", "searches", "text"), [
+    ([], 0, 0), ([{"type": "error"}], 0, 1),
+    ([{"type": "response.output_item.done", "item": {
+        "type": "web_search_call", "id": "ws_1", "action": {"type": "search"}}},
+      {"type": "error"}], 1, 1)])
+def test_a_search_that_breaks_off_costs_what_was_seen_of_it(
+        tmp_path, monkeypatch, events, searches, text):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    store = Store(tmp_path)
+    price(store, {"web_search": {"calls": 10_000}, "gpt-6-luna": {"input": 1, "output": 1}})
+    model = OpenAIProvider(store)
+    model._events = lambda key, body: iter(events)
+    with pytest.raises(AppError, match="ended the web search before completing it"):
+        asyncio.run(model.search_web("Four"))
+    assert store.usage()["daily"] == 10_000 * searches + text

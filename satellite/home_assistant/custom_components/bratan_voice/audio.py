@@ -2,7 +2,6 @@
 
 import asyncio
 import struct
-import sys
 from array import array
 from math import log10, sqrt, sumprod
 
@@ -62,8 +61,6 @@ class LevelMeter:
             return
         samples = array("h")
         samples.frombytes(pcm[:len(pcm) // 2 * 2])
-        if sys.byteorder != "little":
-            samples.byteswap()
         self.squares += sumprod(samples, samples)
         self.samples += len(samples)
         if self.samples >= self.WINDOW:
@@ -89,8 +86,6 @@ def wake_levels(pcm: bytes) -> tuple[float, float] | None:
     pick the satellite that heard a wake word best. None for less than ten frames."""
     samples = array("h")
     samples.frombytes(pcm[:len(pcm) // 2 * 2])
-    if sys.byteorder != "little":
-        samples.byteswap()
     frames = len(samples) // WAKE_FRAME
     if frames < 10:
         return None
@@ -165,10 +160,6 @@ class Playback:
 
     def __init__(self):
         self.buffer = bytearray()
-
-    @property
-    def duration_ms(self):
-        return len(self.buffer) * 1000 // (LIVE_RATE * SAMPLE_BYTES)
 
     def append(self, pcm: bytes) -> None:
         length = len(self.buffer) - self.aside_bytes + len(pcm)
@@ -268,8 +259,7 @@ def _crc16(data: bytes) -> int:
     crc, table = 0, _CRC16_PAIR
     pairs = array("H")
     pairs.frombytes(data[:len(data) // 2 * 2])
-    if sys.byteorder == "little":
-        pairs.byteswap()
+    pairs.byteswap()
     for pair in pairs:
         crc = table[crc ^ pair]
     if len(data) % 2:
@@ -320,8 +310,7 @@ class FlacEncoder:
     def _frame(self, chunk: bytes) -> bytes:
         samples = array("h")
         samples.frombytes(chunk)
-        if sys.byteorder == "little":
-            samples.byteswap()  # FLAC stores big-endian samples.
+        samples.byteswap()  # FLAC stores big-endian samples.
         count = len(samples)
         if count == FLAC_BLOCK:
             size_code, size = 0b1100, b""

@@ -157,3 +157,22 @@ def test_the_real_model_hears_no_speech_in_silence(monkeypatch):
     assert len(check.probabilities) == 31
     assert max(check.probabilities) < 0.5
     check.close()
+
+
+def test_a_sound_before_any_scored_audio_has_no_speech(model):
+    check, lines = checker()
+    check.note("onset", 0, gen=0, event_ms=1)
+    check.finish()
+    [(_, fields)] = lines
+    assert fields["speech"] == fields["first_ms"] == "none"
+
+
+def test_a_line_that_cannot_be_written_turns_the_check_off(model, caplog):
+    def broken(event, **fields):
+        raise RuntimeError("log failure")
+
+    check = SpeechCheck(0.5, broken)
+    check.note("onset", 0, gen=0, event_ms=1)
+    with caplog.at_level(logging.ERROR, logger="uvicorn.error.voice"):
+        check.finish()
+    assert check.failed and "Speech check failed" in caplog.text

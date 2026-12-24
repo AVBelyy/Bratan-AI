@@ -1,6 +1,7 @@
 import pytest
 from bratan_ai import model_socket
 from bratan_ai.diagnostics import ConnectStages
+from test_satellite_internals import integration  # noqa: F401 - a fixture for every module
 
 
 @pytest.fixture(autouse=True)

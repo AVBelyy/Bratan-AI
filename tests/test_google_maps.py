@@ -3,7 +3,7 @@
 import asyncio
 import json
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 import requests
@@ -17,6 +17,7 @@ from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import DebugFrame, ModelResult
 from bratan_ai.search_location import SearchLocation
 from bratan_ai.store import Store
+from bratan_ai.units import Units
 from test_app import HTTP
 from test_speaker import session_app
 
@@ -538,3 +539,107 @@ def test_maps_result_requires_verified_llm_and_explicit_prefix_no_retry(tmp_path
         asyncio.run(run([*prefix, *calls]))
     assert len(sent) == 1 and sent[0]["prompt_cache_options"] == {"mode": "explicit"}
     assert store.usage()["unsettled"] == 0
+
+
+@pytest.mark.parametrize("times", [
+    [], [{"day": None}], [{"day": 1.5, "hour": None}], [{"day": "soon", "hour": None}]])
+def test_weather_needs_clear_times(times):
+    with pytest.raises(AppError):
+        validate_weather({"location": "Tokyo", "times": times})
+
+
+def test_every_weather_fact_is_told_in_local_time():
+    zone = google_maps.timezone("Asia/Tokyo")
+    value = google_maps.weather_value({
+        "date": {"year": 2026}, "weatherCondition": {"type": "CLOUDY"},
+        "precipitation": {"probability": {"type": "SNOW"}},
+        "wind": {"direction": {"degrees": 90}},
+        "sunEvents": {"sunriseTime": "2026-12-21T21:47:00Z", "sunsetTime": "later"},
+        "moonEvents": {"moonPhase": "FULL_MOON", "moonriseTimes": ["2026-12-22T07:00:00Z", "no"]},
+        "attribution": {"title": "Google Maps", "url": "https://[broken"}}, zone, Units())
+    assert value.pop("source") is None  # Its address cannot be opened.
+    assert value == {
+        "condition": "CLOUDY", "precipitation_type": "SNOW", "wind_direction_deg": 90,
+        "sunrise": "2026-12-22T06:47:00+09:00", "moon_phase": "FULL_MOON",
+        "moonrise": ["2026-12-22T16:00:00+09:00"]}
+    with pytest.raises(AppError, match="no weather measurements"):
+        google_maps.weather_value({}, zone, Units())
+    assert google_maps.timezone("Mars/Olympus") is None
+    assert google_maps.local_time("2026-12-22T00:00:00", zone) is None
+
+
+@pytest.mark.parametrize(("answer", "refusal"), [
+    ({"status": 429, "body": b"{}"}, "reached a request quota"),
+    ({"status": 500, "body": b"{}"}, "could not complete the request"),
+    ({"body": b"[" + b" " * google_maps.MAX_RESPONSE_BYTES}, "too much data"),
+    ({"body": b"[]"}, "connection or response failed"),
+    ({"error": requests.ConnectionError("private")}, "connection or response failed"),
+    (None, "Add a Google Maps API key")])
+def test_a_failed_maps_request_says_why_and_is_counted(tmp_path, monkeypatch, answer, refusal):
+    store = Store(tmp_path)
+    if answer is not None:
+        store.replace_maps_key(KEY)
+    answer = answer or {}
+    response = MagicMock(status_code=answer.get("status", 200))
+    response.__enter__.return_value = response
+    response.iter_content.return_value = [answer.get("body", b"")]
+    session = Mock(post=Mock(return_value=response, side_effect=answer.get("error")))
+    monkeypatch.delattr(google_maps.HTTP, "session", raising=False)
+    monkeypatch.setattr(google_maps.requests, "Session", lambda: session)
+    with pytest.raises(AppError, match=refusal) as refused:
+        GoogleMaps(store)._post("searchText", {}, ESSENTIALS)
+    monkeypatch.delattr(google_maps.HTTP, "session", raising=False)
+    assert "private" not in str(refused.value)
+    assert store.maps_usage()[ESSENTIALS]["calls"] == bool(answer)
+
+
+LANDMARK = SearchLocation({"city": "Example City", "country": "US"}, landmark="Example Museum")
+CITY = SearchLocation({"city": "Example City"})
+
+
+@pytest.mark.parametrize(("location", "answer", "refusal"), [
+    (None, {}, "Ask for a public city"), (CITY, {}, "needs a public landmark"),
+    (LANDMARK, {"places": {}}, "invalid place search"),
+    (LANDMARK, {"places": [{}] * 11}, "too much place data")])
+def test_a_walk_needs_a_known_start_and_a_readable_answer(location, answer, refusal):
+    turn = MapsTurn(Mock(call=AsyncMock(return_value=answer)), 10)
+    with pytest.raises(AppError, match=refusal):
+        asyncio.run(turn.places(validate_places(SEARCH), location))
+
+
+def test_a_walk_from_a_landmark_says_where_it_starts():
+    client = Mock(call=AsyncMock(return_value={"places": [{"id": ""}]}))
+    value = asyncio.run(MapsTurn(client, 10).places(validate_places(SEARCH), LANDMARK))
+    assert value["data"]["places"][0]["reachability"]["status"] == "unverified"
+    assert any("configured public landmark" in warning for warning in value["data"]["warnings"])
+    [(_, request, _)] = [call.args for call in client.call.await_args_list]
+    assert request["textQuery"] == "coffee near Example Museum, Example City, US"
+
+
+def test_weather_that_cannot_be_looked_up_says_why():
+    async def lookup(answers, times):
+        client = Mock(call=AsyncMock(side_effect=answers))
+        return await MapsTurn(client, 10).weather(
+            validate_weather({"location": "Tokyo", "times": times}), None)
+
+    with pytest.raises(AppError, match="did not resolve the location timezone"):
+        asyncio.run(lookup([{}], [{"day": 1, "hour": None}]))
+    late = asyncio.run(lookup([TimeoutError()], [{"day": None, "hour": None}]))
+    assert late["status"] == "provider_error"
+    assert "time limit" in late["data"]["results"][0]["error"]
+
+
+def test_a_maps_tool_answers_with_its_refusal(tmp_path):
+    async def scenario():
+        home = DemoHome()
+        home.refresh = AsyncMock(side_effect=AppError("Offline.", 503))
+        tools = HomeTools(home, Store(tmp_path), "reader")
+        tools.maps = MapsTurn(FixtureMaps(), 10)
+        assert (await tools.search_places({"query": ""}))["status"] == "invalid_request"
+        disabled = await tools.search_places({**SEARCH, "near": "Tokyo", "max_walk_minutes": None})
+        assert disabled["status"] == "not_authorized"
+        tools.store.save_settings(web_search_location="home")
+        assert (await tools.search_places(SEARCH))["status"] == "needs_location"
+        home.refresh.assert_awaited_once()
+
+    asyncio.run(scenario())

@@ -117,6 +117,7 @@ def test_trace_is_durable_and_scoped(tmp_path):
 
 def test_repeated_parts_of_debug_frames_are_stored_once_and_expire(tmp_path):
     import sqlite3
+    from contextlib import closing
     from datetime import UTC, datetime, timedelta
 
     from bratan_ai.journal import Journal
@@ -169,7 +170,7 @@ def test_repeated_parts_of_debug_frames_are_stored_once_and_expire(tmp_path):
     # Frames saved before this format are repacked once by the migration.
     legacy = tmp_path / "legacy"
     legacy.mkdir()
-    with sqlite3.connect(legacy / "bratan.sqlite3") as db:
+    with closing(sqlite3.connect(legacy / "bratan.sqlite3")) as db, db:
         db.execute("""CREATE TABLE thread (id TEXT PRIMARY KEY, owner TEXT NOT NULL,
             title TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL,
             archived INTEGER NOT NULL DEFAULT 0)""")
@@ -185,7 +186,7 @@ def test_repeated_parts_of_debug_frames_are_stored_once_and_expire(tmp_path):
                    (datetime.now(UTC).isoformat(), json.dumps(request("old"))))
     upgraded = Journal(Store(legacy))
     assert upgraded.trace("t1", 1, "person")[0]["data"] == request("old")["data"]
-    with sqlite3.connect(legacy / "bratan.sqlite3") as db:
+    with closing(sqlite3.connect(legacy / "bratan.sqlite3")) as db, db:
         assert len(db.execute("SELECT payload FROM trace_event").fetchone()[0]) < 1000
 
 

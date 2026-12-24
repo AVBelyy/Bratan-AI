@@ -2,11 +2,18 @@ import asyncio
 import inspect
 import logging
 import re
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from bratan_ai.assistant import HomeTools
+from bratan_ai.assistant import (
+    HomeTools,
+    affected_entities,
+    capture_camera_frame,
+    change_batch,
+    entity_handle,
+)
 from bratan_ai.entities import Entity
 from bratan_ai.errors import AppError
 from bratan_ai.store import Store
@@ -71,3 +78,116 @@ def test_the_log_names_each_tool_with_its_devices_and_time_but_not_its_content(t
                      "model event=tool name=read_home outcome=ok devices=1 ms=",
                      "model event=tool name=web_search outcome=error devices=0 ms=",
                      "model event=tool name=search_places outcome=partial devices=0 ms="]
+
+
+LAMP = Entity("light.example_a", "lamp", "Lamp", "off", area="Attic",
+              actions=(("on", "turn_on"), ("off", "turn_off")))
+SWITCH = Entity("switch.example_a", "switch", "Switch", "off",
+                actions=(("on", "turn_on"), ("off", "turn_off")))
+CAMERA = Entity("camera.example_a", "camera", "Camera", "idle", device_id="device")
+UNKNOWN = "e_unknown"
+
+
+@pytest.mark.parametrize(("name", "arguments", "refusal"), [
+    ("find_entities", {"query": 7}, "short strings or null"),
+    ("find_entities", {"offset": -1}, "nonnegative page offset"),
+    ("read_home", {"targets": []}, "1–32 distinct exact handles"),
+    ("read_home", {"targets": [UNKNOWN]}, "reference is unavailable"),
+    ("read_home", {"room": 7}, "known room and entity type"),
+    ("read_home", {"room": "Cellar"}, "exact room/type values"),
+    ("control_home", {"changes": ["the lamp"]}, "structured home changes"),
+    ("recall_context", {"offset": -1}, "saved observation id"),
+    ("request_camera", {"handle": UNKNOWN}, "exact discovered entity handle"),
+    ("request_camera", {"handle": entity_handle(LAMP)}, "Choose a camera entity"),
+    ("request_camera", {"handle": entity_handle(CAMERA), "power_handle": UNKNOWN},
+     "power switch is unavailable"),
+    ("request_camera", {"handle": entity_handle(CAMERA), "power_handle": entity_handle(LAMP)},
+     "individual switch with a turn-on action"),
+    ("request_camera", {"handle": entity_handle(CAMERA), "power_handle": entity_handle(SWITCH)},
+     "Bind this camera to its power control"),
+])
+def test_a_tool_refuses_arguments_it_cannot_use(tmp_path, name, arguments, refusal):
+    tools = HomeTools(Home(LAMP, SWITCH, CAMERA), Store(tmp_path), "reader")
+    with pytest.raises(AppError, match=refusal):
+        asyncio.run(getattr(tools, name)(arguments))
+
+
+@pytest.mark.parametrize(("changes", "power", "refusal"), [
+    ({"camera_power": "other"}, SWITCH, "configured in Inventory"),
+    ({"camera_power": "gone"}, None, "power control is unavailable"),
+    ({"state": "off"}, None, "off or unavailable"),
+    ({}, replace(SWITCH, device_id="device"), "power control is blocked")])
+def test_a_camera_that_cannot_be_turned_on_is_not_asked_for(tmp_path, changes, power, refusal):
+    camera, store = replace(CAMERA, **changes), Store(tmp_path)
+    store.save_control_permission("switch", "", "block")
+    tools = HomeTools(Home(camera, *([power] if power else [])), store, "reader")
+    with pytest.raises(AppError, match=refusal):
+        asyncio.run(tools.request_camera({
+            "handle": entity_handle(camera),
+            "power_handle": entity_handle(power) if power else None}))
+    assert tools.proposal is None
+
+
+@pytest.mark.parametrize(("switch", "failures", "tries"), [
+    (None, 1, 1), (replace(SWITCH, device_id="device"), 2, 3),
+    (replace(SWITCH, device_id="device"), 3, 3)])
+def test_a_camera_that_was_just_turned_on_gets_time_for_its_first_frame(
+        tmp_path, monkeypatch, switch, failures, tries):
+    monkeypatch.setattr("bratan_ai.assistant.asyncio.sleep", AsyncMock())
+    store, home = Store(tmp_path), Home(CAMERA, *([switch] if switch else []))
+    home.snapshot = AsyncMock(side_effect=[AppError("No frame.", 502)] * failures + [b"frame"])
+    capture = capture_camera_frame(home, store, CAMERA, switch)
+    if failures < tries:
+        assert asyncio.run(capture) == b"frame"
+    else:
+        with pytest.raises(AppError, match="No frame"):
+            asyncio.run(capture)
+    assert home.snapshot.await_count == tries
+
+
+def test_a_plan_is_checked_against_the_home_as_it_is_now(tmp_path):
+    group = replace(LAMP, id="light.example_all", identity="all",
+                    members=(LAMP.id, "light.example_gone"))
+    twice = replace(group, members=(LAMP.id, LAMP.id))
+    home, store = Home(LAMP, group, CAMERA), Store(tmp_path)
+    for device, refusal in ((replace(LAMP, area="Study"), "changed"),
+                            (group, "Resolve group members")):
+        with pytest.raises(AppError, match=refusal):
+            asyncio.run(change_batch(home, store, [(device, "on")]))
+    with pytest.raises(AppError, match="full device scope is unavailable"):
+        affected_entities(group, home.entities)
+    assert affected_entities(twice, home.entities) == [twice, LAMP]
+    store.save_control_permission("camera", "", "block")
+    with pytest.raises(AppError, match="Camera permissions changed"):
+        asyncio.run(capture_camera_frame(home, store, CAMERA, None))
+
+
+def test_a_home_too_large_to_show_whole_asks_for_less(tmp_path):
+    lamps = [replace(LAMP, id=f"light.example_n{number}", identity=str(number))
+             for number in range(33)]
+    home = Home(*lamps)
+    tools = HomeTools(home, Store(tmp_path), "reader")
+    assert asyncio.run(tools.read_home({}))["status"] == "needs_narrowing"
+    home.mcp = SimpleNamespace(read=AsyncMock(return_value={"text": "x" * 24_000}))
+    assert asyncio.run(tools.read_home({}))["status"] == "needs_narrowing"
+    found = asyncio.run(tools.find_entities({"device": "Another device"}))
+    assert not found["matches"]
+    home.read = AsyncMock(return_value=None)
+    with pytest.raises(AppError, match="This entity is unavailable"):
+        asyncio.run(tools.reading(lamps[0]))
+
+
+def test_a_search_turned_off_meanwhile_is_not_made(tmp_path):
+    tools = HomeTools(Home(), Store(tmp_path), "reader")
+    tools.search = None
+    assert asyncio.run(tools.web_search({"query": "news"})) == {"error": "Web search is disabled."}
+
+
+def test_one_saved_picture_is_recalled_at_a_time(tmp_path):
+    picture = {"type": "input_image"}
+    journal = SimpleNamespace(recall=lambda *_: {"content": [picture]})
+    tools = HomeTools(Home(), Store(tmp_path), "reader", journal=journal, thread_id="thread")
+    asyncio.run(tools.recall_context({"observation_id": 1}))
+    assert tools.attachments == [picture]
+    with pytest.raises(AppError, match="one saved image"):
+        asyncio.run(tools.recall_context({"observation_id": 1}))

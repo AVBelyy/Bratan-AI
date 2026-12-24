@@ -58,6 +58,8 @@ REPLY_CHUNK = 48_000
 ASIDE_SECONDS = 4
 SYNTHESIS_TIMEOUT = 45
 FOLLOW_UP_TIMEOUT = 7
+MICROPHONE_TIMEOUT = 4  # A request whose audio stops for this long fails.
+ANSWER_GRACE = 5  # An answer that is still not over this long after its timeout is given up.
 # A request to an external provider still without a transcript after this share of its own timeout
 # gets an OpenAI upload beside it, and the first transcript wins.
 HEDGE = 0.8
@@ -550,13 +552,10 @@ class Speculation:
         keeps its own timeouts."""
         if not self.session.recognition.external:
             return await self.transcribe_once()
-        deadline = asyncio.timeout(STT_DEADLINE + STT_DEADLINE_PER_SECOND * self.seconds)
         try:
-            async with deadline:
+            async with asyncio.timeout(STT_DEADLINE + STT_DEADLINE_PER_SECOND * self.seconds):
                 return await self.transcribe_once()
         except TimeoutError as error:
-            if not deadline.expired():
-                raise
             self.abandoned = "stt_deadline"  # An upload that answers later is logged, unused.
             self.mark("stt_deadline", provider=self.stt_provider, model=self.stt_model)
             raise AppError("The voice service could not transcribe the request.", 504) from error
@@ -618,8 +617,6 @@ class Speculation:
                     failure = type(error).__name__
                     self.mark("stt_fallback", reason=failure,
                               provider=self.stt_provider, model=self.stt_model)
-            if not route.fallback:
-                raise AppError(f"{route.label} transcription is unavailable.", 502)
             connected = getattr(stt, "connect_failure", None) or {}
             self.mark("stt_provider_fallback", source=route.provider, target="openai",
                       model=session.upload_stt_model,
@@ -1314,9 +1311,9 @@ class VoiceSession(VoiceConversation):
                                event_ms=round((monotonic() - self.started) * 1000))
 
     async def microphone(self, speaking: bool, deadline: float) -> bytes:
-        """The next microphone frame. Listening ends at the idle deadline, and a request fails
-        if its audio stops for four seconds."""
-        remaining = 4 if speaking else max(0, deadline - asyncio.get_running_loop().time())
+        """The next microphone frame. Listening ends at the idle deadline."""
+        remaining = (MICROPHONE_TIMEOUT if speaking
+                     else max(0, deadline - asyncio.get_running_loop().time()))
         try:
             async with asyncio.timeout(remaining):
                 message = await self.browser.receive()
@@ -1451,14 +1448,11 @@ class VoiceSession(VoiceConversation):
 
     def speech_failed(self, route, speculation, reason):
         """A turn that speech left without an answer, for Settings: it has no chat to show it."""
-        failures = getattr(self.app, "call_failures", None)
-        if failures is None:
-            return
         prefix = route.upper() + ": "
         summary = next((line for line in speech_summary(speculation.trail)
                         if line.startswith(prefix)), "")
-        failures.add(route, call_id=self.call_id, reason=reason, summary=summary,
-                     side="speaker" if self.household else "dashboard")
+        self.app.call_failures.add(route, call_id=self.call_id, reason=reason, summary=summary,
+                                   side="speaker" if self.household else "dashboard")
 
     async def save_when_answered(self, speculation):
         turn = speculation.turn
@@ -1466,7 +1460,7 @@ class VoiceSession(VoiceConversation):
         agent = speculation.agent_task
         if agent is not None:
             try:
-                async with asyncio.timeout(self.options.answer_timeout_seconds + 5):
+                async with asyncio.timeout(self.options.answer_timeout_seconds + ANSWER_GRACE):
                     await asyncio.gather(asyncio.shield(agent), return_exceptions=True)
             except TimeoutError:
                 agent.cancel()

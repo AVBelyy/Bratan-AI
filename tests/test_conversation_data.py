@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from bratan_ai.assistant import HomeTools, entity_handle, reply
+from bratan_ai.assistant import HomeTools, Proposal, entity_handle, reply
 from bratan_ai.context import catalog_context
 from bratan_ai.discovery import DiscoveryProfile
 from bratan_ai.entities import Entity
@@ -267,3 +267,43 @@ def test_interrupted_live_request_and_evidence_survive_followup_and_restart(tmp_
     assert any(m.get("content") == "Remember the office sensor" for m in context)
     assert any("[Request interrupted;" in str(m.get("content")) for m in context)
     assert '"status": "saved"' in json.dumps(context, ensure_ascii=False).replace('\\"', '"')
+
+
+def test_a_long_conversation_replays_only_its_latest_part(tmp_path):
+    journal = Journal(Store(tmp_path))
+    thread = journal.create("reader")["id"]
+    for number in range(4):
+        turn, _ = journal.start(thread, "reader", "text", f"Request {number}", str(number))
+        journal.finish(turn, "x" * 5_000, completed=True)
+    _, context = journal.start(thread, "reader", "text", "Now?", "last")
+    assert [item["content"] for item in context if item["role"] == "user"] == [
+        "Request 2", "Request 3", "Now?"]
+
+
+def test_evidence_that_does_not_fit_is_named_until_even_the_names_do_not(tmp_path):
+    journal = Journal(Store(tmp_path))
+    thread = journal.create("reader")["id"]
+    turn, _ = journal.start(thread, "reader", "text", "Read them all", "one")
+    journal.finish(turn, "Read.", completed=True, observations=[
+        {"source": "read_history", "data": {"result": "x" * 13_000}}] * 120)
+    _, context = journal.start(thread, "reader", "text", "Now?", "two")
+    evidence = [item["content"][0]["text"] for item in context
+                if isinstance(item["content"], list)]
+    assert 0 < len(evidence) < 120 and all("Call recall_context" in text for text in evidence)
+
+
+def test_a_turn_and_its_review_are_refused_once_they_are_gone(tmp_path, monkeypatch):
+    journal = Journal(Store(tmp_path))
+    thread = journal.create("reader")["id"]
+    turn, _ = journal.start(thread, "reader", "text", "Turn it on", "one")
+    with pytest.raises(AppError, match="This turn is unavailable"):
+        journal.trace(thread, turn + 1, "reader")
+    proposal = Proposal(measurement(), "on", "reader", 0)
+    review = journal.add_review(proposal, turn)["id"]
+    with monkeypatch.context() as later:
+        later.setattr("bratan_ai.journal.utcnow", lambda: "9999")
+        with pytest.raises(AppError, match="This review expired"):
+            journal.claim_review(review, "reader", True)
+    journal.edit(thread, "reader", "delete")
+    with pytest.raises(AppError, match="deleted during the request"):
+        journal.add_review(proposal, turn)

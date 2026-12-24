@@ -21,9 +21,10 @@ from test_satellite_internals import (
     Hass,
     Player,
     Satellite,
-    integration,  # noqa: F401
     settings,
 )
+
+BROKEN = object()  # Said by Bratan's side, its connection fails.
 
 
 class VoicePE(Client):
@@ -34,11 +35,8 @@ class VoicePE(Client):
     Home Assistant sees it playing, whether or not audio arrives. An error, or a stop that comes
     before the player has connected, leaves that timer running into the next conversation."""
 
-    def __init__(self, events, command):
+    def __init__(self, command):
         super().__init__()
-        self.names = {getattr(events, f"VOICE_ASSISTANT_{name}"): name for name in (
-            "RUN_START", "STT_START", "STT_VAD_START", "STT_VAD_END", "INTENT_PROGRESS",
-            "INTENT_END", "TTS_START", "TTS_END", "RUN_END", "ERROR")}
         self.stop_command = command.STOP
         self.state, self.ring = "idle", "off"
         self.told = []  # The events of the reply, in order.
@@ -56,9 +54,8 @@ class VoicePE(Client):
     def send_voice_assistant_event(self, event, data):
         if self.offline:
             raise self.offline
-        name = self.names[event]
-        self.told.append(name)
-        match name:
+        self.told.append(event)
+        match event:
             case "STT_START":
                 self.state, self.ring = "listening", "listening"
             case "STT_VAD_END":
@@ -146,6 +143,8 @@ class App(Bratan):
         item = await self.events.get()
         if item is None:
             raise StopAsyncIteration
+        if item is BROKEN:
+            return SimpleNamespace(type=types.ERROR)
         if isinstance(item, bytes):
             return SimpleNamespace(type=types.BINARY, data=item)
         return SimpleNamespace(type=types.TEXT, data=json.dumps(item))
@@ -202,13 +201,13 @@ def spoken_first(words):
 
 
 @asynccontextmanager
-async def request(integration, *, early=True, stream="flac"):  # noqa: F811
+async def request(integration, *, early=True, stream="flac"):
     """A call on a Voice PE whose user has asked for something: Bratan begins its reply."""
     module, _ = integration
     aiohttp = sys.modules["aiohttp"]
     aiohttp.ClientError = type("ClientError", (Exception,), {})
     aiohttp.web.StreamResponse = Response
-    device = VoicePE(module.EVENT, module.MediaPlayerCommand)
+    device = VoicePE(module.MediaPlayerCommand)
     satellite, view = Satellite(device), module.AudioView()
     speakers = module.Speakers(Hass({"example_study": (satellite, Player(device))}), view)
     config = settings(example_study=TOKENS[0])
@@ -258,7 +257,7 @@ def run(scenario, caplog):
         asyncio.run(scenario())
 
 
-def test_the_player_connects_while_the_reply_is_synthesized(integration, caplog):  # noqa: F811
+def test_the_player_connects_while_the_reply_is_synthesized(integration, caplog):
     async def scenario():
         async with request(integration) as call:
             await waiting(call)
@@ -298,7 +297,24 @@ def test_the_player_connects_while_the_reply_is_synthesized(integration, caplog)
     assert len(marked(caplog, "reply_playing")) == 2
 
 
-def test_a_reply_shorter_than_the_buffer_plays_when_it_is_complete(integration, caplog):  # noqa: F811
+def test_a_reply_whose_audio_stalls_is_logged_and_goes_on(integration, caplog):
+    async def scenario():
+        integration[0].STALL_LOG_MS = 10
+        async with request(integration) as call:
+            await waiting(call)
+            call.app.say(pcm(450))
+            await until(lambda: call.device.ring == "replying")
+            await asyncio.sleep(0.05)
+            call.app.say(pcm(50, 2000), "audio_end")
+            await until(lambda: call.bridge.phase == "listening")
+            assert call.device.heard == [pcm(450) + pcm(50, 2000)]
+
+    run(scenario, caplog)
+    assert " sent_ms=450" in marked(caplog, "stream_stall")[0]
+    assert " stalls=1 " in marked(caplog, "stream_finished")[0]
+
+
+def test_a_reply_shorter_than_the_buffer_plays_when_it_is_complete(integration, caplog):
     async def scenario():
         async with request(integration) as call:
             await waiting(call)
@@ -309,7 +325,7 @@ def test_a_reply_shorter_than_the_buffer_plays_when_it_is_complete(integration, 
     run(scenario, caplog)
 
 
-def test_audio_that_overtakes_the_player_plays_as_soon_as_it_connects(integration, caplog):  # noqa: F811
+def test_audio_that_overtakes_the_player_plays_as_soon_as_it_connects(integration, caplog):
     async def scenario():
         async with request(integration) as call:
             call.device.reachable.clear()
@@ -326,7 +342,7 @@ def test_audio_that_overtakes_the_player_plays_as_soon_as_it_connects(integratio
     assert len(marked(caplog, "reply_playing")) == 1
 
 
-def test_a_player_of_finished_replies_gets_them_finished(integration, caplog):  # noqa: F811
+def test_a_player_of_finished_replies_gets_them_finished(integration, caplog):
     async def scenario():
         async with request(integration, stream="wav") as call:
             call.device.play = AsyncMock()
@@ -342,7 +358,7 @@ def test_a_player_of_finished_replies_gets_them_finished(integration, caplog):  
     run(scenario, caplog)
 
 
-def test_other_speakers_get_the_reply_once_its_audio_is_there(integration, caplog):  # noqa: F811
+def test_other_speakers_get_the_reply_once_its_audio_is_there(integration, caplog):
     async def scenario():
         async with request(integration, early=False) as call:
             call.app.say("synthesizing", pcm(200))
@@ -360,7 +376,7 @@ def test_other_speakers_get_the_reply_once_its_audio_is_there(integration, caplo
 @pytest.mark.parametrize("connected", [True, False])
 @pytest.mark.parametrize("failure", ["error", None, "malformed"])
 def test_a_reply_that_gets_no_audio_ends_on_the_device_first(
-        integration, caplog, failure, connected):  # noqa: F811
+        integration, caplog, failure, connected):
     """An error in the middle of a reply would leave Voice PE a timer that stops its next
     conversation, and a player that is stopped before it has connected would leave it thinking."""
     async def scenario():
@@ -387,7 +403,7 @@ def test_a_reply_that_gets_no_audio_ends_on_the_device_first(
     assert closed.endswith("phase=hushing")
 
 
-def test_a_device_that_never_reports_the_end_is_stopped(integration, caplog, monkeypatch):  # noqa: F811
+def test_a_device_that_never_reports_the_end_is_stopped(integration, caplog, monkeypatch):
     async def scenario():
         async with request(integration) as call:
             await waiting(call)
@@ -402,7 +418,7 @@ def test_a_device_that_never_reports_the_end_is_stopped(integration, caplog, mon
 
 
 @pytest.mark.parametrize("word", [True, False])
-def test_a_reply_stopped_by_hand_before_it_sounds_ends_the_call(integration, caplog, word):  # noqa: F811
+def test_a_reply_stopped_by_hand_before_it_sounds_ends_the_call(integration, caplog, word):
     async def scenario():
         async with request(integration) as call:
             await waiting(call)
@@ -418,7 +434,7 @@ def test_a_reply_stopped_by_hand_before_it_sounds_ends_the_call(integration, cap
     assert "played_ms=0 " in (stopped if word else marked(caplog, "reply_cut_short")[0])
 
 
-def test_a_player_that_gives_up_leaves_the_conversation_open(integration, caplog):  # noqa: F811
+def test_a_player_that_gives_up_leaves_the_conversation_open(integration, caplog):
     async def scenario():
         async with request(integration) as call:
             await waiting(call)
@@ -432,7 +448,7 @@ def test_a_player_that_gives_up_leaves_the_conversation_open(integration, caplog
     run(scenario, caplog)
 
 
-def test_a_stop_that_crosses_the_reply_ends_it(integration, caplog):  # noqa: F811
+def test_a_stop_that_crosses_the_reply_ends_it(integration, caplog):
     """The device was still thinking when its stop left, and has the reply when it arrives."""
     async def scenario():
         async with request(integration) as call:
@@ -445,7 +461,7 @@ def test_a_stop_that_crosses_the_reply_ends_it(integration, caplog):  # noqa: F8
 
 
 @pytest.mark.parametrize("offline", [True, False])
-def test_a_speaker_that_is_detached_waits_for_no_report(integration, caplog, offline):  # noqa: F811
+def test_a_speaker_that_is_detached_waits_for_no_report(integration, caplog, offline):
     module, _ = integration
 
     async def scenario():
@@ -461,7 +477,7 @@ def test_a_speaker_that_is_detached_waits_for_no_report(integration, caplog, off
     run(scenario, caplog)
 
 
-def test_a_reminder_is_announced_with_its_audio(integration, caplog):  # noqa: F811
+def test_a_reminder_is_announced_with_its_audio(integration, caplog):
     async def scenario():
         async with request(integration) as call:
             call.bridge.announcing = True
@@ -473,7 +489,7 @@ def test_a_reminder_is_announced_with_its_audio(integration, caplog):  # noqa: F
     run(scenario, caplog)
 
 
-def test_a_stop_word_during_the_reply_still_stops_it(integration, caplog):  # noqa: F811
+def test_a_stop_word_during_the_reply_still_stops_it(integration, caplog):
     async def scenario():
         async with request(integration) as call:
             await waiting(call)
@@ -496,7 +512,7 @@ AHEAD = spoken_first(WORDS)
 AHEAD_MS = len(AHEAD) // 48
 
 
-def test_words_ahead_of_a_reply_play_while_the_device_still_thinks(integration, caplog):  # noqa: F811
+def test_words_ahead_of_a_reply_play_while_the_device_still_thinks(integration, caplog):
     async def scenario():
         async with request(integration) as call:
             assert call.app.sent[0]["asides"] is True
@@ -536,7 +552,7 @@ def test_words_ahead_of_a_reply_play_while_the_device_still_thinks(integration, 
 
 @pytest.mark.parametrize("player", ["waits already", "connects after the reply is there"])
 def test_a_reply_begins_when_the_words_ahead_of_it_have_ended(
-        integration, caplog, player):  # noqa: F811
+        integration, caplog, player):
     """Bratan hears when the reply itself begins, and a reply stopped by hand is seen as such."""
     async def scenario():
         async with request(integration) as call:
@@ -563,7 +579,7 @@ def test_a_reply_begins_when_the_words_ahead_of_it_have_ended(
 
 
 @pytest.mark.parametrize("failure", ["error", None])
-def test_a_reply_that_does_not_come_leaves_the_words_whole(integration, caplog, failure):  # noqa: F811
+def test_a_reply_that_does_not_come_leaves_the_words_whole(integration, caplog, failure):
     async def scenario():
         async with request(integration) as call:
             call.app.say(aside(WORDS))
@@ -577,7 +593,7 @@ def test_a_reply_that_does_not_come_leaves_the_words_whole(integration, caplog, 
     run(scenario, caplog)
 
 
-def test_a_failed_reply_lets_the_words_ahead_of_it_end(integration, caplog, monkeypatch):  # noqa: F811
+def test_a_failed_reply_lets_the_words_ahead_of_it_end(integration, caplog, monkeypatch):
     async def scenario():
         async with request(integration) as call:
             call.app.say(aside(pcm(100)))
@@ -596,7 +612,7 @@ def test_a_failed_reply_lets_the_words_ahead_of_it_end(integration, caplog, monk
 
 
 @pytest.mark.parametrize("word", [True, False])
-def test_words_stopped_by_hand_end_the_call(integration, caplog, word):  # noqa: F811
+def test_words_stopped_by_hand_end_the_call(integration, caplog, word):
     async def scenario():
         async with request(integration) as call:
             call.app.say(aside(WORDS))
@@ -609,7 +625,7 @@ def test_words_stopped_by_hand_end_the_call(integration, caplog, word):  # noqa:
     assert marked(caplog, "reply_stopped_on_device")
 
 
-def test_a_player_that_waits_already_plays_the_words(integration, caplog):  # noqa: F811
+def test_a_player_that_waits_already_plays_the_words(integration, caplog):
     async def scenario():
         async with request(integration) as call:
             await waiting(call)
@@ -624,7 +640,7 @@ def test_a_player_that_waits_already_plays_the_words(integration, caplog):  # no
     run(scenario, caplog)
 
 
-def test_words_come_only_ahead_of_a_reply_that_a_player_waits_for(integration, caplog):  # noqa: F811
+def test_words_come_only_ahead_of_a_reply_that_a_player_waits_for(integration, caplog):
     async def scenario(prepare, **options):
         async with request(integration, **options) as call:
             assert call.app.sent[0]["asides"] is (not options)
@@ -647,7 +663,7 @@ def test_words_come_only_ahead_of_a_reply_that_a_player_waits_for(integration, c
     assert not marked(caplog, "aside_received")
 
 
-def test_only_words_ahead_of_a_reply_move_its_start(integration, caplog):  # noqa: F811
+def test_only_words_ahead_of_a_reply_move_its_start(integration, caplog):
     """How much of a reply has played is counted from its handover, not from the player's report,
     which comes later."""
     async def scenario():
@@ -666,7 +682,7 @@ def test_only_words_ahead_of_a_reply_move_its_start(integration, caplog):  # noq
 
 
 def test_a_player_waits_for_a_reply_as_long_as_it_takes(
-        integration, caplog, monkeypatch):  # noqa: F811
+        integration, caplog, monkeypatch):
     monkeypatch.setattr(integration[0], "STALL_ABANDON_SECONDS", 0.05)
 
     async def scenario():
@@ -683,7 +699,7 @@ def test_a_player_waits_for_a_reply_as_long_as_it_takes(
     assert len(marked(caplog, "stream_abandoned")) == 1
 
 
-def test_the_longest_reply_fits_after_words(integration):  # noqa: F811
+def test_the_longest_reply_fits_after_words(integration):
     audio = sys.modules["bratan_voice_stubbed.audio"]
     playback = audio.StreamingPlayback(400)
     assert playback.aside(WORDS) == len(AHEAD) / 48_000 and not playback.primed

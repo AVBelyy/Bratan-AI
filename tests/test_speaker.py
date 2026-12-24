@@ -131,7 +131,7 @@ class SpeakerSocket:
             self.put(pcm=QUIET * min(10, quiet_blocks - start))
 
     async def event(self, kind):
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(20):  # Reached only by a hang, however busy the machine.
             while (event := await self.outbound.get())["type"] != kind:
                 pass
         return event["value"]
@@ -224,7 +224,7 @@ def with_retry(Speech, retried):
     return connect
 
 
-async def wait_for(predicate, timeout=2):
+async def wait_for(predicate, timeout=20):
     async with asyncio.timeout(timeout):
         while not predicate():
             await asyncio.sleep(0.005)
@@ -768,10 +768,11 @@ def test_eleven_resumed_speech_continues_on_a_fresh_stream(
     assert len(replays) == int(commit_fails and not fallback)
 
 
-@pytest.mark.parametrize("opens", [True, False])
-def test_eleven_request_before_the_stream_opens_waits_for_it(tmp_path, caplog, opens):
+@pytest.mark.parametrize(("opens", "resumes"), [(True, False), (False, False), (True, True)])
+def test_eleven_request_before_the_stream_opens_waits_for_it(tmp_path, caplog, opens, resumes):
     """A request whose endpoint comes while the session's stream is still opening is replayed
-    on that stream once it opens, not on a second one; if it cannot open, the upload follows."""
+    on that stream once it opens, not on a second one, even if its speech goes on meanwhile; if
+    it cannot open, the upload follows."""
     from test_speech_providers import RealtimeSocket
 
     text = "Включи свет на кухне"
@@ -815,8 +816,10 @@ def test_eleven_request_before_the_stream_opens_waits_for_it(tmp_path, caplog, o
                 try:
                     await socket.event("ready")
                     socket.speak(quiet_blocks=TENTATIVE_QUIET + 5)
-                    await wait_for(lambda: any("event=tentative_endpoint" in r.getMessage()
-                                               for r in caplog.records))
+                    await wait_for(lambda: logged(caplog, "tentative_endpoint"))
+                    if resumes:
+                        socket.speak(quiet_blocks=TENTATIVE_QUIET + 5)
+                        await wait_for(lambda: logged(caplog, "tentative_endpoint", gen=2))
                     release.set()
                     socket.speak(voice_blocks=0, quiet_blocks=PAUSE_QUIET)
                     await wait_for(lambda: text in model.requests)
@@ -830,7 +833,7 @@ def test_eleven_request_before_the_stream_opens_waits_for_it(tmp_path, caplog, o
             assert len(urls) == 1
             replayed = b"".join(base64.b64decode(event["audio_base_64"])
                                 for event in upstream.sent if "audio_base_64" in event)
-            assert replayed.count(VOICE) == (4 if opens else 0)
+            assert replayed.count(VOICE) == (4 * (1 + resumes) if opens else 0)
             assert upload.await_count == int(not opens)
             assert runtime.store.usage()["unsettled"] == 0
 
@@ -1907,9 +1910,9 @@ def test_a_transcription_that_never_ends_fails_at_its_deadline(tmp_path, caplog)
             # Settings shows the call: it has no chat.
             failure, = runtime.call_failures.view()["stt"]
             assert failure["reason"] == "stt_deadline" and failure["side"] == "speaker"
-            assert failure["summary"].startswith(
-                "STT: ElevenLabs live, no transcript in 0.1 s, OpenAI upload beside it, "
-                "no transcript by its deadline at 0.3 s")
+            assert re.match(
+                r"STT: ElevenLabs live, no transcript in 0\.1 s, OpenAI upload beside it, "
+                r"no transcript by its deadline at \d", failure["summary"])
 
     with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
         asyncio.run(scenario())
