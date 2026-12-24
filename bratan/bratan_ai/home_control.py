@@ -6,7 +6,6 @@ from contextlib import contextmanager
 from itertools import chain, count
 
 from .controls import (
-    UNAVAILABLE,
     came_near,
     expected_outcome,
     in_order,
@@ -87,7 +86,9 @@ class DeviceControl:
                 or entry.get("hidden_by") or entry.get("disabled_by")):
             raise AppError("The device changed. Start a new request.", 409)
         service = service_for(entity, desired)
-        if not row or row["state"] in UNAVAILABLE:
+        # As in Home Assistant itself, one whose state is unknown takes commands: a shade that
+        # reports nothing, or a room's choice of scenes while none of them is on.
+        if not row or row["state"] == "unavailable":
             raise AppError(NOT_SENT, 409)
         latest = entity_from_state(row, entry, self._devices, self._areas, self._services,
                                    self.units)

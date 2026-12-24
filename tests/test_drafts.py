@@ -143,6 +143,13 @@ OBEDIENT = {
         "open"),
     "the same option": (device("select", "mode", "Day", options=["Day", "Night"]), "Day",
                         "already_set", "Day"),
+    # Home Assistant takes commands for what it knows no state of.
+    "an option while none is chosen": (
+        device("select", "scene", "unknown", options=["Read", "Unwind"]), "Unwind", "verified",
+        "Unwind"),
+    "a lamp in an unknown state turns on": (lamp("unknown"), "on", "verified", "on"),
+    "a lamp in an unknown state turns off": (lamp("unknown"), "off", "verified", "off"),
+    "a shade in an unknown state opens": (shade("unknown"), "open", "moving", "opening"),
 }
 
 
