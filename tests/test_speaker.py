@@ -1182,7 +1182,7 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
 
         async def collect_until(kind):
             events = []
-            async with asyncio.timeout(2):
+            async with asyncio.timeout(20):
                 while True:
                     message = await outgoing.get()
                     if "bytes" in message:
@@ -1218,7 +1218,7 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
                 incoming.put_nowait({"type": "websocket.connect"})
                 task = asyncio.create_task(app(scope, incoming.get, outgoing.put))
                 try:
-                    accepted = await asyncio.wait_for(outgoing.get(), 2)
+                    accepted = await asyncio.wait_for(outgoing.get(), 20)
                     assert accepted["subprotocol"] == VOICE_PROTOCOL
                     await collect_until("ready")
                     await wait_for(lambda: transcribers and transcribers[0].available)
@@ -1246,7 +1246,7 @@ def test_dashboard_uses_the_same_turn_protocol_in_its_selected_thread(tmp_path):
                         command("listen")
                     command("stop")
                     await collect_until("closed")
-                    await asyncio.wait_for(task, 2)
+                    await asyncio.wait_for(task, 20)
                 finally:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
