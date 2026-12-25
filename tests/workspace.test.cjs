@@ -233,6 +233,20 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   assert.equal(cost.title, "TTS 0.9¢\nText LLM 0.4¢\nSTT 0.1¢\nReserved 3.0¢");
   const headerCost = get("thread-cost");
   assert.deepEqual([headerCost.textContent, headerCost.title], [cost.textContent, cost.title]);
+  // A press on the header's cost shows the same breakdown; a press elsewhere or Escape hides it.
+  const details = get("thread-cost-details");
+  assert.deepEqual(details.children.map((row) => row.children.map((cell) => cell.textContent)),
+    [["TTS", "0.9¢"], ["Text LLM", "0.4¢"], ["STT", "0.1¢"], ["Reserved", "3.0¢"]]);
+  const pressAt = (inside) => listeners.get("pointerdown")({ target: { closest: () => inside } });
+  details.hidden = true;
+  for (const hide of [() => headerCost.listeners.get("click")(), () => pressAt(false),
+    () => listeners.get("keydown")({ key: "Escape" })]) {
+    headerCost.listeners.get("click")();
+    pressAt(true);
+    assert.equal(details.hidden, false);
+    hide();
+    assert.equal(details.hidden, true);
+  }
   assert.equal(get("thread-title").textContent, thread.title);
   const messages = get("messages").children.filter((node) => node.className?.startsWith("message "));
   assert.equal(messages[0].children[0].textContent, "My saved question");
@@ -304,10 +318,12 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
   assert.equal(window.location.hash, "#chat/" + latest.id);
   assert.equal(get("composer").hidden, false);
 
+  details.hidden = false;
   await get("thread-new").listeners.get("click")();
   assert.equal(window.location.hash, "#chat/" + newThread.id);
   assert.equal(get("thread-title").textContent, newThread.title);
   assert.equal(get("thread-cost").hidden, true);
+  assert.equal(details.hidden, true, "nothing to break down");
   window.location.hash = "#chat/" + missing;
   await window.listeners.get("hashchange")();
   assert.equal(window.location.hash, "#chat/" + newThread.id);

@@ -68,6 +68,7 @@ function threadSource(thread) {
 // What a conversation has spent so far, in cents, with its breakdown on hover. The total leaves
 // out amounts still reserved for calls that have not reported their usage; the breakdown shows them.
 // While OpenAI has not priced some of its calls, the total is what it has spent at least.
+// Returns the breakdown as [label, amount] rows.
 function showThreadCost(node, thread) {
   const lines = spendingLines(thread?.spending);
   const spent = lines.reduce((total, { amount, reserved }) => reserved ? total : total + amount, 0);
@@ -75,17 +76,38 @@ function showThreadCost(node, thread) {
   node.hidden = !lines.length;
   node.textContent = !lines.length ? "" : !waiting ? formatCents(spent) :
     spent ? "≥" + formatCents(spent) : "…";
-  const details = lines.map(({ label, amount, pending }) => pending ? label : label + " " + formatCents(amount));
+  const details = lines.map(({ label, amount, pending }) => pending ? [label] : [label, formatCents(amount)]);
   const models = Object.entries(thread?.spending_models ?? {}).filter(([, amount]) => amount)
     .sort((a, b) => b[1] - a[1]);
   if (models.length) {
-    details.push("", "By model", ...models.map(([model, amount]) => model + " " + formatCents(amount)));
+    details.push([""], ["By model"], ...models.map(([model, amount]) => [model, formatCents(amount)]));
   }
   if (lines.length && thread.spending_since) {
-    details.push("Turns before " + new Date(thread.spending_since)
-      .toLocaleDateString(undefined, { dateStyle: "medium" }) + " are not counted.");
+    details.push(["Turns before " + new Date(thread.spending_since)
+      .toLocaleDateString(undefined, { dateStyle: "medium" }) + " are not counted."]);
   }
-  node.title = details.join("\n");
+  node.title = details.map((row) => row.join(" ")).join("\n");
+  return details;
+}
+
+// The open conversation's cost: a press shows the same breakdown, for screens without hover.
+function showOpenThreadCost(thread) {
+  const rows = showThreadCost(el("thread-cost"), thread).map((cells) => {
+    const row = document.createElement("div");
+    row.replaceChildren(...cells.map((text) => {
+      const cell = document.createElement("span");
+      cell.textContent = text;
+      return cell;
+    }));
+    return row;
+  });
+  el("thread-cost-details").replaceChildren(...rows);
+  if (!rows.length) setCostDetailsOpen(false);
+}
+
+function setCostDetailsOpen(open) {
+  el("thread-cost-details").hidden = !open;
+  el("thread-cost").setAttribute("aria-expanded", String(open));
 }
 
 let threadListSignature;
@@ -132,7 +154,7 @@ async function refreshThreads() {
   if (current) {
     el("thread-title").textContent = current.title;
     el("thread-source").textContent = threadSource(current);
-    showThreadCost(el("thread-cost"), current);
+    showOpenThreadCost(current);
   }
   syncComposer();
   return rows;
@@ -147,7 +169,7 @@ function renderThread() {
   const thread = threadData?.thread;
   el("thread-title").textContent = thread?.title ?? (viewingTrash ? "Trash" : "New conversation");
   el("thread-source").textContent = thread ? threadSource(thread) : "";
-  showThreadCost(el("thread-cost"), thread);
+  showOpenThreadCost(thread);
   el("thread-older").hidden = !threadData?.before;
   el("thread-archive").hidden = !thread || threadArchived;
   el("empty").textContent = !thread && viewingTrash ? "Trash is empty." : "Ask about your home.";
@@ -308,6 +330,11 @@ el("thread-archived").addEventListener("click", () => threadAction(async () => {
   viewingTrash = !viewingTrash;
   await openHistoryList();
 }, "pushState"));
+el("thread-cost").addEventListener("click", () => setCostDetailsOpen(el("thread-cost-details").hidden));
+document.addEventListener("pointerdown", ({ target }) => {
+  if (!el("thread-cost-details").hidden && !target.closest?.("#thread-cost, #thread-cost-details")) setCostDetailsOpen(false);
+});
+document.addEventListener("keydown", (event) => { if (event.key === "Escape") setCostDetailsOpen(false); });
 holdToRun(el("thread-archive"), el("thread-archive-hint"), () => threadAction(async () => {
   await post("threads/" + activeThreadId, { operation: "delete" });
   threadData = null;

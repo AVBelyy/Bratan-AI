@@ -68,6 +68,7 @@ main > section { padding-bottom: 1.2rem; }
   flex-direction: column;
 }
 .conversation-header {
+  position: relative;
   display: flex;
   flex: none;
   align-items: center;
@@ -79,7 +80,9 @@ main > section { padding-bottom: 1.2rem; }
 .conversation-title p { margin: .15rem 0 0; }
 .thread-meta:has(.thread-source:empty):has(.thread-cost[hidden]) { display: none; }
 .thread-source:not(:empty) + .thread-cost::before { content: " · "; }
-#thread-cost { cursor: help; }
+#thread-cost { position: relative; padding: 0; border: 0; background: none; color: inherit; font-weight: inherit; }
+#thread-cost::before { white-space: pre; }  /* A button drops the space it starts with. */
+#thread-cost::after { content: ""; position: absolute; inset: -14px -12px; }  /* Room for a finger. */
 .icon-actions { display: flex; gap: .25rem; margin-inline-end: -.4rem; }
 .icon-button {
   position: relative; display: grid; place-items: center; flex: none; width: 40px; height: 40px;
@@ -368,6 +371,14 @@ dialog::backdrop { background: #0008; }
 .usage-tooltip-categories { margin: .2rem 0; }
 .usage-tooltip-categories > div { display: flex; justify-content: space-between; gap: .9rem; }
 .usage-tooltip-categories > div > :last-child { white-space: nowrap; }
+/* It never leaves the conversation: long names wrap, and a long list scrolls. */
+#thread-cost-details {
+  z-index: 3; top: calc(100% + 6px); inset-inline: 1.05rem; width: fit-content; min-width: min(14rem, 100% - 2.1rem); max-width: 26rem;
+  max-height: 40dvh; overflow: auto; overscroll-behavior: contain; pointer-events: auto; font-size: .85rem;
+}
+#thread-cost-details > div { display: flex; justify-content: space-between; gap: 1.2rem; min-height: .6rem; }
+#thread-cost-details span { min-width: 0; overflow-wrap: anywhere; }
+#thread-cost-details span + span { flex: none; }
 .usage-tooltip-categories .usage-swatch { overflow-wrap: anywhere; }
 .usage-tooltip-categories .usage-swatch::before { margin-right: .35rem; vertical-align: middle; }
 @media (max-width: 660px) {
@@ -382,6 +393,7 @@ dialog::backdrop { background: #0008; }
   .chat-layout { display: block; height: 100%; min-height: 0; }
   .conversation { height: 100%; }
   .conversation-header { gap: .3rem; padding-inline: .1rem .35rem; }
+  #thread-cost-details { inset-inline: .5rem; margin-inline: auto; min-width: min(14rem, 100% - 1rem); }
   .mobile-history { display: block; }
   .thread-sidebar { display: none; border: 0; }
   .history-open .thread-sidebar { display: flex; height: 100%; }
