@@ -18,7 +18,7 @@ from .event_stream import EventStream
 from .google_answer import GoogleAnswers
 from .google_maps import MAPS_NAMES, GoogleMaps
 from .markup import CitationFilter, without_markup
-from .model_socket import RESPONSE_HEADERS, ModelSocket, Unanswered
+from .model_socket import ENDS, RESPONSE_HEADERS, ModelSocket, Unanswered
 from .prompt_cache import CacheKeeper
 from .store import CALL_HOLD, IMAGE_CALL_HOLD, Store
 from .web_search import (
@@ -243,6 +243,38 @@ def tool_choice(tools: list[dict], allowed) -> str | dict:
             "tools": [{"type": "function", "name": name} for name in names]}
 
 
+class Charge:
+    """What one request to OpenAI costs: an amount held until its response ends, then the tokens
+    that OpenAI reports there. It hears every response to its end, even one that nobody waits for
+    any more: voice turns abandon theirs routinely."""
+
+    def __init__(self, store: Store, receipt: int, body: dict):
+        self.store, self.receipt, self.body = store, receipt, body
+        self.began = self.settled = False
+
+    def hear(self, event: dict | None) -> None:
+        """Take the response's next event, or None when no more will come."""
+        if self.settled:
+            return
+        if event is not None and event.get("type") not in ENDS:
+            self.began = True
+            return
+        self.settled = True
+        response = (event or {}).get("response") or {}
+        # OpenAI prices the model that answered, which may be a dated snapshot.
+        model = response.get("model") or self.body["model"]
+        if usage := response.get("usage"):
+            detail = usage.get("input_tokens_details") or {}
+            self.store.settle(self.receipt, usage["input_tokens"], usage["output_tokens"],
+                              detail.get("cached_tokens", 0), detail.get("cache_write_tokens", 0),
+                              model)
+        else:
+            # OpenAI charges nothing for a request it refused. One that broke off later counts as
+            # its prompt, at the uncached rate.
+            size = len(json.dumps(self.body, ensure_ascii=False).encode()) if self.began else 0
+            self.store.settle(self.receipt, size // 4, 0, model=model, estimated=self.began)
+
+
 class SocketFirst:
     """A request's events from the standing connection, or over HTTP if it gets no answer there."""
 
@@ -256,12 +288,6 @@ class SocketFirst:
             log_step("rerouted", reason=str(error))
             self.source = self.over_http()
             return await self.source.next()
-
-    def stop(self):
-        self.source.stop()
-
-    def abandon(self, spent):
-        self.source.abandon(spent)
 
 
 class OpenAIProvider:
@@ -352,12 +378,10 @@ class OpenAIProvider:
             (fee_hold * WEB_TOOL_LIMIT, "web-search", "openai", WEB_SEARCH_MODEL, "web_search"),
         )
         response, observed = {}, set()
-        started = False
         try:
-            for event in self._events(key, body):
-                started = True
+            for event in self._charged(key, body, text_receipt):
                 kind = event.get("type")
-                if kind == "response.output_item.done":
+                if "item" in event:  # A search counts from its start: its end may never come.
                     observed.update(search_actions([event["item"]]))
                 elif kind in {"response.completed", "response.failed", "response.incomplete"}:
                     response = event["response"]
@@ -378,35 +402,26 @@ class OpenAIProvider:
                 calls = len(observed | search_actions(output))
             self.store.settle_usage(search_receipt, WEB_SEARCH_MODEL, {"calls": calls},
                                     unpriced_hold=calls * fee_hold)
-            if usage := response.get("usage"):
-                self._settle_text(text_receipt, usage, response.get("model") or model)
-            else:
-                self.store.settle(text_receipt, len(query.encode()) // 4 if started else 0, 0,
-                                  model=model, estimated=started)
 
-    def _settle_text(self, receipt: int, usage: dict, model: str) -> None:
-        detail = usage.get("input_tokens_details") or {}
-        self.store.settle(receipt, usage["input_tokens"], usage["output_tokens"],
-                          detail.get("cached_tokens", 0), detail.get("cache_write_tokens", 0),
-                          model)
-
-    def send(self, key: str, body: dict, *, only_http: bool):
+    def send(self, key: str, body: dict, *, hold=CALL_HOLD, only_http=False):
         """Send a request over the standing connection if it can take it, else over HTTP. Returns
-        its events."""
-        def over_http():
-            return EventStream(self._events(key, body))
+        its events. One sent again over HTTP is a second request to OpenAI, with its own receipt."""
+        receipt = self.store.reserve(hold, model=body["model"])
+        if not only_http:
+            lane = self.socket.request(key, body, Charge(self.store, receipt, body).hear)
+            if lane is not None:
+                return SocketFirst(lane, partial(self.send, key, body, hold=hold, only_http=True))
+        return EventStream(self._charged(key, body, receipt))
 
-        lane = None if only_http else self.socket.request(key, body)
-        return over_http() if lane is None else SocketFirst(lane, over_http)
-
-    def _settle_abandoned(self, receipt: int, model: str, size: int, response: dict | None):
-        """Abandoned requests (speculative voice turns) are routine. OpenAI reports what one used
-        on the standing connection only. Else the prompt it sent is estimated at the uncached
-        rate, instead of keeping the one-cent reservation, and shown as an estimate."""
-        if usage := (response or {}).get("usage"):
-            self._settle_text(receipt, usage, response.get("model") or model)
-        else:
-            self.store.settle(receipt, size // 4, 0, 0, 0, model, estimated=True)
+    def _charged(self, key: str, body: dict, receipt: int):
+        """The events of a request over HTTP, which settle its receipt."""
+        charge = Charge(self.store, receipt, body)
+        try:
+            for event in self._events(key, body):
+                charge.hear(event)
+                yield event
+        finally:
+            charge.hear(None)
 
     async def stream(
         self,
@@ -469,37 +484,31 @@ class OpenAIProvider:
         )
         if size > (1_500_000 if has_image else 256_000):
             raise AppError("The conversation is too long. Start a new chat and try again.", 413)
-        receipt = self.store.reserve(IMAGE_CALL_HOLD if has_image else CALL_HOLD, model=model)
-        if debug:
-            yield DebugFrame("OpenAI Responses request", body)
+        hold = IMAGE_CALL_HOLD if has_image else CALL_HOLD
         clock = RoundClock(model)
         # Maps results stay out of the connection's memory at OpenAI.
-        events = self.send(key, body, only_http=maps_content or has_image)
+        events = self.send(key, body, hold=hold, only_http=maps_content or has_image)
         citations = CitationFilter()
-        settled = False
         try:
+            if debug:
+                yield DebugFrame("OpenAI Responses request", body)
             try:
                 event = await events.next()
             except CacheOptionsRejected:
                 # This model has no explicit prompt caching: send the same context without it.
                 self.uncached_models.add(model)
-                events.stop()
                 clock.finish("cache_options_rejected")
-                clock.log()
-                clock = RoundClock(model)
-                if maps_content:
-                    # The provider rejected this request before generation. Do not leave a
-                    # one-cent reservation outstanding or resend the raw Maps output.
-                    self.store.settle(receipt, 0, 0, model=model, estimated=True)
-                    settled = True
+                if maps_content:  # Except raw Maps output, which is not sent again.
                     raise AppError("The LLM does not support explicit prefix caching for Maps.",
                                    403) from None
-
-                body = {key: value for key, value in body.items() if key != "prompt_cache_options"}
+                clock.log()
+                clock = RoundClock(model)
+                body = {name: value for name, value in body.items()
+                        if name != "prompt_cache_options"}
                 body["input"] = without_cache_hints(body["input"])
+                events = self.send(key, body, hold=hold)
                 if debug:
                     yield DebugFrame("OpenAI Responses request", body)
-                events = EventStream(self._events(key, body))
                 event = await events.next()
             while event is not None:
                 kind = event.get("type")
@@ -523,10 +532,7 @@ class OpenAIProvider:
                     continue
                 response = event["response"]
                 clock.finish(kind.removeprefix("response."), response.get("usage"))
-                if usage := response.get("usage"):
-                    # OpenAI prices the model that answered, which may be a dated snapshot.
-                    self._settle_text(receipt, usage, response.get("model") or model)
-                    settled = True
+                if response.get("usage"):
                     self.cache.note(body)
                 yield RoundTiming(clock.view())
                 if kind == "response.completed":
@@ -544,40 +550,19 @@ class OpenAIProvider:
             raise AppError("OpenAI ended the connection before completing the response.", 502)
         except (asyncio.CancelledError, GeneratorExit):
             clock.finish("abandoned")
-            if not settled:
-                events.abandon(partial(self._settle_abandoned, receipt, model, size))
             raise
         except Exception:
             clock.finish("failed")
             raise
         finally:
-            events.stop()
             clock.log()
 
     async def renew_cache(self, body: dict) -> None:
         """Send one prompt-cache renewal; what OpenAI reports is charged to no conversation."""
-        key, model = self.store.require_key(), body["model"]
-        receipt = self.store.reserve(CALL_HOLD, model=model)
-        events = EventStream(self._events(key, body))
-        started = False
-        try:
-            while (event := await events.next()) is not None:
-                started = True
-                if event.get("type") in {"response.completed", "response.incomplete",
-                                         "response.failed"}:
-                    response = event["response"]
-                    if usage := response.get("usage"):
-                        self._settle_text(receipt, usage, response.get("model") or model)
-                        receipt = None
-                    return
-                if event.get("type") == "error":
-                    raise AppError("OpenAI stopped the response.", 502)
-        finally:
-            events.stop()
-            if receipt is not None:
-                # OpenAI charges nothing for a request it refused before generation.
-                size = len(json.dumps(body, ensure_ascii=False).encode()) if started else 0
-                self.store.settle(receipt, size // 4, 0, 0, 0, model, estimated=started)
+        events = self.send(self.store.require_key(), body, only_http=True)
+        while (event := await events.next()) is not None:
+            if event.get("type") == "error":
+                raise AppError("OpenAI stopped the response.", 502)
 
     @staticmethod
     def _events(key: str, body: dict):

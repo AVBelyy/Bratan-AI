@@ -49,21 +49,18 @@ def failure(event: dict) -> str:
 
 
 class Lane:
-    """One request's events, as event_stream.EventStream gives those of a response over HTTP."""
+    """One request's events, as event_stream.EventStream gives those of a response over HTTP.
+    A response on the connection cannot be stopped: OpenAI finishes it even if nobody reads on."""
 
-    def __init__(self, connection):
+    def __init__(self, connection, heard):
         self.connection = connection
+        self.heard = heard  # Gets every event too, and None if the connection ends first.
         self.events = asyncio.Queue()
-        self.last = None  # The event that ended the response, or {} when the connection ended.
-        self.spent = None  # Gets the finished response that nobody reads.
         self.accepted = self.begun = False
 
     def put(self, event: dict | None):
         self.events.put_nowait(event)
-        if event is None or event["type"] in ENDS:
-            self.last = event or {}
-            if self.spent is not None:
-                self.spent(self.last.get("response"))
+        self.heard(event)
 
     async def next(self) -> dict | None:
         event, reason = None, "timeout"
@@ -83,16 +80,6 @@ class Lane:
         if event["type"] != "response.in_progress":
             self.begun = True
         return event
-
-    def abandon(self, spent):
-        """Nobody reads on. OpenAI finishes the response all the same: `spent` gets it then, or
-        None when the connection ends first."""
-        self.spent = spent
-        if self.last is not None:
-            spent(self.last.get("response"))
-
-    def stop(self):
-        """Nothing to do: a response on the connection cannot be stopped."""
 
 
 class ModelSocket:
@@ -117,9 +104,9 @@ class ModelSocket:
             # A fresh context: neither its log lines nor its charges belong to a conversation.
             self.task = asyncio.create_task(self.run(key), context=Context())
 
-    def request(self, key: str, body: dict) -> Lane | None:
-        """The events of a request that continues the start OpenAI holds. None: it goes over HTTP,
-        and the connection gets its start for the next one."""
+    def request(self, key: str, body: dict, heard) -> Lane | None:
+        """The events of a request that continues the start OpenAI holds; `heard` gets them too,
+        to the end. None: it goes over HTTP, and the connection gets its start for the next one."""
         count = cached_items(body)
         if not count:
             return None
@@ -135,7 +122,7 @@ class ModelSocket:
         name = next((name for name in LANES if name not in self.lanes), None)
         if self.root is None or name is None or monotonic() >= self.until:
             return None
-        lane = self.lanes[name] = Lane(self)
+        lane = self.lanes[name] = Lane(self, heard)
         self.outbox.put_nowait(json.dumps({
             **message, "stream_id": name, "previous_response_id": self.root,
             "input": body["input"][count:]}))

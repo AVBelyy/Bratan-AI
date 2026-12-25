@@ -260,13 +260,14 @@ class GoogleAnswers:
     def _events(self, key: str, model: str, body: dict, receipt: int):
         """The response's events. Its thread reads them to the end even if nobody listens any
         more: only there does Google say what the answer cost."""
-        usage = {}
+        usage, began = {}, False
         try:
             with post(key, model, "streamGenerateContent?alt=sse", body, stream=True,
                       timeout=(4, 60)) as response:
                 if response.status_code != 200:
                     raise AppError(refusal(response.status_code, model), 502,
                                    code="provider_error")
+                began = True
                 for line in response.iter_lines(chunk_size=65536):
                     if line.startswith(b"data: "):
                         event = json.loads(line[6:])
@@ -277,5 +278,7 @@ class GoogleAnswers:
                            code="provider_error") from error
         finally:
             prompt, output = spent(usage)
+            if began and not prompt:  # It broke off before Google counted.
+                prompt = len(json.dumps(body, ensure_ascii=False).encode()) // 4
             self.store.settle_usage(receipt, model, {"input": prompt, "output": output},
                                     tokens=(prompt, output, 0, 0), provider=PROVIDER)

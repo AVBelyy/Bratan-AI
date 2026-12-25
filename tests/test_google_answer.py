@@ -256,10 +256,12 @@ THOUGHT = {"candidates": [{"content": {"parts": [{"text": "Hmm.", "thought": Tru
     (401, "provider_error", "Google rejected the API key.", 0),
     (503, "provider_error", "Google answered with HTTP 503.", 0),
     (requests.ConnectionError("no route"), "provider_error", "interrupted", 0),
-    ([b"data: {"], "provider_error", "interrupted", 0),
+    ([requests.ConnectionError("reset")], "provider_error", "interrupted", None),
+    ([b"data: {"], "provider_error", "interrupted", None),
     ([THOUGHT, part(finish="SAFETY", usage=USAGE)], "no_answer", "no answer", COST),
-    ([{"promptFeedback": {"blockReason": "OTHER"}}], "no_answer", "no answer", 0)])
+    ([{"promptFeedback": {"blockReason": "OTHER"}}], "no_answer", "no answer", None)])
 def test_without_a_first_word_there_is_no_answer(tmp_path, google, reply, code, message, cost):
+    """Google counts the tokens at the end. Without that, one that began costs its question."""
     google.replies, store = [reply], paid(tmp_path)
 
     async def scenario():
@@ -270,6 +272,10 @@ def test_without_a_first_word_there_is_no_answer(tmp_path, google, reply, code, 
 
     assert asyncio.run(scenario()) == code
     [receipt] = settled(store)
+    if cost is None:
+        asked = json.dumps(google.requests[0].json, ensure_ascii=False)
+        cost = round(len(asked.encode()) // 4 * 0.75)
+        assert cost > 100
     assert receipt["micro_usd"] == cost
 
 

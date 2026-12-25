@@ -188,6 +188,11 @@ def receipts(provider):
 CHARGED = (1000, 10, "", 1, None)
 
 
+def estimated(receipt):
+    """OpenAI took the request but never said what it used: its whole prompt counts."""
+    return receipt[1:4] == (0, "text-estimate", 1) and 50 < receipt[0] < 1000
+
+
 def test_a_request_gives_only_what_follows_the_start(tmp_path, monkeypatch):
     async def scenario():
         async with model(tmp_path, monkeypatch) as (provider, openai):
@@ -310,7 +315,7 @@ def test_the_app_may_reuse_and_change_what_it_sent(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("kind", ["no breakpoint", "image"])
+@pytest.mark.parametrize("kind", ["no breakpoint", "image", "cache renewal"])
 def test_other_requests_go_over_http(tmp_path, monkeypatch, kind):
     async def scenario():
         async with model(tmp_path, monkeypatch) as (provider, openai):
@@ -319,10 +324,13 @@ def test_other_requests_go_over_http(tmp_path, monkeypatch, kind):
             context = items()
             if kind == "image":
                 context[-1]["content"] = [{"type": "input_image", "image_url": "data:example"}]
-            else:
+            elif kind == "no breakpoint":
                 context = context[-1:]
-            async for _ in provider.stream(context, definitions=TOOLS):
-                pass
+            if kind == "cache renewal":
+                await provider.renew_cache(openai.posted[0])
+            else:
+                async for _ in provider.stream(context, definitions=TOOLS):
+                    pass
             assert len(openai.posted) == 2 and not openai.asked()
             assert (await ask(provider)).words == ["Hi."]
 
@@ -383,7 +391,10 @@ def test_a_request_without_an_answer_goes_over_http(tmp_path, monkeypatch, caplo
                 answered = await ask(provider)
             assert answered.words == ["Hi over HTTP."] and len(openai.posted) == 2
             assert answered.output == [message("Hi over HTTP.")]
-            assert [row[:4] for row in receipts(provider)] == [CHARGED[:4]] * 2
+            first, unanswered, again = receipts(provider)
+            assert first == again == CHARGED
+            assert {"the start is gone": unanswered[:4] == (0, 0, "", 1),  # OpenAI refused it.
+                    "silent": unanswered[3] == 0}.get(trouble, estimated(unanswered))
             # For a while no request tries again, nor does a new connection open.
             provider.warm()
             assert (await ask(provider)).words == ["Hi over HTTP."]
@@ -399,6 +410,24 @@ def test_a_request_without_an_answer_goes_over_http(tmp_path, monkeypatch, caplo
     monkeypatch.setattr(model_socket, "CHECK_SECONDS", 0.02)
     asyncio.run(scenario())
     assert marks[0] == ("agent_rerouted", {"reason": reason})
+
+
+def test_a_request_that_gets_two_answers_is_paid_for_twice(tmp_path, monkeypatch):
+    async def scenario():
+        async with model(tmp_path, monkeypatch) as (provider, _):
+            await ask(provider)
+            await ready(provider)
+            late, take = [], provider.socket.take
+            monkeypatch.setattr(model_socket, "ACCEPT_SECONDS", 0.05)
+            monkeypatch.setattr(provider.socket, "take", late.append)
+            async with charged_to(SpendingTab("thread-1")):
+                assert (await ask(provider)).words == ["Hi over HTTP."]
+            await until(lambda: late and late[-1]["type"] == "response.completed")
+            for event in late:
+                take(event)
+            assert receipts(provider) == [CHARGED, *[(*CHARGED[:4], "thread-1")] * 2]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("trouble", ["an error", "a failed response", "closed", "silent"])
@@ -427,6 +456,9 @@ def test_an_answer_that_breaks_off_is_not_asked_for_again(tmp_path, monkeypatch,
                         words.append(event)
             assert words == ["It is "] and len(openai.posted) == 1
             assert (await ask(provider)).words == ["Hi over HTTP."]
+            await provider.close()
+            first, broken, last = receipts(provider)
+            assert first == last == CHARGED and estimated(broken)
 
     asyncio.run(scenario())
 
@@ -510,7 +542,7 @@ def test_an_abandoned_answer_costs_what_openai_reports(tmp_path, monkeypatch, en
                 await provider.close()
             _, abandoned = receipts(provider)
             if ends == "the connection closes":
-                assert abandoned[1:] == (0, "text-estimate", 1, "thread-1") and abandoned[0] > 50
+                assert estimated(abandoned) and abandoned[4] == "thread-1"
             else:
                 assert abandoned == (1000, 77, "", 1, "thread-1")
             assert provider.store.usage()["unsettled"] == 0 and len(openai.posted) == 1

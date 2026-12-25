@@ -4,8 +4,9 @@ import asyncio
 import base64
 import json
 from array import array
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
+from threading import Event
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
@@ -23,7 +24,7 @@ from bratan_ai.speech import (
     SpeechStream,
     stream_reply,
 )
-from bratan_ai.store import Store
+from bratan_ai.store import DEFAULT_MODELS, Store
 from bratan_ai.streaming import LiveTranscriber, Resampler, SentenceChunker
 from bratan_ai.tools import TOOLS
 from openai_prices import price
@@ -526,39 +527,80 @@ if __name__ == "__main__":
     pytest.main([str(Path(__file__))])
 
 
-def test_an_abandoned_agent_request_is_settled_from_its_prompt_size(tmp_path):
-    store = Store(tmp_path)
-    price(store)
-    started = __import__("threading").Event()
-    release = __import__("threading").Event()
+CREATED = {"type": "response.created"}
+REPORTED = {"type": "response.completed", "response": {
+    "model": "example-snapshot", "output": [], "usage": {
+        "input_tokens": 900, "output_tokens": 7,
+        "input_tokens_details": {"cached_tokens": 700, "cache_write_tokens": 80}}}}
 
-    def events(key, body):
-        started.set()
-        release.wait(2)
-        yield {"type": "response.output_text.delta", "delta": "late"}
+
+@pytest.mark.parametrize("heard", ["all", "nothing", "the request"])
+@pytest.mark.parametrize(("events", "receipt"), [
+    ([CREATED, REPORTED], (900, 7, 700, 80, "example-snapshot", "")),
+    ([CREATED, {"type": "response.failed", "response": {"usage": None}}], None),
+    ([CREATED, {"type": "error"}], None),
+    ([CREATED, AppError("The connection to OpenAI was interrupted.")], None),
+    ([CREATED], None),
+    ([AppError("OpenAI rejected the API key.")], (0, 0, 0, 0, DEFAULT_MODELS["model"], ""))],
+    ids=["reported", "failed", "error", "interrupted", "ended early", "refused"])
+def test_a_request_costs_what_openai_reports_whoever_waits_for_its_answer(
+        tmp_path, events, receipt, heard):
+    """Without a report, one that began costs an estimate of its prompt, not the amount held."""
+    store, abandoned = Store(tmp_path), Event()
+
+    def answer(key, body):
+        assert abandoned.wait(5)
+        yield from answering(*events)(key, body)
 
     async def scenario():
         provider = OpenAIProvider(store)
-        with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}), patch.object(
-                provider, "_events", events):
-            async def consume():
-                async for _ in provider.stream(
-                    [{"role": "user", "content": "x" * 4000}], definitions=TOOLS,
-                ):
-                    pass
-            task = asyncio.create_task(consume())
-            while not started.is_set():
-                await asyncio.sleep(0.01)
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            release.set()
+        with (patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+              patch.object(provider, "_events", answer)):
+            stream = provider.stream([{"role": "user", "content": "x" * 4000}], definitions=[],
+                                     debug=heard == "the request")
+            if heard == "all":
+                abandoned.set()
+                with suppress(AppError):
+                    async for _ in stream:
+                        pass
+            else:
+                waiting = asyncio.create_task(anext(stream))
+                await asyncio.sleep(0)
+                if heard == "nothing":
+                    waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+                await stream.aclose()
+                assert store.usage()["unsettled"] == 1
+                abandoned.set()
+            async with asyncio.timeout(5):
+                while store.usage()["unsettled"]:
+                    await asyncio.sleep(0.002)
 
     asyncio.run(scenario())
-    usage = store.usage()
-    assert usage["unsettled"] == 0
-    assert 0 < usage["daily"] < 10_000  # not the one-cent reservation
-    with store.connect() as db:  # OpenAI reported nothing, so Usage shows it as an estimate.
-        assert [row[0] for row in db.execute("SELECT billing FROM usage")] == ["text-estimate"]
+    with store.connect() as db:
+        [row] = map(tuple, db.execute("""SELECT input_tokens, output_tokens, cache_read_tokens,
+            cache_write_tokens, model, billing FROM usage"""))
+    if receipt is None:
+        assert 1_000 < row[0] < 2_000
+        assert row[1:] == (0, 0, 0, DEFAULT_MODELS["model"], "text-estimate")
+    else:
+        assert row == receipt
+
+
+@pytest.mark.parametrize(("content", "cost"), [
+    ("Hi", 10_000), ([{"type": "input_image", "image_url": "data:example"}], 100_000)])
+def test_a_request_without_a_price_counts_as_a_cent_or_ten_with_an_image(tmp_path, content, cost):
+    store = Store(tmp_path)
+
+    async def scenario():
+        provider = OpenAIProvider(store)
+        with (patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+              patch.object(provider, "_events", answering(CREATED, REPORTED))):
+            async for _ in provider.stream([{"role": "user", "content": content}], definitions=[]):
+                pass
+
+    asyncio.run(scenario())
+    assert store.usage()["daily"] == cost
 
 
 class PooledResponse:
@@ -827,13 +869,20 @@ def test_a_request_is_sent_again_once_when_its_pooled_connection_was_closed(
     assert send.call_count == len(failures) + answered
 
 
-def test_events_after_the_event_loop_has_closed_are_dropped():
-    async def reading():
-        return EventStream(event for event in ())
+def test_a_stream_is_read_to_its_end_after_the_event_loop_has_closed():
+    closed, ended = Event(), Event()
 
-    stream = asyncio.run(reading())
-    stream.put(({}, None))
-    assert stream.stopped.is_set()
+    def events():
+        assert closed.wait(5)
+        yield {}
+        ended.set()
+
+    async def reading():
+        EventStream(events())
+
+    asyncio.run(reading())
+    closed.set()
+    assert ended.wait(5)
 
 
 def answering(*events):
@@ -894,7 +943,8 @@ def test_a_model_without_explicit_caching_answers_a_second_request(tmp_path):
 
 
 @pytest.mark.parametrize(("events", "billing"), [
-    ([{"type": "error"}], "text-estimate"), ([AppError("OpenAI rejected the API key.")], None)])
+    ([CREATED, {"type": "error"}], "text-estimate"),
+    ([AppError("OpenAI rejected the API key.")], None)])
 def test_a_cache_renewal_that_openai_stops_costs_at_most_its_prompt(tmp_path, events, billing):
     store = Store(tmp_path)
 
