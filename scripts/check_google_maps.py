@@ -52,8 +52,7 @@ async def check(key_file: Path) -> bool:
         except AppError as error:
             print(f"Weather: {error} ({error.code or 'error'})")
             passed = False
-        counts = {sku: row["calls"] for sku, row in store.maps_usage().items()}
-        print("Attempted calls by SKU:", counts)
+        print("Attempted calls by SKU:", store.maps_usage())
         return passed
 
 

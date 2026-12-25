@@ -882,9 +882,7 @@ class HomeTools:
         try:
             value = await self._maps_dispatch(name, arguments)
         except AppError as error:
-            status = {"spending_cap": "budget_exceeded"}.get(
-                error.code, error.code or "invalid_request")
-            value = maps_result(status, error=str(error))
+            value = maps_result(error.code or "invalid_request", error=str(error))
         self.debug_frames.append(DebugFrame("Google Maps lookup", {
             "tool": name, "attempted_requests": self.maps.calls - count,
             "status": value["status"], "elapsed_ms": round((time.monotonic() - started)*1000),

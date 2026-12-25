@@ -6,20 +6,12 @@ import re
 # Which of a model's prices counts: one entered by hand, then one read from its provider.
 SOURCE_ORDER = {"manual": 0, "legacy_configured": 2}
 READ_FROM_PROVIDER = 1
-# Maps list rates per request (micro-USD), and monthly no-cost caps per SKU.
-# https://developers.google.com/maps/billing-and-pricing/pricing
-MAPS_RATES = {
-    "Maps Grounding Essentials": (10_000, 7_000),
-    "Maps Grounding Pro": (5_000, 14_000),
-}
 # What an external model is billed by: how many of them its tariff is for, in these words.
 METERS = {"seconds": (3600, "audio hour"), "characters": (1_000_000, "1M characters"),
           "input": (1_000_000, "1M input tokens"), "output": (1_000_000, "1M output tokens")}
 
 
 def component_for(billing: str | None) -> str:
-    if billing == "google-maps":
-        return "maps"
     if billing in ("web-search", "google-answer"):
         return billing.replace("-", "_")
     for prefix, component in (("transcription", "stt"), ("speech", "tts"), ("voice", "audio_llm")):

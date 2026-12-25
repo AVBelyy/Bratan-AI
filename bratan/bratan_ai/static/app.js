@@ -117,12 +117,8 @@ async function refreshStatus() {
   el("google-maps-key-clear").hidden = !mapsSaved;
   el("maps-request-limit").value = configuration.settings.maps_request_limit;
   el("maps-llm-verified").checked = configuration.settings.maps_llm_verified;
-  el("google-maps-usage").replaceChildren(...Object.entries(configuration.maps_usage || {}).map(([sku, meter]) => {
-    const line = document.createElement("p");
-    line.className = "muted";
-    line.textContent = `${sku}: ${meter.calls.toLocaleString()} / ${meter.free.toLocaleString()} free requests this month · $${(meter.rate / 1000).toFixed(2)} / 1,000 thereafter`;
-    return line;
-  }));
+  el("google-maps-usage").textContent = Object.entries(configuration.maps_usage || {})
+    .map(([sku, calls]) => `${sku} ${calls.toLocaleString()}`).join(", ") || "none";
   showPrices(configuration.costs);
   syncComposer();
 }

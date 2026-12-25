@@ -38,10 +38,10 @@ and errors. The answer itself, with its links, stays in the chat.
 
 ## Cost
 
-Google gives 10,000 Essentials and 5,000 Pro requests a month for free, then charges about $7 and
-$14 per 1,000. A search is Pro when it asks for more than five places or extra details. Bratan counts
-its own requests, failed ones too, and adds the estimate to your spending limits. It can't see
-other projects on the same billing account, so set a quota at Google as well.
+Google gives [some requests a month for
+free](https://developers.google.com/maps/billing-and-pricing/pricing). **Settings → Providers**
+counts Bratan's, failed ones too, but not their cost. Your spending limits leave them out, so set a
+quota at Google. A search is Pro when it asks for more than five places or extra details.
 
 ## Test a key
 

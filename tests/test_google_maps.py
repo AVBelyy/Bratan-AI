@@ -248,27 +248,21 @@ def test_google_maps_transport_receipts_and_errors(tmp_path, monkeypatch):
     with pytest.raises(AppError, match="timed out") as error:
         client._post("lookupWeather", {}, ESSENTIALS)
     assert "possibly private" not in str(error.value)
-    assert store.maps_usage()[ESSENTIALS]["calls"] == 2
+    assert store.maps_usage() == {ESSENTIALS: 2}
     with store.connect() as db:
-        rows = db.execute("SELECT * FROM usage").fetchall()
-        assert len(rows) == 2 and all(row["settled"] and row["micro_usd"] == 0 for row in rows)
-        assert "PRIVATE_MAPS_RESULT" not in str([dict(row) for row in rows])
+        assert "PRIVATE_MAPS_RESULT" not in str([*map(dict, db.execute("SELECT * FROM usage"))])
 
 
-def test_maps_sku_free_quota_and_cap(tmp_path, monkeypatch):
-    import bratan_ai.store as store_module
-
-    monkeypatch.setattr(store_module, "MAPS_RATES", {ESSENTIALS: (1, 7000), PRO: (1, 14000)})
+def test_maps_requests_are_counted_for_the_month_without_a_cost(tmp_path):
     store = Store(tmp_path)
+    store.count_maps_call(PRO)
+    with store.connect() as db:
+        db.execute("UPDATE usage SET created='2026-01-01T00:00:00+00:00'")
     for sku in (ESSENTIALS, PRO, ESSENTIALS):
-        store.settle_maps_call(store.reserve_maps_call(sku))
-    assert store.usage()["monthly"] == 7000
-    assert store.maps_usage()[ESSENTIALS]["calls"] == 2
-    assert store.maps_usage()[PRO]["calls"] == 1
-    store.save_settings(daily=7000)
-    with pytest.raises(AppError, match="spending cap"):
-        store.reserve_maps_call(PRO)
-    assert store.maps_usage()[PRO]["calls"] == 1
+        store.count_maps_call(sku)
+    assert store.maps_usage() == {ESSENTIALS: 2, PRO: 1}
+    usage = store.usage()
+    assert usage["monthly"] == usage["unsettled"] == store.prices()["unpriced"] == 0
     assert Store._maps_month(datetime(2026, 12, 1, 7, tzinfo=UTC)) == "2026-11-01T07:00:00+00:00"
 
 
@@ -590,7 +584,7 @@ def test_a_failed_maps_request_says_why_and_is_counted(tmp_path, monkeypatch, an
         GoogleMaps(store)._post("searchText", {}, ESSENTIALS)
     monkeypatch.delattr(google_maps.HTTP, "session", raising=False)
     assert "private" not in str(refused.value)
-    assert store.maps_usage()[ESSENTIALS]["calls"] == bool(answer)
+    assert store.maps_usage().get(ESSENTIALS, 0) == bool(answer)
 
 
 LANDMARK = SearchLocation({"city": "Example City", "country": "US"}, landmark="Example Museum")

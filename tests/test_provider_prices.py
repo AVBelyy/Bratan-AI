@@ -215,7 +215,7 @@ def test_an_invalid_price_is_never_saved(tmp_path):
 
 
 @pytest.mark.parametrize(("billing", "component"), [
-    ("google-maps", "maps"), ("web-search", "web_search"), ("google-answer", "google_answer"),
+    ("web-search", "web_search"), ("google-answer", "google_answer"),
     ("transcription-reserved", "stt"),
     ("speech", "tts"), ("voice-reserved", "audio_llm"), (None, "llm")])
 def test_each_kind_of_bill_belongs_to_a_component(billing, component):

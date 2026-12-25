@@ -212,16 +212,15 @@ its own cost under its title. The prices come from different places:
 - **OpenAI**: what it charged your organization, read every hour with the Admin key.
 - **ElevenLabs**: its usage analytics or the price you entered, per hour of audio sent.
 - **Inworld**: the price you entered, per million characters.
-- **Google Maps**: its list prices, after the free monthly requests.
 - **Google Gemini**: Google's list prices, read every hour, or the ones you entered, per million
   tokens. Discounts and the fee for more than 5,000 searches a month aren't counted.
 
 All but OpenAI's are estimates. A new price doesn't change past costs.
 
-Everything counts toward two limits, $1 per UTC day and $10 per UTC month by default. **Edit
-limit** changes them, and $0 pauses paid requests. A call sets some money aside until its cost is
-known. A model call without a price yet counts as 1¢, or 10¢ with a camera frame. The real bill
-can still differ a little, so set a budget at the providers too.
+Everything but [Google Maps](google-maps.md#cost) counts toward two limits, $1 per UTC day and $10
+per UTC month by default. **Edit limit** changes them, and $0 pauses paid requests. A call sets some
+money aside until its cost is known. A model call without a price yet counts as 1¢, or 10¢ with a
+camera frame. The real bill can still differ a little, so set a budget at the providers too.
 
 ## App options
 

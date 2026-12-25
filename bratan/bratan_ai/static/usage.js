@@ -45,10 +45,9 @@ function spendingLines(summary = {}) {
     { label: "Text LLM", amount: sum("text_reported", "text_estimated") },
     { label: "web_search", amount: sum("web_search_reported") },
     { label: "Google answers", amount: sum("google_answer_reported") },
-    { label: "Google Maps (estimated)", amount: sum("maps_estimated") },
     { label: "Reserved", reserved: true,
       amount: sum("live_reserved", "speech_reserved", "text_reserved", "transcription_reserved",
-        "web_search_reserved", "google_answer_reserved", "maps_reserved") },
+        "web_search_reserved", "google_answer_reserved") },
     { label: "web_search · awaiting OpenAI price", reserved: true, pending: true,
       amount: sum("web_search_unpriced") },
     { label: "Google answers · awaiting price", reserved: true, pending: true,
@@ -61,8 +60,7 @@ function spendingLines(summary = {}) {
 const usageModelPalette = ["#1685ad", "#8664c5", "#c67917", "#258968", "#7c8433", "#a86642", "#626cc7"];
 const usageModelColors = new Map();
 
-const usageProviderLabel = (provider) => provider === "google_maps" ? "Google Maps" : providerLabel(provider);
-const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", google_answer: "Google answers", audio_llm: "Audio LLM", maps: "Google Maps"};
+const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", google_answer: "Google answers", audio_llm: "Audio LLM"};
 let usageGroup = "model";
 let usageModelCollisions = new Set();
 
@@ -105,8 +103,8 @@ function usageSeriesStyle(id) {
   if (prefix === "provider-model") {
     const provider = parts.shift();
     const model = parts.join(":");
-    label = usageModelCollisions.has(model) ? model + " · " + usageProviderLabel(provider) : model;
-  } else if (prefix === "provider") label = usageProviderLabel(parts[0]);
+    label = usageModelCollisions.has(model) ? model + " · " + providerLabel(provider) : model;
+  } else if (prefix === "provider") label = providerLabel(parts[0]);
   else if (prefix === "component") label = usageComponentLabels[parts[0]] || parts.join(":");
   else label = parts.join(":");
   return { label, color: usageModelColors.get(id) };
@@ -533,8 +531,6 @@ function loadUsage() {
       el("spending-prices").textContent = "OpenAI costs use its reported prices" +
         (synced ? ", read " + usageTime.format(new Date(synced)) + " UTC" : "") +
         "." + (external.length ? " " + external.join("; ") + "." : "") +
-        ((metered_receipts || receipts).some((row) => row[6] === "google_maps")
-          ? " Google Maps costs are estimated from local requests." : "") +
         " Holds are excluded from charts.";
       const asOf = Date.parse(as_of);
       const dated = (metered_receipts || receipts).map(([created, ...values]) => [Date.parse(created), ...values]);

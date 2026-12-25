@@ -423,7 +423,7 @@ class GoogleMaps:
         key = self.store.maps_key()
         if not key:
             raise AppError("Add a Google Maps API key in Settings → Providers.", 403)
-        receipt = self.store.reserve_maps_call(sku)
+        self.store.count_maps_call(sku)
         started = monotonic()
         status = "interrupted"
         try:
@@ -464,10 +464,7 @@ class GoogleMaps:
             raise AppError(
                 "Google Maps connection or response failed.", 502, code="provider_error"
             ) from error
-        finally:
-            # Attempts are a conservative estimate, including uncertain failures. No raw results,
-            # key, query or coordinates enter the receipt or application log.
-            self.store.settle_maps_call(receipt)
+        finally:  # No results, key, query or coordinates enter the log.
             LOGGER.info(
                 "Maps %s %s %s elapsed_ms=%d", method, sku, status, (monotonic() - started) * 1000
             )
@@ -477,7 +474,7 @@ class GoogleMaps:
         worker = asyncio.create_task(asyncio.to_thread(self._post, method, body, sku))
 
         # Cancellation does not cancel requests already dispatched by a worker or release its
-        # concurrency slot early. The worker settles the corresponding receipt regardless.
+        # concurrency slot early.
         def finished(task):
             self.slots.release()
             if not task.cancelled():
