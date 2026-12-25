@@ -40,6 +40,9 @@ OBJECT = {"type": "object"}
 ASIDE = {**NULL_STRING, "description": "In a voice conversation, what you say while the search "
          "runs: three to six words in the user's language that name what you are looking up. "
          "Null in a text chat."}
+# What a public search is told about the words it is made from.
+TRANSCRIPT = ("The request may be a speech transcript with errors: fix those whose meaning is "
+              "clear from context, leave anything else as it is, and add nothing of your own.")
 
 
 @dataclass(frozen=True)

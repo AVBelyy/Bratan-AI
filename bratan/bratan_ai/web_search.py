@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 from .errors import AppError
 from .markup import without_markup
-from .toolkit import ASIDE, STRING, Tool, function, object_schema
+from .toolkit import ASIDE, STRING, TRANSCRIPT, Tool, function, object_schema
 
 # Cap hosted tool calls in one public lookup. The home agent gets one lookup per turn.
 WEB_TOOL_LIMIT = 2
@@ -22,7 +22,8 @@ WEB_SEARCH_TOOL = Tool(
         "web_search",
         "Find current facts and sources on the public web when home tools and existing context "
         "cannot answer. The search sees only the query, not this conversation. Form a concise, "
-        "self-contained public search query; rephrase, translate and correct spelling as needed. "
+        "self-contained public search query; rephrase and translate as needed. "
+        f"{TRANSCRIPT} "
         "For follow-ups, retain the earlier public topic and all relevant criteria. Never include "
         "private details from the conversation, home data, memories or tool results without "
         "explicit consent for the exact details in the current user request. "
