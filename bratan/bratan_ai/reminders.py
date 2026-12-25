@@ -35,6 +35,7 @@ from .journal import HOUSEHOLD, utcnow
 from .settings import PARTS_OF_DAY, URGENCIES
 from .speech import SPEECH_RATE, stream_reply
 from .speech_providers import can_fallback, speech_route
+from .store import SPENDING, SpendingTab, charged_to
 from .toolkit import NULL_STRING, STRING, Tool, enum, function, object_schema
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("reminders")
@@ -490,7 +491,7 @@ class Reminders:
             item["outcome"] = json.loads(reminder["outcome"])
         return item
 
-    async def create(self, arguments: dict, *, user: str, speaker_entity=None, thread_id=None):
+    async def create(self, arguments: dict, *, user: str, speaker_entity=None):
         text = arguments.get("text")
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= MAX_TEXT:
             raise AppError(f"Write the reminder in 1–{MAX_TEXT} characters.")
@@ -523,6 +524,7 @@ class Reminders:
                     "note": "Nothing was created. This person has no phone with the Home "
                     "Assistant app; offer to say it on a speaker."}
         now = utcnow()
+        tab = SPENDING.get()  # The conversation that asks will pay for saying the reminder.
         reminder = {
             "text": text, "due": due.astimezone(UTC).isoformat(timespec="seconds"),
             "person": person["entity_id"], "person_name": person["name"],
@@ -530,7 +532,7 @@ class Reminders:
             "room": (speaker["room"] or speaker["name"]) if speaker else None,
             "urgency": cap_urgency(urgency, settings["reminder_urgency_limit"]), "icon": icon,
             "status": "scheduled", "origin": speaker_entity or "chat", "owner": user,
-            "thread_id": thread_id, "created": now, "updated": now, "delivered": None,
+            "thread_id": tab and tab.thread_id, "created": now, "updated": now, "delivered": None,
             "outcome": None, "repeats": 0, "spoken": spoken,
         }
         with self.store.connect() as db:
@@ -848,7 +850,8 @@ class Courier:
             return "person_away"
         text = spoken_phrase(reminder)
         try:
-            audio = chime() + await synthesize(app, text)
+            async with charged_to(SpendingTab(reminder["thread_id"])):
+                audio = chime() + await synthesize(app, text)
         except SPEECH_ERRORS as error:
             LOGGER.info("reminder id=%s speech failed error=%s", reminder["id"],
                         type(error).__name__)

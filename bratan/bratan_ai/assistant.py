@@ -933,7 +933,6 @@ class HomeTools:
     async def create_reminder(self, arguments):
         return await self.reminders.create(
             arguments, user=self.user, speaker_entity=self.speaker_entity,
-            thread_id=self.thread_id,
         )
 
     async def update_reminder(self, arguments):

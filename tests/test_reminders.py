@@ -32,8 +32,11 @@ from bratan_ai.reminders import (
 from bratan_ai.store import Store
 from bratan_ai.toolkit import names
 from bratan_ai.tools import tool_definitions
+from bratan_ai.voice import VoiceConversation
 from bratan_ai.voice_session import MIC_BLOCK
 from bratan_ai.web import create_app
+from test_app import HTTP
+from test_voice import spoken_turn
 from websockets.exceptions import ConnectionClosed
 
 ZONE = "Europe/Berlin"
@@ -797,6 +800,54 @@ def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplo
     assert any("event=closed" in line and "outcomes=announced,answered" in line for line in lines)
     assert any("status=delivered speaker=played pushes=1" in line for line in lines)
     assert not any("пирог" in line for line in lines)
+
+
+@pytest.mark.parametrize("asked", ["on a speaker", "on a speaker, unsaved", "in a chat"])
+def test_saying_a_reminder_is_charged_to_the_conversation_that_set_it(
+        tmp_path, monkeypatch, asked):
+    class Model:
+        async def stream(self, items, allowed, **kwargs):
+            if any(item.get("type") == "function_call_output" for item in items):
+                yield "Готово."
+                yield ModelResult([])
+                return
+            yield ModelResult([{"type": "function_call", "name": "create_reminder",
+                                "call_id": "remind",
+                                "arguments": json.dumps(create_arguments(room="Kitchen"))}])
+
+    async def say(app, text):
+        app.store.reserve(billing="speech-reserved")
+        return b""
+
+    async def scenario():
+        app = create_app(tmp_path, demo=True)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            runtime.store.save_settings(save_household_voice=int(asked != "on a speaker, unsaved"))
+            runtime.home = home = FakeHome(speakers=[KITCHEN])
+            home.failing = {("bratan_voice", "announce")}  # What it is to say is ready by then.
+            runtime.satellites.enabled = True
+            runtime.satellites.pair("Kitchen", speaker_entity=KITCHEN["entity_id"])
+            runtime.reminders = Reminders(runtime.store, home, runtime.satellites)
+            runtime.provider = Model()
+            if asked == "in a chat":
+                client = HTTP(app)
+                thread = json.loads((await client.post("/api/threads", {}))[1])["id"]
+                await client.post("/api/chat", {"thread_id": thread, "request_id": "a",
+                                                "text": "Напомни купить молоко"})
+            else:  # Its conversation opens only once this first turn is confirmed.
+                await spoken_turn(VoiceConversation(None, runtime, HOUSEHOLD, household=True),
+                                  "Напомни купить молоко")
+            [reminder] = runtime.reminders.rows("upcoming", 2)
+            await Courier(runtime).deliver(reminder)
+            with runtime.store.connect() as db:
+                [(charged,)] = db.execute("SELECT thread_id FROM usage")
+                conversations = [row["id"] for row in db.execute("SELECT id FROM thread")]
+            assert len(conversations) == (asked != "on a speaker, unsaved")
+            assert [charged] == (conversations or [None])
+
+    monkeypatch.setattr("bratan_ai.reminders.synthesize", say)
+    asyncio.run(scenario())
 
 
 def due_in(reminder):
