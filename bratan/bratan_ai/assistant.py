@@ -630,7 +630,8 @@ class HomeTools:
 
     async def run(self, name, arguments):
         aside = None
-        if self.aside is not None and name in self.allowed() and REGISTRY[name].aside:
+        if (self.aside is not None and name in self.allowed() and REGISTRY[name].aside
+                and not arguments.get("rest_of_request")):  # Else google_answer searches nothing.
             aside = self.aside
             aside.prepare(arguments.get("spoken"))
         if (name in WRITE_TOOLS | PUBLIC_TOOLS and self.write_gate is not None

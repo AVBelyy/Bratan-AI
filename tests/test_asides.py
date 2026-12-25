@@ -291,6 +291,27 @@ def test_a_search_that_does_not_happen_is_not_spoken_of(tmp_path, enabled):
     asyncio.run(scenario())
 
 
+def test_a_search_after_google_answer_was_turned_down_is_spoken_of(tmp_path):
+    """The turn's only words are not spent on a call that looks nothing up."""
+    async def scenario():
+        model = Finder(
+            asks("google_answer", "google", rest_of_request="Turn off the light.",
+                 question="What is the news?", use_default_location=False, spoken="Asking Google."),
+            answer=lambda items, number: [search()] if number == 1 else [ANSWER])
+        model.google = SimpleNamespace(ready=lambda: True)
+        async with spoken_call(tmp_path, Core(), model, asides=True) as call:
+            call.runtime.knowledge.set_tool("google_answer", True)
+            call.socket.speak()
+            await call.socket.event("aside")
+            assert model.searches == ["example news"] and aside(call.socket) == [WORDS]
+            model.found.set()
+            await call.socket.event("audio_end")
+            assert said(call) == [[WORDS], [ANSWER]] and heard(call.socket) == ANSWER
+            await played(call)
+
+    asyncio.run(scenario())
+
+
 def test_speech_that_goes_on_takes_the_words_back(tmp_path):
     async def scenario():
         model = Finder(search(), answer=lambda items, number: (
