@@ -5,7 +5,7 @@ import logging
 from base64 import b64decode
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from bratan_ai import voice_session
@@ -291,22 +291,83 @@ def test_a_search_that_does_not_happen_is_not_spoken_of(tmp_path, enabled):
     asyncio.run(scenario())
 
 
-def test_a_search_after_google_answer_was_turned_down_is_spoken_of(tmp_path):
-    """The turn's only words are not spent on a call that looks nothing up."""
+class Unanswered(Finder):
+    """A model that asks for a google_answer, which comes to nothing: it is declined, as the request
+    asks for `rest` too, or Google refuses."""
+
+    def __init__(self, rest, *, answer):
+        super().__init__(asks(
+            "google_answer", "google", rest_of_request=rest, question="What is the news?",
+            use_default_location=False, spoken=WORDS), answer=answer)
+        self.google = SimpleNamespace(ready=lambda: True, begin=AsyncMock(
+            side_effect=AppError("Google refused the request.", 502)))
+
+
+REST = "Turn off the light."
+
+
+@pytest.mark.parametrize("rest", [REST, None], ids=["declined", "Google refuses"])
+def test_a_question_that_google_answer_leaves_to_web_search_is_spoken_of_at_once(tmp_path, rest):
     async def scenario():
-        model = Finder(
-            asks("google_answer", "google", rest_of_request="Turn off the light.",
-                 question="What is the news?", use_default_location=False, spoken="Asking Google."),
-            answer=lambda items, number: [search()] if number == 1 else [ANSWER])
-        model.google = SimpleNamespace(ready=lambda: True)
-        async with spoken_call(tmp_path, Core(), model, asides=True) as call:
+        rest_done, voices = asyncio.Event(), SlowVoices()
+        model = Unanswered(rest, answer=lambda items, number: (
+            [rest_done, search("The news again.")] if number == 1 else [ANSWER]))
+        async with spoken_call(tmp_path, Core(), model, asides=True, voices=voices) as call:
             call.runtime.knowledge.set_tool("google_answer", True)
             call.socket.speak()
+            await wait_for(lambda: len(model.requests) == 2)
+            voices.ready.set()  # The words are ready only when the call is over.
             await call.socket.event("aside")
-            assert model.searches == ["example news"] and aside(call.socket) == [WORDS]
+            assert not model.searches
+            rest_done.set()
+            await wait_for(lambda: model.searches)
             model.found.set()
             await call.socket.event("audio_end")
-            assert said(call) == [[WORDS], [ANSWER]] and heard(call.socket) == ANSWER
+            assert aside(call.socket) == [WORDS] and said(call) == [[WORDS], [ANSWER]]
+            assert heard(call.socket) == ANSWER
+            await played(call)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("rest", "web_search"), [(REST, True), (REST, False), (None, False)],
+                         ids=["the agent answers at once", "declined, and no web_search",
+                              "Google refuses, and no web_search"])
+def test_words_about_a_search_that_does_not_follow_are_dropped(tmp_path, rest, web_search):
+    async def scenario():
+        begun, dropped, voices = asyncio.Event(), asyncio.Event(), SlowVoices()
+        model = Unanswered(rest, answer=lambda items, number: [
+            begun, ANSWER[:9], dropped, ANSWER[9:]])
+        async with spoken_call(tmp_path, Core(), model, asides=True, voices=voices) as call:
+            call.runtime.knowledge.set_tool("google_answer", True)
+            call.runtime.knowledge.set_tool("web_search", web_search)
+            call.socket.speak()
+            await wait_for(lambda: len(model.requests) == 2)
+            if not web_search:
+                await wait_for(lambda: call.voices[0].closed)
+            begun.set()
+            await wait_for(lambda: call.voices[0].closed)  # At the answer's first words.
+            voices.ready.set()
+            dropped.set()
+            await call.socket.event("audio_end")
+            assert not aside(call.socket) and heard(call.socket) == ANSWER
+            await played(call)
+
+    asyncio.run(scenario())
+
+
+def test_words_that_are_not_ready_when_the_answers_time_is_up_are_not_said(tmp_path):
+    async def scenario():
+        voices = SlowVoices()
+        model = Unanswered(REST, answer=lambda items, number: [asyncio.Event()])
+        async with spoken_call(tmp_path, Core(), model, asides=True, voices=voices) as call:
+            call.runtime.knowledge.set_tool("google_answer", True)
+            call.runtime.options = replace(call.runtime.options, answer_timeout_seconds=0.2)
+            call.socket.speak()
+            await wait_for(lambda: len(call.voices) == 2 and call.voices[0].closed)
+            voices.ready.set()
+            await call.socket.event("audio_end")
+            assert not aside(call.socket) and heard(call.socket) == "The request timed out."
             await played(call)
 
     asyncio.run(scenario())

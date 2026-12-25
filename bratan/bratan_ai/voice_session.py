@@ -457,7 +457,8 @@ class AsidePcm(bytes):
 class Aside:
     """The few words the agent has a speaker say while a lookup runs, once per turn. They are
     synthesized when the agent asks for the lookup, which may still wait for the turn to be
-    confirmed, and said if they are ready before the lookup is. The reply's speech says them, as
+    confirmed, and said if they are ready before the lookup is. When google_answer leaves its
+    question to web_search, they are said at once and not again. The reply's speech says them, as
     its connection is open by then, and another says the reply."""
 
     def __init__(self, speculation):
@@ -769,6 +770,7 @@ class Speculation:
         self.agent_started = monotonic()
 
         async def on_delta(text):
+            self.aside.end()
             drafted = self.speech.held is not None
             if not self.said and not drafted:
                 self.note_first_text()
@@ -801,6 +803,7 @@ class Speculation:
                 self.mark("agent_crashed", error=type(error).__name__)
                 self.turn.result = "The backend request failed. Check its debug trace."
                 self.turn.notice = True
+            self.aside.end()
             turn = self.turn
             self.mark("agent_finished", source=turn.work.answer_source, complete=turn.complete,
                       chars=len(turn.result),

@@ -630,8 +630,7 @@ class HomeTools:
 
     async def run(self, name, arguments):
         aside = None
-        if (self.aside is not None and name in self.allowed() and REGISTRY[name].aside
-                and not arguments.get("rest_of_request")):  # Else google_answer searches nothing.
+        if self.aside is not None and name in self.allowed() and REGISTRY[name].aside:
             aside = self.aside
             aside.prepare(arguments.get("spoken"))
         if (name in WRITE_TOOLS | PUBLIC_TOOLS and self.write_gate is not None
@@ -651,7 +650,9 @@ class HomeTools:
                 result = await self.approve_proposal(result)
             outcome = "error" if result.get("error") else diagnostic_token(result.get("status"))
         finally:
-            if aside is not None:
+            # The words of a google_answer hold until the answer: web_search may have to find it.
+            if aside is not None and (name not in FINAL_TOOLS
+                                      or "web_search" not in self.allowed()):
                 aside.end()
             late = sum(change["outcome"] == "sent" for change in result.get("applied", ()))
             log_step("tool", name=diagnostic_token(name), outcome=outcome or "ok",
@@ -818,9 +819,12 @@ class HomeTools:
         question = public_words(arguments, "question", 1000)
         self.google_attempted = True
         if arguments.get("rest_of_request"):  # It would be lost: this reply ends the turn.
+            later = "web_search" in self.allowed()
+            if later and self.aside is not None:
+                self.aside.begin()  # Its words now, though the search comes after the rest.
             return {"error": "Not run: google_answer can only be the whole reply. " + (
                 "With the other tools, first do whatever does not depend on this question, then "
-                "use web_search for it." if "web_search" in self.allowed() else
+                "use web_search for it." if later else
                 "Do the rest of the request with the other tools, and ask the user to put this "
                 "question separately.")}
         location = None
