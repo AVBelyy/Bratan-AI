@@ -14,7 +14,7 @@ from .rates import METERS
 from .settings import SETTINGS
 
 # key: what Settings calls an external provider's own API key. plan: the setting that holds the
-# billing plan its tariffs belong to. rates: what its prices are, if not observed or manual.
+# billing plan its tariffs belong to.
 PROVIDERS = {
     "openai": {"label": "OpenAI"},
     "elevenlabs": {"label": "ElevenLabs", "key": "an ElevenLabs API key",
@@ -25,7 +25,7 @@ PROVIDERS = {
     "gemini": {"label": "Google Gemini",
                "key": "a Google Cloud API key for the Agent Platform API",
                "use": "Replies from Google Search. Takes a Google Cloud API key for the Agent "
-                      "Platform API.", "rates": "list prices"},
+                      "Platform API."},
 }
 
 

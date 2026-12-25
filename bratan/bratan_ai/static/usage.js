@@ -524,14 +524,7 @@ async function saveLimit(event) {
 function loadUsage() {
   // The first status names the providers.
   usageRequest ??= Promise.all([api("usage").then((response) => response.json()), loadUsageChartLibrary(), firstStatus])
-    .then(([{ as_of, daily, monthly, receipts, metered_receipts, costs }]) => {
-      const synced = costs?.synced;
-      const external = Object.values(configuration?.model_registry?.providers || {}).filter(({ key }) => key)
-        .map(({ label, synced, rates }) => label + " uses " + (rates || (synced ? "observed rates" : "manual tariffs")));
-      el("spending-prices").textContent = "OpenAI costs use its reported prices" +
-        (synced ? ", read " + usageTime.format(new Date(synced)) + " UTC" : "") +
-        "." + (external.length ? " " + external.join("; ") + "." : "") +
-        " Holds are excluded from charts.";
+    .then(([{ as_of, daily, monthly, receipts, metered_receipts }]) => {
       const asOf = Date.parse(as_of);
       const dated = (metered_receipts || receipts).map(([created, ...values]) => [Date.parse(created), ...values]);
       const identities = new Map();

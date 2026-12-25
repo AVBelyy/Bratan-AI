@@ -99,7 +99,7 @@ def costs_view(app: Runtime) -> dict:
 
 async def spending_history(request: Request) -> Response:
     app = runtime(request)
-    return JSONResponse({**app.store.spending_history(), "costs": costs_view(app)})
+    return JSONResponse(app.store.spending_history())
 
 
 def language_codes(value) -> list[str]:

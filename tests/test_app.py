@@ -216,7 +216,7 @@ class DemoTests(unittest.IsolatedAsyncioTestCase):
         result = json.loads(data)
         self.assertEqual(set(result), {
             "as_of", "daily", "monthly", "receipts", "daily_breakdown", "monthly_breakdown",
-            "costs", "metered_receipts",
+            "metered_receipts",
         })
         self.assertEqual(result["daily_breakdown"], {"text_reserved": 3_000})
         self.assertEqual(result["monthly_breakdown"], {"text_reserved": 3_000})

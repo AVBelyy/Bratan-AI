@@ -90,27 +90,18 @@ test("daily and monthly chart tooltips show only costs, ranked at the hovered ti
   }
 });
 
-test("usage loads categorized receipts for both charts and shows when prices were read", async () => {
-  const prices = {};
+test("usage loads categorized receipts for both charts", async () => {
   const usage = {
     as_of: "2028-02-29T12:00:00Z",
     daily: {},
     monthly: {},
     receipts: [["2028-02-29T09:00:00Z", 8_000, null, null, "speech_estimated", "gpt-realtime-2.1-mini"]],
-    costs: { admin_key: true, synced: "2028-02-29T11:00:00Z", unpriced: 2 },
   };
   const context = vm.createContext({
     window: { setInterval() {} },
     document: { querySelectorAll: () => [] },
-    el: () => prices,
     api: async () => ({ json: async () => usage }),
     showStatus() {},
-    configuration: { model_registry: { providers: {
-      openai: { label: "OpenAI", synced: true },
-      elevenlabs: { label: "ElevenLabs", key: "an ElevenLabs API key", synced: true },
-      inworld: { label: "Inworld", key: "an Inworld API key", synced: false },
-      gemini: { label: "Google Gemini", key: "a Google key", synced: true, rates: "list prices" },
-    } } },
     firstStatus: Promise.resolve(),
   });
   vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/usage.js"), "utf8"), context);
@@ -123,11 +114,6 @@ test("usage loads categorized receipts for both charts and shows when prices wer
     assert.equal(asOf, Date.parse(usage.as_of));
     assert.deepEqual([...receipts[0]], [Date.parse(usage.receipts[0][0]), ...usage.receipts[0].slice(1)]);
   }
-  const read = vm.runInContext('usageTime.format(new Date("2028-02-29T11:00:00Z"))', context);
-  assert.equal(prices.textContent, "OpenAI costs use its reported prices, read " + read + " UTC. ElevenLabs uses observed rates; Inworld uses manual tariffs; Google Gemini uses list prices. Holds are excluded from charts.");
-  usage.costs = { admin_key: false, synced: null, unpriced: 2 };
-  await context.loadUsage();
-  assert.equal(prices.textContent, "OpenAI costs use its reported prices. ElevenLabs uses observed rates; Inworld uses manual tariffs; Google Gemini uses list prices. Holds are excluded from charts.");
   assert.deepEqual([0, 499, 1_000, 67_756].map(context.formatUsageCost),
     ["$0.00", "<$0.001", "$0.001", "$0.068"]);
   assert.deepEqual([0, 0.0003, 0.067756, 0.25].map(context.formatUsagePercent),
