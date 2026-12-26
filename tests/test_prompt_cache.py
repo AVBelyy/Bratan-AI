@@ -13,7 +13,7 @@ from bratan_ai.errors import AppError
 from bratan_ai.model_registry import model_registry
 from bratan_ai.prompt_cache import KEEP_MINUTES, CacheKeeper, estimate, renewal_body, savings
 from bratan_ai.provider import OpenAIProvider
-from bratan_ai.settings import SETTINGS
+from bratan_ai.settings import SETTINGS, bounds
 from bratan_ai.store import SPENDING, SpendingTab, Store, charged_to
 from bratan_ai.web import create_app
 from openai_prices import PRICES, price
@@ -69,7 +69,7 @@ class Clock(asyncio.SelectorEventLoop):
 @pytest.fixture
 def keep(monkeypatch):
     """Tells which minutes a keeper renews the cache in, on a clock that skips every wait.
-    requests are (minute, body); minutes(body) and renew(body) take a second each."""
+    requests are (minute, body). minutes(body) takes a second, renew(body) as many as it takes."""
     async def in_a_thread(function, *arguments):
         await asyncio.sleep(1)
         return function(*arguments)
@@ -77,12 +77,12 @@ def keep(monkeypatch):
     monkeypatch.setattr(prompt_cache, "monotonic", lambda: asyncio.get_running_loop().time())
     monkeypatch.setattr(asyncio, "to_thread", in_a_thread)
 
-    def run(minutes, *requests, renew=lambda body: None, until=3 * DAY):
+    def run(minutes, *requests, renew=lambda body: None, takes=1, until=3 * DAY):
         renewed = []
 
         async def send(body):
             renewed.append(round(asyncio.get_running_loop().time() / 60))
-            await asyncio.sleep(1)
+            await asyncio.sleep(takes)
             renew(body)
 
         async def scenario():
@@ -92,6 +92,7 @@ def keep(monkeypatch):
                 keeper.note(body)
             await asyncio.sleep(until * 60)
             keeper.close()
+            await asyncio.sleep(DAY * 60)
 
         asyncio.run(scenario(), loop_factory=Clock)
         return renewed
@@ -116,6 +117,10 @@ def test_a_cache_is_renewed_every_25_minutes_for_the_time_chosen(keep, minutes, 
     ids=["before", "after", "during the question", "during the renewal", "another prompt"])
 def test_a_request_puts_the_renewals_off(keep, later, renewed):
     assert keep(lambda body: 60, (0, request()), later) == renewed
+
+
+def test_a_request_during_a_slow_renewal_counts_from_its_own_end(keep):
+    assert keep(lambda body: 60, (0, request()), (25.5, request()), takes=180) == [25, 51]
 
 
 @pytest.mark.parametrize("fails", ["minutes", "renew"])
@@ -179,6 +184,7 @@ def test_a_renewal_is_charged_to_no_conversation_and_shown_apart(tmp_path, monke
             async with asyncio.timeout(5):
                 await renewed.wait()
         await provider.close()
+        assert provider.cache.timer.cancelled()
 
     asyncio.run(scenario())
     asked, renewal = sent
@@ -267,10 +273,10 @@ def test_the_estimate_waits_for_enough_pauses_and_for_prices(tmp_path):
     store = Store(tmp_path)
     unknown = {"days": 14, "monthly": None, "auto": 30}
     assert estimate(store) == {**unknown, "needs": 30}
-    # Requests of one conversation have no pause to learn from between them.
-    history(store, *[120, 1] * 29)
+    # Requests less than 30 minutes apart find the cache alive, whatever Auto does.
+    history(store, *[120, 27, 1] * 29)
     assert estimate(store) == {**unknown, "needs": 1}
-    history(store, 40)
+    history(store, 60)  # It splits the last pause of two hours in two.
     assert estimate(store) == {**unknown, "needs": 0}
     price(store)
     assert estimate(store)["monthly"]
@@ -307,17 +313,17 @@ def test_the_estimate_uses_todays_prices_and_prompt_for_a_month(tmp_path):
 
 def test_only_the_agents_requests_of_two_weeks_count(tmp_path):
     store = Store(tmp_path)
-    history(store, 30, 12 * DAY)
+    history(store, 30, (12 * DAY, 21_000))
     first = store.prompt_pauses(14, 25 * 60)
     assert [(round(seconds / 60), same) for seconds, same in first[0]] == [
-        (30, True), (12 * DAY, True)]
-    assert (round(first[1], 1), first[2]) == (12.0, 20_000)
+        (30, True), (12 * DAY, False)]
+    assert (round(first[1], 1), first[2]) == (12.0, 21_000)
     history(store, 6 * DAY, component="prompt_cache", tokens=5)
     history(store, 5 * DAY, billing="text-other", tokens=5)
     history(store, 40, 3 * DAY, component="stt", tokens=5)
     history(store, 40, tokens=0)
     again = store.prompt_pauses(14, 25 * 60)
-    assert (len(again[0]), again[2]) == (2, 20_000)
+    assert (len(again[0]), again[2]) == (2, 21_000)
     assert len(store.prompt_pauses(11, 25 * 60)[0]) == 0
 
 
@@ -327,6 +333,7 @@ def test_the_setting_is_one_of_a_few_times():
     fields = model_registry()["routes"]["llm"]["adapters"]["openai"]["fields"]
     field = next(field for field in fields if field["key"] == "prompt_cache_minutes")
     assert field["choices"] == (0, *KEEP_MINUTES)
+    assert "prompt_cache_minutes" not in bounds()
     assert all(setting.check(minutes) == minutes for minutes in field["choices"])
     for wrong in (45, -30, 1441, "60", 60.0, True, None):
         with pytest.raises(AppError):
