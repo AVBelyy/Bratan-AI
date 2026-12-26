@@ -536,12 +536,13 @@ REPORTED = {"type": "response.completed", "response": {
 
 @pytest.mark.parametrize("heard", ["all", "nothing", "the request"])
 @pytest.mark.parametrize(("events", "receipt"), [
-    ([CREATED, REPORTED], (900, 7, 700, 80, "example-snapshot", "")),
+    ([CREATED, REPORTED], (900, 7, 700, 80, "example-snapshot", "text-other")),
     ([CREATED, {"type": "response.failed", "response": {"usage": None}}], None),
     ([CREATED, {"type": "error"}], None),
     ([CREATED, AppError("The connection to OpenAI was interrupted.")], None),
     ([CREATED], None),
-    ([AppError("OpenAI rejected the API key.")], (0, 0, 0, 0, DEFAULT_MODELS["model"], ""))],
+    ([AppError("OpenAI rejected the API key.")],
+     (0, 0, 0, 0, DEFAULT_MODELS["model"], "text-other"))],
     ids=["reported", "failed", "error", "interrupted", "ended early", "refused"])
 def test_a_request_costs_what_openai_reports_whoever_waits_for_its_answer(
         tmp_path, events, receipt, heard):

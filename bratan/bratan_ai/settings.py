@@ -31,7 +31,8 @@ USD = re.compile(r"[0-9]{1,5}(?:\.[0-9]{1,2})?")
 @dataclass(frozen=True)
 class Setting:
     """kind is one of: model, choice, flag, number, clock, usd (stored in micro-USD), list
-    (stored comma-separated), label or text. Numbers, amounts and labels have bounds."""
+    (stored comma-separated), label or text. Numbers, amounts and labels have bounds; a number may
+    have choices instead."""
 
     kind: str
     default: object
@@ -48,7 +49,11 @@ class Setting:
         if self.kind == "flag":
             return stored == "1"
         if self.kind in ("number", "usd"):
-            return int(stored)
+            number = int(stored)
+            if self.choices:  # One saved before the choices were these becomes the next of them.
+                return next((choice for choice in self.choices if choice >= number),
+                            self.choices[-1])
+            return number
         if self.kind == "list":
             return [item.strip() for item in stored.split(",") if item.strip()]
         return stored
@@ -62,6 +67,9 @@ class Setting:
                 return value
             case "flag" if type(value) is bool:
                 return int(value)
+            case "number" if self.choices:
+                if type(value) is int and value in self.choices:
+                    return value
             case "number" if (type(value) is int and self.minimum <= value <= self.maximum
                               and value % self.step == 0):
                 return value
@@ -109,9 +117,11 @@ SETTINGS = {
     # The most tokens one model call may produce, reasoning included.
     "max_output_tokens": Setting("number", 800, "Choose a reply limit from 100 to 16,000 tokens.",
                                  100, 16_000),
-    # OpenAI keeps the agent's cached prompt 30 minutes after its last use; longer renews it.
+    # OpenAI keeps the agent's cached prompt 30 minutes after its last use; longer renews it, and
+    # 0, Auto, renews it as long as that saves money (prompt_cache.py).
     "prompt_cache_minutes": Setting(
-        "number", 30, "Choose how long to keep the prompt cache: 30 to 720 minutes.", 30, 720, 5),
+        "number", 0, "Choose how long to keep the prompt cache.",
+        choices=(0, 30, 60, 180, 360, 720, 1440)),
     # Existing installations inherit the text model until this separate route is saved.
     "web_search_model": Setting("model", "inherit", "Enter a web search model ID."),
     "web_search_effort": Setting("choice", "inherit", "Choose a web search reasoning effort.",
@@ -185,4 +195,5 @@ CHECKED = frozenset(name for name, setting in SETTINGS.items()
 def bounds() -> dict:
     """The range of each number and amount, for the dashboard's inputs."""
     return {name: {"min": setting.minimum, "max": setting.maximum, "step": setting.step}
-            for name, setting in SETTINGS.items() if setting.kind in ("number", "usd")}
+            for name, setting in SETTINGS.items()
+            if setting.kind in ("number", "usd") and not setting.choices}

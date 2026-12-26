@@ -2,6 +2,7 @@
 
 let modelDraft = {};
 let modelPriceControls = [];
+const savedMoney = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const modelSuggestions = {};  // Each suggestion route's values, loaded once they are found.
 // Any other price was read from its provider's usage analytics.
 const sourceLabels = {
@@ -63,17 +64,44 @@ function suggestModelValues(path, list) {
   });
 }
 
+const cacheTime = (minutes) => minutes < 60 ? minutes + " min" : minutes / 60 + " h";
+
+// A time to keep the prompt cache and what it saves a month: "3 h ($0.28)". 0 is Auto, which saves
+// what the time it takes now does.
+function cacheChoice(minutes) {
+  const { monthly, auto } = configuration.cache_savings;
+  const name = minutes ? cacheTime(minutes) : "Auto";
+  if (!monthly) return name;
+  const amount = savedMoney.format(monthly[minutes || auto] / 1e6);
+  return name + " (" + (/[1-9]/.test(amount) ? amount : "$0") + ")";
+}
+
+function cacheNote() {
+  const { days, needs, monthly, auto } = configuration.cache_savings;
+  const now = cacheTime(auto);
+  if (monthly) {
+    return "In brackets: estimated savings a month, from the last " + days + " days. Auto takes the " +
+      "shortest time that saves nearly the most, now " + now + ".";
+  }
+  const missing = needs ? needs + " more pause" + (needs === 1 ? "" : "s") + " of 30+ minutes between requests"
+    : "this model's prices";
+  return "Needs " + missing + " to estimate savings. Until then Auto keeps it " + now + ".";
+}
+
 function buildModelField(field) {
   const { key, label, help, kind, choices, min, max, step, suggest } = field;
   const row = modelNode("div", "", "setting-row");
   const caption = modelNode("label", label);
   caption.htmlFor = "model-" + key;
-  if (help) caption.append(modelNode("small", help));
-  const input = modelNode(kind === "choice" ? "select" : "input");
+  const cache = key === "prompt_cache_minutes";
+  if (help || cache) caption.append(modelNode("small", help || cacheNote()));
+  const input = modelNode(kind === "choice" || cache ? "select" : "input");
   input.id = caption.htmlFor;
   if (kind === "choice") {
     for (const value of choices) input.append(option(value, value === "default" ? "Provider default"
       : value === "inherit" ? "Use Text LLM setting" : value));
+  } else if (cache) {
+    for (const minutes of choices) input.append(option(minutes, cacheChoice(minutes)));
   } else if (kind === "number") {
     input.type = "number";
     input.min = min; input.max = max; input.step = step;

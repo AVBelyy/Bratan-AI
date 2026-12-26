@@ -11,6 +11,7 @@ from .errors import AppError
 from .external_costs import RATE_SOURCES
 from .google_answer import check_access
 from .model_registry import EXTERNAL, PROVIDERS, ROUTES, model_registry
+from .prompt_cache import estimate
 from .rates import METERS
 from .runtime import Runtime, json_body, runtime
 from .settings import CHECKED, EFFORTS, SETTINGS, Setting, bounds
@@ -49,6 +50,7 @@ async def overview(request: Request) -> Response:
         "call_failures": app.call_failures.view(),
         "usage": app.store.usage(),
         "costs": costs_view(app),
+        "cache_savings": await asyncio.to_thread(estimate, app.store),
         "wake_clips": kept_clips,
     })
 

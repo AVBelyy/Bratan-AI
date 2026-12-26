@@ -60,7 +60,7 @@ function spendingLines(summary = {}) {
 const usageModelPalette = ["#1685ad", "#8664c5", "#c67917", "#258968", "#7c8433", "#a86642", "#626cc7"];
 const usageModelColors = new Map();
 
-const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", google_answer: "Google answers", audio_llm: "Audio LLM"};
+const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", google_answer: "Google answers", audio_llm: "Audio LLM", prompt_cache: "Prompt cache renewals"};
 let usageGroup = "model";
 let usageModelCollisions = new Set();
 

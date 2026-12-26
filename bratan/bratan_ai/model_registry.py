@@ -105,11 +105,7 @@ FIELDS = {
         "Time limit (seconds)",
         "If Google has not begun to answer by then, Bratan says that search is unavailable.",
     ),
-    "prompt_cache_minutes": (
-        "Keep prompt cache (minutes)",
-        "OpenAI keeps it 30 minutes after a request. Longer re-reads it with a small request "
-        "every 25 minutes after the last one.",
-    ),
+    "prompt_cache_minutes": ("Keep prompt cache", ""),  # The dashboard tells what each saves.
 }
 
 

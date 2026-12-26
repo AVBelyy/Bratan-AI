@@ -19,7 +19,7 @@ from .google_answer import GoogleAnswers
 from .google_maps import MAPS_NAMES, GoogleMaps
 from .markup import CitationFilter, without_markup
 from .model_socket import ENDS, RESPONSE_HEADERS, ModelSocket, Unanswered
-from .prompt_cache import CacheKeeper
+from .prompt_cache import AUTO, CacheKeeper, cached_items, estimate
 from .store import CALL_HOLD, IMAGE_CALL_HOLD, Store
 from .web_search import (
     WEB_SEARCH_INSTRUCTIONS,
@@ -296,8 +296,7 @@ class OpenAIProvider:
         self.maps, self.google = GoogleMaps(store), GoogleAnswers(store)
         self.uncached_models = set()  # Models that rejected explicit prompt-cache options.
         self.socket = ModelSocket()
-        self.cache = CacheKeeper(self.renew_cache,
-                                 lambda: self.store.settings()["prompt_cache_minutes"])
+        self.cache = CacheKeeper(self.renew_cache, self.cache_minutes)
 
     def warm(self):
         """Open the connections to OpenAI in the background before the agent needs them."""
@@ -319,6 +318,7 @@ class OpenAIProvider:
         threading.Thread(target=head, name="openai-warm", daemon=True).start()
 
     async def close(self):
+        self.cache.close()
         await self.socket.close()
 
     async def search_web(self, query: str, *, location=None) -> dict:
@@ -403,10 +403,13 @@ class OpenAIProvider:
             self.store.settle_usage(search_receipt, WEB_SEARCH_MODEL, {"calls": calls},
                                     unpriced_hold=calls * fee_hold)
 
-    def send(self, key: str, body: dict, *, hold=CALL_HOLD, only_http=False):
+    def send(self, key: str, body: dict, *, hold=CALL_HOLD, only_http=False, component=None):
         """Send a request over the standing connection if it can take it, else over HTTP. Returns
         its events. One sent again over HTTP is a second request to OpenAI, with its own receipt."""
-        receipt = self.store.reserve(hold, model=body["model"])
+        # What a request without the agent's cached prompt reads or writes is another cache: its
+        # receipt must not pass for the agent's (Store.prompt_pauses).
+        receipt = self.store.reserve(hold, model=body["model"], component=component,
+                                     billing="" if cached_items(body) else "text-other")
         if not only_http:
             lane = self.socket.request(key, body, Charge(self.store, receipt, body).hear)
             if lane is not None:
@@ -557,9 +560,20 @@ class OpenAIProvider:
         finally:
             clock.log()
 
+    def cache_minutes(self, body: dict) -> int:
+        """How long to keep a request's cached prompt: not at all once Settings has another model
+        or system prompt, since the next request will not read it."""
+        settings = self.store.settings()
+        if (body["model"], body["input"][0]["content"]) != (
+                settings["model"], settings["text_prompt"]):
+            return 0
+        minutes = settings["prompt_cache_minutes"]
+        return estimate(self.store)["auto"] if minutes == AUTO else minutes
+
     async def renew_cache(self, body: dict) -> None:
         """Send one prompt-cache renewal; what OpenAI reports is charged to no conversation."""
-        events = self.send(self.store.require_key(), body, only_http=True)
+        events = self.send(self.store.require_key(), body, only_http=True,
+                           component="prompt_cache")
         while (event := await events.next()) is not None:
             if event.get("type") == "error":
                 raise AppError("OpenAI stopped the response.", 502)

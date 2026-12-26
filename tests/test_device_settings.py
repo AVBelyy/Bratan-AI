@@ -27,6 +27,7 @@ from bratan_ai.store import Store
 from bratan_ai.tools import TOOLS
 from bratan_ai.units import CELSIUS, FAHRENHEIT, Units
 from core_socket import SERVICES, Core, Refused, device, lamp, shade
+from test_model_socket import until
 
 COLORS = {"supported_color_modes": ["color_temp", "xy"], "min_color_temp_kelvin": 2000,
           "max_color_temp_kelvin": 6500}
@@ -579,10 +580,11 @@ def test_the_next_command_waits_until_the_device_shows_the_last():
             ("on", "turn_on"), ("volume", "volume_set")))
         changing = asyncio.create_task(core.home.change(
             [(item, to("volume", 30)), (item, "on")], lambda: True))
+        await until(lambda: core.sent)
         await asyncio.sleep(0.02)
         assert [service for _, service, _ in core.sent] == ["turn_on"]
         core.show(row["entity_id"], ("idle", {"supported_features": 4 | 128 | 256}))
-        await asyncio.sleep(0.02)
+        await until(lambda: len(core.sent) > 1)
         assert [service for _, service, _ in core.sent] == ["turn_on", "volume_set"]
         core.show(row["entity_id"], ("idle", {"volume_level": 0.3}))
         assert await changing == [{**VERIFIED, "state": "idle"}] * 2

@@ -508,6 +508,28 @@ class Store:
             "output": totals[1], "unsettled": totals[2], "trends": trends,
         }
 
+    def prompt_pauses(self, days: int, at_least: float) -> tuple[list[tuple], float, int]:
+        """The pauses between the agent's requests of the last days that took at least so many
+        seconds: each one's seconds, and whether the cached prompt was still the same after it, by
+        its size. Then the days since the first of these requests, and that size now."""
+        since = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+        requests = """WITH request AS (
+            SELECT created, julianday(created) AS day,
+                cache_read_tokens + cache_write_tokens AS tokens
+            FROM usage WHERE created>=? AND component='llm' AND billing!='text-other'
+                AND cache_read_tokens + cache_write_tokens > 0)"""
+        with self.connect() as db:
+            pauses = db.execute(f"""{requests} SELECT seconds, same FROM (
+                SELECT (day - LAG(day) OVER earlier) * 86400 AS seconds,
+                    tokens = LAG(tokens) OVER earlier AS same
+                FROM request WINDOW earlier AS (ORDER BY created)
+            ) WHERE seconds>=?""", (since, at_least)).fetchall()
+            passed, tokens = db.execute(f"""{requests}
+                SELECT julianday('now') - MIN(day),
+                    (SELECT tokens FROM request ORDER BY created DESC LIMIT 1)
+                FROM request""", (since,)).fetchone()
+        return [(seconds, bool(same)) for seconds, same in pauses], passed or 0.0, tokens or 0
+
     def spending_history(self) -> dict:
         now = datetime.now(UTC)
         day = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -698,9 +720,9 @@ class Store:
                 return None
             component = component or (component_for(billing) if billing else prior["component"])
             component = component or component_for(prior["billing"])
-            # A search-model reservation remains web_search even on an estimated token report.
-            if prior["component"] == "web_search":
-                component = "web_search"
+            # These remain what they were reserved for, even on an estimated token report.
+            if prior["component"] in ("web_search", "prompt_cache"):
+                component = prior["component"]
             cost, snapshot = self.quote(provider, component, model, options)
             source = next(iter(snapshot.values()), {}).get("source", "no_usage")
             db.execute("""

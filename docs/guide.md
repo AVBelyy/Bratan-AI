@@ -217,6 +217,10 @@ its own cost under its title. The prices come from different places:
 
 All but OpenAI's are estimates. A new price doesn't change past costs.
 
+OpenAI keeps the agent's prompt cached for 30 minutes after a request. **Keep prompt cache** in
+**Settings → Models** keeps it longer with small requests, which **Usage** by component shows as
+"Prompt cache renewals". **Auto** does so while the last two weeks show that it saves money.
+
 Everything but [Google Maps](google-maps.md#cost) counts toward two limits, $1 per UTC day and $10
 per UTC month by default. **Edit limit** changes them, and $0 pauses paid requests. A call sets some
 money aside until its cost is known. A model call without a price yet counts as 1¢, or 10¢ with a

@@ -640,6 +640,46 @@ test("model capability flags are unchecked by default and serialize booleans", (
 });
 
 
+test("each time to keep the prompt cache tells what it saves a month", () => {
+  const element = (tag) => ({
+    tag, children: [], listeners: new Map(),
+    append(...children) { this.children.push(...children); },
+    addEventListener(name, callback) { this.listeners.set(name, callback); },
+  });
+  const context = vm.createContext({
+    document: { createElement: element },
+    option: (value, label) => ({ value, label }),
+  });
+  vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8") + "; var configuration;", context);
+  context.field = { key: "prompt_cache_minutes", label: "Keep prompt cache", help: "", kind: "number",
+    choices: [0, 30, 60, 180, 360, 720, 1440] };
+  const shown = (savings) => {
+    context.configuration = { cache_savings: { days: 14, needs: 0, monthly: null, auto: 30, ...savings } };
+    const [caption, select] = vm.runInContext(
+      "modelDraft = { prompt_cache_minutes: 0 }; buildModelField(field)", context).children;
+    return [select, select.children.map(({ label }) => label), caption.children[0].textContent];
+  };
+  const [select, options, note] = shown({ auto: 180, monthly: {
+    30: 0, 60: 42_735, 180: 284_900, 360: 1_203_000, 720: -180, 1440: -16_400 } });
+  assert.deepEqual(options, ["Auto ($0.28)", "30 min ($0)", "1 h ($0.04)", "3 h ($0.28)", "6 h ($1.20)",
+    "12 h ($0)", "24 h (-$0.02)"]);
+  assert.equal(note, "In brackets: estimated savings a month, from the last 14 days. " +
+    "Auto takes the shortest time that saves nearly the most, now 3 h.");
+  assert.deepEqual([select.tag, select.value], ["select", 0]);
+  select.value = "360";
+  select.listeners.get("input")();
+  assert.equal(vm.runInContext("modelSettingsBody().prompt_cache_minutes", context), 360);
+
+  // Without an estimate the times have no amounts, and the note tells what is missing.
+  const names = ["Auto", "30 min", "1 h", "3 h", "6 h", "12 h", "24 h"];
+  for (const [needs, missing] of [[12, "12 more pauses of 30+ minutes between requests"],
+    [1, "1 more pause of 30+ minutes between requests"], [0, "this model's prices"]]) {
+    assert.deepEqual(shown({ needs }).slice(1), [names,
+      "Needs " + missing + " to estimate savings. Until then Auto keeps it 30 min."]);
+  }
+});
+
+
 test("the Inworld voice field suggests the voices of the saved key", async () => {
   function element(tag) {
     return {
