@@ -846,6 +846,72 @@ def test_eleven_request_before_the_stream_opens_waits_for_it(tmp_path, caplog, o
     assert not any("event=stt_restart" in line for line in lines)
 
 
+@pytest.mark.parametrize(("heard", "told"), [
+    ("en", ["Language of the user's latest message: English."]), ("uk", []), (None, [])])
+def test_the_agent_is_told_which_home_language_the_user_spoke(tmp_path, heard, told):
+    """Right after the user's words, in the first round and once a tool has answered; nothing
+    about a language the home did not list, or when OpenAI's upload stands in for ElevenLabs."""
+    from test_speech_providers import RealtimeSocket, label
+
+    text = "What time is it?"
+
+    class Model:
+        def __init__(self):
+            self.rounds = []
+
+        async def stream(self, items, *args, **kwargs):
+            asked = next(i for i, item in enumerate(items) if item.get("content") == text)
+            self.rounds.append([item["content"] for item in items[asked + 1:]
+                                if item.get("role") == "developer"])
+            if len(self.rounds) == 1:
+                yield ModelResult([{"type": "function_call", "name": "list_reminders",
+                                    "call_id": "read", "arguments": "{}"}])
+            else:
+                yield "Noon."
+                yield ModelResult([])
+
+    async def scenario():
+        def respond(event):
+            if not event["commit"]:
+                return []
+            if heard is None:
+                return [{"message_type": "transcriber_error"}]
+            return [{"message_type": "committed_transcript", "text": text}, label(heard)]
+
+        upstream = RealtimeSocket(respond)
+        upstream.events.put_nowait(json.dumps({"message_type": "session_started"}))
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            configure(runtime, stt_provider="elevenlabs", stt_openai_fallback=1, languages="ru,en")
+            runtime.store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
+            runtime.store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
+            model = runtime.provider = Model()
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            _, Speech, _, spoken = services([])
+            connect = AsyncMock(return_value=upstream)
+            with (
+                patch("bratan_ai.speech_providers.connect", connect),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", AsyncMock(return_value=text)),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                try:
+                    await socket.event("ready")
+                    await wait_for(lambda: session.stt.available)
+                    socket.speak()
+                    await socket.event("audio_end")
+                finally:
+                    socket.put(command="stop")
+                    await call
+        assert "include_language_detection=true" in connect.await_args.args[0]
+        assert spoken == ["Noon."] and model.rounds == [told, told]
+
+    asyncio.run(scenario())
+
+
 def test_an_upload_abandoned_by_resumed_speech_logs_what_it_heard(tmp_path, caplog):
     def logged(event):
         return [r.getMessage() for r in caplog.records if f"event={event}" in r.getMessage()]

@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from bratan_ai.errors import AppError
@@ -16,6 +17,7 @@ from bratan_ai.reply_speech import ReplySpeech
 from bratan_ai.speech import Notice
 from bratan_ai.speech_providers import (
     BLOCK_SECONDS,
+    ElevenRecognition,
     ElevenTranscriber,
     InworldNativeSpeech,
     InworldSpeech,
@@ -26,6 +28,8 @@ from bratan_ai.speech_providers import (
     eleven_context,
     eleven_replay,
     eleven_request_timeout,
+    eleven_url,
+    home_languages,
     inworld_voices,
     speech_route,
 )
@@ -86,6 +90,92 @@ def test_eleven_sends_a_backlog_in_one_second_chunks(tmp_path):
 ])
 def test_eleven_context_names_all_the_homes_languages_or_none(languages, context):
     assert eleven_context(languages) == context
+
+
+@pytest.mark.parametrize("languages, names", [
+    (["ru", "en"], {"ru": "Russian", "en": "English"}), ([], {}),
+    (["pt-br", "xx", "zh-hant"], {"pt": "Portuguese", "zh": "Chinese"}),  # Labels have no region.
+])
+def test_the_agent_reads_the_english_names_of_the_homes_languages(languages, names):
+    assert home_languages(languages) == names
+
+
+@pytest.mark.parametrize("languages, asks", [
+    (["en"], True), ({"en": "English"}, True), ([], False), ({}, False)])
+def test_eleven_labels_languages_only_for_a_home_that_set_them(languages, asks):
+    query = parse_qs(urlsplit(eleven_url("scribe_v3_live", languages)).query)
+    assert query["multilang_mode"] == ["true"]
+    for option in ("include_timestamps", "include_language_detection"):
+        assert query.get(option) == (["true"] if asks else None)
+
+
+def label(code):
+    """ElevenLabs sends a transcript again with its words' times and its language."""
+    return {"message_type": "committed_transcript_with_timestamps", "text": "Hi", "words": [],
+            "language_code": code}
+
+
+HEARD = {"message_type": "committed_transcript", "text": " Hi "}
+
+
+@pytest.mark.parametrize("languages, answers, language, logged", [
+    (["ru", "en"], [HEARD, label("en")], "English", ["en"]),
+    (["ru", "en"], [HEARD, label("uk")], None, ["uk"]),  # Not spoken at home.
+    (["ru", "en"], [HEARD, label(None)], None, [None]),
+    (["ru", "en"], [HEARD, label(["en"])], None, [None]),
+    (["ru", "en"], [label("en"), HEARD], None, [None]),  # Nobody knows whose label this is.
+    (["ru", "en"], [HEARD], None, [None]),  # It is late.
+    (["ru", "en"], [label("en"), {**HEARD, "text": " "}], None, []),  # No words, no language.
+    ([], [HEARD, label("en")], None, []),
+], ids=["home", "other", "none", "malformed", "early", "late", "wordless", "unset"])
+def test_a_transcript_tells_which_home_language_was_heard(
+        tmp_path, languages, answers, language, logged):
+    async def scenario():
+        socket = RealtimeSocket(lambda event: answers if event["commit"] else [])
+        socket.events.put_nowait(json.dumps({"message_type": "session_started"}))
+        [text] = [answer["text"].strip() for answer in answers
+                  if answer["message_type"] == "committed_transcript"]
+        marks = []
+        stt = ElevenTranscriber(Store(tmp_path), "fixture", lambda e, **f: marks.append((e, f)),
+                                model="scribe_v3_live", tariff=220_000,
+                                languages=home_languages(languages))
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await stt.open()
+            for _ in range(2):  # The second request on the stream like the first.
+                await stt.begin()
+                await stt.append(bytes(3200))
+                transcript = await stt.commit()
+                assert transcript == text and transcript.language == language
+            await stt.close()
+        assert [f["code"] for e, f in marks if e == "stt_language"] == logged * 2
+
+    asyncio.run(scenario())
+
+
+def test_a_late_language_label_is_not_taken_for_the_next_request(tmp_path):
+    async def scenario():
+        answers = [[HEARD], [HEARD, label("en")]]
+        socket = RealtimeSocket(lambda event: answers.pop(0) if event["commit"] else [])
+        socket.events.put_nowait(json.dumps({"message_type": "session_started"}))
+        stt = ElevenTranscriber(Store(tmp_path), "fixture", lambda e, **f: None,
+                                model="scribe_v3_live", tariff=220_000,
+                                languages=home_languages(["ru", "en"]))
+        with (patch("bratan_ai.speech_providers.connect", connected(socket)),
+              patch("bratan_ai.speech_providers.ELEVEN_LABEL_TIMEOUT", 0.01)):
+            await stt.open()
+            await stt.begin()
+            await stt.append(bytes(3200))
+            assert (await stt.commit()).language is None
+            socket.events.put_nowait(json.dumps(label("ru")))
+        with (patch("bratan_ai.speech_providers.connect", connected(socket)),
+              patch("bratan_ai.speech_providers.ELEVEN_LABEL_TIMEOUT", 20)):
+            await stt.begin()
+            await stt.append(bytes(3200))
+            assert (await stt.commit()).language == "English"
+            assert stt.available
+            await stt.close()
+
+    asyncio.run(scenario())
 
 
 def test_eleven_context_goes_with_the_first_audio_only(tmp_path):
@@ -825,13 +915,13 @@ def test_check_inworld_creates_a_context_without_text(connect, reason):
 def test_check_eleven_starts_a_session_without_audio(connect, reason):
     async def scenario():
         with patch("bratan_ai.speech_providers.connect", connect()):
-            assert await check_eleven("fixture", "scribe_v9") == reason
+            assert await check_eleven("fixture", "scribe_v9", ["en"]) == reason
 
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(("check", "connect"), [
-    (lambda: check_eleven("fixture", "scribe_v3_live"), checked(error=OSError("unreachable"))),
+    (lambda: check_eleven("fixture", "scribe_v3_live", []), checked(error=OSError("unreachable"))),
     (lambda: check_inworld("fixture", "inworld-tts-2", "Lev"),
      checked(error=OSError("unreachable"))),
     (lambda: check_inworld("fixture", "inworld-tts-2", "Lev"), checked(ClosingSocket(1001))),
@@ -928,6 +1018,27 @@ def test_a_transcription_connection_lost_while_sending_is_unavailable(tmp_path, 
 
     asyncio.run(scenario())
     assert Store(tmp_path).usage()["unsettled"] == 0
+
+
+def test_a_replay_and_the_settings_check_ask_for_the_language_too(tmp_path):
+    async def scenario():
+        store = Store(tmp_path)
+        store.save_settings(languages="ru,en")
+        store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
+        store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
+        route = ElevenRecognition(SimpleNamespace(store=store, speech_health=ProviderHealth()),
+                                  store.settings())
+        socket = RealtimeSocket(lambda event: [HEARD, label("en")] if event["commit"] else [])
+        socket.events.put_nowait(json.dumps({"message_type": "session_started"}))
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            transcript = await route.replay(bytes(3200), Mock(), bounded=True)
+        assert transcript == "Hi" and transcript.language == "English"
+        connect = Mock(side_effect=checked(eleven_socket()))
+        with patch("bratan_ai.speech_providers.connect", connect):
+            assert await route.check("fixture", store.settings()) is None
+        assert "include_language_detection=true" in connect.call_args.args[0]
+
+    asyncio.run(scenario())
 
 
 def test_a_replay_needs_a_connection(tmp_path):

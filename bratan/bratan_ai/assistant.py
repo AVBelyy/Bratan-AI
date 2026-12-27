@@ -261,10 +261,12 @@ class HomeTools:
         household_setup=False,
         speaker_entity=None,
         reminders=None,
+        language=None,
     ):
         self.home, self.store, self.user = home, store, user
         self.knowledge = knowledge
         self.request_text, self.allow_memory = request_text, allow_memory
+        self.language = language  # The request's, in English, when speech recognition told it.
         self.journal, self.thread_id = journal, thread_id
         self.speaker_entity = speaker_entity
         self.reminders = reminders
@@ -1141,6 +1143,9 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
         })
     messages, tools.google_earlier = parted(messages)
     context.extend(messages)
+    if tools.language:  # Otherwise the reply may follow the language of the memories and history.
+        context.append({"role": "developer",
+                        "content": prompts.MESSAGE_LANGUAGE + tools.language + "."})
     if tools.pending_review:
         context.append(
             {

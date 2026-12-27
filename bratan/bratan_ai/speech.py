@@ -462,14 +462,15 @@ def transcription_prompt(languages=()) -> str:
 
 
 class Transcript(str):
-    """An upload's transcript, with the cost recorded for its request in micro-USD (None when
-    unpriced)."""
+    """A transcript with what else its request told: the cost recorded for an upload in micro-USD
+    (None when unpriced), or the English name of the home language that ElevenLabs heard."""
 
     micro_usd: int | None
+    language: str | None
 
-    def __new__(cls, text: str, micro_usd: int | None):
+    def __new__(cls, text: str, micro_usd: int | None = None, *, language: str | None = None):
         transcript = super().__new__(cls, text)
-        transcript.micro_usd = micro_usd
+        transcript.micro_usd, transcript.language = micro_usd, language
         return transcript
 
 

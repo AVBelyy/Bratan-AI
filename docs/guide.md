@@ -130,8 +130,8 @@ A voice conversation keeps its context until the call ends. **Settings → Voice
 that ends your turn, how long Bratan listens after a reply and the longest call (see [voice
 conversations](live.md)), and:
 
-- **Languages spoken at home**: codes such as `en`, `es` or `zh` that speech recognition favors
-  when the audio is unclear.
+- **Languages spoken at home**: codes such as `en`, `es` or `zh`. Speech recognition favors them
+  when the audio is unclear, and ElevenLabs tells the agent which of them you spoke.
 - **Stop words**: a turn that says only one of them ends the conversation.
 - **Save conversations from home speakers** in Chat, off by default.
 - **Keep wake word clips**, on by default (see [wake word

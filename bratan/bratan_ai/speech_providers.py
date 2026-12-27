@@ -7,6 +7,7 @@ import asyncio
 import base64
 import json
 import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial
 from math import ceil
@@ -29,6 +30,7 @@ from .speech import (
     SPEECH_RATE,
     SPOKEN,
     SpeechStream,
+    Transcript,
     diagnostic_token,
     error_fields,
     speech_parts,
@@ -53,6 +55,8 @@ ELEVEN_CONTEXT = 50  # Characters of preceding text that ElevenLabs recommends a
 ELEVEN_CONNECT_TIMEOUT = 1.5
 ELEVEN_COMMIT_TIMEOUT = 1.5
 ELEVEN_BACKLOG_TIMEOUT = 0.15  # Seconds more per second of backlog.
+# A transcript's language label follows it: on Dec 22 a median 15 ms later, 99.8% within 150 ms.
+ELEVEN_LABEL_TIMEOUT = 0.15
 # Inworld's limit once the reply's first text is ready. A call opens it at the tentative end of
 # speech, long before that, so there it may take up to INWORLD_OPEN_CEILING.
 INWORLD_CONNECT_TIMEOUT = 2
@@ -71,6 +75,18 @@ def ms(start):
     return round((monotonic() - start) * 1000)
 
 
+def known_locales(languages):
+    """The home's languages that Unicode CLDR knows."""
+    for code in languages:
+        with suppress(UnknownLocaleError, ValueError):
+            yield Locale.parse(code, sep="-")
+
+
+def home_languages(languages) -> dict[str, str | None]:
+    """The home's languages: the code of each in ElevenLabs' labels, and its name for the agent."""
+    return {locale.language: locale.get_language_name("en") for locale in known_locales(languages)}
+
+
 def eleven_context(languages) -> str:
     """Text to precede the audio: the home's languages by their own names (Unicode CLDR).
 
@@ -78,11 +94,8 @@ def eleven_context(languages) -> str:
     out would be heard worse than with no text, so there is none unless all of them fit. Nor is
     there for a single language, which has not been measured."""
     names = []
-    for code in languages:
-        try:
-            name = Locale.parse(code, sep="-").language_name
-        except (UnknownLocaleError, ValueError):
-            continue
+    for locale in known_locales(languages):
+        name = locale.language_name
         if name and name not in names:
             names.append(name)
     text = ", ".join(names)
@@ -111,6 +124,17 @@ def priced(snapshot, quantity):
 def provider_message(value) -> str:
     """A provider's error text for Settings, on one line. Logs keep to codes."""
     return " ".join(value.split())[:300] if isinstance(value, str) else ""
+
+
+def eleven_url(model, languages) -> str:
+    """A transcription stream. For a home that set its languages, each transcript comes again
+    with the language it was heard in."""
+    query = {"model_id": model, "audio_format": "pcm_16000", "commit_strategy": "manual"}
+    if model.startswith("scribe_v3"):
+        query["multilang_mode"] = "true"
+    if languages:
+        query |= {"include_timestamps": "true", "include_language_detection": "true"}
+    return ELEVEN_SOCKET + "?" + urlencode(query)
 
 
 def eleven_request_timeout(backlog_seconds, *, connecting=False):
@@ -154,9 +178,11 @@ class ElevenTranscriber:
     """One manual-commit STT connection per call; never commit an abandoned buffer twice."""
 
     def __init__(self, store, key, mark, *, model, tariff=None, snapshot=None,
-                 health=None, context=""):
+                 health=None, context="", languages=None):
         self.store, self.key, self.mark, self.health = store, key, mark, health
         self.context = context  # Goes with the stream's first audio; ElevenLabs takes it once.
+        self.languages = languages or {}  # The only ones a transcript names (home_languages).
+        self.label = None  # The code of the latest transcript's language, once it comes.
         self.model = model
         self.snapshot = tariff_snapshot(store, "elevenlabs", "stt", model, tariff, snapshot)
         self.tariff = self.snapshot["micro_usd"] * 3600 if self.snapshot else None
@@ -199,11 +225,7 @@ class ElevenTranscriber:
                 self.refuse("no_tariff", f"Set a price for {self.model} in Settings → Models.")
             if not self.key:
                 self.refuse("no_key", "Add an ElevenLabs API key in Settings.")
-            query = {"model_id": self.model, "audio_format": "pcm_16000",
-                     "commit_strategy": "manual"}
-            if self.model.startswith("scribe_v3"):
-                query["multilang_mode"] = "true"
-            url = ELEVEN_SOCKET + "?" + urlencode(query)
+            url = eleven_url(self.model, self.languages)
             async with asyncio.timeout(ELEVEN_CONNECT_TIMEOUT):
                 await stages.dial(url)
                 try:
@@ -263,7 +285,11 @@ class ElevenTranscriber:
                         self.fail("unexpected_commit")
                         return
                     self.dirty = False
+                    self.label = asyncio.get_running_loop().create_future()
                     self.pending.set_result(transcript.strip())
+                elif kind == "committed_transcript_with_timestamps":
+                    if self.label is not None and not self.label.done():
+                        self.label.set_result(diagnostic_token(event.get("language_code")))
                 elif (kind == "error" or kind.endswith("_error") or event.get("error")
                       or kind in {"quota_exceeded", "rate_limited", "throttled",
                                   "resource_exhausted", "unaccepted_terms",
@@ -336,7 +362,7 @@ class ElevenTranscriber:
             self.buffer.clear()
             await self.send(pcm, commit=True)
             async with asyncio.timeout(self.commit_timeout() if bounded else None):
-                return await self.pending
+                text = await self.pending
         except TimeoutError as error:
             self.fail("commit_timeout")
             raise AppError("ElevenLabs transcription timed out.", 504) from error
@@ -345,6 +371,19 @@ class ElevenTranscriber:
             raise
         finally:
             self.pending = None
+        return Transcript(text, language=await self.heard_language() if text else None)
+
+    async def heard_language(self) -> str | None:
+        """The latest transcript's language, if it is one of the home's. A late label is not
+        waited for."""
+        if not self.languages:
+            return None
+        started, code = monotonic(), None
+        with suppress(TimeoutError):
+            async with asyncio.timeout(ELEVEN_LABEL_TIMEOUT):
+                code = await self.label
+        self.log("stt_language", code=code, ms=ms(started))
+        return self.languages.get(code)
 
     def settle(self):
         if self.receipt is not None:
@@ -376,10 +415,10 @@ class ElevenTranscriber:
 
 
 async def eleven_replay(store, key, audio, mark, *, model, tariff=None, snapshot=None,
-                        health=None, bounded=True, context=""):
+                        health=None, bounded=True, context="", languages=None):
     """A whole buffered request after speech resumes or a live connection fails."""
     stt = ElevenTranscriber(store, key, mark, model=model, tariff=tariff, snapshot=snapshot,
-                            health=health, context=context)
+                            health=health, context=context, languages=languages)
     try:
         await stt.open()
         if not stt.available:
@@ -391,15 +430,12 @@ async def eleven_replay(store, key, audio, mark, *, model, tariff=None, snapshot
         await stt.close()
 
 
-async def check_eleven(key, model) -> str | None:
+async def check_eleven(key, model, languages) -> str | None:
     """ElevenLabs' reason it refuses a session with this model or key, or None when it starts
     one. No audio is sent, so it costs nothing."""
-    query = {"model_id": model, "audio_format": "pcm_16000", "commit_strategy": "manual"}
-    if model.startswith("scribe_v3"):
-        query["multilang_mode"] = "true"
     try:
         async with asyncio.timeout(10), connect(
-            ELEVEN_SOCKET + "?" + urlencode(query), additional_headers={"xi-api-key": key},
+            eleven_url(model, languages), additional_headers={"xi-api-key": key},
             proxy=None, open_timeout=5, close_timeout=0.2,
         ) as socket:
             event = json.loads(await socket.recv())
@@ -900,15 +936,17 @@ class ElevenRecognition(ExternalProvider):
     def __init__(self, app, settings):
         super().__init__(app, settings, "stt")
         self.context = eleven_context(settings["languages"])
+        self.languages = home_languages(settings["languages"])
 
     def stream(self, mark):
         return ElevenTranscriber(self.store, self.key, mark, model=self.model,
-                                 snapshot=self.price, health=self.health, context=self.context)
+                                 snapshot=self.price, health=self.health, context=self.context,
+                                 languages=self.languages)
 
     def replay(self, audio, mark, *, bounded):
         return eleven_replay(self.store, self.key, audio, mark, model=self.model,
                              snapshot=self.price, health=self.health, bounded=bounded,
-                             context=self.context)
+                             context=self.context, languages=self.languages)
 
     @staticmethod
     def timeout(backlog_seconds, *, connecting=False) -> float:
@@ -916,7 +954,7 @@ class ElevenRecognition(ExternalProvider):
 
     @staticmethod
     async def check(key, settings) -> str | None:
-        return await check_eleven(key, settings["eleven_stt_model"])
+        return await check_eleven(key, settings["eleven_stt_model"], settings["languages"])
 
 
 class OpenAIVoice:

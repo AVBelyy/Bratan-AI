@@ -40,8 +40,9 @@ explicitly:
 - your memories, up to 24 KB.
 
 Then come the parts that change: a pending action that waits for a missing target, the clock and
-time zone, upcoming reminders, the speaker's room, the conversation with its recent results, and
-a confirmation card that is waiting for an answer.
+time zone, upcoming reminders, the speaker's room, the conversation with its recent results, the
+language you spoke if ElevenLabs heard one of the home's, and a confirmation card that is waiting
+for an answer.
 
 Each catalog row gives an entity's handle, name, type, room, device, device class, unit, actions
 and any aliases, note, dashboards, limits, options, group members and camera power switch. Model
