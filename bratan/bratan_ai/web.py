@@ -32,6 +32,8 @@ from .inventory import Inventory
 from .journal import HOUSEHOLD, Journal, utcnow
 from .knowledge import Knowledge
 from .options import Options
+from .promise_keeper import PromiseKeeper
+from .promises import Promises
 from .provider import OpenAIProvider
 from .reminders import Courier, Reminders
 from .runtime import (
@@ -382,7 +384,8 @@ async def chat(request: Request) -> Response:
                       knowledge=app.knowledge, request_text=text,
                       allow_memory=thread_id is not None,
                       journal=app.journal, thread_id=thread_id, admin_setup=True,
-                      reminders=app.reminders, history_worker=app.history_worker)
+                      reminders=app.reminders, promises=app.promises,
+                      history_worker=app.history_worker)
     if app.text_slots.locked():
         raise AppError("The assistant is busy. Try again once a reply finishes.", 429)
 
@@ -491,10 +494,14 @@ async def reminders_view(request: Request) -> Response:
         body = await json_body(request)
         if body.get("operation") not in ("cancel", "done"):
             raise AppError("Choose cancel or done.")
-        await app.reminders.update({"id": body.get("id"), "operation": body["operation"]},
-                                   user=request.state.user)
+        if str(body.get("id")).startswith("p_"):
+            app.promises.cancel(body["id"])
+        else:
+            await app.reminders.update({"id": body.get("id"), "operation": body["operation"]},
+                                       user=request.state.user)
         return Response(status_code=204)
-    return JSONResponse({"available": True, **app.reminders.view()})
+    return JSONResponse({"available": True, **app.reminders.view(),
+                         "promises": app.promises and await app.promises.view()})
 
 
 async def public_error(_: Request, error: AppError) -> Response:
@@ -512,8 +519,9 @@ async def expire(runtime: Runtime) -> None:
     while True:
         try:
             expired = runtime.journal.prune_conversations(options.conversation_ttl)
-            if runtime.reminders:
-                expired["finished_reminders"] = runtime.reminders.prune(options.conversation_ttl)
+            for name in ("reminders", "promises"):
+                if book := getattr(runtime, name):
+                    expired[f"finished_{name}"] = book.prune(options.conversation_ttl)
             expired["spending_receipts"] = runtime.store.prune_usage(options.usage_ttl)
             expired["debug_frames"], expired["trace_parts"] = runtime.journal.prune_traces(
                 options.trace_ttl)
@@ -563,13 +571,16 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         watcher = None if demo else asyncio.create_task(home.watch())
         app.state.runtime.costs = Costs(store)
         prices = None if demo else asyncio.create_task(app.state.runtime.costs.run())
-        courier = courier_task = None
+        later = []  # What acts by itself: each with its task.
         if not demo:
             runtime_state = app.state.runtime
             runtime_state.reminders = Reminders(store, home, runtime_state.satellites)
-            courier = Courier(runtime_state)
-            runtime_state.reminders.on_change = courier.poke
-            courier_task = asyncio.create_task(courier.run())
+            runtime_state.promises = Promises(store, home, runtime_state.reminders)
+            for book, kind in ((runtime_state.reminders, Courier),
+                               (runtime_state.promises, PromiseKeeper)):
+                worker = kind(runtime_state)
+                book.on_change = worker.poke
+                later.append((worker, asyncio.create_task(worker.run())))
         satellites = app.state.runtime.satellites
         if satellites.enabled and satellites.checker.active:
             # The judges' models load now rather than on the first wake word.
@@ -586,11 +597,11 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
                 prices.cancel()
                 with suppress(asyncio.CancelledError):
                     await prices
-            if courier_task:
-                courier_task.cancel()
+            for worker, task in later:
+                task.cancel()
                 with suppress(asyncio.CancelledError):
-                    await courier_task
-                await courier.close()
+                    await task
+                await worker.close()
             if watcher:
                 home.stop()
                 watcher.cancel()

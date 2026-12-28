@@ -34,7 +34,7 @@ CORE = "http://supervisor/core"
 CORE_SOCKET = "ws://supervisor/core/websocket"
 # A change to these attributes refreshes the inventory.
 INVENTORY_ATTRIBUTES = tuple({
-    "friendly_name", "device_class", "unit_of_measurement", "options", "entity_id",
+    "friendly_name", "device_class", "unit_of_measurement", "options", "event_types", "entity_id",
     "supported_color_modes",
     *(name for setting in SETTINGS.values() for name in (setting.options, *setting.limits)),
 } - {""})
@@ -182,6 +182,17 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
                     raise AppError("Home Assistant declined a request.", 503,
                                    code=(result.get("error") or {}).get("code"))
                 return result.get("result")
+
+    async def questions(self, commands: list[dict]) -> list[dict]:
+        """Home Assistant's whole answers to these commands, with its own words for an error."""
+        answers = {}
+        async with self.socket() as ws:
+            for number, command in enumerate(commands):
+                await ws.send(json.dumps({"id": number + 1, **command}))
+            while len(answers) < len(commands):
+                answer = json.loads(await ws.recv())
+                answers[answer["id"]] = answer
+        return [answers[number + 1] for number in range(len(commands))]
 
     async def is_admin(self, user: str) -> bool:
         # Each dashboard request checks its user: a confirmed administrator is trusted for

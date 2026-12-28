@@ -472,6 +472,14 @@ def test_an_answer_that_google_breaks_off_ends_the_reply(tmp_path, google, caplo
     assert answered_question(tools.observations) == QUESTION
 
 
+@pytest.mark.parametrize("unattended", [False, True])
+def test_google_does_not_answer_for_a_promise(tmp_path, google, unattended):
+    store = paid(tmp_path)
+    tools = home_tools(store, unattended=unattended)
+    tools.google = Luna(store).google
+    assert ("google_answer" in tools.allowed()) == (not unattended)
+
+
 @pytest.mark.parametrize("earlier", ["a change", "a web result", "a Maps result", "an attempt"])
 def test_google_is_not_offered_once_the_reply_has_something_else_to_tell(
         tmp_path, google, earlier):

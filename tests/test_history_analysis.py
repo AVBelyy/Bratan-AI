@@ -535,6 +535,7 @@ def test_tool_schema_is_strict_and_keeps_operations_discriminated():
             if value.get("type") == "object":
                 assert set(value["required"]) == set(value["properties"])
                 assert value["additionalProperties"] is False
+            assert None not in [*value.get("properties", {}).values(), *value.get("anyOf", ())]
             for child in value.values():
                 walk(child)
         elif isinstance(value, list):

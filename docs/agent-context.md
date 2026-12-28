@@ -8,12 +8,12 @@ memories, and no command parser that could turn a request for one device into a 
 flowchart TD
     Request["Chat or voice request"] --> Context["Turn context"]
     Catalog["Prompts and home catalog"] --> Context
-    Local["SQLite: chats, memories, reminders"] --> Context
+    Local["SQLite: chats, memories, reminders, promises"] --> Context
     Context --> Model["OpenAI model"]
     Model -->|Tool call| Checks["Validation and permissions"]
     Checks --> Read["Readings and history"]
     Checks --> Act["Exact device changes and camera frames"]
-    Checks --> Other["Memories, reminders, web search"]
+    Checks --> Other["Memories, reminders, promises, web search"]
     HA["Home Assistant: Core, MCP, recorder"] --> Read
     Act -->|Verified commands| HA
     Read --> Result["Tool results"]
@@ -40,9 +40,9 @@ explicitly:
 - your memories, up to 24 KB.
 
 Then come the parts that change: a pending action that waits for a missing target, the clock and
-time zone, upcoming reminders, the speaker's room, the conversation with its recent results, the
-language you spoke if ElevenLabs heard one of the home's, and a confirmation card that is waiting
-for an answer.
+time zone, upcoming reminders, promises that wait or ended in the last day, the speaker's room, the
+conversation with its recent results, the language you spoke if ElevenLabs heard one of the home's,
+and a confirmation card that is waiting for an answer.
 
 Each catalog row gives an entity's handle, name, type, room, device, device class, unit, actions
 and any aliases, note, dashboards, limits, options, group members and camera power switch. Model
@@ -67,6 +67,7 @@ have to convert times from UTC.
 | `propose_memory` | Save a memory the user explicitly asked for |
 | `analyze_history`, `read_history_result` | Answer questions about the past: see [history analysis](history.md) |
 | `create_reminder`, `update_reminder`, `list_reminders` | Schedule, change and list reminders |
+| `create_promise`, `cancel_promise` | Keep an action for [later](guide.md#promises), with its moment in Home Assistant's own conditions and triggers |
 | `web_search` | Search the public web, once per turn |
 | `google_answer` | Let [Google answer](guide.md#answers-by-google) in the model's place; off by default |
 | `search_places`, `lookup_weather` | Find places and forecasts with [Google Maps](google-maps.md) |

@@ -143,6 +143,7 @@ class VoiceConversation:
             household_setup=self.household,
             speaker_entity=self.speaker_entity,
             reminders=getattr(self.app, "reminders", None),
+            promises=getattr(self.app, "promises", None),
             language=getattr(text, "language", None),  # Only a Transcript may have one.
         )
         tools.pending_setup = self.pending_setup

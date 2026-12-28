@@ -261,7 +261,9 @@ class HomeTools:
         household_setup=False,
         speaker_entity=None,
         reminders=None,
+        promises=None,
         language=None,
+        unattended=False,
     ):
         self.home, self.store, self.user = home, store, user
         self.knowledge = knowledge
@@ -269,7 +271,10 @@ class HomeTools:
         self.language = language  # The request's, in English, when speech recognition told it.
         self.journal, self.thread_id = journal, thread_id
         self.speaker_entity = speaker_entity
-        self.reminders = reminders
+        self.reminders, self.promises = reminders, promises
+        # A promise comes due and nobody is there: the agent only answers and changes nothing.
+        self.unattended = unattended
+        self.doubted = set()  # Devices whose use in a promise was checked in this turn.
         self.observations, self.attachments = [], []
         self.entities = None
         self.household_setup = household_setup and user == HOUSEHOLD
@@ -321,6 +326,8 @@ class HomeTools:
             ("history", home.analysis_statistics is not None
              and home.analysis_segments is not None),
             ("reminders", self.reminders is not None),
+            ("promises", self.promises is not None),
+            ("user", not self.unattended),
             ("setup", self.setup is not None),
             ("web_search", self.search is not None),
             ("google_maps", self.maps is not None and self.store.has_maps_key()
@@ -335,7 +342,8 @@ class HomeTools:
         """The tools this turn can use at all, from settings and the home's capabilities."""
         present = self.capabilities()
         return {name for name, tool in REGISTRY.items()
-                if present.issuperset(tool.requires) and self.enabled(name)}
+                if present.issuperset(tool.requires) and self.enabled(name)
+                and not (self.unattended and tool.writes)}
 
     def allowed(self):
         """The tools the model may call now, as the turn has gone so far."""
@@ -520,7 +528,11 @@ class HomeTools:
 
     async def plan_changes(self, arguments):
         """control_home's call as (exact devices with what each becomes, their permission mode,
-        None), or as (None, None, answer) when it needs a target or is blocked. Changes nothing."""
+        None), or as (None, None, answer) when it needs a target, is blocked or is for later.
+        Changes nothing."""
+        if arguments.get("moment") == "later":  # The agent often tries this for "tomorrow".
+            return None, None, {"status": "not_now", "note": "Nothing was changed. Keep this for "
+                                "its moment with create_promise, or say that you cannot."}
         changes = arguments.get("changes")
         if not isinstance(changes, list) or not 1 <= len(changes) <= 8:
             raise AppError("Provide one plan with 1–8 changes.")
@@ -931,6 +943,11 @@ class HomeTools:
         return await self.setup.inspect(arguments, await self.catalog())
 
     async def create_reminder(self, arguments):
+        if arguments.get("weekdays") or arguments.get("answer"):
+            if "create_promise" not in self.available():
+                raise AppError("Reminders that repeat, or that you answer then, are turned off "
+                               "with create_promise.")
+            return await self.promises.remind(arguments, self)
         return await self.reminders.create(
             arguments, user=self.user, speaker_entity=self.speaker_entity,
         )
@@ -941,7 +958,16 @@ class HomeTools:
         )
 
     async def list_reminders(self, arguments):
-        return self.reminders.list(arguments)
+        found = self.reminders.list(arguments)
+        if self.promises is not None:
+            found["promises"] = self.promises.list(found["scope"])
+        return found
+
+    async def create_promise(self, arguments):
+        return await self.promises.create(arguments, self)
+
+    async def cancel_promise(self, arguments):
+        return self.promises.cancel(arguments.get("id"))
 
     async def read_knowledge(self, arguments):
         result = self.knowledge.read(
@@ -1089,6 +1115,9 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
     # behavior rather than treating weather/place requests as disabled operations.
     available = tools.available()
     unavailable = set(REGISTRY) - available - OPTIONAL_TOOLS
+    if tools.unattended:  # It is already later, and the reply is what reminds.
+        unavailable = {name for name in unavailable
+                       if not {"reminders", "promises"} & {*REGISTRY[name].requires}}
     search = "web_search"
     if "google_answer" in available:
         unavailable.discard(search)  # Turned off, it must not stop google_answer from searching.
@@ -1136,6 +1165,10 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
             and (not tools.knowledge or tools.knowledge.enabled("list_reminders"))
             and (upcoming := tools.reminders.context())):
         context.append({"role": "developer", "content": upcoming})
+    if (tools.promises is not None
+            and (not tools.knowledge or tools.knowledge.enabled("cancel_promise"))
+            and (kept := tools.promises.context())):
+        context.append({"role": "developer", "content": kept})
     if tools.speaker_entity:
         context.append({
             "role": "developer",

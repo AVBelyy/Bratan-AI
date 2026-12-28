@@ -48,6 +48,10 @@ HORIZON = timedelta(days=366)
 # A delay keeps the unit the user said it in, so the model never converts '30 seconds'.
 DELAY_UNITS = {"seconds": 1, "minutes": 60, "hours": 3600, "days": 86400, "weeks": 604800}
 DELIVERIES = ("push", "speaker")
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+SMALL_HOURS = 5  # Until this hour a night still belongs to the day before.
+NO_MOMENT = ("Say when to remind: a date, a time, a part of the day or a delay. To wait until "
+             "something happens at home, use create_promise.")
 WHEN = {
     **object_schema({
         "date": {"type": ["string", "null"],
@@ -71,25 +75,30 @@ REMINDER_TOOLS = (
     Tool(
         function(
             "create_reminder",
-            "Schedule a reminder when the user asks to be reminded. A reminder fires once: there "
-            "are no repeating reminders, so for 'every day' or 'on weekdays' create only the next "
-            "one and say plainly that it will not repeat. It arrives as a push on the "
-            "recipient's phone. It is said on a home speaker instead only when the user names the "
-            "room to say it in (room) or asks for the speaker, e.g. 'on the speaker' (delivery "
-            "speaker; from a speaker that means this speaker). A room where the task happens, as "
-            "in 'water the plants in the living room', is not a delivery room. text: what to "
-            "remind about, short, in the user's language, without the time ('go to the store'). "
-            "person: null for the requester, else the household member's name. urgency: normal "
-            "unless the user calls it urgent or important, or asks for a silent one (quiet). "
-            "icon: an MDI icon for the task, such as mdi:cart, or null. spoken: for a speaker, "
-            "the sentence it will say when the reminder is due, in the language that fits this "
-            "conversation; address the recipient by name if you know it, say what to do, and "
-            "leave out the time; null for a push. A status other than scheduled created "
-            "nothing: ask one short question. On success confirm when it is due as returned "
-            "(local time, or from_now for a delay) and where it will sound.",
+            "Schedule a reminder for a time when the user asks to be reminded; what waits until "
+            "something happens is create_promise. weekdays: for one that repeats, its days, all "
+            "seven for every day; null for once. It arrives as a push on the recipient's phone. "
+            "It is said on a home speaker instead only when the user names the room to say it in "
+            "(room) or asks for the speaker, e.g. 'on the speaker' (delivery speaker; from a "
+            "speaker that means this speaker). A room where the task happens, as in 'water the "
+            "plants in the living room', is not a delivery room. text: what to remind about, "
+            "short, in the user's language, without the time ('go to the store'). person: null "
+            "for the requester, else the household member's name. urgency: normal unless the user "
+            "calls it urgent or important, or asks for a silent one (quiet). icon: an MDI icon "
+            "for the task, such as mdi:cart, or null. spoken: for a speaker, the sentence it will "
+            "say when the reminder is due, in the language that fits this conversation; address "
+            "the recipient by name if you know it, say what to do, and leave out the time; null "
+            "for a push. A status other than scheduled created nothing: ask one short question. "
+            "On success confirm when it is due as returned (local time, or from_now for a delay) "
+            "and where it will sound.",
             {
+                "answer": {"type": "boolean", "description": "true if the user wants to hear "
+                           "what only that moment can tell, such as the weather or whether a "
+                           "door is shut: text is then a request, complete in itself, that you "
+                           "answer then."},
                 "text": STRING,
                 "when": WHEN,
+                "weekdays": {"type": ["array", "null"], "items": enum(*WEEKDAYS)},
                 "person": NULL_STRING,
                 "delivery": enum(*DELIVERIES),
                 "room": NULL_STRING,
@@ -124,8 +133,9 @@ REMINDER_TOOLS = (
     Tool(
         function(
             "list_reminders",
-            "List reminders with ids, local times, recipients and where they sound: upcoming, or "
-            "recent ones (delivered, done, cancelled or failed in the last 7 days) with outcomes.",
+            "List reminders with ids, local times, recipients and where they sound, and promises: "
+            "upcoming, or recent ones (delivered, done, cancelled or failed in the last 7 days) "
+            "with outcomes.",
             {"scope": enum("upcoming", "recent")},
         ),
         requires=("reminders",),
@@ -167,9 +177,10 @@ def parse_clock(value) -> time:
 def resolve_due(when, now: datetime, settings: dict) -> datetime:
     """The moment `when` names, as an aware local datetime after the aware local `now`.
 
-    A time without a date is its next occurrence; a date without a time is that morning."""
+    A time without a date is its next occurrence; a date without a time is that morning. The small
+    hours of today, once they have passed, are those of the coming night, such as midnight."""
     if not isinstance(when, dict):
-        raise AppError("Say when to remind: a date, a time, a part of the day or a delay.")
+        raise AppError(NO_MOMENT)
     day, clock, part, delay, unit = (
         when.get(key) for key in ("date", "time", "part_of_day", "delay", "delay_unit"))
     if delay is not None or unit is not None:
@@ -192,7 +203,7 @@ def resolve_due(when, now: datetime, settings: dict) -> datetime:
         if clock is None:
             clock = settings[f"reminder_{part}"]
     if day is None and clock is None:
-        raise AppError("Say when to remind: a date, a time, a part of the day or a delay.")
+        raise AppError(NO_MOMENT)
     at = parse_clock(settings["reminder_morning"] if clock is None else clock)
     if day is None:
         due = datetime.combine(now.date(), at, now.tzinfo)
@@ -205,8 +216,11 @@ def resolve_due(when, now: datetime, settings: dict) -> datetime:
             due = datetime.combine(date.fromisoformat(day), at, now.tzinfo)
         except ValueError as error:
             raise AppError("Use a local date such as 2026-12-31.") from error
+        if due <= now and due.date() == now.date() and at.hour < SMALL_HOURS:
+            due += timedelta(days=1)
         if due <= now:
-            raise AppError("That moment has passed. Ask the user for a later time.")
+            raise AppError(f"That moment has passed: now it is {now:%A, %Y-%m-%d %H:%M}. Correct "
+                           "the date, or ask the user for a later time.")
     if due - now > HORIZON:
         raise AppError("Reminders can be set up to a year ahead.")
     return due
@@ -284,6 +298,19 @@ def choose_speaker(room, caller: str | None, speakers: list[dict]):
                       "can play reminders; offer a push."}
     return None, {"status": "needs_room", "rooms_with_speakers": rooms,
                   "note": "Nothing was created. Ask which room to say it in."}
+
+
+def insert(db, table: str, prefix: str, row: dict) -> None:
+    """Store a row under a new short id, which goes into the row too."""
+    for _ in range(5):
+        row["id"] = prefix + "".join(secrets.choice(ID_ALPHABET) for _ in range(6))
+        try:
+            db.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES "
+                       f"({','.join('?' * len(row))})", tuple(row.values()))
+            return
+        except sqlite3.IntegrityError:
+            continue
+    raise AppError("It could not be saved. Try again.")
 
 
 def zone_of(home):
@@ -491,12 +518,9 @@ class Reminders:
             item["outcome"] = json.loads(reminder["outcome"])
         return item
 
-    async def create(self, arguments: dict, *, user: str, speaker_entity=None):
-        text = arguments.get("text")
-        if not isinstance(text, str) or not 1 <= len(text.strip()) <= MAX_TEXT:
-            raise AppError(f"Write the reminder in 1–{MAX_TEXT} characters.")
-        text = " ".join(text.split())
-        settings = self.store.settings()
+    async def addressee(self, arguments: dict, *, user: str, speaker_entity=None):
+        """Who gets a message, where and how loudly, as a reminder keeps it, with the person's
+        phones; or None twice and the question to ask the user instead."""
         urgency = arguments.get("urgency") or "normal"
         delivery = arguments.get("delivery") or "push"
         room = arguments.get("room")
@@ -506,56 +530,65 @@ class Reminders:
             raise AppError("Name the room in at most 80 characters.")
         room = (room or "").strip() or None
         icon = arguments.get("icon")
-        icon = icon if isinstance(icon, str) and ICON.fullmatch(icon) else None
-        spoken = spoken_text(arguments.get("spoken"))
-        zone = self.zone()
-        moment = datetime.now(zone)
-        due = resolve_due(arguments.get("when"), moment, settings)
         person, question = choose_person(arguments.get("person"), user, await self.home.people())
         if question:
-            return question
+            return None, None, question
         speaker = None
         if room or delivery == "speaker":
             speaker, question = choose_speaker(room, speaker_entity, await self.speakers())
             if question:
-                return question
+                return None, None, question
         elif not person["phones"]:
-            return {"status": "no_phone", "person": person["name"],
-                    "note": "Nothing was created. This person has no phone with the Home "
-                    "Assistant app; offer to say it on a speaker."}
-        now = utcnow()
-        tab = SPENDING.get()  # The conversation that asks will pay for saying the reminder.
-        reminder = {
-            "text": text, "due": due.astimezone(UTC).isoformat(timespec="seconds"),
+            return None, None, {
+                "status": "no_phone", "person": person["name"],
+                "note": "Nothing was created. This person has no phone with the Home "
+                "Assistant app; offer to say it on a speaker."}
+        return {
             "person": person["entity_id"], "person_name": person["name"],
             "speaker": speaker["entity_id"] if speaker else None,
             "room": (speaker["room"] or speaker["name"]) if speaker else None,
-            "urgency": cap_urgency(urgency, settings["reminder_urgency_limit"]), "icon": icon,
-            "status": "scheduled", "origin": speaker_entity or "chat", "owner": user,
-            "thread_id": tab and tab.thread_id, "created": now, "updated": now, "delivered": None,
-            "outcome": None, "repeats": 0, "spoken": spoken,
+            "urgency": cap_urgency(urgency, self.store.settings()["reminder_urgency_limit"]),
+            "icon": icon if isinstance(icon, str) and ICON.fullmatch(icon) else None,
+            "spoken": spoken_text(arguments.get("spoken")),
+        }, [phone["name"] for phone in person["phones"]], None
+
+    def add(self, text: str, due: datetime, addressee: dict, *, owner: str, origin: str,
+            thread_id: str | None) -> dict:
+        """Store a reminder. One that is due already goes out at once."""
+        now = utcnow()
+        reminder = {
+            **addressee, "text": text, "due": due.astimezone(UTC).isoformat(timespec="seconds"),
+            "status": "scheduled", "origin": origin, "owner": owner, "thread_id": thread_id,
+            "created": now, "updated": now, "delivered": None, "outcome": None, "repeats": 0,
         }
+        with self.store.connect() as db:
+            insert(db, "reminder", "r_", reminder)
+        self.changed()
+        return reminder
+
+    async def create(self, arguments: dict, *, user: str, speaker_entity=None):
+        text = arguments.get("text")
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= MAX_TEXT:
+            raise AppError(f"Write the reminder in 1–{MAX_TEXT} characters.")
+        settings, zone = self.store.settings(), self.zone()
+        moment = datetime.now(zone)
+        due = resolve_due(arguments.get("when"), moment, settings)
+        addressee, phones, question = await self.addressee(
+            arguments, user=user, speaker_entity=speaker_entity)
+        if question:
+            return question
         with self.store.connect() as db:
             upcoming = db.execute(
                 "SELECT COUNT(*) FROM reminder WHERE status IN ('scheduled','delivering')",
             ).fetchone()[0]
-            if upcoming >= MAX_UPCOMING:
-                raise AppError("There are too many upcoming reminders. Cancel some first.")
-            for _ in range(5):
-                reminder["id"] = "r_" + "".join(secrets.choice(ID_ALPHABET) for _ in range(6))
-                try:
-                    db.execute(f"INSERT INTO reminder ({','.join(reminder)}) VALUES "
-                               f"({','.join('?' * len(reminder))})", tuple(reminder.values()))
-                    break
-                except sqlite3.IntegrityError:
-                    continue
-            else:
-                raise AppError("The reminder could not be saved. Try again.")
-        self.changed()
+        if upcoming >= MAX_UPCOMING:
+            raise AppError("There are too many upcoming reminders. Cancel some first.")
+        tab = SPENDING.get()  # The conversation that asks will pay for saying the reminder.
+        reminder = self.add(" ".join(text.split()), due, addressee, owner=user,
+                            origin=speaker_entity or "chat", thread_id=tab and tab.thread_id)
         result = {"status": "scheduled", "reminder": self.describe(reminder, zone),
                   "from_now": from_now(due, moment)}
-        phones = [phone["name"] for phone in person["phones"]]
-        if speaker:
+        if reminder["speaker"]:
             after = settings["reminder_after_speaker"]
             result["delivery"] = {
                 "speaker_room": reminder["room"],
@@ -564,7 +597,7 @@ class Reminders:
             }
         else:
             result["delivery"] = {"push_to": phones}
-        if reminder["urgency"] != urgency:
+        if reminder["urgency"] != (arguments.get("urgency") or "normal"):
             result["urgency_capped"] = reminder["urgency"]
         return result
 

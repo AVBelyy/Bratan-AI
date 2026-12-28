@@ -17,7 +17,7 @@ wake word takes it over from another speaker that only waits for a follow-up, or
 3. After 0.6 seconds of quiet (the app option `tentative_pause_ms`), Bratan takes the transcript
    and starts answering speculatively. The agent runs with the chat's tools and permissions, and
    the speech model turns the answer into speech sentence by sentence. Reads run at once.
-   Changes to devices, setup, reminders or memories, and web searches, wait.
+   Changes to devices, setup, reminders, promises or memories, and web searches, wait.
 4. **Wait through a pause** (3 seconds by default) confirms the turn. Without words, Bratan keeps
    listening. Otherwise it closes the microphone, saves your words in the chat, lets the waiting
    work run and streams the reply. While devices change, their answer is already prepared; you

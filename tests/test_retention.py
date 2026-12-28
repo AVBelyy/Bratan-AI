@@ -132,8 +132,8 @@ def test_the_app_expires_old_data_on_start_and_logs_what_went(tmp_path, monkeypa
     for name in ("20201216T101500-" + "a" * 16, recent):
         for suffix in (".json", ".wav.xz"):
             (clips.directory / (name + suffix)).write_bytes(b"{}")
-    runtime = SimpleNamespace(journal=journal, store=store, reminders=None, options=Options(),
-                              satellites=SimpleNamespace(clips=clips))
+    runtime = SimpleNamespace(journal=journal, store=store, reminders=None, promises=None,
+                              options=Options(), satellites=SimpleNamespace(clips=clips))
 
     class Stop(Exception):
         pass

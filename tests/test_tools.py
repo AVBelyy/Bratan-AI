@@ -37,7 +37,8 @@ def test_a_turn_with_every_capability_is_offered_every_tool(tmp_path):
     home = SimpleNamespace(setup_mcp=object(), analysis_statistics=object(),
                            analysis_segments=object())
     tools = HomeTools(home, Store(tmp_path), "user", knowledge=SimpleNamespace(
-        enabled=lambda name: True), journal=object(), reminders=object(), admin_setup=True)
+        enabled=lambda name: True), journal=object(), reminders=object(), promises=object(),
+                      admin_setup=True)
     tools.search = object()
     tools.maps = object()
     tools.google = SimpleNamespace(ready=lambda: True)
@@ -53,7 +54,8 @@ def test_tools_keep_one_order_and_names():
     assert [tool["name"] for tool in TOOLS] == list(REGISTRY)
     assert WRITE_TOOLS == {
         "update_device_setup", "update_room_setup", "control_home", "request_camera",
-        "propose_memory", "create_reminder", "update_reminder",
+        "propose_memory", "create_reminder", "update_reminder", "create_promise",
+        "cancel_promise",
     }
     assert PUBLIC_TOOLS == {"web_search", "search_places", "lookup_weather", "google_answer"}
     assert OPTIONAL_TOOLS == {"search_places", "lookup_weather", "google_answer"}

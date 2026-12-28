@@ -314,7 +314,7 @@ def test_shared_prefix_does_not_grant_disabled_tools(tmp_path):
                        and "prompt_cache_breakpoint" in item["content"][0])
             prefixes.append((tools.definitions(), context[:end + 1]))
         assert prefixes[0] == prefixes[1] == prefixes[2]
-        assert len(prefixes[0][0]) == 17
+        assert len(prefixes[0][0]) == 19
         definitions = {tool["name"]: tool for tool in prefixes[0][0]}
         control_items = definitions["control_home"]["parameters"]["properties"]["changes"][
             "items"]["properties"]["targets"]["items"]

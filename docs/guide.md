@@ -139,8 +139,8 @@ conversations](live.md)), and:
 
 ## Reminders
 
-Ask in Chat or on a speaker, for example "remind me tomorrow evening to go to the store".
-Reminders fire once; there are no repeating ones.
+Ask in Chat or on a speaker, for example "remind me tomorrow evening to go to the store" or
+"every Tuesday at seven, remind me to take out the bins".
 
 A reminder arrives as a push on the recipient's phones, through the Home Assistant Companion app.
 In Chat, "me" is the person linked to your Home Assistant user. A speaker can't tell who is
@@ -155,6 +155,25 @@ the recipient is away, or speech fails, the phone gets a push with sound instead
 The **Reminders** page lists upcoming reminders, which you can cancel, and the last 7 days'
 deliveries. Its **Delivery** settings set the times for "morning", "afternoon", "evening" and
 "night", the most urgent push the agent may send, and the push after a speaker reminder.
+
+## Promises
+
+Bratan can also do something later: "turn off the TV in 20 minutes", "when I leave, turn off the
+lights", "whenever the washer finishes, tell me", "every morning at eight, tell me the weather".
+A promise waits for a time or for anything that a Home Assistant condition or trigger can tell. Its
+steps change devices, tell you something, answer a request or make a further promise. The
+**Reminders** page lists promises too, each with its **Program**.
+
+- A promise is kept once unless you ask for every time.
+- Devices that change only after a "yes" can't be promised.
+- A phone counts as gone after three minutes away, and an unavailable device as unchanged until it
+  is back, so a lost connection triggers nothing.
+- A phone is often home a few minutes before you are inside. That suits lights better than words
+  on a speaker.
+- After a restart, Bratan catches up with what changed meanwhile, except for events such as a
+  button press. What is over an hour late is only told, not done.
+- If something couldn't be done, or a promise came due so often that it now rests for an hour, your
+  phone gets a push with a ⚠️.
 
 ## Home Assistant MCP
 
@@ -179,8 +198,8 @@ result. To see them, turn on **Debug traces**, the bug icon at the top of a chat
 ## Data and privacy
 
 The app keeps its data in its Home Assistant data directory: chats with their tool results and
-camera frames, debug traces, memories, reminders, spending receipts, the inventory, and the
-encrypted API keys with their master key. Full backups hold all of it except wake word clips, so
+camera frames, debug traces, memories, reminders, promises, spending receipts, the inventory, and
+the encrypted API keys with their master key. Full backups hold all of it except wake word clips, so
 treat them as sensitive. Bratan doesn't store the audio of your requests. While **Keep wake word
 clips** is on, it keeps about two seconds of audio for each wake word.
 
@@ -201,8 +220,8 @@ What leaves your home:
 - **Photon** (photon.komoot.io), a public geocoder, gets the Home zone rounded to about 100 m
   when searches use the home zone.
 
-Turns, chats, finished reminders, debug traces and wake word clips are kept for 30 days, and
-spending receipts for 90 days. The [app options](#app-options) change that.
+Turns, chats, finished reminders and promises, debug traces and wake word clips are kept for 30
+days, and spending receipts for 90 days. The [app options](#app-options) change that.
 
 ## Spending
 
@@ -234,7 +253,7 @@ The app's **Configuration** tab in Home Assistant holds options you rarely need 
 | --- | --- | --- |
 | `satellite_listener` | `false` | The TLS listener for [room speakers](../satellite/README.md) |
 | `trace_ttl` | `30d` | How long debug traces are kept, in days or hours such as `12h` |
-| `conversation_ttl` | `30d` | How long turns, chats and finished reminders are kept, in days or hours |
+| `conversation_ttl` | `30d` | How long turns, chats and finished reminders and promises are kept, in days or hours |
 | `usage_ttl` | `90d` | How long spending receipts are kept, in days; at least `32d` |
 | `reply_speech_seconds` | `100` | The longest spoken reply, in seconds |
 | `tentative_pause_ms` | `600` | The pause after which Bratan starts preparing a voice answer |

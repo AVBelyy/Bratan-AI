@@ -1,21 +1,29 @@
 """Every agent tool, in the order each model request lists them.
 
-The home, memory, camera and conversation tools are declared here; setup, reminders and
-history declare their own. HomeTools (assistant.py) runs each with its method of the same name.
+The home, memory, camera and conversation tools are declared here; setup, reminders, promises
+and history declare their own. HomeTools (assistant.py) runs each with its method of the same name.
 """
 
-from .controls import ACTIONS
 from .google_answer import GOOGLE_ANSWER_TOOL
 from .google_maps import MAPS_TOOLS
 from .history import HISTORY_TOOLS
+from .promises import PROMISE_TOOLS
 from .reminders import REMINDER_TOOLS
 from .setup import SETUP_TOOLS
-from .toolkit import NULL_STRING, OFFSET, STRING, Tool, enum, function, names, object_schema
+from .toolkit import (
+    CHANGES,
+    HANDLES,
+    NULL_STRING,
+    OFFSET,
+    STRING,
+    Tool,
+    enum,
+    function,
+    names,
+    object_schema,
+)
 from .web_search import WEB_SEARCH_TOOL
 
-# Its own items object: HomeTools.definitions narrows control_home's to the catalog.
-HANDLES = {"type": ["array", "null"], "items": {"type": "string"}, "minItems": 1,
-           "maxItems": 32}
 FOUND_ENTITIES = object_schema({
     "matches": {"type": "array", "items": {"type": "object"}},
     "total": {"type": "integer"},
@@ -75,16 +83,10 @@ CORE_TOOLS = (
             "memory is not a default. Do not prefer a device merely because its label matches a "
             "generic noun. Do not choose a group for a single-device request.",
             {
-                "changes": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 8,
-                    "items": object_schema({
-                        "targets": HANDLES,
-                        "action": enum(*ACTIONS),
-                        "value": {"type": ["number", "string", "null"]},
-                    }),
-                },
+                "moment": {**enum("now", "later"), "description": "now, or later if the user "
+                           "wants this at another time or when something happens: then nothing "
+                           "is changed, and create_promise keeps it."},
+                "changes": CHANGES,
             },
         ),
         writes=True,
@@ -136,7 +138,7 @@ CORE_TOOLS = (
 
 REGISTRY = {
     tool.name: tool
-    for tool in (*CORE_TOOLS, *REMINDER_TOOLS, *HISTORY_TOOLS, WEB_SEARCH_TOOL,
+    for tool in (*CORE_TOOLS, *REMINDER_TOOLS, *PROMISE_TOOLS, *HISTORY_TOOLS, WEB_SEARCH_TOOL,
                  *SETUP_TOOLS, *MAPS_TOOLS, GOOGLE_ANSWER_TOOL)
 }
 TOOLS = [tool.definition for tool in REGISTRY.values()]

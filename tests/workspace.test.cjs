@@ -103,6 +103,64 @@ test("opening the Home Assistant Reminders URL loads data on first render", asyn
   assert.equal(requests.filter((path) => path === "api/reminders").length, 1);
 });
 
+test("a promise shows its moment, what came of it and its program", async () => {
+  const nodes = new Map();
+  const get = (id) => nodes.get(id) ?? nodes.set(id, new Element("div")).get(id);
+  get("reminder-settings-form").querySelector = () => ({});
+  const window = createWindow("https://example.test/ingress/");
+  window.parent = window;
+  const data = { available: true, timezone: "America/New_York", upcoming: [], recent: [] }, posts = [];
+  const context = vm.createContext({
+    URL, window, setInterval() {},
+    document: { getElementById: get, createElement: (tag) => new Element(tag), querySelectorAll: () => [], addEventListener() {} },
+    async fetch(_path, options) {
+      if (options.method === "POST") posts.push(JSON.parse(options.body));
+      return { ok: true, async json() { return data; } };
+    },
+  });
+  runDashboardScripts(context);
+  vm.runInContext("refreshStatus = async () => { configuration = { settings: {} }; }", context);
+
+  const due = "2026-12-21T14:00:00Z", program = { do: [{ tool: "tell" }] };
+  const moment = vm.runInContext("reminderTime", context)(due, data.timezone);
+  const item = (summary, status, more) => ({ id: summary, summary, status, repeats: false, program, ...more });
+  const week = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+  const cases = [
+    [item("Once", "waiting", { due }), moment],
+    [item("Weekdays", "waiting", { due, repeats: true, days: week.slice(0, 2) }), `${moment} · Mon, Tue`],
+    [item("Daily", "waiting", { due, repeats: true, days: week }), `${moment} · Every day`],
+    [item("Leaving", "waiting", { repeats: true, until: due }), `When it happens at home · Every time · Until ${moment}`],
+    [item("Steps", "running", { last: due }), `In progress · Last came due ${moment}`],
+    [item("Skipped", "done", { outcome: { skipped: true } }), "Done · Its condition did not hold"],
+    [item("Dead", "failed", { outcome: { problems: [{ reason: "not_done", devices: ["Lamp", "Fan"] }, { reason: "new_kind" }] } }),
+      "Not done · no answer from Lamp, Fan; new kind"],
+    [item("Dropped", "cancelled"), "Cancelled"],
+  ];
+  const ongoing = ({ status }) => status === "waiting" || status === "running";
+  const items = cases.map(([one]) => one);
+
+  await vm.runInContext("loadReminders()", context);
+  assert.equal(get("promise-panel").hidden, true);  // They are turned off.
+  assert.equal(get("reminder-history-panel").hidden, true);
+
+  data.promises = { waiting: items.filter(ongoing), recent: items.filter((one) => !ongoing(one)) };
+  await vm.runInContext("loadReminders()", context);
+  assert.equal(get("promise-panel").hidden, false);
+  assert.equal(get("promises-empty").hidden, true);
+  assert.equal(get("reminder-history-panel").hidden, false);
+  const shown = [...get("promise-list").children, ...get("promise-history").children];
+  assert.equal(shown.length, cases.length);
+  for (const [index, [one, details]] of cases.entries()) {
+    const [row, folded] = shown[index].children, [text, actions] = row.children;
+    assert.equal(text.textContent, one.summary + details);
+    assert.equal(actions.children.length, ongoing(one) ? 1 : 0);
+    assert.deepEqual(JSON.parse(folded.children[1].textContent), program);
+  }
+  await shown[0].children[0].children[1].children[0].dispatch("click");
+  assert.deepEqual(posts, [{ id: "Once", operation: "cancel" }]);
+  assert.equal(get("reminders-status").textContent, "Cancelled.");
+});
+
 test("dashboard restores the thread from the URL and tracks thread changes", async () => {
   function element() {
     return {

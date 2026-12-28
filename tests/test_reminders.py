@@ -191,6 +191,20 @@ def test_when_names_the_next_matching_local_moment():
             resolve_due(invalid, now, SETTINGS)
 
 
+@pytest.mark.parametrize(("date", "time", "due"), [
+    ("2026-12-13", "00:00", "2026-12-14T00:00"), ("2026-12-13", "04:59", "2026-12-14T04:59"),
+    ("2026-12-14", "00:00", "2026-12-14T00:00"), ("2026-12-13", "23:00", "2026-12-13T23:00"),
+    ("2026-12-13", "05:00", None), ("2026-12-12", "00:30", None),
+])
+def test_midnight_today_is_the_coming_one(date, time, due):
+    now = datetime(2026, 12, 13, 18, 5, tzinfo=ZoneInfo(ZONE))
+    if due is None:
+        with pytest.raises(AppError, match="That moment has passed"):
+            resolve_due(when(date=date, time=time), now, SETTINGS)
+    else:
+        assert f"{resolve_due(when(date=date, time=time), now, SETTINGS):%Y-%m-%dT%H:%M}" == due
+
+
 def test_a_confirmation_can_say_how_far_ahead_a_reminder_is():
     now = datetime(2026, 12, 13, 16, 35, 48, tzinfo=ZoneInfo(ZONE))
     expected = {timedelta(seconds=30): "30 s", timedelta(seconds=119): "119 s",

@@ -295,9 +295,25 @@ def unused_grants(db) -> None:
     db.execute("DROP TABLE IF EXISTS write_grant")
 
 
+def promises(db) -> None:
+    """What the agent does later, at a time or when something happens at home (promises.py).
+    What a condition was and when Home Assistant last told of it are kept, so that a change is
+    noticed even if it comes during a restart."""
+    db.execute("""CREATE TABLE IF NOT EXISTS promise (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('time','state','event')),
+        summary TEXT NOT NULL, plan TEXT NOT NULL, repeats INTEGER NOT NULL,
+        status TEXT NOT NULL, due TEXT, until TEXT, value TEXT, seen TEXT NOT NULL,
+        owner TEXT NOT NULL, origin TEXT NOT NULL, thread_id TEXT,
+        created TEXT NOT NULL, updated TEXT NOT NULL, last TEXT, outcome TEXT,
+        warned TEXT NOT NULL DEFAULT '',
+        step INTEGER NOT NULL DEFAULT 0, fired INTEGER NOT NULL DEFAULT 0
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS promise_status ON promise(status, due)")
+
+
 MIGRATIONS = (baseline, trace_blobs, thread_spending, openai_prices, turn_spending,
               review_observations, voice_reserves, former_default_prompts, provider_prices,
-              unused_grants)
+              unused_grants, promises)
 
 
 def migrate(db) -> int:

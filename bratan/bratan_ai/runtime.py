@@ -17,6 +17,7 @@ from .inventory import Inventory
 from .journal import Journal
 from .knowledge import Knowledge
 from .options import Options
+from .promises import Promises
 from .provider import OpenAIProvider
 from .reminders import Reminders
 from .satellite import Satellites
@@ -69,6 +70,7 @@ class Runtime:
     voice_slot: asyncio.Lock
     satellites: Satellites
     reminders: Reminders | None = None
+    promises: Promises | None = None
     costs: Costs | None = None
     options: Options = Options()
     history_worker: ComputeWorker = field(default_factory=ComputeWorker)

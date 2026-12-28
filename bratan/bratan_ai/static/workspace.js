@@ -62,7 +62,7 @@ async function threadAction(action, historyMethod) {
 function threadSource(thread) {
   if (thread.owner === "household") return "Home speaker";
   if (["voice", "local_voice"].includes(thread.last_channel)) return "Browser voice";
-  return thread.last_channel === "text" ? "Text chat" : "";
+  return { text: "Text chat", promise: "Promise" }[thread.last_channel] ?? "";
 }
 
 // What a conversation has spent so far, in cents, with its breakdown on hover. The total leaves
@@ -174,7 +174,7 @@ function renderThread() {
   el("thread-archive").hidden = !thread || threadArchived;
   el("empty").textContent = !thread && viewingTrash ? "Trash is empty." : "Ask about your home.";
   for (const turn of threadData?.turns ?? []) {
-    addMessage("user", turn.user_text, turn.created);
+    addMessage("user", turn.user_text, turn.created, turn.channel === "promise" ? "Promise · " : "");
     el("messages").append(traceSlot(turn));
     if (turn.response) {
       if (turn.response_sent_at) addMessage("assistant", turn.response, turn.response_sent_at);
@@ -267,7 +267,8 @@ async function refreshVisibleHistory() {
   // A turn that was read while it ran gets its reply later, and a speaker's turn then its timing.
   const running = threadData?.turns.at(-1)?.status === "running";
   const fromSpeaker = active.owner === "household" && active.last_channel === "voice";
-  if (running || fromSpeaker && (debugTraces || active.updated !== threadData?.thread.updated)) {
+  const changed = active.updated !== threadData?.thread.updated;
+  if (running || fromSpeaker && debugTraces || changed && (fromSpeaker || active.last_channel === "promise")) {
     await refreshOpenThread();
   }
 }

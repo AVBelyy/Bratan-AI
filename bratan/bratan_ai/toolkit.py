@@ -6,6 +6,8 @@ puts them in the one order every request lists them in.
 
 from dataclasses import dataclass, field
 
+from .controls import ACTIONS
+
 
 def object_schema(properties: dict, required: list | None = None) -> dict:
     """A strict object: every property required unless listed otherwise, no others allowed."""
@@ -36,6 +38,18 @@ STRING = {"type": "string"}
 NULL_STRING = {"type": ["string", "null"]}
 OFFSET = {"type": ["integer", "null"], "minimum": 0}
 OBJECT = {"type": "object"}
+HANDLES = {"type": ["array", "null"], "items": {"type": "string"}, "minItems": 1,
+           "maxItems": 32}
+CHANGES = {
+    "type": "array",
+    "minItems": 1,
+    "maxItems": 8,
+    "items": object_schema({
+        "targets": HANDLES,
+        "action": enum(*ACTIONS),
+        "value": {"type": ["number", "string", "null"]},
+    }),
+}
 # What a speaker says while a lookup runs (Tool.aside).
 ASIDE = {**NULL_STRING, "description": "In a voice conversation, what you say while the search "
          "runs: three to six words in the user's language that name what you are looking up. "
@@ -52,8 +66,8 @@ class Tool:
     HomeTools runs it with its method of the same name."""
 
     definition: dict
-    # Changes the home, its setup, memories or reminders. These wait for a confirmed voice
-    # turn and run one at a time; other tools are reads that may run in parallel.
+    # Changes the home, its setup, memories, reminders or promises. These wait for a confirmed
+    # voice turn and run one at a time; other tools are reads that may run in parallel.
     writes: bool = False
     # What a turn must have for the tool to be offered at all (HomeTools.capabilities).
     requires: tuple[str, ...] = ()

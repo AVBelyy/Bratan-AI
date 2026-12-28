@@ -58,8 +58,9 @@ GOOGLE_ANSWER_TOOL = Tool(
             "spoken": ASIDE,
         },
     ),
-    requires=("google_answer",), optional=True, on=False, public=True, aside=True, final=True,
-    output=object_schema({"status": STRING}),
+    # A promise may want a message only if something is so, and Google always answers.
+    requires=("google_answer", "user"), optional=True, on=False, public=True, aside=True,
+    final=True, output=object_schema({"status": STRING}),
 )
 INSTRUCTIONS = """\
 You are a home voice assistant. Search Google, then answer the user's question. Your text is \

@@ -191,7 +191,7 @@ def entity_from_state(
         observed_at=next((attributes[k] for k in ("measurement_timestamp", "measured_at")
                           if isinstance(attributes.get(k), str)), None),
         aliases=tuple(str(value)[:100] for value in (registry.get("aliases") or [])[:20]),
-        options=options or strings(attributes.get("options"), 40),
+        options=options or strings(attributes.get("options") or attributes.get("event_types"), 40),
         members=strings(attributes.get("entity_id"), 100),
         area_id=area_id,
         area_aliases=strings(area.get("aliases"), 20),
