@@ -64,14 +64,17 @@ PROMISE_TOOLS = (
             "create_promise",
             "Keep an action for later: after a delay, at a time, or when something happens at "
             "home, once or every time. What the user wants at a later moment goes here and is "
-            "never done at once; the part meant for now is done now, with the other tools. A plain "
-            "reminder at a time is create_reminder. Fill exactly one of at, becomes_true and "
-            "event. Conditions and triggers are Home Assistant's own, as JSON text: entity_id "
-            "takes catalog handles, also inside templates, and states are the raw ones, such as "
-            "on, not_home or an option in the catalog. If it is unclear which device or which "
-            "value counts, ask instead. A status other than scheduled created nothing: correct "
-            "it or ask. On success say in one sentence what will happen, when, and whether every "
-            "time, as returned.",
+            "never done at once; the part meant for now is done now, with the other tools. The "
+            "exception: what to do whenever the user says certain words, at once or some time "
+            "later, is a memory (propose_memory), since you hear them yourself. A plain reminder "
+            "at a time is create_reminder. Whether a home change is already done by then is "
+            "checked for you, device by device, so it needs no condition. Fill exactly one of at, "
+            "becomes_true and event. Conditions and triggers are Home Assistant's own, as JSON "
+            "text: entity_id takes catalog handles, also inside templates, and states are the raw "
+            "ones, such as on, not_home or an option in the catalog. If it is unclear which "
+            "device or which value counts, ask instead. A status other than scheduled created "
+            "nothing: correct it or ask. On success say in one sentence what will happen, when, "
+            "and whether every time, as returned.",
             {
                 "summary": {**STRING, "description": "One sentence in the user's language: what "
                             "will be done, when, and on which condition."},

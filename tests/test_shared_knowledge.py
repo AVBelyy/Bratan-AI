@@ -98,6 +98,33 @@ def test_every_agent_receives_legacy_and_new_memories_without_private_threads(tm
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("updates", "text", "answer", "left"), [
+    (None, "Three", {}, {"One", "Two", "Three"}),
+    ("", "Three", {}, {"One", "Two", "Three"}),  # As some models write null.
+    ("One", "One, but later", {"replaced": "One"}, {"One, but later", "Two"}),
+    ("One", "Two", "already saved", {"One", "Two"}),
+    ("One", " ", "between 1 and 2,000", {"One", "Two"}),
+    ("Not approved", "Three", "Memory is unavailable", {"One", "Two"}),
+    ("unknown", "Three", "Memory is unavailable", {"One", "Two"}),
+])
+def test_the_agent_adds_a_memory_or_writes_one_anew(tmp_path, updates, text, answer, left):
+    knowledge = Knowledge(Store(tmp_path))
+    ids = {body: knowledge.save(body, "another-user", "requested") for body in ("One", "Two")}
+    ids["Not approved"] = knowledge.save("Not approved", "reader", "imported", approved=False)
+    tools = HomeTools(Home(), knowledge.store, "reader", knowledge=knowledge)
+    call = tools.run("propose_memory", {"updates": ids.get(updates, updates), "text": text})
+    if isinstance(answer, str):
+        with pytest.raises(AppError, match=answer):
+            asyncio.run(call)
+    else:
+        saved = asyncio.run(call)
+        told = {row["id"]: row["text"] for row in knowledge.read("reader")["items"]}
+        assert told[saved["memory_id"]] == text
+        assert saved == {"status": "saved", "memory_id": ids.get(updates, saved["memory_id"]),
+                         **answer}
+    assert {row["text"] for row in knowledge.read("reader")["items"]} == left
+
+
 def test_memory_tool_has_no_skill_selector():
     read = next(tool for tool in tool_definitions() if tool["name"] == "read_knowledge")
     assert set(read["input"]["properties"]) == {"reference", "offset"}

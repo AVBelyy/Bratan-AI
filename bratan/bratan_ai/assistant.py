@@ -986,8 +986,13 @@ class HomeTools:
         return result
 
     async def propose_memory(self, arguments):
-        identifier = self.knowledge.save(arguments.get("text"), self.user, "requested")
-        return {"status": "saved", "memory_id": identifier}
+        text, known = arguments.get("text"), arguments.get("updates")
+        if not known:
+            identifier = self.knowledge.save(text, self.user, "requested")
+            return {"status": "saved", "memory_id": identifier}
+        replaced = self.knowledge.read(self.user, known)["text"]
+        self.knowledge.update(known, self.user, "edit", text)
+        return {"status": "saved", "memory_id": known, "replaced": replaced}
 
     async def analyze_history(self, arguments):
         return await self.history_analysis.analyze(

@@ -64,7 +64,7 @@ have to convert times from UTC.
 | `request_camera` | Ask for one new camera frame, through the [consent check](consent.md) or a confirmation card |
 | `recall_context` | Read this chat's saved results and camera frames |
 | `read_knowledge` | Read more memories |
-| `propose_memory` | Save a memory the user explicitly asked for |
+| `propose_memory` | Save a memory the user asked for, or rewrite one |
 | `analyze_history`, `read_history_result` | Answer questions about the past: see [history analysis](history.md) |
 | `create_reminder`, `update_reminder`, `list_reminders` | Schedule, change and list reminders |
 | `create_promise`, `cancel_promise` | Keep an action for [later](guide.md#promises), with its moment in Home Assistant's own conditions and triggers |
