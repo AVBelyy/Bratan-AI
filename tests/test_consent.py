@@ -8,7 +8,21 @@ from unittest.mock import AsyncMock
 
 import pytest
 from bratan_ai.assistant import HomeTools, Proposal, capture_camera_frame
-from bratan_ai.consent import ConsentEvaluator, ConsentGrant, plan_hash
+from bratan_ai.consent import (
+    CAMERA,
+    HERE,
+    LATER,
+    MEMORIES,
+    NOTHING_PENDING,
+    PENDING,
+    POWER,
+    TASK,
+    ConsentEvaluator,
+    ConsentGrant,
+    instructions,
+    is_said,
+    plan_hash,
+)
 from bratan_ai.context import entity_handle
 from bratan_ai.discovery import DiscoveryProfile
 from bratan_ai.entities import Entity
@@ -20,16 +34,27 @@ from bratan_ai.provider import DebugFrame, ModelResult
 from bratan_ai.store import Store
 
 
+def verdicts(data, approved=True, quote=None) -> dict:
+    """What record_consent gets: a verdict for each action, the same for all or by operation."""
+    return {"actions": [{
+        "asked": quote or data["current_user_message"], "target": None,
+        "reason": "Synthetic decision.",
+        "approved": approved if isinstance(approved, bool) else action["operation"] in approved,
+    } for action in data["plan"]["actions"]]}
+
+
 class Judge:
     def __init__(self, *, approved=True, quote=None, mutate=None, fail=False):
         self.approved, self.quote, self.mutate, self.fail = approved, quote, mutate, fail
         self.inputs = []
 
-    async def stream(self, items, allowed, *, debug, definitions, system_prompt):
-        assert allowed == {"record_consent"}
+    async def stream(self, items, allowed, *, debug, definitions, system_prompt, forced):
+        assert allowed == {forced} == {"record_consent"}
         assert len(items) == 1 and items[0]["role"] == "user"
         assert "CURRENT" in system_prompt
         data = json.loads(items[0]["content"])
+        asked = definitions[0]["parameters"]["properties"]["actions"]
+        assert asked["minItems"] == asked["maxItems"] == len(data["plan"]["actions"])
         self.inputs.append(data)
         if self.mutate:
             self.mutate()
@@ -40,14 +65,7 @@ class Judge:
                 {
                     "type": "function_call",
                     "name": "record_consent",
-                    "arguments": json.dumps(
-                        {
-                            "approved": self.approved,
-                            "plan_hash": data["plan_hash"],
-                            "quotes": [self.quote or data["current_user_message"]],
-                            "reason": "Synthetic decision.",
-                        }
-                    ),
+                    "arguments": json.dumps(verdicts(data, self.approved, self.quote)),
                 }
             ]
         )
@@ -408,6 +426,7 @@ def test_text_and_local_audio_transcript_use_same_checker_and_no_card(tmp_path, 
             runtime = app.state.runtime
             model, home = RoutedModel(), Home()
             runtime.provider, runtime.home = model, home
+            runtime.knowledge.save("The camera is the one in the hall.", "reader", "user")
             client = HTTP(app)
             _, raw = await client.post("/api/threads", {})
             thread = json.loads(raw)["id"]
@@ -419,6 +438,7 @@ def test_text_and_local_audio_transcript_use_same_checker_and_no_card(tmp_path, 
             events = [json.loads(line) for line in raw.splitlines()]
             assert not {"review", "error"}.intersection(event["type"] for event in events)
             assert model.inputs[0]["current_user_message"] == text
+            assert model.inputs[0]["memories"] == ["The camera is the one in the hall."]
             assert runtime.journal.page(thread, "local-demo-user")["turns"][0]["channel"] == channel
             home.snapshot.assert_awaited_once()
 
@@ -495,8 +515,11 @@ def test_authorization_is_durable_before_dispatch_even_if_execution_is_interrupt
 
 
 @pytest.mark.parametrize("change", [
-    {"name": "another_tool"}, {"arguments": {"approved": "yes"}}, {"arguments": {"quotes": "yes"}},
-    {"arguments": {"plan_hash": "another"}}, {"arguments": {"reason": "x" * 2001}}])
+    {"name": "another_tool"},
+    {"arguments": {"actions": "yes"}}, {"arguments": {"actions": []}},
+    {"arguments": {"actions": [{"approved": True}]}},
+    {"arguments": {"actions": [{"asked": 1, "target": None, "reason": "", "approved": True}]}},
+])
 def test_a_malformed_decision_is_no_consent(change):
     class Odd(Judge):
         async def stream(self, *args, **options):
@@ -507,7 +530,7 @@ def test_a_malformed_decision_is_no_consent(change):
                 yield ModelResult([{**call, **change, "arguments": json.dumps(changed)}])
 
     evaluator = ConsentEvaluator(Odd(), "reader", "Yes, do it.")
-    grant, decision = asyncio.run(evaluator.evaluate({"actions": []}))
+    grant, decision = asyncio.run(evaluator.evaluate({"actions": [{"operation": "test"}]}))
     assert grant is None and decision["reason"] == "Consent check unavailable."
     assert [trace["label"] for trace in evaluator.traces] == ["Consent check · Provider request"]
 
@@ -518,3 +541,39 @@ def test_silence_and_a_third_check_ask_no_model(text, checks):
     evaluator = ConsentEvaluator(judge, "reader", text)
     evaluator.checks = checks
     assert asyncio.run(evaluator.evaluate({"actions": []}))[0] is None and judge.inputs == []
+
+
+@pytest.mark.parametrize(("approved", "granted"), [
+    (True, True), (False, False), ({"capture_frame"}, False),
+])
+def test_a_plan_needs_a_verdict_for_each_of_its_actions(approved, granted):
+    plan = {"actions": [{"operation": "home_control"}, {"operation": "capture_frame"}]}
+    evaluator = ConsentEvaluator(Judge(approved=approved), "reader", "Show a frame.")
+    grant, decision = asyncio.run(evaluator.evaluate(plan))
+    assert (grant is not None) == decision["approved"] == granted
+    assert [item["approved"] for item in decision["actions"]] == [
+        approved is True, approved is not False]
+    assert not granted or grant.quotes == ["Show a frame."]
+
+
+@pytest.mark.parametrize(("quote", "message", "said"), [
+    ("через минуту", "Через минуту опиши кадр.", True),  # Its case may change,
+    ("Когда-нибудь откроет дверь", "Когда кто-нибудь откроет дверь, скажи.", True),  # or a word go.
+    ("打开门", "请打开门", True), ("открой дверь", "Дверь открой.", False),
+    ("Open the door", "Open the window.", False), (" ", "Yes.", False), (None, "Yes.", False),
+])
+def test_what_is_quoted_must_be_the_users_words(quote, message, said):
+    assert is_said(quote, message) == said
+
+
+@pytest.mark.parametrize(("operations", "options", "told"), [
+    (["home_control"], {}, [TASK, NOTHING_PENDING]),
+    (["home_control"], {"speaker_room": "Study", "memories": ["A note."]},
+     [TASK, HERE, MEMORIES, NOTHING_PENDING]),
+    (["capture_frame"], {}, [TASK, LATER, CAMERA, NOTHING_PENDING]),
+    (["home_control", "capture_frame"], {"pending": {"plan": {}}}, [TASK, CAMERA, POWER, PENDING]),
+])
+def test_the_checker_is_told_only_what_concerns_the_plan(operations, options, told):
+    plan = {"later": LATER in told,
+            "actions": [{"operation": operation} for operation in operations]}
+    assert instructions(plan, **options) == "".join(told)

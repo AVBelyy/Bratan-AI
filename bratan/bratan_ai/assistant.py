@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from . import prompts
-from .consent import ConsentEvaluator, entity_scope, proposal_plan
+from .consent import ConsentEvaluator, entity_scope, look_actions, proposal_plan
 from .context import catalog_text, entity_handle, entity_summary, local_reading, time_zone
 from .controls import (
     ACTIONS,
@@ -30,10 +30,11 @@ from .google_answer import parted
 from .google_maps import HOME, MAPS_NAMES, MapsTurn, trace_result, validate_places, validate_weather
 from .google_maps import result as maps_result
 from .history import HistoryAnalysis
-from .journal import HOUSEHOLD, utcnow
+from .journal import HOUSEHOLD, refused_plan, utcnow
 from .provider import DebugFrame, ModelResult, RoundClock, RoundTiming, log_step
 from .setup import SETUP_WRITES, HomeSetup, SetupConfirmation
 from .store import Store
+from .toolkit import CAMERAS
 from .tools import FINAL_TOOLS, OPTIONAL_TOOLS, PUBLIC_TOOLS, REGISTRY, TOOLS, WRITE_TOOLS
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("assistant")
@@ -264,6 +265,7 @@ class HomeTools:
         promises=None,
         language=None,
         unattended=False,
+        looks=(),
     ):
         self.home, self.store, self.user = home, store, user
         self.knowledge = knowledge
@@ -274,6 +276,9 @@ class HomeTools:
         self.reminders, self.promises = reminders, promises
         # A promise comes due and nobody is there: the agent only answers and changes nothing.
         self.unattended = unattended
+        # The cameras that a promise may look through, by handle, and whether it may switch each
+        # of them on. The user decides that when it is made.
+        self.looks = dict(looks)
         self.doubted = set()  # Devices whose use in a promise was checked in this turn.
         self.observations, self.attachments = [], []
         self.entities = None
@@ -296,6 +301,7 @@ class HomeTools:
         self.consent = None
         self.turn_id = None
         self.pending_review = None
+        self.last_turn = None  # Of a voice conversation: its observations and the user's words.
         self.debug_frames = []
         self.attachment_note = None
         # Speculative voice work sets an unset gate: reads run, while tools that change the
@@ -384,9 +390,10 @@ class HomeTools:
             if self.entities is not None:
                 self._definitions = definitions
         # Settings are shared and may change even between rounds. Do not cache this filter.
-        absent = OPTIONAL_TOOLS - self.available()
-        return [tool for tool in definitions
-                if self.enabled(tool["name"]) and tool["name"] not in absent]
+        # The cached prompt begins with this list: it is the same when nobody is there.
+        present = self.capabilities() | {"user"}
+        return [tool for tool in definitions if self.enabled(name := tool["name"]) and (
+            name not in OPTIONAL_TOOLS or present.issuperset(REGISTRY[name].requires))]
 
     async def catalog(self):
         async with self._catalog_lock:
@@ -725,6 +732,30 @@ class HomeTools:
         self.entities = None
         return result
 
+    async def consented(self, plan, pending=None):
+        """Have the consent check judge the user's message, and keep what it found."""
+        grant, decision = await self.consent.evaluate(plan, pending)
+        self.debug_frames.extend(self.consent.traces)
+        self.consent.traces.clear()
+        self.debug_frames.append(DebugFrame("Consent decision", decision).view())
+        self.observe("consent_check", {"plan": plan}, decision)
+        return grant, decision
+
+    async def capture(self, camera, power, **evidence) -> dict:
+        """Take a new frame, which the user has allowed, and show it to the model."""
+        image, mime = await capture_camera_frame(
+            self.home, self.store, camera, power, message_approved=True)
+        content = [{
+            "type": "input_image", "detail": "low",
+            "image_url": f"data:{mime};base64," + base64.b64encode(image).decode("ascii"),
+        }]
+        self.attachments.extend(content)
+        result = {"outcome": "captured", "camera": camera.name, "frames": 1,
+                  "destination": "OpenAI", **evidence}
+        self.observations.append({"source": "camera_frame", "created": utcnow(),
+                                  "data": {"result": result, "content": content}})
+        return result
+
     async def approve_proposal(self, waiting):
         proposal = self.proposal
         catalog = await self.catalog()
@@ -748,11 +779,7 @@ class HomeTools:
             if old == plan:
                 receipt_id = self.pending_review["id"]
                 pending = {"plan": old, "previous_user_request": self.pending_review["user_text"]}
-        grant, decision = await self.consent.evaluate(plan, pending)
-        self.debug_frames.extend(self.consent.traces)
-        self.consent.traces.clear()
-        self.debug_frames.append(DebugFrame("Consent decision", decision).view())
-        self.observe("consent_check", {"plan": plan}, decision)
+        grant, decision = await self.consented(plan, pending)
         if grant is None:
             return {**waiting, "consent": "not_established", "reason": decision["reason"]}
         authorization = grant.consume(self.user, self.consent.request_id, plan)
@@ -764,34 +791,10 @@ class HomeTools:
         self.action_issued = True
         try:
             if proposal.camera:
-                image, mime = await capture_camera_frame(
-                    self.home, self.store, proposal.entity, proposal.power, message_approved=True
-                )
-                content = [
-                    {
-                        "type": "input_image",
-                        "detail": "low",
-                        "image_url": f"data:{mime};base64,"
-                        + base64.b64encode(image).decode("ascii"),
-                    }
-                ]
-                self.attachments.extend(content)
+                result = await self.capture(
+                    proposal.entity, proposal.power, authorization=authorization)
                 self.attachment_note = (
                     "New camera frame captured for the current user request with verified consent."
-                )
-                result = {
-                    "outcome": "captured",
-                    "camera": proposal.entity.name,
-                    "frames": 1,
-                    "destination": "OpenAI",
-                    "authorization": authorization,
-                }
-                self.observations.append(
-                    {
-                        "source": "camera_frame",
-                        "created": utcnow(),
-                        "data": {"result": result, "content": content},
-                    }
                 )
             else:
                 result = {
@@ -943,7 +946,7 @@ class HomeTools:
         return await self.setup.inspect(arguments, await self.catalog())
 
     async def create_reminder(self, arguments):
-        if arguments.get("weekdays") or arguments.get("answer"):
+        if arguments.get("weekdays") or arguments.get("answer") or arguments.get("cameras"):
             if "create_promise" not in self.available():
                 raise AppError("Reminders that repeat, or that you answer then, are turned off "
                                "with create_promise.")
@@ -1009,14 +1012,15 @@ class HomeTools:
         self.attachments.extend(content)
         return item
 
-    async def request_camera(self, arguments):
-        entity = await self.exact(arguments.get("handle"))
+    async def camera(self, handle, power_handle=None) -> tuple:
+        """A camera that may be looked through, and the switch that powers it, if it has one."""
+        entity = await self.exact(handle)
         if entity is None:
             raise AppError("Choose an exact discovered entity handle.", 404)
         if entity.domain != "camera":
             raise AppError("Choose a camera entity.")
-        power = await self.exact(arguments.get("power_handle"))
-        if arguments.get("power_handle") and power is None:
+        power = await self.exact(power_handle)
+        if power_handle and power is None:
             raise AppError("The camera power switch is unavailable.")
         if power is None and entity.camera_power:
             power = next(
@@ -1025,10 +1029,79 @@ class HomeTools:
             if power is None:
                 raise AppError("The configured camera power control is unavailable.", 409)
         validate_camera_power(entity, power)
-        if power and power.state == "on":
-            power = None  # No power change is needed or included in the consent plan.
         if camera_mode(self.store, entity) == "block":
             raise AppError("Camera captures are blocked.", 403)
+        return entity, power
+
+    async def permit_looks(self, handles) -> list[dict]:
+        """The cameras that a promise shall look through at its moment, and what the user allows
+        of that: it is settled now, while they are here."""
+        if not isinstance(handles, list) or len(handles) > CAMERAS["maxItems"]:
+            raise AppError(f"Choose at most {CAMERAS['maxItems']} cameras by their handles.")
+        catalog, found = await self.catalog(), {}
+        for handle in handles:
+            camera, power = await self.camera(handle)
+            if camera_mode(self.store, camera) == "confirm":
+                raise AppError(f"{camera.name} shows a frame only after a confirmation, and nobody "
+                               "can give one then.")
+            if power and control_mode(self.store, ((power, "on"),), catalog)[0] in (
+                    "block", "confirm"):
+                power = None
+            found[entity_handle(camera)] = camera, power
+        asked = [(handle, action) for handle, (camera, power) in found.items()
+                 if ("look", handle) not in self.doubted for action in look_actions(camera, power)
+                 if not (handle in self.looks if action["operation"] == "capture_frame"
+                         else self.looks.get(handle))]
+        if asked and self.consent is not None:
+            self.doubted |= {("look", handle) for handle, _ in asked}
+            plan = {"later": True, "actions": [action for _, action in asked]}
+            _, decision = await self.consented(plan, self.just_asked(plan))
+            approved = {(handle, action["operation"]) for (handle, action), verdict in zip(
+                asked, decision.get("actions", ()), strict=False) if verdict["approved"]}
+            for handle in found:
+                if handle in self.looks or (handle, "capture_frame") in approved:
+                    self.looks[handle] = (self.looks.get(handle, False)
+                                          or (handle, "home_control") in approved)
+        return [{"handle": handle, "name": camera.name, "room": camera.area,
+                 "allowed": handle in self.looks, **({
+                     "power": power.state, "may_be_switched_on": self.looks.get(handle, False)
+                 } if power else {})} for handle, (camera, power) in found.items()]
+
+    def just_asked(self, plan) -> dict | None:
+        """This plan and what the user had said, if the turn before left it open: a short yes can
+        be their answer to that."""
+        refused = refused_plan(*self.last_turn) if self.last_turn else (
+            self.journal and self.thread_id
+            and self.journal.refused_plan(self.thread_id, self.user))
+        if refused and refused["plan"].get("later") and all(
+                action in refused["plan"]["actions"] for action in plan["actions"]):
+            return {**refused, "plan": plan}
+        return None
+
+    async def look(self, handles) -> None:
+        """Take the new frames that a promise needs at its moment, and tell the model of those
+        that there are not."""
+        seen = []
+        for handle in handles:
+            name = "One that is no longer there"
+            try:
+                camera, power = await self.camera(handle)
+                name = camera.name
+                if power and power.state == "on":
+                    power = None
+                elif power and not self.looks.get(handle):
+                    raise AppError("It is off, and the user did not allow switching it on.")
+                await self.capture(camera, power)
+                seen.append({"camera": name, "frame": "attached"})
+            except AppError as error:
+                seen.append({"camera": name, "error": str(error)})
+        if seen:
+            self.attachment_note = prompts.LOOKED + json.dumps(seen, ensure_ascii=False)
+
+    async def request_camera(self, arguments):
+        entity, power = await self.camera(arguments.get("handle"), arguments.get("power_handle"))
+        if power and power.state == "on":
+            power = None  # No power change is needed or included in the consent plan.
         if entity.state in {"off", "unknown", "unavailable"} and not power:
             raise AppError(
                 "The camera is off or unavailable; select its registered power switch or "
@@ -1098,6 +1171,7 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
                                      speaker_room=speaker_room)
     if tools.knowledge:
         knowledge = tools.knowledge.for_turn("", tools.user, tools.thread_id)
+        tools.consent.memories = [memory["text"] for memory in knowledge["memories"]]
         identities = {e.identity: entity_handle(e) for e in tools.entities or []}
         for memory in knowledge["memories"]:
             if reference := memory.pop("entity_ref", None):
@@ -1369,6 +1443,8 @@ async def reply(
     is complete and drop() when it does not stand. The words of one that stands come as deltas
     too, the first of which repeats all that write() got."""
     context = await turn_context(provider, tools, messages)
+    if tools.attachment_note:  # What a promise has looked at before it answers.
+        context = with_attachments(context, tools)
     if debug:
         yield (
             "debug",

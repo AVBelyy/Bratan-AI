@@ -16,6 +16,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 
+from . import prompts
 from .assistant import (
     HomeTools,
     capture_camera_frame,
@@ -471,7 +472,8 @@ async def describe_frame(app, frame, question, *, debug=False, turn_id=None, cam
             "content": content[1:],
         })
     answer, trace = [], []
-    async for item in app.provider.stream([{"role": "user", "content": content}], set(),
+    async for item in app.provider.stream([{"role": "user", "content": content},
+                                           {"role": "developer", "content": prompts.FRAME}], set(),
                                           debug=debug or turn_id is not None, definitions=[]):
         if isinstance(item, str):
             answer.append(item)

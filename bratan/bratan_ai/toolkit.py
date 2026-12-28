@@ -50,6 +50,10 @@ CHANGES = {
         "value": {"type": ["number", "string", "null"]},
     }),
 }
+# What an answer at a later moment has to see.
+CAMERAS = {"type": "array", "items": STRING, "maxItems": 4,
+           "description": "The handles of the cameras that you have to look through for that "
+           "answer, else []. You get a new frame from each at that moment: request none now."}
 # What a speaker says while a lookup runs (Tool.aside).
 ASIDE = {**NULL_STRING, "description": "In a voice conversation, what you say while the search "
          "runs: three to six words in the user's language that name what you are looking up. "

@@ -165,13 +165,13 @@ steps change devices, tell you something, answer a request or make a further pro
 **Reminders** page lists promises too, each with its **Program**.
 
 - A promise is kept once unless you ask for every time.
-- Devices that change only after a "yes" can't be promised.
+- Devices that change only after a "yes" can't be promised. An answer can use a new camera frame if
+  you clearly allow that when you make the promise.
 - A phone counts as gone after three minutes away, and an unavailable device as unchanged until it
   is back, so a lost connection triggers nothing.
-- A phone is often home a few minutes before you are inside. That suits lights better than words
-  on a speaker.
-- After a restart, Bratan catches up with what changed meanwhile, except for events such as a
-  button press. What is over an hour late is only told, not done.
+- A phone is often home minutes before you are, which suits lights better than spoken words.
+- After a restart, Bratan catches up, except with events such as a button press. What is over an
+  hour late is only told, not done.
 - If something couldn't be done, or a promise came due so often that it now rests for an hour, your
   phone gets a push with a ⚠️.
 

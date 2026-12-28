@@ -20,6 +20,7 @@ from bratan_ai.units import CELSIUS, Units
 from bratan_ai.voice import VoiceConversation
 from bratan_ai.web import create_app
 from test_app import HTTP
+from test_consent import verdicts
 from test_mcp import Response, Session
 from test_voice import browser, spoken_turn
 
@@ -155,15 +156,7 @@ class Judge:
         self.plans.append(data["plan"])
         if self.during_check:
             self.during_check()
-        yield model_call(
-            "record_consent",
-            {
-                "approved": self.allow,
-                "plan_hash": data["plan_hash"],
-                "reason": "Fixture",
-                "quotes": [data["current_user_message"]],
-            },
-        )
+        yield model_call("record_consent", verdicts(data, self.allow))
 
 
 def tools_for(home, tmp_path, request="Перенеси глазок в зал", judge=None, **options):

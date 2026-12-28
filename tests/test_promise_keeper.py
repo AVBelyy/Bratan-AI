@@ -6,9 +6,11 @@ import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
-from bratan_ai import promise_keeper, promises
+from bratan_ai import promise_keeper, promises, prompts
+from bratan_ai.consent import ConsentEvaluator
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.promise_keeper import DAY, HOUR, PromiseKeeper, leaves_place
@@ -37,6 +39,7 @@ from promise_home import (
     translated,
     when,
 )
+from test_consent import Judge
 
 DOOR, WINDOW = "binary_sensor.example_door", "binary_sensor.example_window"
 LAMP, PLUG, OVEN = "light.example_lamp", "switch.example_plug", "sensor.example_oven"
@@ -105,10 +108,11 @@ class World:
         self.keeper.inbox.put_nowait((None, None))  # As when the keeper wakes by itself.
         await self.settle()
 
-    async def promise(self, *steps, user="user-alex", speaker=None, language=None,
+    async def promise(self, *steps, user="user-alex", speaker=None, language=None, judge=None,
                       **fields) -> str:
-        answer = await agent(self.app, user, speaker_entity=speaker, language=language).run(
-            "create_promise", promise(*steps, **fields))
+        tools = agent(self.app, user, speaker_entity=speaker, language=language)
+        tools.consent = judge and ConsentEvaluator(judge, user, "Look for me.")
+        answer = await tools.run("create_promise", promise(*steps, **fields))
         assert answer["status"] == "scheduled", answer
         if self.keeper is not None:
             await self.settle()
@@ -1367,6 +1371,54 @@ def test_a_request_is_answered_at_its_moment(world, answers, said):
         assert all(traces) and [trace[-1]["label"] == "Request error" for trace in traces] == [
             isinstance(answer, AppError) for answer in answers]
         assert model.payers == [(thread, turn["id"]) for turn in turns]
+
+    keeps(scenario())
+
+
+@pytest.mark.parametrize(("approved", "power", "seen"), [
+    ({"capture_frame"}, "on", True), (True, "off", True), ({"capture_frame"}, "off", False),
+])
+@pytest.mark.parametrize("nested", [False, True])
+def test_an_answer_comes_with_the_frames_that_the_user_allowed(
+        world, approved, power, seen, nested):
+    """The user settled it when they made the promise: nobody and nothing decides it now."""
+    async def scenario():
+        w = world()
+        switch_, porch = "switch.example_power", "camera.example_porch"
+        for entity in (device(switch_), device(porch, "idle", camera_power=switch_),
+                       device("camera.example_yard", "idle")):
+            w.home.entities[entity.id] = entity
+        w.home.snapshot = AsyncMock(return_value=(b"fixture", "image/png"))
+        w.app.provider = model = Model("The cat is in.")
+        thread, judge = w.app.journal.create("user-alex")["id"], Judge(approved=approved)
+        step = ask("Is the cat in?", cameras=[handle(porch), handle("camera.example_yard")])
+        gone = {"camera": "One that is no longer there",
+                "error": "Choose an exact discovered entity handle."}
+        async with w.running():
+            if nested:
+                step = {"tool": "create_promise", "arguments": promise(step, at=after(1))}
+            kept = await w.promise(step, at=after(1), judge=judge)
+            w.book.save(kept, thread_id=thread)
+            w.home.show(switch_, power)
+            if nested:
+                await w.later(61)
+            if not seen:
+                del w.home.entities["camera.example_yard"]
+            await w.later(61)
+            assert w.said == [("The cat is in.", ALEX_ID)]
+        [(items, *_)] = model.requests  # The frames are there from the start.
+        [*_, frames] = items
+        note, *images = frames["content"]
+        assert [image["type"] for image in images] == ["input_image"] * 2 * seen
+        assert json.loads(note["text"].removeprefix(prompts.LOOKED)) == [
+            {"camera": "Porch", "frame": "attached"}, {"camera": "Yard", "frame": "attached"},
+        ] if seen else [
+            {"camera": "Porch", "error": "It is off, and the user did not allow switching it on."},
+            gone]
+        assert w.home.changes == [(switch_, "on")] * (power == "off" and seen)
+        assert len(judge.inputs) == 1
+        [turn] = w.app.journal.page(thread, "user-alex")["turns"]
+        assert turn["user_text"] == "Is the cat in?"
 
     keeps(scenario())
 

@@ -94,7 +94,7 @@ class VoiceConversation:
         self.speaker_entity = speaker_entity
         self.pending_review_id = None
         self.pending_review_text = ""
-        self.pending_setup = None
+        self.pending_setup = self.last_turn = None
         self.history = deque(maxlen=100)
         self.history_results = {}
         self.history_evidence = deque(maxlen=2)
@@ -146,7 +146,7 @@ class VoiceConversation:
             promises=getattr(self.app, "promises", None),
             language=getattr(text, "language", None),  # Only a Transcript may have one.
         )
-        tools.pending_setup = self.pending_setup
+        tools.pending_setup, tools.last_turn = self.pending_setup, self.last_turn
         tools.write_gate = turn.gate
         if not turn.saved and self.pending_review_id:
             tools.pending_review = self.app.journal.pending_receipt(
@@ -282,6 +282,7 @@ class VoiceConversation:
         # A setup proposal never escapes this voice session or survives an interrupted
         # response. It is valid only on the next confirmed utterance.
         self.pending_setup = tools.next_setup_confirmation if tools and turn.complete else None
+        self.last_turn = (tools.observations, turn.text) if tools else None
         if tools and tools.proposal is not None and turn.complete:
             try:
                 review = self.app.journal.add_review(tools.proposal, turn.turn_id)

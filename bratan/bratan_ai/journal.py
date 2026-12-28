@@ -34,6 +34,18 @@ def review_details(payload):
     return {"name": payload["name"]}
 
 
+def refused_plan(observations, words) -> dict | None:
+    """The plan that a turn's last consent check did not approve, if that was just now, and what
+    the user had said: a short yes can be their answer to that, as to a card."""
+    since = (datetime.now(UTC) - timedelta(seconds=90)).isoformat()
+    for item in reversed(observations):
+        if item["source"] == "consent_check":
+            check = item["data"]
+            return None if check["result"]["approved"] or item["created"] < since else {
+                "plan": check["arguments"]["plan"], "previous_user_request": words}
+    return None
+
+
 class Journal:
     def __init__(self, store):
         self.store = store
@@ -275,6 +287,18 @@ class Journal:
                 AND t.id=(SELECT MAX(id) FROM turn WHERE thread_id=? AND status!='running')
                 ORDER BY r.rowid DESC LIMIT 2""", (thread_id, user, utcnow(), thread_id)).fetchall()
         return dict(rows[0]) if len(rows) == 1 else None
+
+    def refused_plan(self, thread_id, user) -> dict | None:
+        """That of the latest turn of a conversation."""
+        with self.store.connect() as db:
+            self.access(db, thread_id, user, active=True)
+            row = db.execute("""SELECT o.source, o.created, o.payload, t.user_text
+                FROM turn_observation o JOIN turn t ON t.id=o.turn_id
+                WHERE o.source='consent_check' AND t.id=(
+                    SELECT MAX(id) FROM turn WHERE thread_id=? AND status!='running')
+                ORDER BY o.id DESC LIMIT 1""", (thread_id,)).fetchone()
+        return row and refused_plan(
+            [dict(row) | {"data": json.loads(row["payload"])}], row["user_text"])
 
     def pending_receipt(self, key, user):
         """Read an exact session-held receipt; never search across unsaved voice sessions."""

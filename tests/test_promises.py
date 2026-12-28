@@ -11,11 +11,13 @@ from zoneinfo import ZoneInfo
 import pytest
 from bratan_ai import schema
 from bratan_ai.assistant import reply
+from bratan_ai.consent import ConsentEvaluator
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.promises import MAX_PROMISES, lasting_seconds, next_time
 from bratan_ai.provider import ModelResult
 from bratan_ai.store import SPENDING, SpendingTab, Store
+from bratan_ai.voice import VoiceConversation
 from bratan_ai.web import SUPERVISOR_PEER, create_app
 from promise_home import (
     ALEX,
@@ -37,11 +39,14 @@ from promise_home import (
     when,
 )
 from test_app import HTTP
+from test_consent import Judge
 from test_migrations import earlier
+from test_voice import browser, spoken_turn
 
 DOOR, LAMP, OVEN = "binary_sensor.example_door", "light.example_lamp", "sensor.example_oven"
 DESK, HALL, BARE = "light.example_desk", "light.example_hall", "light.example_bare"
 PLUG, BELL = "switch.example_plug", "event.example_bell"
+PORCH, YARD, POWER = "camera.example_porch", "camera.example_yard", "switch.example_power"
 EVERY_DAY = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
@@ -391,6 +396,194 @@ def test_home_changes_that_need_a_person_cannot_be_promised(tmp_path):
     assert answer["status"] == "blocked" and "Nothing was created" in answer["note"]
 
 
+def with_cameras(tmp_path):
+    """The app's parts in a home with two cameras, one of them with a switch."""
+    place = home()
+    for entity in (device(PORCH, "idle", area="Porch", camera_power=POWER), device(POWER),
+                   device(YARD, "idle", area="Yard")):
+        place.entities[entity.id] = entity
+    return books(tmp_path, place)
+
+
+def looker(app, judge, words="Look for me.", **options):
+    """The agent in a turn whose message the consent check judges."""
+    tools = agent(app, request_text=words, **options)
+    tools.consent = ConsentEvaluator(judge, tools.user, words)
+    return tools
+
+
+def look(*cameras) -> dict:
+    return ask("What do you see?", cameras=[handle(camera) for camera in cameras])
+
+
+@pytest.mark.parametrize(("approved", "power", "switched_on", "actions"), [
+    (True, "allow", {"may_be_switched_on": True}, 3),
+    ({"capture_frame"}, "consent", {"may_be_switched_on": False}, 3),
+    (True, "confirm", {}, 2), (True, "block", {}, 2),  # It will not be switched on then.
+])
+def test_the_user_allows_a_look_when_a_promise_is_made(
+        tmp_path, approved, power, switched_on, actions):
+    async def scenario():
+        app, judge = with_cameras(tmp_path), Judge(approved=approved)
+        app.store.save_control_permission("switch", "", power)
+        tools = looker(app, judge)
+        made = (await tools.run("create_promise", promise(look(PORCH, YARD), at=after(5))))[
+            "promise"]
+        [step], [shown] = json.loads(app.promises.get(made["id"])["plan"])["do"], made["do"]
+        assert step["arguments"]["cameras"] == [handle(PORCH), handle(YARD)]
+        assert shown["cameras"] == [
+            {"handle": handle(PORCH), "name": "Porch", "room": "Porch", "allowed": True,
+             **({"power": "off", **switched_on} if switched_on else {})},
+            {"handle": handle(YARD), "name": "Yard", "room": "Yard", "allowed": True}]
+        assert json.loads(app.promises.get(made["id"])["plan"])["looks"] == {
+            handle(PORCH): switched_on.get("may_be_switched_on", False), handle(YARD): False}
+        assert ("note" in shown) == (switched_on.get("may_be_switched_on") is False)
+        [asked] = judge.inputs
+        assert len(asked["plan"]["actions"]) == actions
+        assert tools.observations[0]["source"] == "consent_check"
+        # What was allowed counts further: in this turn, for a promise that takes the place of
+        # this one, and for one that a promise makes when nobody is there.
+        kim = await agent(app, "user-kim").run("create_promise", promise(
+            look(PORCH), at=after(5), replaces=made["id"]))
+        assert kim["status"] == "needs_permission"  # It is for the one who allowed it.
+        for again, fields in ((tools, {}), (agent(app), {"replaces": made["id"]}),
+                              (agent(app, unattended=True, looks=tools.looks), {})):
+            again.available = lambda: {"create_promise"}
+            answer = await again.run("create_promise", promise(
+                {"tool": "create_promise", "arguments": promise(look(PORCH), at=after(1))},
+                at=after(5), **fields))
+            plan = json.loads(app.promises.get(answer["promise"]["id"])["plan"])
+            assert plan["looks"].keys() == {handle(PORCH), handle(YARD)}
+        assert len(judge.inputs) == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("judge", [Judge(approved=False), Judge(fail=True), None])
+def test_without_a_clear_permission_the_agent_has_to_ask(tmp_path, judge):
+    async def scenario():
+        app = with_cameras(tmp_path)
+        tools = agent(app) if judge is None else looker(app, judge)
+        for camera, question in ((YARD, "Ask whether you may."),
+                                 (PORCH, "whether you may switch them on if they are off then.")):
+            answer = await tools.run("create_promise", promise(look(camera), at=after(5)))
+            assert answer["status"] == "needs_permission" and not answer["cameras"][0]["allowed"]
+            assert answer["note"].startswith("Nothing was created. ")
+            assert answer["note"].endswith(question) and not app.promises.waiting()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("camera", "seconds", "refused", "known"), [
+    (PORCH, 80, True, True), (PORCH, 100, True, False), (YARD, 0, True, False),
+    (PORCH, 0, False, False),
+])
+def test_a_yes_answers_only_the_question_just_asked(tmp_path, camera, seconds, refused, known):
+    async def scenario():
+        app = with_cameras(tmp_path)
+        thread, words = app.journal.create("user-alex")["id"], "Is the cat in every morning?"
+        tools = looker(app, Judge(approved=not refused), words, journal=app.journal,
+                       thread_id=thread)
+        turn, _ = app.journal.start(thread, "user-alex", "text", words, "one")
+        await tools.run("create_promise", promise(look(PORCH), at=after(5)))
+        app.journal.finish(turn, "May I look?", completed=True, observations=tools.observations)
+        with app.store.connect() as db:
+            db.execute("UPDATE turn_observation SET created=?", (
+                (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat(),))
+        judge = Judge()
+        tools = looker(app, judge, "Yes", journal=app.journal, thread_id=thread)
+        await tools.run("create_promise", promise(look(camera), at=after(5)))
+        [asked] = judge.inputs
+        assert asked["pending"] == ({"plan": asked["plan"], "previous_user_request": words}
+                                    if known else None)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("later", [True, False])
+def test_switching_the_camera_on_can_be_allowed_afterwards(tmp_path, later):
+    async def scenario():
+        app, judge = with_cameras(tmp_path), Judge()
+        first = looker(app, Judge(approved={"capture_frame"}))
+        made = await first.run("create_promise", promise(look(PORCH), at=after(5)))
+        if not later:  # What was asked about last is a frame now.
+            await first.run("request_camera", {"handle": handle(PORCH)})
+        tools = looker(app, judge, "Yes, switch it on.")
+        tools.last_turn = first.observations, "Look for me."
+        [shown] = (await tools.run("create_promise", promise(
+            look(PORCH), at=after(5), replaces=made["promise"]["id"])))["promise"]["do"]
+        assert shown["cameras"][0]["may_be_switched_on"] and "note" not in shown
+        [asked] = judge.inputs
+        assert [action["operation"] for action in asked["plan"]["actions"]] == ["home_control"]
+        assert asked["pending"] == ({"plan": asked["plan"], "previous_user_request":
+                                     "Look for me."} if later else None)
+        [kept] = app.promises.waiting()
+        assert json.loads(kept["plan"])["looks"] == {handle(PORCH): True}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_a_spoken_yes_allows_the_look_that_was_asked_about(tmp_path, saved):
+    class Speaker(Judge):
+        async def stream(self, items, allowed, **kwargs):
+            if allowed == {"record_consent"}:
+                async for event in super().stream(items, allowed, **kwargs):
+                    yield event
+            elif items[-1].get("type") == "function_call_output" or "Hello" in str(items[-1]):
+                yield "May I look?"
+                yield ModelResult([])
+            else:
+                yield ModelResult([{
+                    "type": "function_call", "name": "create_promise", "call_id": "one",
+                    "arguments": json.dumps(promise(look(PORCH), at=after(5)))}])
+
+    async def scenario():
+        app, model = with_cameras(tmp_path), Speaker()
+        app.provider, app.options = model, SimpleNamespace(answer_timeout_seconds=10)
+        thread = app.journal.create("user-alex")["id"] if saved else None
+        session = VoiceConversation(browser(), app, "user-alex", thread_id=thread)
+        for words, waiting in (
+                ("Hello", 0), ("Is the cat in every morning?", 0), ("Yes", 1), ("Yes", 2)):
+            model.approved = words == "Yes"
+            await spoken_turn(session, words)
+            assert len(app.promises.waiting()) == waiting
+        assert [asked["pending"] and asked["pending"]["previous_user_request"]
+                for asked in model.inputs] == [None, "Is the cat in every morning?", None]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("cameras", "mode", "problem"), [
+    ([PORCH], "confirm", "Porch shows a frame only after a confirmation"),
+    ([PORCH], "block", "Camera captures are blocked"), ([LAMP], "consent", "Choose a camera"),
+    (["camera.example_none"], "consent", "Choose an exact discovered entity"),
+    ([PORCH] * 5, "consent", "Choose at most 4 cameras"),
+])
+def test_a_camera_that_cannot_be_used_then_is_refused_at_once(tmp_path, cameras, mode, problem):
+    async def scenario():
+        app, judge = with_cameras(tmp_path), Judge()
+        app.store.save_control_permission("camera", "", mode)
+        with pytest.raises(AppError, match=problem):
+            await looker(app, judge).run("create_promise", promise(look(*cameras), at=after(5)))
+        assert judge.inputs == []
+
+    asyncio.run(scenario())
+
+
+def test_a_reminder_can_look_through_a_camera(tmp_path):
+    async def scenario():
+        app = with_cameras(tmp_path)
+        made = await looker(app, Judge()).run("create_reminder", {
+            "text": "What is on the porch?", "when": after(5), "weekdays": None, "answer": False,
+            "cameras": [handle(PORCH)], "person": None, "delivery": "push", "room": None,
+            "urgency": "normal", "icon": None, "spoken": None})
+        [step] = json.loads(app.promises.get(made["promise"]["id"])["plan"])["do"]
+        assert (step["tool"], step["arguments"]["cameras"]) == ("ask", [handle(PORCH)])
+
+    asyncio.run(scenario())
+
+
 def test_a_tool_that_is_off_cannot_be_promised(tmp_path):
     async def scenario():
         app = books(tmp_path, home())
@@ -580,7 +773,7 @@ def test_the_dashboard_shows_promises_and_cancels_them(tmp_path):
                 assert weekly["program"]["do"][0]["arguments"]["changes"][0]["targets"] == [
                     'Büro "Lampe"']
                 assert door["program"]["condition"]["entity_id"] == "Door"
-                assert "lasting" not in door["program"] and "zone" not in door["program"]
+                assert not {"lasting", "zone", "language", "looks"} & door["program"].keys()
                 assert await request(app, "/api/reminders", {
                     "id": ids[1], "operation": "cancel"}) == (204, None)
                 assert (await request(app, "/api/reminders", {

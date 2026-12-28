@@ -408,7 +408,7 @@ test("saved traces stay through a redraw, and only a turn that goes on is read a
   const responses = {
     "api/threads": [thread],
     "api/threads/a": { thread, reviews: [], turns: [
-      { ...turn, id: 1, debug_events: 1 }, { ...turn, id: 2, debug_events: 0 },
+      { ...turn, id: 1, debug_events: 1 }, { ...turn, id: 2, debug_events: 0, channel: "promise" },
       { ...turn, id: 3, debug_events: 1, response: "", status: "running" },
     ] },
     "api/threads/a/trace/1": events, "api/threads/a/trace/3": events,
@@ -439,6 +439,9 @@ test("saved traces stay through a redraw, and only a turn that goes on is read a
     .map((item) => item.querySelector(".trace-line").textContent.split("←")[0]).join(", ") || slot.textContent);
 
   assert.deepEqual(await run('openThread("a")'), [], "traces are read only when they are shown");
+  assert.deepEqual(get("messages").querySelectorAll(".user").map((asked) =>
+    [asked.attributes["aria-label"], asked.querySelector(".message-time").textContent.split(" · ").length]),
+  [["You", 1], ["Promise", 2], ["You", 1]], "the user did not write what a promise asks");
   await run("refreshVisibleHistory()");
   assert.deepEqual(requests, ["api/threads", "api/threads/a"], "the reply of a running turn is still to come");
   assert.deepEqual(await run('el("debug").dispatch("click")'), ["1", "3"]);

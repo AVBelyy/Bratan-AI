@@ -243,6 +243,8 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                                 set()):
                     async for _ in provider.stream([], allowed, definitions=TOOLS):
                         pass
+                async for _ in provider.stream([], definitions=TOOLS, forced="read_home"):
+                    pass
             self.assertTrue(all(body["tools"] == TOOLS for body in sent))
             self.assertEqual([body["tool_choice"] for body in sent[:2]], ["auto", "auto"])
             self.assertEqual(sent[2]["tool_choice"], {
@@ -250,4 +252,5 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 "tools": [{"type": "function", "name": "read_home"}],
             })
             self.assertEqual(sent[3]["tool_choice"], "none")
+            self.assertEqual(sent[4]["tool_choice"], {"type": "function", "name": "read_home"})
 

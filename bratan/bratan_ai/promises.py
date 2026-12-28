@@ -35,7 +35,7 @@ from .reminders import (
 )
 from .settings import URGENCIES
 from .store import SPENDING
-from .toolkit import CHANGES, NULL_STRING, STRING, Tool, enum, function, object_schema
+from .toolkit import CAMERAS, CHANGES, NULL_STRING, STRING, Tool, enum, function, object_schema
 
 LONGEST_WAIT = 7 * 86400  # Of a condition that has to last.
 MAX_PROMISES = 100
@@ -55,7 +55,9 @@ def step(tool: str, description: str, arguments: dict) -> dict:
             "description": description}
 
 
-RECIPIENT = {"person": NULL_STRING, "delivery": enum(*DELIVERIES), "room": NULL_STRING}
+RECIPIENT = {"person": {**NULL_STRING, "description": "Null for the requester, else the household "
+                        "member's name."},
+             "delivery": enum(*DELIVERIES), "room": NULL_STRING}
 PROMISE_TOOLS = (
     Tool(
         function(
@@ -122,7 +124,7 @@ PROMISE_TOOLS = (
                              "answer at that moment and deliver like tell: for what needs "
                              "information from then, such as the weather. It changes nothing at "
                              "home.",
-                             object_schema({"request": STRING, **RECIPIENT})),
+                             object_schema({"request": STRING, "cameras": CAMERAS, **RECIPIENT})),
                         step("create_promise", "A further promise, made at that moment, such as "
                              "to turn a device off again later.", {"$ref": "#"}),
                     ]},
@@ -217,6 +219,8 @@ class Promises:
         if not isinstance(steps, list) or not 1 <= len(steps) <= 8:
             raise AppError("Give 1–8 steps in do.")
         plan |= {"do": [], "language": tools.language}  # That of what it will have to answer.
+        if old and old["owner"] == tools.user:  # What they allowed for that one counts for this.
+            tools.looks = json.loads(old["plan"]).get("looks", {}) | tools.looks
         for item in steps:
             kept, shown, answer = await self.step(
                 item, tools, home, depth, start=promise["due"] and (
@@ -225,6 +229,8 @@ class Promises:
                 return answer
             plan["do"].append(kept)
             done.append(shown)
+        if tools.looks:
+            plan["looks"] = tools.looks
         result = {"does": " ".join(summary.split()), **promise.pop("shown"), "do": done}
         if depth:
             return {"status": "scheduled", "promise": result}
@@ -390,16 +396,34 @@ class Promises:
             addressee["spoken"] = addressee["spoken"] or words
         where = ({"speaker_room": addressee["room"]} if addressee["speaker"]
                  else {"push_to": phones})
-        return {"tool": tool, "arguments": {name: words, "to": addressee}}, {
-            "text" if tool == "tell" else "your_answer_to": words, **where}, None
+        kept, shown = {name: words, "to": addressee}, {
+            "text" if tool == "tell" else "your_answer_to": words, **where}
+        if tool == "ask" and arguments.get("cameras"):
+            shown["cameras"] = cameras = await tools.permit_looks(arguments["cameras"])
+            if refused := [camera for camera in cameras if not camera["allowed"]]:
+                question = "whether you may"
+                if any("power" in camera for camera in refused):
+                    question += ", and whether you may switch them on if they are off then"
+                return None, None, {
+                    "status": "needs_permission", "cameras": refused, "note": NOTHING + "The user "
+                    "has not clearly allowed a look through these cameras at that moment. Ask "
+                    f"{question}."}
+            if any(camera.get("power", "on") != "on" and not camera["may_be_switched_on"]
+                   for camera in cameras):
+                shown["note"] = ("A camera is off now, and the user has not allowed you to switch "
+                                 "it on: tell them. If they allow it, send the same again as "
+                                 "create_promise with replaces.")
+            kept["cameras"] = [camera["handle"] for camera in cameras]
+        return {"tool": tool, "arguments": kept}, shown, None
 
     async def remind(self, arguments: dict, tools) -> dict:
         """A reminder that repeats, or that needs an answer from then: a promise."""
         text = arguments.get("text")
+        answers = arguments.get("answer") or arguments.get("cameras")
         return await self.create({
             "summary": text[:MAX_SUMMARY] if isinstance(text, str) else None,
             "at": arguments.get("when"), "weekdays": arguments.get("weekdays"),
-            "do": [{"tool": "ask" if arguments.get("answer") else "tell",
+            "do": [{"tool": "ask" if answers else "tell",
                     "arguments": {**arguments, "request": text}}],
         }, tools)
 
@@ -502,7 +526,7 @@ class Promises:
                     "last": local(row["last"]),
                     "outcome": json.loads(row["outcome"]) if row["outcome"] else None,
                     "program": {key: value for key, value in plan.items()
-                                if value is not None and key not in ("zone", "language")}}
+                                if value is not None and key not in ("zone", "language", "looks")}}
 
         return {"waiting": [item(row) for row in self.waiting()],
                 "recent": [item(row) for row in self.recent(timedelta(days=7), 50)

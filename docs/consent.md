@@ -11,14 +11,14 @@ Some actions run only when the message that asks for them clearly consents:
 
 A separate model call checks your current message against the exact plan, for text and voice
 alike. When you answer a waiting confirmation card, it also sees that card's plan and request, and
-for "here" it gets the speaker's room. It sees no memories, tool results or earlier conversation.
+for "here" it gets the speaker's room. Your memories only tell it what your words mean, such as
+which camera "the camera" is. It sees no tool results or earlier conversation.
 A direct request counts as consent; a question, a hypothetical, a quotation, a refusal or a
 partial approval doesn't.
 
-The check must quote your message word for word. Bratan verifies the quotes and the plan's hash,
-then issues a single-use grant for you and this exact plan, valid for 90 seconds. Just before the
-plan runs, Bratan checks again that its devices and permissions haven't changed. The consent
-evidence is saved with the conversation.
+The check must quote your message. Bratan verifies the quotes and the plan's hash, then issues a
+single-use grant for you and this exact plan, valid for 90 seconds. Just before the plan runs, it
+checks the devices and permissions again. The consent evidence is saved with the conversation.
 
 If the check is unsure, fails or takes more than 12 seconds, a device or camera change gets a
 confirmation card instead, and a setup change isn't made. The check is one more model call,
@@ -27,8 +27,8 @@ what it approved, not that it understood you.
 
 ## Short replies
 
-"Yes, go ahead" can approve only the single confirmation card from your previous turn in the same
-chat, within its 90 seconds. Earlier requests never count as new consent.
+"Yes, go ahead" can approve only the single confirmation card, or the look that a promise needs,
+from your previous turn in the same chat, within 90 seconds. Earlier requests never count.
 
 On a speaker, Bratan first says the exact setup change and asks you to confirm it. Your next
 words in the same conversation must approve that same change within 90 seconds; anything else
@@ -37,11 +37,11 @@ drops it. This checks consent, not who is speaking.
 ## Cameras
 
 Looking through a camera and switching it on are separate actions, each with its own permission.
-A clear request for a new frame allows sending one frame to OpenAI.
+A clear request for a new frame allows sending one frame to OpenAI. A promise settles both when
+you make it: if you haven't clearly allowed the look, Bratan asks and promises nothing yet.
 
 To choose a camera's power switch, expand the camera in **Devices → Inventory** and set **Camera
-power control**. Any single switch that can turn on works, including a template switch. Without
-one, Bratan only uses a switch on the camera's own device. If the switch becomes unavailable or
-changes, the capture fails safely.
+power control** to any single switch. Without one, Bratan only uses a switch on the camera's own
+device. If the switch becomes unavailable or changes, the capture fails safely.
 
 `tests/test_live_model.py` tests the check on the real model, with synthetic plans only.

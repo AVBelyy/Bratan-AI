@@ -754,7 +754,7 @@ def test_round_timings_reach_the_trace_even_after_a_maps_lookup():
     class Tools:
         entities = []
         has_maps_result = True
-        attachments = []
+        attachments, attachment_note = [], None
         debug_frames = []
         home = type("Home", (), {"mcp": None})()
 

@@ -608,11 +608,11 @@ class PromiseKeeper:
     def tools(self, promise: dict, **options) -> HomeTools:
         """The agent's tools for the one who made the promise. When it answers a request then, it
         has only those that change nothing: what is changed was checked when it was promised."""
-        app, origin = self.app, promise["origin"]
+        app, origin, plan = self.app, promise["origin"], json.loads(promise["plan"])
         return HomeTools(app.home, app.store, promise["owner"], allow_memory=False,
                          speaker_entity=None if origin == "chat" else origin, unattended=True,
                          history_worker=app.history_worker, knowledge=app.knowledge,
-                         language=json.loads(promise["plan"]).get("language"), **options)
+                         language=plan.get("language"), looks=plan.get("looks", {}), **options)
 
     async def control_home(self, arguments: dict, promise: dict, moment: datetime) -> dict | None:
         """Change the devices, and try those that did not take it a few more times. Returns what
@@ -673,8 +673,7 @@ class PromiseKeeper:
         async for _ in self.attempts(promise, self.ASK_TRIES):
             tools = self.tools(promise, request_text=arguments["request"])
             try:
-                answer = speech_text(await self.answer(
-                    tools, promise, arguments["request"], arguments["to"])).strip()
+                answer = speech_text(await self.answer(tools, promise, arguments)).strip()
             except (AppError, TimeoutError) as error:
                 LOGGER.info("promise id=%s answer failed error=%s", promise["id"],
                             type(error).__name__)
@@ -685,8 +684,9 @@ class PromiseKeeper:
             return None
         return {"reason": "no_answer"}
 
-    async def answer(self, tools: HomeTools, promise: dict, request: str, to: dict) -> str:
+    async def answer(self, tools: HomeTools, promise: dict, arguments: dict) -> str:
         """The agent's answer, as a turn of the conversation that the promise was made in."""
+        request, to = arguments["request"], arguments["to"]
         journal, thread_id, turn_id = self.app.journal, promise["thread_id"], None
         note = prompts.PROMISED + (prompts.PROMISED_SPEECH if to["speaker"]
                                    else prompts.PROMISED_PUSH)
@@ -698,6 +698,7 @@ class PromiseKeeper:
                                                uuid4().hex)
             try:
                 async with charged_to(self.tab(promise, turn_id)):
+                    await tools.look(arguments.get("cameras", ()))
                     async for event, value in reply(self.app.provider, tools, [
                             {"role": "user", "content": request},
                             {"role": "developer", "content": note}], debug=turn_id is not None):

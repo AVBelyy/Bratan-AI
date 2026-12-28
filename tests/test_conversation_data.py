@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from bratan_ai import prompts
 from bratan_ai.assistant import HomeTools, Proposal, entity_handle, reply
 from bratan_ai.context import catalog_context
 from bratan_ai.discovery import DiscoveryProfile
@@ -124,6 +125,7 @@ def test_camera_follow_up_gets_same_image_after_restart_without_new_capture(tmp_
 
         class CameraModel:
             async def stream(self, context, allowed, *, debug, definitions=None):
+                assert context[-1] == {"role": "developer", "content": prompts.FRAME}
                 yield "An animal is on the rug."
                 yield ModelResult([])
 

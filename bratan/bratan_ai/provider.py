@@ -434,7 +434,9 @@ class OpenAIProvider:
         definitions: list[dict],
         debug=False,
         system_prompt: str | None = None,
+        forced: str | None = None,
     ):
+        """The model's answer, which is one call of the `forced` tool if there is one."""
         settings = self.store.settings()
         model = settings["model"]
         key = self.store.require_key()
@@ -445,7 +447,8 @@ class OpenAIProvider:
             # Enabled tools start the cached prefix; between settings changes the list
             # stays stable, while tool_choice says which tools this round may call.
             "tools": definitions,
-            "tool_choice": tool_choice(definitions, allowed),
+            "tool_choice": {"type": "function", "name": forced} if forced else tool_choice(
+                definitions, allowed),
             "parallel_tool_calls": settings["parallel_tools"],
             # Reasoning counts toward it too (Settings → Models → Reply limit).
             "max_output_tokens": settings["max_output_tokens"],

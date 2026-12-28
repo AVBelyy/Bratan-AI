@@ -478,6 +478,7 @@ def test_google_does_not_answer_for_a_promise(tmp_path, google, unattended):
     tools = home_tools(store, unattended=unattended)
     tools.google = Luna(store).google
     assert ("google_answer" in tools.allowed()) == (not unattended)
+    assert "google_answer" in {tool["name"] for tool in tools.definitions()}
 
 
 @pytest.mark.parametrize("earlier", ["a change", "a web result", "a Maps result", "an attempt"])

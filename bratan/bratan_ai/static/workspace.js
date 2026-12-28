@@ -174,7 +174,11 @@ function renderThread() {
   el("thread-archive").hidden = !thread || threadArchived;
   el("empty").textContent = !thread && viewingTrash ? "Trash is empty." : "Ask about your home.";
   for (const turn of threadData?.turns ?? []) {
-    addMessage("user", turn.user_text, turn.created, turn.channel === "promise" ? "Promise · " : "");
+    const asked = addMessage("user", turn.user_text, turn.created).container;
+    if (turn.channel === "promise") {  // Братан wrote it, for this moment.
+      asked.setAttribute("aria-label", "Promise");
+      asked.querySelector(".message-time").prepend("Promise · ");
+    }
     el("messages").append(traceSlot(turn));
     if (turn.response) {
       if (turn.response_sent_at) addMessage("assistant", turn.response, turn.response_sent_at);

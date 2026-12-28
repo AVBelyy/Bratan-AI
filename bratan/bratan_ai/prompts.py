@@ -137,5 +137,9 @@ PROMISED = (
 )
 PROMISED_PUSH = "for a notification on their phone."
 PROMISED_SPEECH = "for a home speaker to say."
+LOOKED = ("New frames, taken just now for this request as the user had allowed, in this order. Say "
+          "what you could not see: ")
 MESSAGE_LANGUAGE = "Language of the user's latest message: "
 PENDING_REVIEW = "Pending review data, not new permission: "
+FRAME = ("The user confirmed this camera frame. Answer only what their message asks about it: the "
+         "rest of the message has been dealt with already.")

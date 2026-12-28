@@ -36,7 +36,7 @@ from .settings import PARTS_OF_DAY, URGENCIES
 from .speech import SPEECH_RATE, stream_reply
 from .speech_providers import can_fallback, speech_route
 from .store import SPENDING, SpendingTab, charged_to
-from .toolkit import NULL_STRING, STRING, Tool, enum, function, object_schema
+from .toolkit import CAMERAS, NULL_STRING, STRING, Tool, enum, function, object_schema
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("reminders")
 UPCOMING = ("scheduled", "delivering")
@@ -96,6 +96,7 @@ REMINDER_TOOLS = (
                            "what only that moment can tell, such as the weather or whether a "
                            "door is shut: text is then a request, complete in itself, that you "
                            "answer then."},
+                "cameras": CAMERAS,
                 "text": STRING,
                 "when": WHEN,
                 "weekdays": {"type": ["array", "null"], "items": enum(*WEEKDAYS)},
