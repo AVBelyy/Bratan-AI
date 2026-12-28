@@ -85,8 +85,8 @@ edits the system prompt and turns tools on or off.
 ## Web search
 
 When its home tools can't answer, Bratan searches the web through OpenAI, once per turn. After
-that, the turn can't change anything. The agent is told to keep private details out of searches
-unless you ask it to share some: an instruction, not a filter.
+that, the turn can't change anything. By voice, a search can go out in a pause, before you finish.
+The agent is told to keep private details out unless you ask for it: an instruction, not a filter.
 
 With [Google Maps](google-maps.md) set up, places and weather come from there instead.
 

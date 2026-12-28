@@ -63,6 +63,20 @@ def test_tools_keep_one_order_and_names():
         name for name, tool in REGISTRY.items() if not tool.on}
 
 
+@pytest.mark.parametrize("name", REGISTRY)
+def test_only_a_tool_that_changes_something_waits_for_the_end_of_a_spoken_request(tmp_path, name):
+    async def scenario():
+        tools, waits = HomeTools(Home(), Store(tmp_path), "reader"), name in WRITE_TOOLS
+        tools._run, tools.write_gate = AsyncMock(return_value={"status": "ok"}), asyncio.Event()
+        running = asyncio.create_task(tools.run(name, {}))
+        await asyncio.sleep(0)
+        assert running.done() is not waits and tools._run.await_count == (not waits)
+        tools.write_gate.set()
+        assert await running == {"status": "ok"}
+
+    asyncio.run(scenario())
+
+
 def test_the_log_names_each_tool_with_its_devices_and_time_but_not_its_content(tmp_path, caplog):
     lamps = [Entity(entity, entity[-1], "Secret lamp", "off", area="Attic",
                     actions=(("on", "turn_on"), ("off", "turn_off")))

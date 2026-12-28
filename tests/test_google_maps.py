@@ -194,7 +194,7 @@ def test_weather_uses_destination_local_date_and_reuses_current_lookup(monkeypat
     asyncio.run(scenario())
 
 
-def test_maps_availability_privacy_voice_gate_and_no_observations(tmp_path, monkeypatch):
+def test_maps_availability_privacy_and_no_observations(tmp_path, monkeypatch):
     async def scenario():
         store, home = Store(tmp_path), DemoHome()
         knowledge = Knowledge(store)
@@ -214,12 +214,7 @@ def test_maps_availability_privacy_voice_gate_and_no_observations(tmp_path, monk
         result = await tools.run("search_places", SEARCH)
         assert result["status"] == "needs_location" and not fixture.requests
         monkeypatch.setattr(tools, "maps_home_location", AsyncMock(return_value=HOME_FIXTURE))
-        tools.write_gate = asyncio.Event()
-        task = asyncio.create_task(tools.run("search_places", SEARCH))
-        await asyncio.sleep(0)
-        assert not task.done() and not fixture.requests
-        tools.write_gate.set()
-        assert (await task)["status"] == "partial"
+        assert (await tools.run("search_places", SEARCH))["status"] == "partial"
         assert not tools.observations and "search_places" not in tools.allowed()
         assert "control_home" not in tools.allowed()
         store.clear_maps_key()

@@ -2,6 +2,7 @@
 model, the log nor the trace may see."""
 
 import asyncio
+import copy
 import json
 import logging
 import threading
@@ -82,8 +83,10 @@ class Google:
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
-        self.steps, self.status_code = ([], reply) if isinstance(reply, int) else (reply, 200)
-        return self
+        response = copy.copy(self)
+        response.steps, response.status_code = (
+            ([], reply) if isinstance(reply, int) else (reply, 200))
+        return response
 
     def __enter__(self):
         return self
@@ -549,23 +552,6 @@ def test_a_local_question_goes_out_with_the_default_place_or_not_at_all(tmp_path
     assert frame["data"]["location"]["city"] == "Lyon"
 
 
-def test_a_question_waits_until_the_voice_request_is_confirmed(tmp_path, google):
-    google.replies = [REPLY]
-
-    async def scenario():
-        tools = home_tools(paid(tmp_path))
-        tools.google, tools.write_gate = GoogleAnswers(tools.store), asyncio.Event()
-        waited = asyncio.Event()
-        tools.on_write_wait = lambda name: waited.set()
-        running = asyncio.create_task(tools.run("google_answer", {"question": QUESTION}))
-        await waited.wait()
-        assert not google.requests
-        tools.write_gate.set()
-        assert await running == {"status": "answered"}
-
-    asyncio.run(scenario())
-
-
 # When it is offered.
 
 class Recorder(OpenAIProvider):
@@ -727,24 +713,73 @@ def test_a_follow_up_goes_to_google_with_its_earlier_answers(tmp_path, google, s
     asyncio.run(scenario())
 
 
-def test_a_speaker_says_what_is_asked_then_googles_words_without_the_links(tmp_path, google):
+def set_up(model, runtime):
+    """Google answers for a home whose model is `model`."""
+    model.google.store = runtime.store
+    runtime.store.replace_speech_key("gemini", KEY)
+    prices(runtime.store)
+    runtime.knowledge.set_tool("google_answer", True)
+
+
+@pytest.mark.parametrize("within", [True, False], ids=["within the pause", "after the pause"])
+def test_a_speaker_says_what_is_asked_until_google_answers(tmp_path, google, within):
     found = threading.Event()
     google.replies = [[found, *REPLY]]
 
     async def scenario():
         model = Luna(None, asks(spoken="Ищу счёт матча."))
         async with spoken_call(tmp_path, Core(), model, asides=True) as call:
-            store = model.google.store = call.runtime.store
-            store.replace_speech_key("gemini", KEY)
-            call.runtime.knowledge.set_tool("google_answer", True)
-            call.socket.speak()
-            await call.socket.event("aside")
-            found.set()
+            set_up(model, call.runtime)
+            call.socket.speak(quiet_blocks=40)
+            await wait_for(lambda: google.requests and call.voices and call.voices[0].closed)
+            if within:
+                found.set()
+                await wait_for(lambda: "".join(call.voices[-1].said) == ANSWER)
+            assert call.socket.kinds() == ["ready", "speech_started"]  # Not a word so far.
+            call.socket.speak(voice_blocks=0)
+            if not within:
+                await call.socket.event("aside")
+                found.set()
             await call.socket.event("audio_end")
+            assert ("aside" in call.socket.kinds()) is not within
             assert call.voices[0].said == ["Ищу счёт матча."] and heard(call.socket) == ANSWER
             assert saved_turn(call.runtime)["response"] == ANSWER + SOURCES
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("begun", [False, True], ids=["no word yet", "its first words"])
+def test_a_request_that_goes_on_is_asked_again_and_the_turn_pays_for_both(
+        tmp_path, google, begun, caplog):
+    """The first question left in a pause that was not the end. Google answers it all the same."""
+    rest = threading.Event()
+    google.replies = [[*REPLY[:begun], rest, *REPLY[begun:]],
+                      [part("Матч завтра."), part(finish="STOP", usage=USAGE)]]
+
+    async def scenario():
+        model = Luna(None, asks(), answer=lambda *_: [asks(question="Когда матч?")])
+        async with spoken_call(tmp_path, Core(), model) as call:
+            set_up(model, call.runtime)
+            call.socket.speak(quiet_blocks=40)
+            await wait_for(lambda: google.requests
+                           and ("agent_first_text" in call.speaker.timeline) is begun)
+            call.socket.speak(voice_blocks=6)
+            await call.socket.event("audio_end")
+            assert heard(call.socket) == "Матч завтра."
+            assert [[turn["parts"][0]["text"] for turn in request.json["contents"]]
+                    for request in google.requests] == [[QUESTION], ["Когда матч?"]]
+            rest.set()
+            await wait_for(lambda: len(settled(call.runtime.store)) == 2)
+            turn = saved_turn(call.runtime)
+            assert turn["response"] == "Матч завтра."
+            assert [(row["turn_id"], row["micro_usd"])
+                    for row in settled(call.runtime.store)] == [(turn["id"], COST)] * 2
+
+    with caplog.at_level(logging.INFO, "uvicorn.error"):
+        asyncio.run(scenario())
+    outcomes = [line.split("outcome=")[1].split()[0]
+                for line in logged(caplog, "agent_tool", name="google_answer")]
+    assert outcomes == ["answered" if begun else "cancelled", "answered"]
 
 
 def test_an_answer_that_nobody_waits_for_is_paid_for_all_the_same(tmp_path, google):

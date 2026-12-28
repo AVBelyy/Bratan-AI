@@ -304,8 +304,8 @@ class HomeTools:
         self.last_turn = None  # Of a voice conversation: its observations and the user's words.
         self.debug_frames = []
         self.attachment_note = None
-        # Speculative voice work sets an unset gate: reads run, while tools that change the
-        # home, Home Assistant setup or memories wait until the user's turn is confirmed.
+        # Speculative voice work sets an unset gate: reads and searches run, while tools that
+        # change the home, its setup or memories wait until the user's turn is confirmed.
         self.write_gate = None
         self.search = None
         self.maps = None
@@ -654,8 +654,7 @@ class HomeTools:
         if self.aside is not None and name in self.allowed() and REGISTRY[name].aside:
             aside = self.aside
             aside.prepare(arguments.get("spoken"))
-        if (name in WRITE_TOOLS | PUBLIC_TOOLS and self.write_gate is not None
-                and not self.write_gate.is_set()):
+        if name in WRITE_TOOLS and self.write_gate is not None and not self.write_gate.is_set():
             if self.on_write_wait:
                 self.on_write_wait(name)
             await self.write_gate.wait()
@@ -670,6 +669,9 @@ class HomeTools:
             ):
                 result = await self.approve_proposal(result)
             outcome = "error" if result.get("error") else diagnostic_token(result.get("status"))
+        except asyncio.CancelledError:
+            outcome = "cancelled"  # The user went on speaking, or the answer's time was up.
+            raise
         finally:
             # The words of a google_answer hold until the answer: web_search may have to find it.
             if aside is not None and (name not in FINAL_TOOLS

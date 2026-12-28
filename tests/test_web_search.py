@@ -140,7 +140,7 @@ def test_search_isolated_costs_thread_and_usage_and_respects_settings(
     asyncio.run(scenario())
 
 
-def test_search_waits_for_voice_commit_without_consent_evaluation(tmp_path):
+def test_a_search_asks_for_no_consent_and_ends_the_changes_of_its_turn(tmp_path):
     async def scenario():
         tools = HomeTools(DemoHome(), Store(tmp_path), "household",
                           request_text="Какая погода в Нью-Йорке?")
@@ -149,15 +149,9 @@ def test_search_waits_for_voice_commit_without_consent_evaluation(tmp_path):
         definition = next(d for d in tools.definitions() if d["name"] == "web_search")
         assert set(definition["parameters"]["properties"]) == set(
             definition["parameters"]["required"]) == {"query", "use_default_location", "spoken"}
-        tools.write_gate = asyncio.Event()
-        task = asyncio.create_task(tools.run("web_search", {
+        assert await tools.run("web_search", {
             "query": "weather in New York", "use_default_location": False,
-        }))
-        await asyncio.sleep(0)
-        assert not task.done()
-        tools.search.assert_not_awaited()
-        tools.write_gate.set()
-        assert await task == {"answer": "Public answer"}
+        }) == {"answer": "Public answer"}
         tools.search.assert_awaited_once_with("weather in New York", location=None)
         tools.consent.evaluate.assert_not_awaited()
         assert "web_search" not in tools.allowed() and "control_home" not in tools.allowed()

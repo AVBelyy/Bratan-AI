@@ -68,13 +68,14 @@ def test_a_speaker_says_what_is_looked_up_until_the_answer_is_there(tmp_path, ca
         model = Finder(search())
         async with spoken_call(tmp_path, Core(), model, asides=True) as call:
             call.socket.speak(quiet_blocks=40)
-            # Synthesized within the pause, on the connection that was open for the reply.
-            await wait_for(lambda: call.voices and call.voices[0].closed)
-            assert said(call) == [[WORDS], []] and not model.searches
+            # The search begins within the pause. So does the synthesis, on the connection that
+            # was open for the reply.
+            await wait_for(lambda: model.searches and call.voices and call.voices[0].closed)
+            assert said(call) == [[WORDS], []] and model.searches == ["example news"]
             assert call.socket.kinds() == ["ready", "speech_started"]
-            call.socket.speak(voice_blocks=0)  # The request is confirmed, and the search begins.
+            call.socket.speak(voice_blocks=0)  # The request is confirmed.
             await call.socket.event("aside")
-            assert model.searches == ["example news"] and aside(call.socket) == [WORDS]
+            assert aside(call.socket) == [WORDS]
             assert call.socket.kinds()[2:] == ["processing", "input", "reply", "aside"]
             assert not call.socket.audio
             model.found.set()
@@ -93,6 +94,23 @@ def test_a_speaker_says_what_is_looked_up_until_the_answer_is_there(tmp_path, ca
     assert (int(timing["confirmed_ms"]) <= int(timing["aside_sent_ms"])
             <= int(timing["tts_first_audio_ms"]) <= int(timing["ttfu_ms"]))
     assert len(logged(caplog, "aside_tts_first_audio")) == len(logged(caplog, "aside_sent")) == 1
+
+
+def test_an_answer_that_is_there_when_the_pause_ends_needs_no_words(tmp_path):
+    async def scenario():
+        model = Finder(search())
+        async with spoken_call(tmp_path, Core(), model, asides=True) as call:
+            call.socket.speak(quiet_blocks=40)
+            await wait_for(lambda: model.searches and call.voices and call.voices[0].closed)
+            model.found.set()
+            await wait_for(lambda: said(call) == [[WORDS], [ANSWER]])
+            assert call.socket.kinds() == ["ready", "speech_started"]
+            call.socket.speak(voice_blocks=0)
+            await call.socket.event("audio_end")
+            assert not aside(call.socket) and heard(call.socket) == ANSWER
+            await played(call)
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("spoken", [None, "", "  ", 5, ["words"]])
@@ -278,11 +296,7 @@ def test_a_search_that_does_not_happen_is_not_spoken_of(tmp_path, enabled):
         model = Finder(search(use_default_location=True))
         async with spoken_call(tmp_path, Core(), model, asides=True) as call:
             call.runtime.knowledge.set_tool("web_search", enabled)
-            call.socket.speak(quiet_blocks=40)
-            await wait_for(lambda: len(model.requests) and not model.running)
-            await asyncio.sleep(0.02)
-            assert said(call) == ([[WORDS], []] if enabled else [[]])
-            call.socket.speak(voice_blocks=0)
+            call.socket.speak()
             await call.socket.event("audio_end")
             assert not model.searches and not aside(call.socket)
             assert heard(call.socket) == ANSWER
@@ -376,13 +390,14 @@ def test_words_that_are_not_ready_when_the_answers_time_is_up_are_not_said(tmp_p
 def test_speech_that_goes_on_takes_the_words_back(tmp_path):
     async def scenario():
         model = Finder(search(), answer=lambda items, number: (
-            [search("Looking up the weather.")] if number == 1 else [ANSWER]))
+            [search("Looking up the weather.", query="weather")] if number == 1 else [ANSWER]))
         async with spoken_call(tmp_path, Core(), model, asides=True) as call:
             call.socket.speak(quiet_blocks=40)
-            await wait_for(lambda: call.voices and call.voices[0].closed)
+            await wait_for(lambda: model.searches and call.voices and call.voices[0].closed)
             call.socket.speak(voice_blocks=6)
             await call.socket.event("aside")
-            assert aside(call.socket) == ["Looking up the weather."] and len(model.searches) == 1
+            assert aside(call.socket) == ["Looking up the weather."]
+            assert model.searches == ["example news", "weather"]
             model.found.set()
             await call.socket.event("audio_end")
             assert heard(call.socket) == ANSWER

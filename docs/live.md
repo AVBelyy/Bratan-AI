@@ -16,15 +16,15 @@ wake word takes it over from another speaker that only waits for a follow-up, or
    background.
 3. After 0.6 seconds of quiet (the app option `tentative_pause_ms`), Bratan takes the transcript
    and starts answering speculatively. The agent runs with the chat's tools and permissions, and
-   the speech model turns the answer into speech sentence by sentence. Reads run at once.
-   Changes to devices, setup, reminders, promises or memories, and web searches, wait.
+   the speech model turns the answer into speech sentence by sentence. Reads and searches run at
+   once. Changes to devices, setup, reminders, promises or memories wait.
 4. **Wait through a pause** (3 seconds by default) confirms the turn. Without words, Bratan keeps
    listening. Otherwise it closes the microphone, saves your words in the chat, lets the waiting
    work run and streams the reply. While devices change, their answer is already prepared; you
    hear it only if they report just what it expects.
-5. If you start speaking again before the pause ends, Bratan drops the speculative answer without
-   side effects and transcribes the whole request again, on a fresh ElevenLabs stream or by
-   OpenAI's upload model.
+5. If you start speaking again before the pause ends, Bratan drops the speculative answer and
+   transcribes the whole request again, on a fresh ElevenLabs stream or by OpenAI's upload model.
+   Nothing has changed, but a search may have gone out.
 6. After the reply, the microphone reopens for a follow-up, with no wake word needed. **Stop
    reply** in the dashboard stops the reply and listens again. A speaker's stop word during a
    reply, or **Stop words** alone after 0.6 seconds of quiet, end the conversation.
@@ -58,9 +58,9 @@ The dashboard connects with a single-use ticket for your Home Assistant user and
 valid for 25 seconds. Speakers use their own pairing tokens: see [room
 speakers](../satellite/README.md).
 
-Usage counts live transcription, fallback uploads, text tokens and reply speech, also of dropped
-speculative work. Waiting for a follow-up costs nothing: no audio goes to the STT provider until
-you speak.
+Usage counts live transcription, fallback uploads, text tokens, searches and reply speech, also of
+dropped speculative work. Waiting for a follow-up costs nothing: no audio goes to the STT provider
+until you speak.
 
 ## Diagnostics
 
@@ -82,7 +82,7 @@ as **Voice turn timing**.
 | `stt_provider`, `stt_model`, `tts_provider`, `tts_model` | Effective providers and models that served this turn, including fallback |
 | `speculations`, `cancelled` | Speculative answers started, and how many were dropped |
 | `uploads`, `uploaded_ms` | Fallback transcriptions and the audio they sent, all of them billed |
-| `write_waits` | Changes and searches that waited for the turn to be confirmed |
+| `write_waits` | Changes that waited for the turn to be confirmed |
 | `loop_lag_ms`, `loop_lag_in` | The longest time that something else kept the app from the call, and the function it ran then |
 | `speech_max`, `speech_ms` | The speech check's highest probability in the request, and its milliseconds at the threshold or above |
 | `*_ms` | Milestones after the end of speech: tentative end, transcript, first agent text, agent done, first speech audio, confirmation, last audio sent |

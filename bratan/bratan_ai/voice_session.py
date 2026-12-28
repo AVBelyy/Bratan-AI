@@ -456,10 +456,10 @@ class AsidePcm(bytes):
 
 class Aside:
     """The few words the agent has a speaker say while a lookup runs, once per turn. They are
-    synthesized when the agent asks for the lookup, which may still wait for the turn to be
-    confirmed, and said if they are ready before the lookup is. When google_answer leaves its
-    question to web_search, they are said at once and not again. The reply's speech says them, as
-    its connection is open by then, and another says the reply."""
+    synthesized when the agent asks for the lookup, and said once the turn is confirmed, if they
+    are ready before the lookup is. When google_answer leaves its question to web_search, they are
+    said at once and not again. The reply's speech says them, as its connection is open by then,
+    and another says the reply."""
 
     def __init__(self, speculation):
         self.speculation = speculation
@@ -503,6 +503,7 @@ class Aside:
                 self.speech.task.cancel()
                 return
         await self.running.wait()
+        await self.speculation.turn.gate.wait()  # The answer may come first: end() is called then.
         reply = self.speculation.speech
         if audio and self.speech.failure is None and self.speech.voice is reply.voice:
             reply.pcm.put_nowait(AsidePcm(audio))
