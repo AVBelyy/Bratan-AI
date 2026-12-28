@@ -6,6 +6,10 @@ from bratan_ai import model_socket
 from bratan_ai.diagnostics import ConnectStages
 from test_satellite_internals import integration  # noqa: F401 - a fixture for every module
 
+# The speech detector's threads wait for each other at every step. Beside the processes of the other
+# tests that took 300 times as long as one thread takes, so calls ran out of time.
+os.environ["OMP_THREAD_LIMIT"] = "1"
+
 find_address = socket.getaddrinfo
 
 
