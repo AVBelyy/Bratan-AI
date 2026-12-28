@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +29,7 @@ from promise_home import (
     device,
     handle,
     is_,
+    moment,
     number,
     promise,
     switch,
@@ -61,11 +62,7 @@ class World:
         self.home, self.looks = place or house(), 0
         self.defects = 0  # How many errors a test expects that the keeper only logs.
         self.app = books(tmp_path, self.home)
-        self.book, self.start = self.app.promises, datetime.now(UTC)
-        self.keeper = None
-
-    def now(self) -> float:
-        return time.time() + self.home.ahead
+        self.book, self.keeper = self.app.promises, None
 
     @asynccontextmanager
     async def running(self):
@@ -90,15 +87,14 @@ class World:
 
     async def settle(self, *, steps=True):
         """Until everything that has happened is heard, and what it leads to is done."""
-        async with asyncio.timeout(5):
-            quiet = 0
-            while quiet < 10:
-                before = self.looks
-                await asyncio.sleep(0)
-                busy = (self.looks != before or steps and self.keeper.tasks
-                        or self.keeper.inbox.qsize()
-                        or any(socket.messages.qsize() for socket in self.home.sockets))
-                quiet = 0 if busy else quiet + 1
+        quiet = 0
+        while quiet < 10:
+            before = self.looks
+            await asyncio.sleep(0)
+            busy = (self.looks != before or steps and self.keeper.tasks
+                    or self.keeper.inbox.qsize()
+                    or any(socket.messages.qsize() for socket in self.home.sockets))
+            quiet = 0 if busy else quiet + 1
 
     async def show(self, entity_id, state, **fields):
         self.home.show(entity_id, state, **fields)
@@ -143,12 +139,12 @@ def world(tmp_path, monkeypatch, caplog):
         class Clock(datetime):
             @classmethod
             def now(cls, tz=None):
-                return datetime.now(tz) + timedelta(seconds=made.home.ahead)
+                return datetime.fromtimestamp(made.home.now(), tz)
 
         for module in (promise_keeper, promises):
             monkeypatch.setattr(module, "datetime", Clock)
         monkeypatch.setattr(promises, "utcnow", lambda: Clock.now(UTC).isoformat())
-        monkeypatch.setattr(promise_keeper, "time", SimpleNamespace(time=made.now))
+        monkeypatch.setattr(promise_keeper, "time", SimpleNamespace(time=made.home.now))
         return made
 
     yield build
@@ -157,7 +153,7 @@ def world(tmp_path, monkeypatch, caplog):
 
 
 def keeps(scenario):
-    asyncio.run(asyncio.wait_for(scenario, 20))
+    asyncio.run(asyncio.wait_for(scenario, 100))  # Only what hangs takes that long.
 
 
 # Moments.
@@ -225,7 +221,7 @@ def test_a_promise_repeats_on_its_days_until_its_end(world):
                                    until=after(49, "hours"))
             for times in (1, 2, 3):
                 due = datetime.fromisoformat(w.get(kept)["due"]).timestamp()
-                await w.later(due - w.now() + 1)
+                await w.later(due - w.home.now() + 1)
                 row = w.get(kept)
                 assert (row["status"], row["fired"]) == ("waiting", times)
                 assert datetime.fromisoformat(row["due"]).timestamp() - due == DAY
@@ -656,7 +652,7 @@ def test_what_changed_while_nobody_looked_for_long_is_only_told(world):
         lasting = await w.promise(switch(PLUG), becomes_true=is_(WINDOW, "on"),
                                   lasting={"amount": 10, "unit": "minutes"})
         w.book.save(lasting, value=json.dumps(
-            {"held": [True], "was": [True], "since": [w.start.isoformat()]}))
+            {"held": [True], "was": [True], "since": [moment(w.home.start)]}))
         w.home.show(WINDOW, "on")
         w.home.show(DOOR, "on")
         w.home.ahead = 3 * HOUR
@@ -1131,7 +1127,7 @@ def test_steps_go_on_where_a_restart_stopped_them(world):
     async def scenario():
         w = world()
         kept = await w.promise(switch(LAMP), switch(PLUG), at=after(1), only_if=OPEN)
-        w.book.save(kept, status="running", step=1, last=datetime.now(UTC).isoformat())
+        w.book.save(kept, status="running", step=1, last=moment(w.home.start))
         async with w.running():
             assert w.home.changes == [(PLUG, "on")] and w.get(kept)["status"] == "done"
 

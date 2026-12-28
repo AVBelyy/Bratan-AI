@@ -139,8 +139,10 @@ class Store:
             migrate(db)
         self.path.chmod(0o600)
         # SQLite checkpoints and deletes the WAL whenever its last connection closes. One idle
-        # connection keeps it open, so each short-lived connection below costs no file I/O.
+        # connection keeps it open, so each short-lived connection below costs no file I/O. It
+        # does so only once it has read something.
         keeper = sqlite3.connect(self.path, check_same_thread=False)
+        keeper.execute("PRAGMA user_version").fetchone()
         self._keeper = keeper
         weakref.finalize(self, keeper.close)
 

@@ -3,6 +3,7 @@ that evaluates conditions and tells of changes on a WebSocket."""
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -35,7 +36,8 @@ def device(entity_id, state="off", *, seconds_ago=1000.0, **fields) -> Entity:
     domain, _, name = entity_id.partition(".")
     fields = {"name": name.removeprefix("example_").replace("_", " ").capitalize(),
               "actions": SWITCHED if domain in ("light", "switch") else (), **fields}
-    return Entity(entity_id, entity_id, state=state, changed=moment(seconds_ago), **fields)
+    return Entity(entity_id, entity_id, state=state, changed=moment(time.time() - seconds_ago),
+                  **fields)
 
 
 def translated(*states) -> dict:
@@ -46,8 +48,8 @@ def translated(*states) -> dict:
         f"{prefix}name": "Thing", f"{prefix}state_attributes.mode.state.eco": "Eco"}}}
 
 
-def moment(seconds_ago=0.0) -> str:
-    return datetime.fromtimestamp(datetime.now(UTC).timestamp() - seconds_ago, UTC).isoformat()
+def moment(seconds) -> str:
+    return datetime.fromtimestamp(seconds, UTC).isoformat()
 
 
 def handle(entity_id) -> str:
@@ -134,8 +136,12 @@ class Home(HomeBase):
         self.opened = 0  # How many sockets there have been.
         self.refreshed = []  # Whether each time was by force.
         self.away, self.states = False, ["RUNNING"]
-        self.ahead = 0.0  # By how many seconds a test has moved the time on.
+        # The time stands still, however slow the machine: only a test moves it on.
+        self.start, self.ahead = int(time.time()), 0
         self.triggers_valid = {"triggers": {"valid": True, "error": None}}
+
+    def now(self) -> float:
+        return self.start + self.ahead
 
     # What the agent and the reminders use.
 
@@ -165,7 +171,7 @@ class Home(HomeBase):
         return "Kitchen"
 
     def clock_context(self):
-        return {"now": moment(), "weekday": "Monday", "timezone": ZONE}
+        return {"now": moment(self.now()), "weekday": "Monday", "timezone": ZONE}
 
     async def change(self, changes, is_allowed):
         """Each device does what it is told, unless `wants` has other outcomes for it."""
@@ -190,7 +196,7 @@ class Home(HomeBase):
             del self.entities[entity_id]
         elif before is None or before.state != state:
             self.entities[entity_id] = replace(before or device(entity_id), state=state,
-                                               changed=moment(seconds_ago - self.ahead))
+                                               changed=moment(self.now() - seconds_ago))
         for socket in self.sockets:
             socket.tell_conditions()
             socket.tell_devices(entity_id, before and before.state)
@@ -245,7 +251,8 @@ class Home(HomeBase):
     def recorded(self, entity_id, rows) -> list[dict]:
         """The recorder's rows, of which the last is the present state unless they have times."""
         entity = self.entities.get(entity_id)
-        latest = datetime.fromisoformat(entity and entity.changed or moment()).timestamp()
+        changed = entity and entity.changed or moment(self.now())
+        latest = datetime.fromisoformat(changed).timestamp()
         return [{"lu": latest - 60 * ahead, **row}
                 for ahead, row in zip(range(len(rows) - 1, -1, -1), rows, strict=True)]
 

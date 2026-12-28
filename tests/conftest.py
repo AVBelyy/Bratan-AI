@@ -1,3 +1,4 @@
+import os
 import socket
 
 import pytest
@@ -16,6 +17,17 @@ def find_local_address(host, *args, **kwargs):
 
 
 socket.getaddrinfo = find_local_address  # Not a fixture: a thread may outlive its test.
+
+
+def pytest_terminal_summary(terminalreporter):
+    """Name what failed in annotations: anyone can read those, but the log of a run on GitHub only
+    who is signed in."""
+    if "GITHUB_ACTIONS" in os.environ:
+        for report in (terminalreporter.getreports("failed")
+                       + terminalreporter.getreports("error")):
+            crash = getattr(report.longrepr, "reprcrash", report.longrepr)
+            text = f"{report.nodeid} {crash}"[:500].replace("%", "%25").replace("\n", "%0A")
+            terminalreporter.write_line(f"::error::{text}")
 
 
 @pytest.fixture(autouse=True)

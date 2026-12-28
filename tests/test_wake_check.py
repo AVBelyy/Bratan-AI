@@ -292,7 +292,8 @@ def test_the_models_load_before_the_first_wake_word(tmp_path, caplog):
 
 
 def test_a_word_accepted_in_one_recording_goes_to_the_speaker_that_heard_it_best(
-        household, caplog):
+        household, monkeypatch, caplog):
+    monkeypatch.setattr("bratan_ai.satellite.VERDICT_SECONDS", 20)
     satellites, study, bedroom, app = household(wake_check_peak="enforce")
     near = wake_call(study, "assist_satellite.study", "a" * 16, clip(2000), clip(400),
                      frames(*[300] * 50), peak=0.41)

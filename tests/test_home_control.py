@@ -59,6 +59,12 @@ def test_a_plan_goes_out_at_once_over_one_connection():
     asyncio.run(scenario())
 
 
+async def all_heard():
+    """Until everything that has been told is dealt with, however busy the machine."""
+    for _ in range(50):
+        await asyncio.sleep(0)
+
+
 def test_the_plan_is_done_when_the_last_device_shows_its_change():
     async def scenario():
         rows = lamps(3)
@@ -66,12 +72,12 @@ def test_the_plan_is_done_when_the_last_device_shows_its_change():
         core.ready.clear()
         core.answering.clear()  # Home Assistant's own answers may take longer.
         changing = asyncio.create_task(change(core, *((row, "on") for row in rows)))
-        await asyncio.sleep(0.01)
+        await all_heard()
         for row in rows:
             assert not changing.done()
             core.show(rows[1]["entity_id"], ("off", {"rssi": -60}))  # Not a report of the change.
             core.show(row["entity_id"], "on")
-            await asyncio.sleep(0.01)
+            await all_heard()
         assert changing.done() and changing.result() == [VERIFIED] * 3
 
     asyncio.run(scenario())

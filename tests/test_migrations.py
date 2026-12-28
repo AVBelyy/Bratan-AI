@@ -23,6 +23,14 @@ def earlier(directory, migration):
     return sqlite3.connect(directory / "bratan.sqlite3")
 
 
+def test_a_change_is_not_written_through_to_the_disk_at_once(tmp_path):
+    """It stays in the write-ahead log for a while: a slow disk would hold up each change."""
+    store = Store(tmp_path)
+    before = store.path.read_bytes()
+    store.save_settings(daily=7)
+    assert store.settings()["daily"] == 7 and store.path.read_bytes() == before
+
+
 def test_an_unedited_former_default_prompt_is_dropped_once(tmp_path, monkeypatch):
     old = "You are an older default.\n"
     monkeypatch.setattr(
