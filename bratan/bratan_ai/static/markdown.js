@@ -1,7 +1,7 @@
 "use strict";
 
-// HTML stays disabled: only the parser's own escaped Markdown markup reaches the DOM.
-const markdownRenderer = globalThis.markdownit({ html: false, breaks: true, linkify: true });
+// HTML stays disabled: only the parser's own escaped Markdown markup and the colors of JSON reach the DOM.
+const markdownRenderer = globalThis.markdownit({ html: false, breaks: true, linkify: true, highlight: colorJson });
 const defaultLinkValidation = markdownRenderer.validateLink.bind(markdownRenderer);
 markdownRenderer.validateLink = (url) => {
   if (!defaultLinkValidation(url)) return false;
@@ -29,6 +29,15 @@ for (const rule of ["th_open", "td_open"]) {
     token.attrs = token.attrs?.filter(([name]) => name !== "style") ?? null;
     return renderer.renderToken(tokens, index, options);
   };
+}
+
+// A fenced block of JSON, named so or not. An empty answer leaves the block to the parser.
+function colorJson(source, language) {
+  if (!/^json/i.test(language) && typeof BratanDebug.parse(source) !== "object") return "";
+  return BratanDebug.tokens(null, source).map(({ text, kind }) => {
+    const safe = markdownRenderer.utils.escapeHtml(text);
+    return kind ? '<span class="debug-token-' + kind + '">' + safe + "</span>" : safe;
+  }).join("");
 }
 
 function renderMarkdown(target, text) {

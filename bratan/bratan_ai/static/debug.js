@@ -1,13 +1,21 @@
 "use strict";
 
 // Every raw event of a debug trace, for the side sheet that trace.js opens. The stored trace stays
-// intact. Only its presentation is condensed here.
+// intact. Only its presentation is condensed here. jsonBlock() draws JSON for the other pages too.
 const BratanDebug = (() => {
   const json = (value) => JSON.stringify(value, null, 2) ?? String(value);
   const parse = (value) => {
     if (typeof value !== "string") return value;
     try { return JSON.parse(value); } catch { return value; }
   };
+
+  // A text's words before its JSON, the data and the words after it, such as a catalog's. Without
+  // JSON it is all words. Brackets in a sentence, as in "see [1]", are no JSON.
+  function around(text) {
+    const start = text.search(/[\[{]\s*["\[{]/), end = Math.max(text.lastIndexOf("]"), text.lastIndexOf("}")) + 1;
+    const data = start < 0 ? null : parse(text.slice(start, end));
+    return data && typeof data === "object" ? [text.slice(0, start).trim(), data, text.slice(end).trim()] : [text];
+  }
 
   function requestDelta(previous, current) {
     let common = 0;
@@ -39,14 +47,34 @@ const BratanDebug = (() => {
     return result;
   }
 
+  function colored(target, parts) {
+    for (const { text, kind } of parts) target.append(node("span", kind ? "debug-token-" + kind : "", text));
+    return target;
+  }
+
   function code(value) {
     const pre = node("pre", "debug-code");
-    const body = node("code");
-    for (const token of tokens(value)) {
-      body.append(node("span", token.kind ? "debug-token-" + token.kind : "", token.text));
-    }
-    pre.append(body);
+    pre.append(colored(node("code"), tokens(value)));
     return pre;
+  }
+
+  // JSON whose short lists and objects stay on one line. used is what the line already holds.
+  function compact(value, room, step, indent = "", used = 0) {
+    if (!value || typeof value !== "object") return JSON.stringify(value) ?? "null";
+    const list = Array.isArray(value), [open, close] = list ? "[]" : "{}";
+    const lines = (space, inner) => Object.entries(value).map(([key, item]) => {
+      const name = list ? "" : JSON.stringify(key) + ": ";
+      return name + compact(item, space, step, inner, inner.length + name.length);
+    });
+    const flat = open + lines(Infinity, "").join(", ") + close;
+    if (used + flat.length < room) return flat;
+    const inner = indent + step;
+    return open + "\n" + lines(room, inner).map((line) => inner + line).join(",\n") + "\n" + indent + close;
+  }
+
+  function jsonBlock(value) {
+    const phone = window.matchMedia("(max-width: 660px)").matches;
+    return colored(node("pre", "json"), tokens(value, compact(value, phone ? 37 : 84, phone ? " " : "  ")));
   }
 
   function disclosure(title, render, open = false) {
@@ -105,10 +133,11 @@ const BratanDebug = (() => {
   }
 
   function tree(value) {
-    if (!value || typeof value !== "object") {
-      if (typeof value === "string") return node("pre", "debug-prose", value);
-      return code(value);
+    if (typeof value === "string") {
+      const data = parse(value);  // Some arguments hold JSON in a string.
+      return data && typeof data === "object" ? code(data) : node("pre", "debug-prose", value);
     }
+    if (!value || typeof value !== "object") return code(value);
     const list = node("div", "debug-tree");
     for (const [key, item] of Object.entries(value)) {
       if (item && typeof item === "object") {
@@ -124,16 +153,11 @@ const BratanDebug = (() => {
 
   function textContent(parent, content) {
     if (typeof content === "string") {
-      const parsed = parse(content);
-      if (parsed !== content) parent.append(tree(parsed));
-      else {
-        // Catalogs and memories use a descriptive prefix before JSON.
-        const start = content.search(/[\[{]/);
-        const embedded = start >= 0 ? parse(content.slice(start)) : null;
-        if (embedded && typeof embedded === "object") {
-          parent.append(node("p", "debug-caption", content.slice(0, start)), tree(embedded));
-        } else parent.append(node("pre", "debug-prose", content));
-      }
+      const [before, data, after] = around(content);
+      if (!data) return parent.append(node("pre", "debug-prose", content));
+      if (before) parent.append(node("p", "debug-caption", before));
+      parent.append(tree(data));
+      if (after) parent.append(node("p", "debug-caption", after));
     } else if (Array.isArray(content)) {
       for (const part of content) {
         if (part.text !== undefined) textContent(parent, part.text);
@@ -261,5 +285,5 @@ const BratanDebug = (() => {
     }
     return { element: root, append };
   }
-  return { create, requestDelta, tokens, copyText, node, parse };
+  return { create, requestDelta, around, tokens, jsonBlock, copyText, node, parse };
 })();

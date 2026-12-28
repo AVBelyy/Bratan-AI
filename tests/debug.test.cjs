@@ -34,6 +34,18 @@ test("syntax highlighting preserves exact JSON, including escaped content and em
   assert.ok(tokens.some((token) => token.kind === "literal"));
 });
 
+test("a text is its words around its JSON, and brackets in a sentence are words", () => {
+  for (const [text, parts] of [
+    ['Home: [["lamp","on"]]', ["Home:", [["lamp", "on"]], ""]],
+    ['Promises: {"waiting":[]} More are listed.', ["Promises:", { waiting: [] }, "More are listed."]],
+    ['{\n  "count": 1\n}', ["", { count: 1 }, ""]],
+    ['Use [name] or {}. Data: {"count":1}', ["Use [name] or {}. Data:", { count: 1 }, ""]],
+    ["See [1], {} and [", ["See [1], {} and ["]],
+    ['Not yet: {"count":', ['Not yet: {"count":']],
+    ["", [""]],
+  ]) assert.deepEqual(plain(debug.around(text)), parts);
+});
+
 test("untrusted trace strings stay literal text with a fixed set of token classes", () => {
   const value = { '<img src=x onerror="alert(1)">': "</code><script>alert(2)</script>", output: "javascript:alert(3)" };
   const tokens = debug.tokens(value);

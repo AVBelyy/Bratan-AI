@@ -83,10 +83,9 @@ function showPromise(item, timeZone) {
     entry.actions.append(cancel);
   }
   const block = document.createElement("div"), program = document.createElement("details");
-  const title = document.createElement("summary"), text = document.createElement("pre");
+  const title = document.createElement("summary");
   title.textContent = "Program";
-  text.textContent = JSON.stringify(item.program, null, 2);
-  program.append(title, text);
+  program.append(title, BratanDebug.jsonBlock(item.program));
   block.append(entry.row, program);
   return block;
 }

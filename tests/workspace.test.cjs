@@ -36,6 +36,7 @@ function createWindow(address) {
     addEventListener(name, callback) { listeners.set(name, callback); },
     removeEventListener(name) { listeners.delete(name); },
     setInterval() {},
+    matchMedia: () => ({ matches: false }),
   };
 }
 
@@ -150,6 +151,7 @@ test("a promise shows its moment, what came of it and its program", async () => 
   assert.equal(get("reminder-history-panel").hidden, false);
   const shown = [...get("promise-list").children, ...get("promise-history").children];
   assert.equal(shown.length, cases.length);
+  assert.deepEqual(shown[0].querySelectorAll(".debug-token-key").map((key) => key.textContent), ['"do":', '"tool":']);
   for (const [index, [one, details]] of cases.entries()) {
     const [row, folded] = shown[index].children, [text, actions] = row.children;
     assert.equal(text.textContent, one.summary + details);
@@ -855,8 +857,9 @@ test("a model billed by tokens has a price for each kind, entered or automatic",
 test("the tools page tells which tools are off and turns them on", async () => {
   const nodes = new Map(), sent = [];
   const get = (id) => nodes.get(id) ?? nodes.set(id, new Element("div")).get(id);
-  const tools = [{ name: "read_home", description: "Reads.", enabled: true },
-    { name: "google_answer", description: "Answers.", enabled: false }];
+  const schemas = { input: { type: "object", required: ["targets"] }, output: { type: "object" } };
+  const tools = [{ name: "read_home", description: "Reads.", enabled: true, ...schemas },
+    { name: "google_answer", description: "Answers.", enabled: false, ...schemas }];
   const context = vm.createContext({
     document: { getElementById: get, createElement: (tag) => new Element(tag), querySelectorAll: () => [],
       addEventListener() {} },
@@ -866,10 +869,13 @@ test("the tools page tells which tools are off and turns them on", async () => {
       return { ok: true, async json() { return { memories: [], tools }; } };
     },
   });
-  for (const file of ["models.js", "app.js", "hold.js", "workspace.js"]) {
+  for (const file of ["debug.js", "models.js", "app.js", "hold.js", "workspace.js"]) {
     vm.runInContext(readFileSync(resolve(staticDir, file), "utf8"), context, { filename: file });
   }
   await vm.runInContext("loadKnowledge()", context);
+  const blocks = get("tool-list").children[0].querySelectorAll(".json");
+  assert.deepEqual(blocks.map((block) => JSON.parse(block.textContent)), [schemas.input, schemas.output]);
+  assert.deepEqual(blocks.map((block) => block.querySelectorAll(".debug-token-key").length), [2, 1]);
   const shown = get("tool-list").children.map(({ children: [name, , button] }) => [name.textContent, button]);
   assert.deepEqual(shown.map(([name, button]) => [name, button.textContent]),
     [["read_home", "Disable"], ["google_answer · off", "Enable"]]);

@@ -693,10 +693,8 @@ async function loadKnowledge() {
       () => knowledgeMutation("tools", { name: tool.name, enabled: !tool.enabled }, "Tool updated.")));
     for (const key of ["input", "output"]) {
       const title = document.createElement("h3");
-      const schema = document.createElement("pre");
       title.textContent = key === "input" ? "Input schema" : "Output schema";
-      schema.textContent = JSON.stringify(tool[key], null, 2);
-      details.append(title, schema);
+      details.append(title, BratanDebug.jsonBlock(tool[key]));
     }
     return details;
   }));

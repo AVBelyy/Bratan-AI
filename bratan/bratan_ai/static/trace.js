@@ -4,7 +4,7 @@
 // the Text LLM was given, the steps it took, what it returned and how the reply was spoken (TTS).
 // A bubble says one line and opens to its JSON. The raw events are in a side sheet.
 const BratanTrace = (() => {
-  const { node, parse, tokens, copyText } = BratanDebug;
+  const { node, parse, around, jsonBlock, copyText } = BratanDebug;
   const ICONS = {  // Material Symbols, on a 24 by 24 grid.
     look: "M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z",
     act: "M11 21h-1l1-7H7.5c-.58 0-.57-.32-.38-.66.19-.34.05-.08.07-.12C8.48 10.94 10.42 7.54 13 3h1l-1 7h3.5c.49 0 .56.33.47.51l-.07.15C12.96 17.55 11 21 11 21z",
@@ -58,28 +58,6 @@ const BratanTrace = (() => {
   const excerpt = (text) => /^\s*[\[{]/.test(text) ? "text, " + size(text) :
     text.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim().slice(0, 300);
 
-  // JSON whose short lists and objects stay on one line. used is what the line already holds.
-  function compact(value, room, step, indent = "", used = 0) {
-    if (!value || typeof value !== "object") return JSON.stringify(value) ?? "null";
-    const list = Array.isArray(value), [open, close] = list ? "[]" : "{}";
-    const lines = (space, inner) => Object.entries(value).map(([key, item]) => {
-      const name = list ? "" : JSON.stringify(key) + ": ";
-      return name + compact(item, space, step, inner, inner.length + name.length);
-    });
-    const flat = open + lines(Infinity, "").join(", ") + close;
-    if (used + flat.length < room) return flat;
-    const inner = indent + step;
-    return open + "\n" + lines(room, inner).map((line) => inner + line).join(",\n") + "\n" + indent + close;
-  }
-
-  function codeBlock(value) {
-    const pre = node("pre"), phone = window.matchMedia("(max-width: 660px)").matches;
-    for (const { text, kind } of tokens(value, compact(value, phone ? 37 : 84, phone ? " " : "  "))) {
-      pre.append(node("span", kind ? "debug-token-" + kind : "", text));
-    }
-    return pre;
-  }
-
   function part(title, value) {
     const box = node("div"), head = node("div", "trace-part");
     head.append(node("span", "", title), iconButton("copy", "Copy JSON", async (button) => {
@@ -89,7 +67,7 @@ const BratanTrace = (() => {
         setTimeout(() => setIcon(button, "copy"), 1500);
       } catch { setIcon(button, "attention"); }
     }));
-    box.append(head, codeBlock(value));
+    box.append(head, jsonBlock(value));
     return box;
   }
 
@@ -105,13 +83,11 @@ const BratanTrace = (() => {
     box.append(summary);
     box.addEventListener("toggle", () => {
       if (!box.open || box.children.length > 1) return;
-      // Catalogs and memories use a descriptive prefix before their JSON.
-      const at = text === undefined ? 0 : text.search(/[\[{]/);
-      const data = text === undefined ? value : at < 0 ? undefined : parse(text.slice(at));
-      if (!data || typeof data !== "object") return box.append(node("pre", "", text));
-      const lead = text?.slice(0, at).trim();
-      if (lead) box.append(node("p", "", lead));
-      box.append(codeBlock(data));
+      const [before, data, after] = text === undefined ? ["", value] : around(text);
+      if (!data) return box.append(node("pre", "", text));
+      if (before) box.append(node("p", "", before));
+      box.append(jsonBlock(data));
+      if (after) box.append(node("p", "", after));
     });
     return box;
   }

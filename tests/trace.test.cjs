@@ -12,7 +12,7 @@ const context = vm.createContext({
 for (const file of ["debug.js", "trace.js"]) {
   vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static", file), "utf8"), context);
 }
-const trace = vm.runInContext("BratanTrace", context);
+const trace = vm.runInContext("BratanTrace", context), debug = vm.runInContext("BratanDebug", context);
 
 // Frames of a turn whose user stopped speaking at 0 s.
 const frame = (label) => (seconds, data) =>
@@ -146,6 +146,27 @@ test("a bubble that is open stays as it is while the turn goes on", async () => 
   view.append(output(1, [reply]));
   assert.equal(input.querySelector(".trace-detail"), detail);
   assert.equal(catalog.open, true);
+});
+
+test("JSON has its colors wherever it stands: after words, before words and inside a string", async () => {
+  const text = 'Promises: {"waiting":[{"id":"p_1"}]} More are listed.', arg = { becomes_true: '{"state":"on"}', summary: "Lamp" };
+  const input = [{ role: "developer", content: text }, { role: "user", content: "See [1]." }];
+  const keys = (node) => node.querySelectorAll(".debug-token-key").map((token) => token.textContent);
+  const [given] = bubbles(show([requestFrame(0, { model: "gpt-6-luna", input })]));
+  await given.unfold();
+  const [promises, words] = given.querySelector(".trace-detail").children;
+  await promises.unfold();
+  await words.unfold();
+  assert.deepEqual(promises.children.slice(1).map((node) => [node.tag, node.textContent]),
+    [["p", "Promises:"], ["pre", '{"waiting": [{"id": "p_1"}]}'], ["p", "More are listed."]]);
+  assert.deepEqual([keys(promises), keys(words)], [['"waiting":', '"id":'], []]);
+
+  const sheet = debug.create();
+  sheet.append({ label: "Event", data: [{ role: "developer", content: text }, call("a", "create_promise", arg)] });
+  const [told, asked] = sheet.element.querySelectorAll(".debug-message");
+  assert.deepEqual(told.querySelectorAll(".debug-caption").map((node) => node.textContent), ["Promises:", "More are listed."]);
+  assert.deepEqual(asked.querySelectorAll(".debug-field").map((field) => [field.textContent, keys(field)]),
+    [['becomes_true{\n  "state": "on"\n}', ['"state":']], ["summaryLamp", []]]);
 });
 
 test("words from the home and the web are never HTML", async () => {

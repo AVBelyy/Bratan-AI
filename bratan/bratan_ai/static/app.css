@@ -568,6 +568,7 @@ dialog::backdrop { background: #0008; }
 .debug-frame .debug-prose { margin: .35rem 0; padding: .35rem; background: transparent; white-space: pre-wrap; }
 .debug-frame .debug-code { white-space: pre; overflow-wrap: normal; tab-size: 2; }
 .debug-code code { font-family: ui-monospace, monospace; }
+.json { font: .76rem/1.5 ui-monospace, monospace; }
 .debug-token-key { color: light-dark(#0b6e8f, #6cc7e6); }
 .debug-token-string { color: light-dark(#2e7d32, #9ccc8f); }
 .debug-token-number { color: light-dark(#b3540c, #f0a868); }

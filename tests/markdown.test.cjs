@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const staticDir = resolve(__dirname, "../bratan/bratan_ai/static");
 const context = vm.createContext({ URL });
 vm.runInContext(readFileSync(resolve(staticDir, "vendor/markdown-it-15.0.3.min.js"), "utf8"), context);
-vm.runInContext(readFileSync(resolve(staticDir, "markdown.js"), "utf8"), context);
+for (const file of ["markdown.js", "debug.js"]) vm.runInContext(readFileSync(resolve(staticDir, file), "utf8"), context);
 
 function html(text) {
   const target = { classList: { add() {} } };
@@ -25,6 +25,19 @@ test("formats prose, nested lists, inline code, block quotes and fenced code", (
   assert.match(result, /<ul>[\s\S]*<ul>/);
   assert.match(result, /<blockquote>/);
   assert.match(result, /<pre><code class="language-python">print\('&lt;ok&gt;'\)/);
+});
+
+test("a block of JSON has the colors of the dashboard, named so or not, and stays text", () => {
+  const json = '{\n  "<b>": [1, null, "</code><script>"]\n}';
+  const escaped = json.replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+  for (const name of ["json", "JSONC", ""]) {
+    const result = html("```" + name + "\n" + json + "\n```\n");
+    assert.deepEqual([...result.matchAll(/<span class="debug-token-(\w+)">([^<]*)<\/span>/g)].map(([, ...found]) => found), [
+      ["key", "&quot;&lt;b&gt;&quot;:"], ["number", "1"], ["literal", "null"], ["string", "&quot;&lt;/code&gt;&lt;script&gt;&quot;"]]);
+    assert.equal(result.replace(/<\/?span[^>]*>/g, ""), "<pre><code" + (name && ' class="language-' + name + '"') + ">" + escaped + "\n</code></pre>\n");
+  }
+  assert.match(html('```json\n{"half": 1'), /<span class="debug-token-key">/);  // While it is being written.
+  assert.doesNotMatch(html('```\nlamp: "on", 5\n```\n\n```yaml\nlamp: true\n```\n'), /<span/);
 });
 
 test("renders table alignment without inline styles blocked by the dashboard CSP", () => {

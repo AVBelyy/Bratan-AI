@@ -3,11 +3,14 @@
 // The parts of a page that the dashboard's scripts use, for tests that run without a browser.
 class Element {
   constructor(tag) {
-    Object.assign(this, { tag, nodes: [], className: "", hidden: false, open: false, scrollTop: 0,
+    Object.assign(this, { tag, nodes: [], className: "", hidden: false, open: false, scrollTop: 0, value: "",
       listeners: new Map(), attributes: {}, style: {}, dataset: {} });
-    this.classList = { toggle: (name, on = !this.classes.includes(name)) => {
-      this.className = [...this.classes.filter((item) => item !== name), ...(on ? [name] : [])].join(" ");
-    } };
+    this.classList = {
+      add: (...names) => names.forEach((name) => this.classList.toggle(name, true)),
+      toggle: (name, on = !this.classes.includes(name)) => {
+        this.className = [...this.classes.filter((item) => item !== name), ...(on ? [name] : [])].join(" ");
+      },
+    };
   }
   get classes() { return this.className.split(" ").filter(Boolean); }
   get children() { return this.nodes.filter((node) => node instanceof Element); }
