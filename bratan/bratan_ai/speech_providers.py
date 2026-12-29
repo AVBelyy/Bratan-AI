@@ -52,10 +52,12 @@ INWORLD_VOICES = "https://api.inworld.ai/tts/v1/voices"
 # Mistral's own choice of place, and the United States: 0.3 s sooner in America, for 10% more.
 MISTRAL_HOST, MISTRAL_US_HOST = "api.mistral.ai", "api.us.mistral.ai"
 # The languages that Mistral can be told to speak. Untold it goes by the text, and misreads one
-# that is only digits, such as "21:30." or "−3°" (Dec 29).
+# without a word, such as "21:30." or "−3 °C". Told Russian, it garbled the numbers of an English
+# reply or said them in Russian 9 times of 17, and untold never (Dec 29).
 MISTRAL_LANGUAGES = frozenset(
     "ar bg ca cs da de el en es fi fil fr hi hr hu id is it ja ko lv nl no pl pt ro ru sk sl sv "
     "ta th tr uk vi yue zh".split())
+WORD = re.compile(r"(?<!°)[^\W\d_]")  # A letter that is not a degree's, in any script.
 # Only models documented to accept the native strategy. Free-form model IDs retain manual mode.
 INWORLD_SENTENCE_MODELS = frozenset({"inworld-tts-2", "inworld-tts-2-flash"})
 ELEVEN_RATE = 16000
@@ -945,6 +947,7 @@ class MistralSpeech(InworldNativeSpeech):
         self.host, self.expressiveness, self.language = host, expressiveness, language
         self.ahead = None  # The task that opens it before its reply comes, if one does.
         self.text = ""  # Of the generation that is being written.
+        self.worded, self.numbers = False, ""  # The reply's start waits here for a word.
         self.due = 0  # Generations whose audio has not ended.
         self.header, self.rest = True, b""  # Each is a WAV; the bytes kept for the next event.
 
@@ -989,13 +992,15 @@ class MistralSpeech(InworldNativeSpeech):
                            or "Mistral rejected the speech request.", 502)
         return event
 
+    async def configure(self, **options):
+        # Its "pcm" has 32-bit samples; a WAV has the 16-bit ones that the speakers play.
+        await self.send({"type": "session.update", "session": {
+            "voice": self.voice, "expressiveness": self.expressiveness,
+            "response_format": "wav", "streaming_mode": "responsive", **options}})
+
     async def create(self, stages):
         try:
-            # Its "pcm" has 32-bit samples; a WAV has the 16-bit ones that the speakers play.
-            await self.send({"type": "session.update", "session": {
-                "voice": self.voice, "expressiveness": self.expressiveness,
-                "language": self.language,
-                "response_format": "wav", "streaming_mode": "responsive"}})
+            await self.configure()
             self.note("tts_opened", connect_ms=stages.ms(), context_id=self.id)
             while (await self.result()).get("type") != "session.updated":
                 pass  # It greets with session.created.
@@ -1024,11 +1029,17 @@ class MistralSpeech(InworldNativeSpeech):
             self.due += 1
         text = EMOJI.sub(ending, text)
         self.text += text
-        if text:
-            await self.send({"type": "input_text.append", "text": text})
+        text = self.numbers + text
+        self.worded = self.worded or WORD.search(text) is not None
+        self.numbers = "" if self.worded else text
+        if self.worded and text:
+            await self.append(text)
+
+    async def append(self, text):
+        await self.send({"type": "input_text.append", "text": text})
 
     async def nudge(self):
-        if SENTENCE_ENDED.search(self.text):
+        if self.worded and SENTENCE_ENDED.search(self.text):
             self.text = ""
             with suppress(OSError, WebSocketException):  # The reader tells of a lost connection.
                 await self.send({"type": "input_text.flush"})
@@ -1078,6 +1089,9 @@ class MistralSpeech(InworldNativeSpeech):
             self.check_open()
             self.closing = True
             if self.due:
+                if self.numbers:  # No word tells the language, so the home's own is told.
+                    await self.configure(language=self.language)
+                    await self.append(self.numbers)
                 await self.send({"type": "input_text.end"})
                 async with asyncio.timeout(SEGMENT_TIMEOUT):
                     await asyncio.shield(self.reader)
@@ -1093,7 +1107,6 @@ def mistral_speech(store, key, settings, mark=None, *, host=MISTRAL_HOST,
     return MistralSpeech(
         store, key, mark, model=settings["mistral_tts_model"], voice=settings["mistral_voice"],
         host=host, expressiveness=settings["mistral_expressiveness"],
-        # Replies in the home's other languages are still said in theirs.
         language=next((code for code in home_languages(settings["languages"])
                        if code in MISTRAL_LANGUAGES), None),
         **{"connect_timeout": MISTRAL_CONNECT_TIMEOUT, **options})

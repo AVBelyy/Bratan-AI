@@ -143,7 +143,7 @@ def test_mistral_gets_a_reply_as_it_is_written(tmp_path):
         assert connect.call_args.kwargs["additional_headers"] == {"Authorization": "Bearer fixture"}
         assert socket.sent[0]["session"] == {
             "voice": "voice_3156", "expressiveness": 3, "response_format": "wav",
-            "streaming_mode": "responsive", "language": "uk"}  # It cannot be told to speak Latin.
+            "streaming_mode": "responsive"}  # The words tell the language.
         assert texts(socket) == [["Свет ", "в спальне ", "выключен."]]
         assert socket.sent[-1] == {"type": "input_text.end"} and sound(output) == PCM
         assert store.usage()["unsettled"] == 0
@@ -151,6 +151,35 @@ def test_mistral_gets_a_reply_as_it_is_written(tmp_path):
         assert "speech_estimated" in store.spending_history()["daily_breakdown"]
         events = [call.args[0] for call in mark.call_args_list]
         assert events.count("tts_context_finished") == 1 and "tts_native_cancelled" not in events
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("parts", "language", "given"), [
+    (("−", "3", " °C", "."), "uk", "−3 °C."),  # It cannot be told to speak Latin.
+    (("21", ":30."), "uk", "21:30."),
+    (("5", " minutes", "."), None, "5 minutes."),
+    (("Your kitchen is ", "24", ".4 °C."), None, "Your kitchen is 24.4 °C."),
+    (("现在", "5", "点"), None, "现在5点"),
+])
+def test_mistral_is_told_a_language_only_for_a_reply_without_a_word(
+        tmp_path, parts, language, given):
+    async def scenario():
+        speech, _ = speaking(tmp_path, languages=["la", "uk", "ru"])
+        socket, output = mistral(), AsyncMock()
+        with patch("bratan_ai.speech_providers.connect", connected(socket)):
+            await speech.open()
+            for part in parts:
+                await speech.speak(part, output)
+                await speech.nudge()  # A pause does not send numbers off without their word.
+            await speech.finish()
+            await speech.close()
+        told = [event["session"] for event in socket.sent if event["type"] == "session.update"]
+        assert [session.get("language") for session in told] == [None, language][:len(told)]
+        assert len(told) == (2 if language else 1)
+        assert all(session["voice"] == "voice_3156" for session in told)
+        assert "".join("".join(generation) for generation in texts(socket)) == given
+        assert sound(output) == PCM
 
     asyncio.run(scenario())
 
