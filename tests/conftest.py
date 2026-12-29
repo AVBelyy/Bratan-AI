@@ -32,6 +32,10 @@ def pytest_terminal_summary(terminalreporter):
             crash = getattr(report.longrepr, "reprcrash", report.longrepr)
             text = f"{report.nodeid} {crash}"[:500].replace("%", "%25").replace("\n", "%0A")
             terminalreporter.write_line(f"::error::{text}")
+        coverage = terminalreporter.config.pluginmanager.getplugin("_cov")
+        for line in coverage.cov_report.getvalue().splitlines() if coverage else ():
+            if ".py " in line:  # Only a file with lines that no test ran is listed.
+                terminalreporter.write_line(f"::error::{line.replace('%', '%25')}")
 
 
 @pytest.fixture(autouse=True)
