@@ -372,6 +372,30 @@ def test_receipts_go_on_waiting_when_a_reading_fails_but_not_with_a_new_key(tmp_
     assert not store.awaits_price("mistral")
 
 
+def test_a_price_that_is_read_replaces_only_one_read_for_the_same_use(tmp_path):
+    store = Store(tmp_path)
+
+    def save(source, price, *uses):
+        by_provider = {}
+        for provider, component, model, kind, scope in uses:
+            by_provider.setdefault(provider, []).append(price_row(
+                provider, component, model, kind, source, price, "2026-12-29", scope=scope))
+        for provider, prices in by_provider.items():
+            store.save_provider_prices(provider, prices)
+
+    use = ("gemini", "google_answer", "neon", "input", "")
+    others = [(*use[:place], other, *use[place + 1:]) for place, other in enumerate(
+        ("mistral", "tts", "argon", "output", "plan"))]
+    save("list", 1, use, *others)
+    save("manual", 2, use)
+    save("spending", 3, use)
+    kept = {(*(row[name] for name in ("provider", "component", "model", "kind", "scope")),
+             row["source"]): row["micro_usd"]
+            for provider in store.provider_prices().values() for row in provider["prices"]}
+    assert kept == {(*use, "manual"): 2, (*use, "spending"): 3,
+                    **{(*other, "list"): 1 for other in others}}
+
+
 @pytest.mark.parametrize(("zone", "price"), [("Europe/Paris", 13), ("America/Chicago", 14.3)])
 def test_mistrals_list_price_is_known_before_the_first_reply(tmp_path, zone, price):
     home = MistralHome(tmp_path, 50, listed="0.000013", zone=zone)
@@ -406,6 +430,9 @@ def test_the_log_says_that_openrouter_does_not_answer_and_its_last_price_counts(
     assert home.price == pytest.approx(13) and home.source == "openrouter"
     [warning] = caplog.records
     assert warning.levelname == "WARNING" and "OpenRouter returned HTTP 503" in warning.message
+    home.store.save_settings(mistral_tts_model="voxtral-4")  # It was not the price of this one.
+    assert "after about 20 replies" in home.read()["metadata"]["price_status"]
+    assert not home.store.rate_rows("mistral", "tts", "voxtral-4")
 
 
 def test_a_list_price_counts_unchecked_when_the_spending_is_not_told(tmp_path, caplog):
@@ -430,6 +457,12 @@ def test_the_keys_spending_disproves_a_wrong_list_price_until_it_changes(tmp_pat
     assert home.source == "key_spending" and home.price == pytest.approx(13, rel=.03)
     assert "lists $10.00, but the key was charged $1" in shown["metadata"]["check_status"]
     assert "the key was charged" in caplog.text
+    # That says nothing of another model, though it is listed at the same price.
+    home.store.save_settings(mistral_tts_model="voxtral-4")
+    home.read()
+    [other] = home.store.rate_rows("mistral", "tts", "voxtral-4")
+    assert other["source"] == "openrouter" and other["micro_usd"] == pytest.approx(10)
+    home.store.save_settings(mistral_tts_model=VOXTRAL)
     # Next month it is still wrong, and once it changes it counts again.
     home.limit, home.cents = {"resets": "2027-02-01T00:00:00Z"}, 0
     home.read()
@@ -445,6 +478,18 @@ def test_the_keys_spending_disproves_a_wrong_list_price_until_it_changes(tmp_pat
     for _ in range(100):
         home.reply(80, rate=10)
     assert home.source == "openrouter" and home.price == pytest.approx(10)
+
+
+def test_a_price_that_changes_within_a_month_is_not_taken_for_a_wrong_one(tmp_path, caplog):
+    home = MistralHome(tmp_path, 50, listed="0.000013")
+    home.read()
+    for listed, rate in (("0.000013", 13), ("0.00002", 20)):
+        home.listed = listed
+        home.read()
+        for _ in range(100):  # What the key spent before the change does not count after it.
+            home.reply(80, rate=rate)
+            assert home.source == "openrouter" and home.price == pytest.approx(rate)
+    assert not caplog.records
 
 
 def test_a_price_waits_for_the_homes_place(tmp_path):

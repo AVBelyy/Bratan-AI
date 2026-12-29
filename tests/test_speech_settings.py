@@ -84,6 +84,28 @@ def test_a_model_whose_price_is_still_to_be_read_can_be_selected(tmp_path, read)
     scenario(tmp_path, test)
 
 
+def test_a_new_mistral_model_is_priced_at_once(tmp_path):
+    """Its first replies do not wait for the hourly reading."""
+    def read(store, now, timezone):
+        return [price_row("mistral", "tts", store.settings()["mistral_tts_model"], "characters",
+                          "openrouter", 14.3, "2026-12-29")], {}
+
+    async def test(http, runtime):
+        eleven, mistral = RATE_SOURCES["elevenlabs"], Mock(side_effect=read)
+        runtime.store.replace_speech_key("mistral", "fixture-mistral-" + "b" * 24)
+        with patch.dict(RATE_SOURCES, mistral=mistral), patch.object(runtime.home, "refresh"):
+            status, body = await http.post("/api/settings", {"mistral_tts_model": "voxtral-4"})
+            shown = json.loads(body)["costs"]["providers"]["mistral"]["prices"]
+            assert status == 200 and [row["model"] for row in shown] == ["voxtral-4"]
+            # Neither another setting nor a provider that tells every model's price is read.
+            for change in ({"mistral_tts_model": "voxtral-4", "mistral_expressiveness": 2},
+                           {"eleven_stt_model": "scribe_v9"}):
+                assert (await http.post("/api/settings", change))[0] == 200
+        assert mistral.call_count == 1 and not eleven.called
+
+    scenario(tmp_path, test)
+
+
 @pytest.mark.parametrize(("change", "check", "reason"), [
     ({"inworld_voice": "Lev2"}, "check_inworld", "Unknown voice: Lev2 not found!"),
     ({"stt_provider": "elevenlabs", "eleven_stt_model": "scribe_v9"}, "check_eleven",

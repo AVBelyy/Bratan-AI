@@ -8,7 +8,7 @@ from starlette.responses import JSONResponse, Response
 
 from .costs import CostsError, check_key
 from .errors import AppError
-from .external_costs import RATE_SOURCES
+from .external_costs import MODEL_IN_USE, RATE_SOURCES
 from .google_answer import check_access
 from .model_registry import EXTERNAL, PROVIDERS, ROUTES, model_registry
 from .prompt_cache import estimate
@@ -193,7 +193,7 @@ async def settings(request: Request) -> Response:
     if not app.demo:
         await check_speech_routes(app, prior, changed)
     google_model = changed.get("google_answer_model", prior["google_answer_model"])
-    if new_google_model := not app.demo and google_model != prior["google_answer_model"]:
+    if not app.demo and google_model != prior["google_answer_model"]:
         await check_google(app, google_model)
     if "model" in changed and changed["model"] != prior["model"]:
         changed["maps_llm_verified"] = 0
@@ -212,8 +212,10 @@ async def settings(request: Request) -> Response:
     app.home.use_units(current)
     if update_location:
         await app.home.search_location.resolve(app.store)
-    if new_google_model:
-        await app.costs.refresh_provider(GOOGLE)  # Prices are read only for the model in use.
+    for (provider, _), adapter in EXTERNAL.items():
+        if (provider in MODEL_IN_USE and not app.demo
+                and current[adapter["model"]] != prior[adapter["model"]]):
+            await app.costs.refresh_provider(provider)
     return await overview(request)
 
 

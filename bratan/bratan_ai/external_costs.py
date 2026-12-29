@@ -241,10 +241,10 @@ def fetch_mistral(store, now, timezone):
     if price:
         if found:
             wrong = abs(found / price - 1) > LIST_PRICE_ERROR
-            seen["disproved"] = [price, found] if wrong else None
+            seen["disproved"] = [model, price, found] if wrong else None
         found, source = price, "openrouter"
-        if seen.get("disproved") and seen["disproved"][0] == price:
-            found, source = seen["disproved"][1], "key_spending"
+        if (seen.get("disproved") or [])[:2] == [model, price]:
+            found, source = seen["disproved"][2], "key_spending"
             note = f"OpenRouter lists ${price:.2f}, but the key was charged ${found:.2f}."
             LOGGER.warning("Mistral's price per 1M characters: %s", note)
     prices = [] if found is None else [price_row(
@@ -261,3 +261,4 @@ def fetch_mistral(store, now, timezone):
 # (store, now, the home's time zone) -> price rows, metadata.
 RATE_SOURCES = {"elevenlabs": fetch_eleven, "gemini": fetch_gemini, "mistral": fetch_mistral}
 REGIONAL = {"mistral"}  # Those whose price depends on where the home is.
+MODEL_IN_USE = {"gemini", "mistral"}  # Those whose prices are read only for the model in use.
