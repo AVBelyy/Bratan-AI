@@ -1200,8 +1200,9 @@ def test_inworld_says_finished_text_in_parts(tmp_path):
 @pytest.mark.parametrize(("provider", "openai", "fallback", "winner"), [
     (Voiced(0.01), Voiced(9), True, "provider"), (Voiced(0.01), Voiced(9), False, "provider"),
     (Voiced(0.08), Voiced(9), True, "provider"), (Voiced(9), Voiced(0.12), True, "openai"),
+    (Voiced(0.01, FAILED), Voiced(), True, "openai"),
     (Voiced(0.08, FAILED), Voiced(0, FAILED), True, None),
-], ids=["in time", "without a fallback", "first of the two", "too slow", "neither"])
+], ids=["in time", "without a fallback", "first of the two", "too slow", "refused", "neither"])
 def test_the_first_connection_to_open_says_the_reply(
         monkeypatch, provider, openai, fallback, winner):
     monkeypatch.setattr("bratan_ai.reply_speech.TTS_HEDGE", 0.05)

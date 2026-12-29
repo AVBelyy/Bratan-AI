@@ -97,7 +97,7 @@ class ReplySpeech:
         self.segments.put_nowait(None)
 
     async def speak(self, segments, after=None):
-        ended, backup, rest = False, None, []
+        ended, backup, segment, rest = False, None, None, []
         try:
             if after is not None:
                 await asyncio.wait({after})
@@ -138,6 +138,8 @@ class ReplySpeech:
                 self.mark_tts("tts_fallback", error=type(error).__name__, reason=code,
                               target="openai")
                 await self.stream.close()
+                if segment is not None and not self.spoken_text:
+                    self.note_spoken(segment)  # The connection failed after the reply's first text.
                 # Native may already have submitted many text fragments without emitting PCM.
                 # Preserve ALL of them, verbatim, on fallback rather than only the last fragment.
                 rest = list(self.spoken_text) if self.native else self.spoken_text[-1:]
