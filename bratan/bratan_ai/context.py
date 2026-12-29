@@ -53,6 +53,7 @@ def entity_summary(entity):
         "type": entity.domain,
         "area": entity.area,
         "device": entity.device,
+        "connected_via": entity.via,
         "integration": entity.integration,
         "device_class": entity.device_class,
         "unit": entity.unit,
@@ -79,20 +80,21 @@ def secondary(entity) -> bool:
 
 
 def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
-    """Pack metadata without states, keyword ranking or silently omitted rows. A device's model
-    and integration appear once, and read-only diagnostic and configuration entities get a
+    """Pack metadata without states, keyword ranking or silently omitted rows. A device's model,
+    integration and hub appear once, and read-only diagnostic and configuration entities get a
     short row: find_entities returns their full metadata."""
     by_id = {entity.id: entity_handle(entity) for entity in entities}
     room_names = {row["name"]: set(row.get("aliases") or ()) for row in rooms}
     for entity in entities:
         if entity.area:
             room_names.setdefault(entity.area, set()).update(entity.area_aliases)
-    pairs = {}
+    details = {}
     for entity in entities:
         if entity.device and (entity.model or entity.integration):
-            pairs.setdefault(entity.device, set()).add((entity.model, entity.integration))
+            details.setdefault(entity.device, set()).add(
+                (entity.model, entity.integration, entity.via))
     # Devices are listed by name: one whose entities disagree keeps the details on each row.
-    devices = {name: list(next(iter(found))) for name, found in sorted(pairs.items())
+    devices = {name: list(next(iter(found))) for name, found in sorted(details.items())
                if len(found) == 1}
     rows, short, used = [], [], 0
     ordered = sorted(entities, key=lambda e: (e.area.casefold(), e.domain, e.name.casefold(), e.id))
@@ -120,6 +122,7 @@ def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
                     "note": entity.note,
                     "model": "" if listed else entity.model,
                     "integration": "" if listed else entity.integration,
+                    "connected_via": "" if listed else entity.via,
                     "dashboard": list(entity.dashboard),
                     # A lamp gets as close to a color temperature as it can, whatever is asked.
                     "ranges": {action: limits for action, *limits in entity.ranges
@@ -172,8 +175,8 @@ def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
         },
     }
     used_devices = {row[4] for row in rows} | {row[2] for row in short}
-    if listed_devices := {name: pair for name, pair in devices.items() if name in used_devices}:
-        data["devices_columns"] = ["model", "integration"]
+    if listed_devices := {name: row for name, row in devices.items() if name in used_devices}:
+        data["devices_columns"] = ["model", "integration", "connected_via"]
         data["devices"] = listed_devices
     data["entities"] = rows
     if short:

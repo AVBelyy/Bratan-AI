@@ -70,6 +70,7 @@ class Entity:
     changed: str | None = None
     area: str = ""
     device: str = ""
+    via: str = ""  # The device that this one is connected through, such as a hub.
     model: str = ""
     integration: str = ""
     device_class: str = ""
@@ -166,6 +167,7 @@ def entity_from_state(
         return None
     registry = registry or {}
     device = (devices or {}).get(registry.get("device_id"), {})
+    hub = (devices or {}).get(device.get("via_device_id"), {})
     area_id, area = entity_area(registry, devices, areas)
     domain = entity_id.split(".", 1)[0]
     actions, options = (), ()
@@ -184,6 +186,7 @@ def entity_from_state(
         changed=state.get("last_changed"),
         area=area.get("name", ""),
         device=device.get("name_by_user") or device.get("name") or "",
+        via=hub.get("name_by_user") or hub.get("name") or "",
         model=device.get("model") or "",
         integration=registry.get("platform") or "",
         device_class=attributes.get("device_class") or registry.get("device_class") or "",

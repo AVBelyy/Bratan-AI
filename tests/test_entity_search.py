@@ -1,6 +1,7 @@
 import asyncio
 import json
 
+import pytest
 from bratan_ai.assistant import HomeTools
 from bratan_ai.context import SECONDARY_NOTE, catalog_context, entity_handle
 from bratan_ai.entities import Entity, entity_from_state
@@ -37,6 +38,21 @@ def test_registry_category_reaches_the_entity():
     assert plain.category == ""
 
 
+@pytest.mark.parametrize(("device", "via"), [
+    ({"via_device_id": "hub"}, "Hall bridge"),
+    ({"via_device_id": "named hub"}, "My bridge"),  # As the user calls it.
+    ({"via_device_id": "gone"}, ""),
+    ({"via_device_id": None}, ""),
+    ({}, ""),
+])
+def test_an_entity_knows_what_its_device_is_connected_through(device, via):
+    devices = {"d1": {"name": "Shade", **device}, "hub": {"name": "Hall bridge"},
+               "named hub": {"name": "Bridge 0815", "name_by_user": "My bridge"}}
+    state = {"entity_id": "cover.example_shade", "state": "open", "attributes": {}}
+    entity = entity_from_state(state, {"id": "r1", "device_id": "d1"}, devices)
+    assert (entity.device, entity.via) == ("Shade", via)
+
+
 def test_catalog_lists_device_details_once_and_shortens_read_only_diagnostics(tmp_path):
     cover = shade()
     battery = Entity("sensor.example_lounge_battery", "battery", "Lounge shade Battery", "80",
@@ -46,9 +62,12 @@ def test_catalog_lists_device_details_once_and_shortens_read_only_diagnostics(tm
     named = Entity("sensor.example_lounge_signal", "signal", "Lounge shade Signal", "-60",
                    device="Lounge shade", model="S-100", integration="zha",
                    aliases=("Blind signal",), category="diagnostic")
-    data = catalog_context([cover, battery, named], Store(tmp_path))
-    assert data["devices_columns"] == ["model", "integration"]
-    assert data["devices"] == {"Lounge shade": ["S-100", "zha"]}
+    siren = sensor("siren", "Siren heard", device="Siren heard", integration="matter",
+                   via="Hall camera")
+    data = catalog_context([cover, battery, named, siren], Store(tmp_path))
+    assert data["devices_columns"] == ["model", "integration", "connected_via"]
+    assert data["devices"] == {"Lounge shade": ["S-100", "zha", ""],
+                               "Siren heard": ["", "matter", "Hall camera"]}
     rows = {row[0]: row for row in data["entities"]}
     assert rows[entity_handle(cover)] == [
         entity_handle(cover), "Lounge shade", "cover", "Living Room", "Lounge shade",
@@ -59,19 +78,21 @@ def test_catalog_lists_device_details_once_and_shortens_read_only_diagnostics(tm
     assert data["secondary"] == [
         [entity_handle(battery), "Lounge shade Battery", "Lounge shade", "battery"]]
     assert data["secondary_note"] == SECONDARY_NOTE
-    assert data["complete"] and data["included"] == data["total"] == 3
+    assert data["complete"] and data["included"] == data["total"] == 4
     assert list(data)[-5:] == ["devices", "entities", "secondary_columns", "secondary",
                               "secondary_note"]
 
 
 def test_devices_that_disagree_keep_details_on_each_row(tmp_path):
     hub = Entity("light.example_hub", "hub", "Hub light", "on", device="Hub", model="H1",
-                 integration="hue")
+                 integration="hue", via="Router")
     other = Entity("sensor.example_hub", "hub-sensor", "Hub sensor", "1", device="Hub", model="H1",
                    integration="matter")
     data = catalog_context([hub, other], Store(tmp_path))
     assert "devices" not in data and "secondary" not in data
-    assert sorted(row[8]["integration"] for row in data["entities"]) == ["hue", "matter"]
+    assert [row[8] for row in data["entities"]] == [
+        {"model": "H1", "integration": "hue", "connected_via": "Router"},
+        {"model": "H1", "integration": "matter"}]
 
 
 def test_search_returns_full_metadata_for_short_catalog_rows(tmp_path):
@@ -81,6 +102,20 @@ def test_search_returns_full_metadata_for_short_catalog_rows(tmp_path):
     assert result["query_match"] == "all"
     assert result["matches"][0]["unit"] == "%"
     assert result["matches"][0]["matched_words"] == ["battery"]
+
+
+@pytest.mark.parametrize(("query", "first", "how"), [
+    ("siren hall camera", "Siren heard", "all"),
+    ("hall camera", "Hall camera", "all"),  # The camera itself, before what hangs on it.
+    ("siren porch camera", "Siren heard", "some"),
+])
+def test_a_device_is_found_by_the_hub_it_is_connected_through(tmp_path, query, first, how):
+    siren = sensor("siren", "Siren heard", device="Siren heard", via="Hall camera")
+    camera = Entity("camera.example_hall", "hall", "Hall camera", "idle", device="Hall camera")
+    result = found(tmp_path, [siren, camera, sensor("clock", "Clock")], query=query)
+    assert (result["matches"][0]["name"], result["query_match"]) == (first, how)
+    assert {row["name"]: row["connected_via"] for row in result["matches"]} == {
+        "Siren heard": "Hall camera", "Hall camera": ""}
 
 
 def test_every_listed_word_finds_its_entities_and_both_rank_first(tmp_path):

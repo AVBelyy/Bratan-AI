@@ -6,7 +6,7 @@ characters longer), or when they share a stem of at least four characters and ea
 from it by at most three final characters, so plural and inflected forms find each other.
 Entities rank by the words they match: rare words weigh more than words many entities share,
 and a word in the entity's own name, aliases, note, type or device class weighs twice a word
-found only in its room, device, model, integration, dashboards or entity ID.
+found only in its room, device, hub, model, integration, dashboards or entity ID.
 """
 
 import math
@@ -27,8 +27,8 @@ def own_words(entity) -> frozenset[str]:
 
 
 def context_words(entity) -> frozenset[str]:
-    return words(entity.id, entity.area, *entity.area_aliases, entity.device, entity.model,
-                 entity.integration, *entity.dashboard)
+    return words(entity.id, entity.area, *entity.area_aliases, entity.device, entity.via,
+                 entity.model, entity.integration, *entity.dashboard)
 
 
 def same_word(query: str, word: str) -> bool:
