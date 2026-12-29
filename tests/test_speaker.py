@@ -1892,6 +1892,105 @@ def test_a_paused_elevenlabs_sends_requests_straight_to_the_upload_model(tmp_pat
     assert logged(caplog, "stt_provider_fallback", reason="blocked:auth_error")
 
 
+@pytest.mark.parametrize("closed", ["before the request", "as it begins", "and opens slowly"])
+def test_a_stream_that_elevenlabs_closes_for_silence_is_replaced_at_once(
+        tmp_path, caplog, monkeypatch, closed):
+    """It does so 15 s after the stream's latest transcript, and the request that came then went to
+    the upload."""
+    for name, seconds in (("IDLE", 0), ("CONNECT_TIMEOUT", 20), ("COMMIT_TIMEOUT", 20)):
+        monkeypatch.setattr(f"bratan_ai.speech_providers.ELEVEN_{name}", seconds)
+
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            eleven_session(runtime)
+            old, new = streams = [eleven_upstream(0), eleven_upstream(0)]
+            may_open, made = asyncio.Event(), []
+
+            async def connect(url, **options):
+                made.append(streams[len(made)])
+                if made == streams:
+                    await may_open.wait()
+                return made[-1]
+
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            _, Speech, _, _ = services([])
+            upload = AsyncMock()
+            with (
+                patch("bratan_ai.speech_providers.connect", connect),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", upload),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                await socket.event("ready")
+                await wait_for(lambda: session.stt.available)
+                if closed != "before the request":
+                    socket.speak(voice_blocks=6, quiet_blocks=0)
+                    await wait_for(lambda: old.sent)
+                old.events.put_nowait(None)
+                await wait_for(lambda: session.stt.failure == "idle")
+                socket.speak(voice_blocks=0, quiet_blocks=1)
+                await wait_for(lambda: made == streams)
+                if closed != "and opens slowly":
+                    may_open.set()
+                    await wait_for(lambda: session.stt.available)
+                socket.speak(quiet_blocks=TENTATIVE_QUIET + 5)
+                await wait_for(lambda: logged(caplog, "tentative_endpoint"))
+                may_open.set()
+                socket.speak(voice_blocks=0)
+                assert (await socket.event("input"))["text"] == "Привет"
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            upload.assert_not_called()
+            sent = b"".join(base64.b64decode(event["audio_base_64"]) for event in new.sent)
+            assert sent.count(VOICE) == (4 if closed == "before the request" else 10)
+            assert old.closed and new.closed and runtime.store.usage()["unsettled"] == 0
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert len(logged(caplog, "stt_restart", reason="idle")) == 1
+    assert logged(caplog, "stt_commit", mode="eleven_replay" if closed == "and opens slowly"
+                  else "live", provider="elevenlabs")
+
+
+def test_a_stream_that_elevenlabs_closes_as_it_opens_is_not_replaced(tmp_path, caplog):
+    """The next one would come to the same: this request goes to the upload."""
+    async def scenario():
+        app = session_app(tmp_path)
+        async with app.router.lifespan_context(app):
+            runtime = app.state.runtime
+            eleven_session(runtime)
+            upstream = eleven_upstream()
+            upstream.events.put_nowait(None)
+            connect = AsyncMock(return_value=upstream)
+            socket = SpeakerSocket()
+            session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
+            _, Speech, _, _ = services([])
+            with (
+                patch("bratan_ai.speech_providers.connect", connect),
+                patch("bratan_ai.speech_providers.SpeechStream", Speech),
+                patch("bratan_ai.voice_session.transcribe", AsyncMock(return_value="Привет")),
+                patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
+            ):
+                call = asyncio.create_task(session.run())
+                await socket.event("ready")
+                await wait_for(lambda: session.stt.failure == "closed")
+                socket.speak()
+                assert (await socket.event("input"))["text"] == "Привет"
+                await socket.event("audio_end")
+                socket.put(command="stop")
+                await call
+            assert connect.await_count == 1
+
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
+        asyncio.run(scenario())
+    assert logged(caplog, "stt_provider_fallback", reason="closed", target="openai")
+
+
 @pytest.mark.parametrize("winner", ["upload", "elevenlabs"])
 def test_a_slow_elevenlabs_commit_gets_an_upload_beside_it(tmp_path, caplog, winner):
     """With HEDGE = 0.1 the upload starts 0.1 s into a 1 s commit timeout. ElevenLabs answers

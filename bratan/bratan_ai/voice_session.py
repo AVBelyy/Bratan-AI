@@ -883,8 +883,14 @@ class Utterance:
 
     async def stream(self):
         """Send new speech to live transcription, up to the next tentative endpoint."""
-        session, detector, stt = self.session, self.detector, self.session.stt
+        session, detector = self.session, self.detector
         current = self.generation == self.segment
+        if (current and session.stt is not None and session.stt.failure == "idle"
+                and session.restart_transcriber()):
+            # Closed for the silence before this request, maybe as it began: a fresh stream
+            # gets it from its start.
+            self.live = False
+        stt = session.stt
         if self.heard and not self.live and current and stt is not None and stt.available:
             # Speech that began while the transcriber was connecting is sent as a catch-up:
             # the whole request so far, when resumed speech started a fresh stream.
@@ -1089,7 +1095,8 @@ class VoiceSession(VoiceConversation):
     def restart_transcriber(self) -> bool:
         """An external provider's stream is not cleared, so resumed speech goes on to one that has
         heard none of the request: the session's stream if unused, else a fresh one, usually open
-        by the next endpoint. Returns whether there is one."""
+        by the next endpoint. One that its provider closed for silence is replaced too. Returns
+        whether there is a stream."""
         old = self.stt
         if not self.recognition.external or old is None or self.recognition.blocked():
             return False

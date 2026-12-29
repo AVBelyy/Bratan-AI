@@ -75,6 +75,9 @@ ELEVEN_COMMIT_TIMEOUT = 1.5
 ELEVEN_BACKLOG_TIMEOUT = 0.15  # Seconds more per second of backlog.
 # A transcript's language label follows it: on Dec 22 a median 15 ms later, 99.8% within 150 ms.
 ELEVEN_LABEL_TIMEOUT = 0.15
+# ElevenLabs closes a stream 15 s after its latest transcript (measured Dec 29). One that it closes
+# after more than these seconds without a word was idle, not broken: a new one is as good.
+ELEVEN_IDLE = 5
 # Inworld's and Mistral's limit once the reply's first text is ready. A call opens them at the
 # tentative end of speech, long before that, so there they may take up to TTS_OPEN_CEILING.
 # Mistral opens in a median 0.6 s, but one time in twenty in 1.6 to 2.7 s (Dec 29).
@@ -313,8 +316,10 @@ class ElevenTranscriber:
             self.fail(f"connect:{type(error).__name__}")
 
     async def read(self):
+        latest = monotonic()
         try:
             async for raw in self.socket:
+                latest = monotonic()
                 event = json.loads(raw)
                 kind = diagnostic_token(event.get("message_type")) or ""
                 if kind == "partial_transcript":
@@ -351,7 +356,7 @@ class ElevenTranscriber:
                         self.health.block("elevenlabs", kind, event.get("error"))
                     self.fail(diagnostic_token(kind) or "provider_error")
                     return
-            self.fail("closed")
+            self.fail("idle" if monotonic() - latest > ELEVEN_IDLE else "closed")
         except (OSError, ValueError, WebSocketException) as error:
             self.fail(f"read:{type(error).__name__}")
 
