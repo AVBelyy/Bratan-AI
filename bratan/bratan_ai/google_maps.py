@@ -413,7 +413,7 @@ def weather_value(body, zone, units):
 
 
 class GoogleMaps:
-    """The shared provider client; each turn gets a separate bounded request counter."""
+    """The shared provider client; each turn gets a separate request counter."""
 
     def __init__(self, store):
         self.store = store
@@ -485,15 +485,11 @@ class GoogleMaps:
 
 
 class MapsTurn:
-    def __init__(self, client, maximum):
-        self.client, self.maximum, self.calls = client, maximum, 0
+    def __init__(self, client):
+        self.client, self.calls = client, 0
         self.deadline = None
 
     async def call(self, method, body, pro=False):
-        if self.calls >= self.maximum:
-            raise AppError(
-                "The Maps request limit for this turn was reached.", 429, code="budget_exceeded"
-            )
         self.calls += 1
         if self.deadline is None:
             self.deadline = monotonic() + TURN_TIMEOUT_SECONDS

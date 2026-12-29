@@ -411,10 +411,6 @@
           </div>
           <form id="maps-settings-form">
             <label class="setting-row"><span>LLM data handling verified <small>Enable only after confirming your LLM provider does not store or cache Google Maps Content. <a href="https://developers.google.com/maps/ai/maps-experience-agent-tools" target="_blank" rel="noopener noreferrer">Google requirements ↗</a>. Changing the text model resets this setting.</small></span><input id="maps-llm-verified" type="checkbox"></label>
-            <div class="setting-row">
-              <label for="maps-request-limit">Maximum requests per turn <small>Includes route checks and individual forecast times.</small></label>
-              <input id="maps-request-limit" type="number" step="1" required>
-            </div>
             <div class="button-row"><button type="submit">Save</button><p id="maps-settings-status" class="status" role="status"></p></div>
           </form>
           <p class="muted">Requests this month: <span id="google-maps-usage"></span>. Bratan doesn't know what they cost, so your spending limits leave them out. <a href="https://developers.google.com/maps/billing-and-pricing/pricing" target="_blank" rel="noopener noreferrer">Free requests and prices ↗</a></p>

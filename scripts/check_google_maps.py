@@ -26,7 +26,7 @@ async def check(key_file: Path) -> bool:
         started = monotonic()
         try:
             # Two public-place candidates plus walking routes to each, never the user's home.
-            places = await MapsTurn(client, 3).places(
+            places = await MapsTurn(client).places(
                 ("coffee shops", "Bryant Park, New York, United States", 2, False, 15), None
             )
             rows = places["data"]["places"]
@@ -40,7 +40,7 @@ async def check(key_file: Path) -> bool:
         started = monotonic()
         try:
             # Current conditions also resolve the local date; tomorrow is a second request.
-            weather = await MapsTurn(client, 2).weather(
+            weather = await MapsTurn(client).weather(
                 ("Tokyo, Japan", [(None, None), (1, None)]), None
             )
             rows = weather["data"]["results"]

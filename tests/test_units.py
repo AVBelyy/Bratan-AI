@@ -237,7 +237,7 @@ def test_the_weather_and_walks_come_in_the_chosen_units():
         search = validate_places({"query": "coffee", "near": "$home", "limit": None,
                                   "extended_details": False, "max_walk_minutes": 10})
         for units, field, distance in ((METRIC, "distance_m", 800), (US, "distance_mi", 0.4971)):
-            value = await MapsTurn(FixtureMaps(), 10).places(search, HOME_FIXTURE, units)
+            value = await MapsTurn(FixtureMaps()).places(search, HOME_FIXTURE, units)
             first, _, unknown = [place["reachability"] for place in value["data"]["places"]]
             assert first == {"status": "within_limit", field: distance, "duration_s": 600,
                              "source": SOURCE}
@@ -255,7 +255,7 @@ def test_the_weather_is_told_as_home_assistant_would_unless_the_settings_choose(
         for chosen, expected in (("home", {"temperature_f": 32}), (CELSIUS, {"temperature_c": 0})):
             home.use_units({"temperature_unit": chosen, "unit_system": "home"})
             tools = HomeTools(home, store, "reader")
-            tools.maps = MapsTurn(FixtureMaps(), 10)
+            tools.maps = MapsTurn(FixtureMaps())
             result = await tools.run("lookup_weather", {
                 "location": "Tokyo", "times": [{"day": None, "hour": None}]})
             [row] = result["data"]["results"]

@@ -76,7 +76,6 @@ const settingInputs = {
   "live-idle": ["live_idle_seconds", 1],
   "live-max": ["live_max_seconds", 60],
   "limit-amount": ["daily", 1e6],
-  "maps-request-limit": ["maps_request_limit", 1],
 };
 
 function applySettingLimits(limits) {
@@ -115,7 +114,6 @@ async function refreshStatus() {
   el("google-maps-key-status").textContent = mapsSaved ? "API key configured." : "No API key configured.";
   el("google-maps-key-change").textContent = mapsSaved ? "Change key" : "Add key";
   el("google-maps-key-clear").hidden = !mapsSaved;
-  el("maps-request-limit").value = configuration.settings.maps_request_limit;
   el("maps-llm-verified").checked = configuration.settings.maps_llm_verified;
   el("google-maps-usage").textContent = Object.entries(configuration.maps_usage || {})
     .map(([sku, calls]) => `${sku} ${calls.toLocaleString()}`).join(", ") || "none";
@@ -799,7 +797,6 @@ function keyForm(name, section, label, checking = "", endpoint = name) {
 keyForm("key", "secrets", "Key");
 keyForm("google-maps-key", "secrets", "Google Maps key", "", "maps-key");
 saveSettingsForm("maps-settings", () => ({
-  maps_request_limit: Number(el("maps-request-limit").value),
   maps_llm_verified: el("maps-llm-verified").checked,
 }));
 // OpenAI checks the Admin key before it is saved: it must read the organization's charges.

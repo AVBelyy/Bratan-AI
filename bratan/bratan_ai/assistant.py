@@ -1169,7 +1169,7 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
         provider, "uncached_models", ())
     if (maps is not None and tools.store.has_maps_key()
             and tools.store.settings()["maps_llm_verified"]):
-        tools.maps = MapsTurn(maps, tools.store.settings()["maps_request_limit"])
+        tools.maps = MapsTurn(maps)
     tools.consent = ConsentEvaluator(provider, tools.user, tools.request_text,
                                      speaker_room=speaker_room)
     if tools.knowledge:

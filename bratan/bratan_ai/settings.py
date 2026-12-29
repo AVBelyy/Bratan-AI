@@ -139,8 +139,6 @@ SETTINGS = {
     "google_answer_model": Setting("model", "gemini-3.8-flash", "Enter a Gemini model ID."),
     "google_answer_seconds": Setting("number", 10, "Choose a time limit from 2 to 20 seconds.",
                                      2, 20),
-    "maps_request_limit": Setting("number", 25, "Choose 1–32 Google Maps requests per turn.",
-                                  1, 32),
     "maps_llm_verified": Setting("flag", False, "Confirm compliant Maps data handling by the LLM."),
     "parallel_tools": Setting("flag", True, "Choose whether to enable parallel read tools."),
     "web_search_location": Setting("choice", "off", "Choose a location source for web search.",

@@ -96,7 +96,7 @@ class FixtureMaps:
 def test_places_strict_walking_limit_preserves_summary_order_and_sources():
     async def scenario():
         client = FixtureMaps()
-        turn = MapsTurn(client, 10)
+        turn = MapsTurn(client)
         value = await turn.places(validate_places(SEARCH), HOME_FIXTURE)
         assert value["status"] == "partial"
         assert value["data"]["summary"] == fixture_places()["summary"]
@@ -123,11 +123,11 @@ def test_places_strict_walking_limit_preserves_summary_order_and_sources():
         assert "latitude" not in str(value) and "placeId" not in str(value)
         assert all(req[2] == ESSENTIALS for req in client.requests)
         client.requests.clear()
-        value = await MapsTurn(client, 2).places(
+        value = await MapsTurn(client).places(
             validate_places({**SEARCH, "limit": 8}), HOME_FIXTURE
         )
         assert client.requests[0][2] == PRO
-        assert len(client.requests) == 2 and value["status"] == "partial"
+        assert len(client.requests) == 4 and value["status"] == "partial"
 
     asyncio.run(scenario())
 
@@ -175,7 +175,7 @@ def test_weather_uses_destination_local_date_and_reuses_current_lookup(monkeypat
                 ],
             },
         )
-        data = await MapsTurn(client, 10).weather(args, None)
+        data = await MapsTurn(client).weather(args, None)
         assert data["status"] == "ok" and data["data"]["timezone"] == "Asia/Tokyo"
         assert len(client.requests) == 3  # one current/time-zone lookup, reused; two forecasts
         assert "date" not in client.requests[0][1]
@@ -188,7 +188,7 @@ def test_weather_uses_destination_local_date_and_reuses_current_lookup(monkeypat
         assert now["time"] == "2026-12-22T09:00:00+09:00"
         assert now["source"] == SOURCE
         client.requests.clear()
-        await MapsTurn(client, 10).weather(("$home", [(0, None)]), HOME_FIXTURE)
+        await MapsTurn(client).weather(("$home", [(0, None)]), HOME_FIXTURE)
         assert len(client.requests) == 1  # no remote timezone preflight for configured home
 
     asyncio.run(scenario())
@@ -202,7 +202,7 @@ def test_maps_availability_privacy_and_no_observations(tmp_path, monkeypatch):
             home, store, "household", knowledge=knowledge, request_text="coffee near me"
         )
         fixture = FixtureMaps()
-        tools.maps = MapsTurn(fixture, 10)
+        tools.maps = MapsTurn(fixture)
         assert not google_maps.MAPS_NAMES & {d["name"] for d in tools.definitions()}
         store.replace_maps_key(KEY)
         assert not google_maps.MAPS_NAMES & tools.available()  # verification is independent of key
@@ -388,7 +388,7 @@ def test_maps_paraphrase_passes_on_first_attempt_preserving_diagnostics(tmp_path
         store.save_settings(maps_llm_verified=1)
         tools = HomeTools(DemoHome(), store, "household", request_text=user)
         fixture = FixtureMaps()
-        tools.maps = MapsTurn(fixture, 10)
+        tools.maps = MapsTurn(fixture)
         monkeypatch.setattr(tools, "maps_home_location", AsyncMock(return_value=HOME_FIXTURE))
         query = "ближайшие кофейни открытые сейчас"
         value = await tools.run("search_places", {
@@ -415,7 +415,7 @@ def test_weather_allows_translated_explicit_anchor(tmp_path):
         store.save_settings(maps_llm_verified=1)
         tools = HomeTools(DemoHome(), store, "household", request_text="Какая погода в Токио?")
         fixture = FixtureMaps()
-        tools.maps = MapsTurn(fixture, 10)
+        tools.maps = MapsTurn(fixture)
         value = await tools.run("lookup_weather", {
             "location": "Tokyo", "times": [{"day": None, "hour": None}],
         })
@@ -591,14 +591,14 @@ CITY = SearchLocation({"city": "Example City"})
     (LANDMARK, {"places": {}}, "invalid place search"),
     (LANDMARK, {"places": [{}] * 11}, "too much place data")])
 def test_a_walk_needs_a_known_start_and_a_readable_answer(location, answer, refusal):
-    turn = MapsTurn(Mock(call=AsyncMock(return_value=answer)), 10)
+    turn = MapsTurn(Mock(call=AsyncMock(return_value=answer)))
     with pytest.raises(AppError, match=refusal):
         asyncio.run(turn.places(validate_places(SEARCH), location))
 
 
 def test_a_walk_from_a_landmark_says_where_it_starts():
     client = Mock(call=AsyncMock(return_value={"places": [{"id": ""}]}))
-    value = asyncio.run(MapsTurn(client, 10).places(validate_places(SEARCH), LANDMARK))
+    value = asyncio.run(MapsTurn(client).places(validate_places(SEARCH), LANDMARK))
     assert value["data"]["places"][0]["reachability"]["status"] == "unverified"
     assert any("configured public landmark" in warning for warning in value["data"]["warnings"])
     [(_, request, _)] = [call.args for call in client.call.await_args_list]
@@ -608,7 +608,7 @@ def test_a_walk_from_a_landmark_says_where_it_starts():
 def test_weather_that_cannot_be_looked_up_says_why():
     async def lookup(answers, times):
         client = Mock(call=AsyncMock(side_effect=answers))
-        return await MapsTurn(client, 10).weather(
+        return await MapsTurn(client).weather(
             validate_weather({"location": "Tokyo", "times": times}), None)
 
     with pytest.raises(AppError, match="did not resolve the location timezone"):
@@ -618,12 +618,29 @@ def test_weather_that_cannot_be_looked_up_says_why():
     assert "time limit" in late["data"]["results"][0]["error"]
 
 
+def test_a_turn_looks_up_all_that_its_tools_accept():
+    async def answer(method, body, sku):
+        return {"places": [{"id": str(index)} for index in range(10)],
+                "routes": [{"duration": "60s"}],
+                "weather": {"temperature": {"degrees": 1}}, "timeZone": "Asia/Tokyo"}
+
+    async def scenario():
+        turn = MapsTurn(Mock(call=AsyncMock(side_effect=answer)))
+        places = await turn.places(validate_places({**SEARCH, "limit": 10}), HOME_FIXTURE)
+        weather = await turn.weather(validate_weather({"location": "Tokyo", "times": [
+            {"day": 0, "hour": hour} for hour in range(24)]}), None)
+        assert places["status"] == weather["status"] == "ok"
+        assert turn.calls == 11 + 25  # A search and ten walks; the time zone and 24 hours.
+
+    asyncio.run(scenario())
+
+
 def test_a_maps_tool_answers_with_its_refusal(tmp_path):
     async def scenario():
         home = DemoHome()
         home.refresh = AsyncMock(side_effect=AppError("Offline.", 503))
         tools = HomeTools(home, Store(tmp_path), "reader")
-        tools.maps = MapsTurn(FixtureMaps(), 10)
+        tools.maps = MapsTurn(FixtureMaps())
         assert (await tools.search_places({"query": ""}))["status"] == "invalid_request"
         disabled = await tools.search_places({**SEARCH, "near": "Tokyo", "max_walk_minutes": None})
         assert disabled["status"] == "not_authorized"
