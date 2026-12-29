@@ -1,5 +1,5 @@
-"""Saying a reply while it is still being written, by the provider that Settings chose, with OpenAI
-behind it when the provider is slow to connect or fails before the reply's audio starts."""
+"""Saying a reply while it is still being written, by the provider that Settings chose, with its
+fallback behind it when the provider is slow to connect or fails before the reply's audio starts."""
 
 import asyncio
 from time import monotonic
@@ -7,13 +7,13 @@ from time import monotonic
 from websockets.exceptions import WebSocketException
 
 from .errors import AppError
-from .speech import SPEECH_RATE, Notice, SpeechText, speech_parts
+from .speech import CONNECT_TIMEOUT, SPEECH_RATE, Notice, SpeechText, speech_parts
 from .speech_providers import can_fallback
 from .streaming import SentenceChunker
 
 SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
-# A provider still connecting this long after the reply's first text gets OpenAI beside it, and
-# the first connection to open says the reply.
+# A provider still connecting this long after the reply's first text gets its fallback beside it,
+# and the first connection to open says the reply.
 TTS_HEDGE = 0.3
 
 
@@ -26,12 +26,13 @@ class ReplySpeech:
 
     def __init__(self, session, mark, pcm=None):
         self.session, self.mark = session, mark
-        self.voice = session.voice  # Who says the reply; OpenAI once it has taken over.
-        if blocked := self.voice.blocked():
-            # Its key, voice, model or tariff was refused: OpenAI says the reply as it streams.
+        # Who says the reply, the fallback once it has taken over, and who that is, if anyone.
+        self.voice, self.backup = session.voice, session.backup_voice
+        if (blocked := self.voice.blocked()) and not self.backup.blocked():
+            # Its key, voice, model or tariff was refused: the fallback says it as it streams.
             mark("tts_provider_skipped", provider=self.voice.provider, model=self.voice.model,
-                 reason=blocked["code"], target="openai")
-            self.voice = session.openai_voice
+                 reason=blocked["code"], target=self.backup.provider)
+            self.voice = self.backup
         self.native = self.voice.native
         self.filter = SpeechText()  # Both kinds of provider get the same links and citations.
         self.chunker = None if self.native else SentenceChunker()
@@ -42,13 +43,24 @@ class ReplySpeech:
         self.spoken_text = []
         self.failure = None
         self.task = None
-        self.stream = self.voice.stream(self.mark_tts)
+        self.streams = []  # Every connection made for the reply: they are closed with it.
+        self.stream = self.connect(self.voice, "primary")
         self.opening = asyncio.create_task(self.open())
 
-    def mark_tts(self, event, *, attempt="primary", **fields):
-        fields.setdefault("provider", self.voice.provider)
-        fields.setdefault("model", self.voice.model)
-        self.mark(event, attempt=attempt, **fields)
+    def connect(self, voice, attempt, **options):
+        """A stream of this voice, for an attempt that its events name: they may come when another
+        voice has already taken over."""
+        def mark(event, **fields):
+            self.mark(event, **{"attempt": attempt, "provider": voice.provider,
+                                "model": voice.model, **fields})
+
+        self.streams.append(voice.stream(mark, **options))
+        return self.streams[-1]
+
+    def mark_tts(self, event, **fields):
+        """An event of the attempt that began the reply."""
+        self.mark(event, attempt="primary", provider=self.voice.provider, model=self.voice.model,
+                  **fields)
 
     async def open(self):
         try:
@@ -97,7 +109,7 @@ class ReplySpeech:
         self.segments.put_nowait(None)
 
     async def speak(self, segments, after=None):
-        ended, backup, segment, rest = False, None, None, []
+        ended, backup, segment, rest, code = False, None, None, [], None
         try:
             if after is not None:
                 await asyncio.wait({after})
@@ -105,15 +117,13 @@ class ReplySpeech:
                 segment = await self.first_text(segments)
                 backup = await self.connected(segment)
                 if backup is not None:
-                    # OpenAI opened first: it says the reply from its first text on.
+                    # The fallback opened first: it says the reply from its first text on.
                     self.note_spoken(segment)
                     rest = [segment]
                 else:
                     while segment is not None:
                         self.note_spoken(segment)
-                        if (self.voice.literal and self.voice.fallback and not self.pcm_bytes
-                                and isinstance(segment, Notice) and segment.sample):
-                            # OpenAI can translate app notices into the listener's language.
+                        if self.foreign(segment):
                             raise AppError("Local notice requires language-aware rendering.",
                                            502, code="notice_translation")
                         await self.stream.speak(segment, self.emit)
@@ -130,14 +140,13 @@ class ReplySpeech:
                     self.mark_tts("tts_failed_midstream", error=type(error).__name__)
                     return
                 if (not can_fallback(error) or code == "no_speech_connection"
-                        or not self.voice.fallback):
+                        or self.backup is None):
                     self.failure = (str(error) if isinstance(error, AppError)
                                     else "The voice service could not finish the reply.")
                     self.mark_tts("tts_failed", error=type(error).__name__)
                     return
                 self.mark_tts("tts_fallback", error=type(error).__name__, reason=code,
-                              target="openai")
-                await self.stream.close()
+                              target=self.backup.provider)
                 if segment is not None and not self.spoken_text:
                     self.note_spoken(segment)  # The connection failed after the reply's first text.
                 # Native may already have submitted many text fragments without emitting PCM.
@@ -145,9 +154,16 @@ class ReplySpeech:
                 rest = list(self.spoken_text) if self.native else self.spoken_text[-1:]
                 if code == "notice_translation":
                     rest = self.spoken_text[-1:]
-            self.voice = self.session.openai_voice
+            self.voice = self.backup
             try:
-                await self.speak_fallback(rest, None if ended else segments, backup)
+                try:
+                    await self.speak_fallback(rest, None if ended else segments, backup)
+                except SPEECH_ERRORS:
+                    if code != "notice_translation" or self.pcm_bytes:
+                        raise
+                    # The provider still can say the notice, which ends the reply, as it is written.
+                    self.voice = self.session.voice
+                    await self.speak_fallback(rest, None, attempt="untranslated")
             except SPEECH_ERRORS as fallback:
                 self.failure = (
                     str(fallback) if isinstance(fallback, AppError)
@@ -158,9 +174,15 @@ class ReplySpeech:
             if not self.opening.done():
                 self.opening.cancel()  # Nothing is left for it to say.
                 await asyncio.gather(self.opening, return_exceptions=True)
-            await self.stream.close()
+            await self.hang_up()
             if not self.paused:
                 self.pcm.put_nowait(None)
+
+    def foreign(self, segment) -> bool:
+        """Whether this is a notice of the app's that the fallback can say in the listener's
+        language, but not the provider. Once the provider is heard, it goes on as it can."""
+        return (isinstance(segment, Notice) and bool(segment.sample) and not self.pcm_bytes
+                and self.voice.literal and self.backup is not None and not self.backup.literal)
 
     def note_spoken(self, segment):
         if not self.spoken_text:
@@ -182,17 +204,17 @@ class ReplySpeech:
                 await asyncio.gather(text, return_exceptions=True)
 
     async def connected(self, text):
-        """Wait for the reply's speech connection once its first text is ready. A provider with
-        an open_limit has that long from then to open. With the fallback on, OpenAI opens beside
-        it after TTS_HEDGE, and the first to open says the reply: an open OpenAI stream is
-        returned when it was first, None when the provider's connection is ready."""
+        """Wait for the reply's speech connection once its first text is ready. The provider has
+        its open_limit from then to open. Another one behind it opens beside it after TTS_HEDGE,
+        and the first to open says the reply: the fallback's open stream is returned when it was
+        first, None when the provider's connection is ready."""
         if text is None:
             return None  # Nothing to say: finish() and close() need no open connection.
         limit = self.voice.open_limit
-        if self.opening.done() or limit is None:
+        if self.opening.done():
             await self.opening
             return None
-        if self.voice.fallback:
+        if self.backup is not None and self.backup.provider != self.voice.provider:
             deadline = asyncio.get_running_loop().time() + limit
             done, _ = await asyncio.wait({self.opening}, timeout=TTS_HEDGE)
             if done:
@@ -212,17 +234,12 @@ class ReplySpeech:
         self.mark_tts("tts_connect_limit", after_ms=round(self.voice.open_limit * 1000))
 
     async def race(self, deadline):
-        """The provider, still connecting, against an OpenAI connection opened beside it now."""
-        self.mark_tts("tts_hedge", after_ms=round(TTS_HEDGE * 1000), target="openai")
+        """The provider, still connecting, against its fallback, opened beside it now."""
+        self.mark_tts("tts_hedge", after_ms=round(TTS_HEDGE * 1000), target=self.backup.provider)
         loop = asyncio.get_running_loop()
         started = monotonic()
-        provider, openai = self.voice, self.session.openai_voice
-
-        def hedge_mark(event, **fields):
-            self.mark(event, attempt="hedge", provider=openai.provider, model=openai.model,
-                      **fields)
-
-        backup = openai.stream(hedge_mark)
+        provider, other = self.voice, self.backup
+        backup = self.connect(other, "hedge", connect_timeout=CONNECT_TIMEOUT)
         opening_backup = asyncio.ensure_future(backup.open())
         waiting, winner = {self.opening, opening_backup}, None
         try:
@@ -230,11 +247,11 @@ class ReplySpeech:
                 timeout = max(0, deadline - loop.time()) if self.opening in waiting else None
                 done, waiting = await asyncio.wait(waiting, timeout=timeout,
                                                    return_when=asyncio.FIRST_COMPLETED)
-                if not done:  # The provider's limit passed; OpenAI may still open.
+                if not done:  # The provider's limit passed; the fallback may still open.
                     waiting.discard(self.opening)
                     await self.give_up_opening()
                 # The provider first when both opened at once: it is the voice the home chose.
-                for task, voice in ((self.opening, provider), (opening_backup, openai)):
+                for task, voice in ((self.opening, provider), (opening_backup, other)):
                     if task in done and task.exception() is None:
                         winner = voice
                         break
@@ -245,10 +262,10 @@ class ReplySpeech:
                                code="no_speech_connection")
             if winner is provider:
                 return None
-            self.voice = openai
+            self.voice = other
             return backup
         finally:
-            if winner is not openai:
+            if winner is not other:
                 opening_backup.cancel()
                 await asyncio.gather(opening_backup, return_exceptions=True)
                 await backup.close()
@@ -256,20 +273,16 @@ class ReplySpeech:
                 self.opening.cancel()
                 await asyncio.gather(self.opening, return_exceptions=True)
 
-    async def speak_fallback(self, rest, segments, stream=None):
-        """OpenAI says the parts the provider left unsaid, then the rest of the reply as it
-        streams in, without waiting for its end. Native fragments are put into sentences again;
-        the app's notices stay whole, said in the listener's language. An OpenAI stream that
-        already opened beside the provider's is used as it is."""
-        def retry_mark(event, **fields):
-            self.mark_tts(event, attempt="retry", **fields)
-
-        chunker = SentenceChunker() if self.native else None
-        if stream is not None:
-            await self.stream.close()
-            self.stream = stream
-        else:
-            self.stream = self.session.openai_voice.stream(retry_mark)
+    async def speak_fallback(self, rest, segments, stream=None, *, attempt="retry"):
+        """The voice that takes over says the parts left unsaid, then the rest of the reply as it
+        streams in, without waiting for its end. A native one gets the text as it was written, any
+        other in sentences again; the app's notices stay whole. A stream that already opened beside
+        the provider's is used as it is."""
+        native = self.voice.native
+        chunker = SentenceChunker() if self.native and not native else None
+        await self.stream.close()
+        self.stream = stream or self.connect(self.voice, attempt, connect_timeout=CONNECT_TIMEOUT)
+        if stream is None:
             await self.stream.open()  # While the agent is still writing.
 
         async def say(pieces):
@@ -280,7 +293,9 @@ class ReplySpeech:
                     await self.stream.speak(script, self.emit)
 
         async def add(part):
-            if chunker is None:
+            if native:  # Sentences come without the space between them.
+                await self.stream.speak(part if self.native else part + " ", self.emit)
+            elif chunker is None:
                 await say([part])
             elif isinstance(part, Notice):
                 await say([*chunker.flush(), part])
@@ -289,10 +304,14 @@ class ReplySpeech:
 
         for part in rest:
             await add(part)
-        while segments is not None and (segment := await segments.get()) is not None:
+        while segments is not None and (segment := (
+                await self.stream.next_segment(segments) if native
+                else await segments.get())) is not None:
             self.note_spoken(segment)
             await add(segment)
         await say(chunker.flush() if chunker is not None else [])
+        if self.spoken_text:
+            await self.stream.finish()
 
     def note_synthesis_start(self):
         # Queue the marker with this reply's audio. An abandoned attempt never advances the
@@ -320,4 +339,7 @@ class ReplySpeech:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await self.stream.close()
+        await self.hang_up()
+
+    async def hang_up(self):
+        await asyncio.gather(*(stream.close() for stream in self.streams))

@@ -32,6 +32,7 @@ from .errors import AppError
 from .model_registry import EXTERNAL, PROVIDERS, ROUTES
 from .rates import METERS, price_row
 from .speech import (
+    CONNECT_TIMEOUT,
     LOGGER,
     SEGMENT_TIMEOUT,
     SENTENCE_ENDED,
@@ -43,6 +44,7 @@ from .speech import (
     error_fields,
     speech_parts,
     speech_text,
+    stream_reply,
 )
 from .store import CALL_HOLD
 from .streaming import LiveTranscriber
@@ -201,7 +203,7 @@ def eleven_request_timeout(backlog_seconds, *, connecting=False):
 class ProviderHealth:
     """Account and configuration errors (a refused key, no quota, an unknown model or voice, no
     tariff) recur on every request. After one, calls skip the provider for BLOCK_SECONDS, or until
-    its settings change, and use the OpenAI fallback. Settings shows the error."""
+    its settings change, and use its fallback. Settings shows the error."""
 
     def __init__(self):
         self.errors: dict[str, dict] = {}
@@ -777,9 +779,8 @@ class InworldSpeech:
             await self.socket.close()
         except (OSError, WebSocketException) as error:
             self.note("tts_close_failed", **error_fields(error))
-        finally:
-            self.socket = None
-            self.note("tts_closed", ms=ms(started), complete=self.finished, **stats)
+        self.socket = None  # Only now: a cancelled close is done again.
+        self.note("tts_closed", ms=ms(started), complete=self.finished, **stats)
 
 
 class InworldNativeSpeech(InworldSpeech):
@@ -1189,7 +1190,10 @@ class OpenAIRecognition:
 
 
 class CallProvider:
-    """What a call tells the provider that says its replies. Most connect fast enough without."""
+    """What a call tells the provider that says its replies. Most connect fast enough without.
+
+    stream() is a reply's speech, opened long before the reply's first text, which starts the
+    open_limit. The stream of a fallback that takes over gets a connect_timeout instead."""
 
     def prepare(self, mark):
         """The call has begun: a reply may follow. mark writes to the call's log."""
@@ -1199,9 +1203,9 @@ class CallProvider:
 
 
 class ExternalProvider(CallProvider):
-    """A provider with a key and a tariff of its own, as one call uses it. With the home's
-    fallback on, OpenAI stands behind it: beside it when it is slow, instead of it when it fails
-    or while its key, account or settings are refused (ProviderHealth)."""
+    """A provider with a key and a tariff of its own, as one call uses it. With a fallback, that
+    one stands behind it: beside it when it is slow, instead of it when it fails or while its key,
+    account or settings are refused (ProviderHealth)."""
 
     provider: str
     external = True
@@ -1210,8 +1214,8 @@ class ExternalProvider(CallProvider):
         self.store, self.health = app.store, app.speech_health
         self.label = PROVIDERS[self.provider]["label"]
         self.model = settings[ROUTES[component]["adapters"][self.provider]["model"]]
-        self.fallback = settings[ROUTES[component]["fallback"]["enabled"]]
         self.price = self.store.speech_tariff(self.provider, component, self.model)
+        self.fallback = settings[ROUTES[component]["fallback"]["selector"]] != "none"
         self.key = self.read_key()
 
     def read_key(self) -> str:
@@ -1222,7 +1226,7 @@ class ExternalProvider(CallProvider):
             return ""
 
     def blocked(self) -> dict | None:
-        """The error that keeps calls on the OpenAI fallback for now, if any."""
+        """The error that keeps calls on the fallback for now, if any."""
         return self.health.blocked(self.provider) if self.fallback else None
 
 
@@ -1257,12 +1261,11 @@ class ElevenRecognition(ExternalProvider):
 
 class OpenAIVoice(CallProvider):
     """OpenAI's Realtime speech: a sentence at a time. It can say the app's own notices in the
-    listener's language, and a second connection says what the first could not."""
+    listener's language."""
 
     provider, strategy = "openai", "openai"
     external = native = literal = False
-    fallback = True
-    open_limit = None  # Its connection keeps its own timeout.
+    open_limit = CONNECT_TIMEOUT
 
     def __init__(self, app, settings):
         self.store, self.model = app.store, settings["tts_model"]
@@ -1271,9 +1274,14 @@ class OpenAIVoice(CallProvider):
     def blocked(self) -> None:
         return None
 
-    def stream(self, mark):
+    def stream(self, mark, *, connect_timeout=CONNECT_TIMEOUT):
         return SpeechStream(self.store, self.store.api_key(), mark, self.voice, model=self.model,
-                            max_seconds=self.max_seconds)
+                            max_seconds=self.max_seconds, connect_timeout=connect_timeout)
+
+    async def say(self, text, emit):
+        """Finished text, such as a reminder."""
+        await stream_reply(self.store, self.store.require_key(), text, emit, self.voice,
+                           model=self.model, max_seconds=self.max_seconds)
 
 
 class InworldVoice(ExternalProvider):
@@ -1296,12 +1304,11 @@ class InworldVoice(ExternalProvider):
         """How long it may take to connect once the reply's first text is ready."""
         return INWORLD_CONNECT_TIMEOUT
 
-    def stream(self, mark):
-        """A reply's speech, opened long before its first text, which starts its open_limit."""
+    def stream(self, mark, *, connect_timeout=TTS_OPEN_CEILING):
         adapter = InworldNativeSpeech if self.native else InworldSpeech
         return adapter(self.store, self.key, mark, voice=self.voice, model=self.model,
                        snapshot=self.price, max_seconds=self.max_seconds, health=self.health,
-                       connect_timeout=TTS_OPEN_CEILING)
+                       connect_timeout=connect_timeout)
 
     async def say(self, text, emit):
         """Finished text, such as a reminder, in parts: only text still being written gains from
@@ -1347,12 +1354,11 @@ class MistralVoice(ExternalProvider):
             self.next = self.reply(partial(mark, ahead=True))
             self.next.prepare()
 
-    def reply(self, mark) -> MistralSpeech:
-        return self.speech(mark, health=self.health, connect_timeout=TTS_OPEN_CEILING)
+    def reply(self, mark, connect_timeout=TTS_OPEN_CEILING) -> MistralSpeech:
+        return self.speech(mark, health=self.health, connect_timeout=connect_timeout)
 
-    def stream(self, mark):
-        """A reply's speech, opened long before its first text, which starts its open_limit."""
-        speech, self.next = self.next or self.reply(mark), None
+    def stream(self, mark, *, connect_timeout=TTS_OPEN_CEILING):
+        speech, self.next = self.next or self.reply(mark, connect_timeout), None
         speech.mark = mark
         if self.mark is not None:
             self.prepare(self.mark)
@@ -1399,3 +1405,10 @@ def speech_route(component, app, settings):
     """The provider that Settings chose to hear requests (stt) or say replies (tts), with its
     model, key and price as they are now."""
     return ADAPTERS[component][settings[ROUTES[component]["selector"]]](app, settings)
+
+
+def backup_voice(app, settings):
+    """Who says a reply that the chosen provider cannot, or None. It may be the same provider,
+    which then tries once more."""
+    adapter = ADAPTERS["tts"].get(settings["tts_fallback"])
+    return adapter(app, settings) if adapter else None

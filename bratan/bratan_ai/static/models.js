@@ -1,7 +1,7 @@
 "use strict";
 
 let modelDraft = {};
-let modelPriceControls = [];
+let modelPriceControls = [], modelProblems = [];
 const savedMoney = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const modelSuggestions = {};  // Each suggestion route's values, loaded once they are found.
 // Any other price was read from its provider's usage analytics.
@@ -121,7 +121,7 @@ function buildModelField(field) {
     modelDraft[key] = kind === "flag" ? input.checked :
       kind === "number" ? Number(input.value) : input.value;
   });
-  input.addEventListener("change", updateModelPrices);
+  input.addEventListener("change", updateModelCards);
   row.append(caption, input);
   if (suggest) {
     const list = modelNode("datalist");
@@ -133,15 +133,38 @@ function buildModelField(field) {
   return row;
 }
 
+// Who stands behind a route's provider with these settings, if anyone. It may be the same one.
+function fallbackProvider({ fallback }, provider, values) {
+  if (fallback?.always_for?.includes(provider)) return provider;
+  const chosen = values[fallback?.selector];
+  return chosen === "none" ? undefined : chosen;
+}
+
 // A provider paused after it refused its key, account, model, voice or tariff.
-function modelHealthText(health, route) {
+function modelHealthText(health, route, provider) {
   const clock = (seconds) => new Date(seconds * 1000).toLocaleTimeString([], {
     hour: "2-digit", minute: "2-digit",
   });
-  const fallback = route.fallback && configuration.settings[route.fallback.enabled];
+  const { settings, speech_health: paused } = configuration;
+  const behind = settings[route.selector] === provider && fallbackProvider(route, provider, settings);
   return "Error at " + clock(health.at) + ": " + (health.message || health.code) +
-    (fallback ? " Calls use the OpenAI fallback until " + clock(health.until) +
+    (behind && !paused?.[behind] ? " Calls use " + providerLabel(behind) + " until " + clock(health.until) +
       " or until these settings change." : "");
+}
+
+// What keeps a chosen provider from serving calls, if anything does.
+function providerProblem(route, provider) {
+  const { key } = speechProvider(provider), health = configuration.speech_health?.[provider];
+  if (route.selector && key && !configuration.demo && !configuration.speech_keys?.[provider]) {
+    return "Add " + key + " in Settings → Providers.";
+  }
+  return health ? modelHealthText(health, route, provider) : "";
+}
+
+function problemLine(route, provider) {
+  const line = modelNode("p", "", "model-health");
+  modelProblems.push({ line, route, provider });
+  return line;
 }
 
 // A call this route's speech left without an answer: such calls have no chat to show them in.
@@ -155,7 +178,7 @@ function rateText(provider, model, rates, component) {
     ? "Awaiting reported prices · holds count toward limits"
     : configuration.model_registry.routes[component].fallback &&
       !configuration.costs?.providers?.[provider]?.awaited
-      ? "No tariff · requests use fallback if enabled" : "No price yet · holds count toward limits";
+      ? "No tariff · not used until it has one" : "No price yet · holds count toward limits";
   const billed = rates[0].model;
   const amount = provider === "openai" ? priceSummary(billed, rates)
     : Object.entries(configuration.model_registry.meters).map(([kind, { amount, unit }]) => {
@@ -166,7 +189,13 @@ function rateText(provider, model, rates, component) {
   return amount + " · " + [...sources].sort().join(" and ") + (billed !== model ? " (" + billed + ")" : "");
 }
 
-function updateModelPrices() {
+// Keys, prices and paused providers change while the cards are shown, and what is being typed in
+// them must stay.
+function updateModelCards() {
+  for (const { line, route, provider } of modelProblems) {
+    line.textContent = providerProblem(route, provider);
+    line.hidden = !line.textContent;
+  }
   for (const { provider, component, modelKey, status, meters } of modelPriceControls) {
     const model = effectiveModel(modelKey);
     const rates = modelRates(provider, component, model);
@@ -214,6 +243,7 @@ function rateControls(component, provider, adapter) {
           ...(reset ? { clear: true } : { amount: input.value }),
         });
         configuration.costs = await result.json();
+        delete configuration.speech_health?.[provider];  // Calls try it again.
         delete input.dataset.model;
         showPrices(configuration.costs);
         showStatus("model", "Tariff saved.");
@@ -237,10 +267,54 @@ function rateControls(component, provider, adapter) {
   return box;
 }
 
-function renderModelCards() {
+function providerSelect(id, label, help, choices, chosen, choose) {
+  const row = modelNode("div", "", "setting-row");
+  const caption = modelNode("label", label);
+  if (help) caption.append(modelNode("small", help));
+  const select = modelNode("select");
+  select.id = caption.htmlFor = id;
+  select.append(...choices.map(([value, text]) => option(value, text)));
+  select.value = chosen;
+  select.disabled = !choose || choices.length === 1;
+  select.addEventListener("change", () => choose(select.value));
+  row.append(caption, select);
+  return row;
+}
+
+// The choice of who stands behind the provider. The settings of each belong to it, whichever of the
+// two it is, so those not shown above are one tap away here.
+function fallbackControls(component, route, provider, open) {
+  const { selector, adapters, always_for: always, note } = route.fallback;
+  const behind = fallbackProvider(route, provider, modelDraft), spare = adapters[behind];
+  const fixed = always?.includes(provider);
+  const choices = Object.keys(adapters).map((id) =>
+    [id, providerLabel(id) + (id === provider && !fixed ? ", once more" : "")]);
+  const controls = [providerSelect("fallback-" + component, "Fallback", note, [["none", "None"], ...choices],
+    behind || "none", fixed ? null : (value) => {
+      modelDraft[selector] = value;
+      renderModelCards(component);
+    })];
+  if (!spare || spare.model === route.adapters[provider].model) return controls;
+  const details = modelNode("details", "", "model-fallback"), summary = modelNode("summary");
+  const names = spare.fields.filter(({ kind }) => kind !== "flag" && kind !== "number");
+  const summarize = () => {
+    summary.textContent = [providerLabel(behind) + " settings", ...names.map(({ key }) => modelDraft[key])]
+      .join(" · ");
+  };
+  summarize();
+  details.dataset.component = component;
+  details.open = open;
+  details.addEventListener("input", summarize);
+  details.append(summary, ...spare.fields.map(buildModelField), rateControls(component, behind, spare));
+  return [...controls, problemLine(route, behind), details];
+}
+
+// The settings of a fallback stay open or folded; those of one just chosen for a route are open.
+function renderModelCards(chosen) {
   const parent = el("model-cards");
-  const expanded = new Set([...parent.querySelectorAll("details[open]")].map((node) => node.dataset.component));
-  modelPriceControls = [];
+  const expanded = new Set([...parent.querySelectorAll(".model-fallback")]
+    .filter((details) => details.open).map((details) => details.dataset.component)).add(chosen);
+  modelPriceControls = []; modelProblems = [];
   const cards = [];
   for (const [component, route] of Object.entries(configuration.model_registry.routes)) {
     const providers = Object.keys(route.adapters);
@@ -251,60 +325,30 @@ function renderModelCards() {
     heading.append(modelNode("h3", route.label));
     card.append(heading);
     if (route.note) card.append(modelNode("p", route.note, "muted"));
-    const row = modelNode("div", "", "setting-row");
-    const label = modelNode("label", "Provider");
-    const select = modelNode("select");
-    select.id = "provider-" + component; label.htmlFor = select.id;
-    for (const id of providers) select.append(option(id, providerLabel(id)));
-    select.value = provider; select.disabled = providers.length === 1;
-    select.addEventListener("change", () => {
-      modelDraft[route.selector] = select.value;
-      renderModelCards();
-    });
-    row.append(label, select);
-    card.append(row);
-    const health = configuration.speech_health?.[provider];
-    if (health) card.append(modelNode("p", modelHealthText(health, route), "model-health"));
+    card.append(providerSelect("provider-" + component, "Provider", "",
+      providers.map((id) => [id, providerLabel(id)]), provider, (value) => {
+        modelDraft[route.selector] = value;
+        renderModelCards();
+      }), problemLine(route, provider));
     for (const failure of configuration.call_failures?.[component] || []) {
       card.append(modelNode("p", callFailureText(failure), "model-health"));
     }
     card.append(...adapter.fields.map(buildModelField), rateControls(component, provider, adapter));
-    const fallback = route.fallback;
-    if (fallback && !fallback.hide_for?.includes(provider)) {
-      const always = fallback.always_for?.includes(provider);
-      const details = modelNode("details", "", "model-fallback");
-      details.dataset.component = component;
-      details.open = expanded.has(component);
-      const enabled = always || modelDraft[fallback.enabled];
-      details.append(modelNode("summary", "Fallback · " + (enabled ? providerLabel(fallback.provider) : "Off")));
-      details.append(modelNode("p", fallback.note, "muted"));
-      if (!always) {
-        const toggle = modelNode("label", "Enable fallback", "setting-row");
-        const check = modelNode("input");
-        check.type = "checkbox"; check.checked = enabled;
-        check.addEventListener("change", () => {
-          modelDraft[fallback.enabled] = check.checked;
-          renderModelCards();
-        });
-        toggle.append(check); details.append(toggle);
-      }
-      if (enabled) details.append(...fallback.fields.map(buildModelField),
-        rateControls(component, fallback.provider, fallback));
-      card.append(details);
-    }
+    if (route.fallback) card.append(...fallbackControls(component, route, provider, expanded.has(component)));
     cards.push(card);
   }
   parent.replaceChildren(...cards);
-  updateModelPrices();
+  updateModelCards();
 }
 
 function renderModelSettings(settings) {
   modelDraft = {};
   for (const route of Object.values(configuration.model_registry.routes)) {
-    if (route.selector) modelDraft[route.selector] = settings[route.selector];
-    for (const adapter of [...Object.values(route.adapters), route.fallback].filter(Boolean)) {
-      for (const field of adapter.fields) modelDraft[field.key] = settings[field.key];
-      if (adapter.enabled) modelDraft[adapter.enabled] = settings[adapter.enabled];
+    for (const { selector, adapters } of [route, route.fallback].filter(Boolean)) {
+      if (selector) modelDraft[selector] = settings[selector];
+      for (const { fields } of Object.values(adapters)) {
+        for (const { key } of fields) modelDraft[key] = settings[key];
+      }
     }
   }
   renderModelCards();

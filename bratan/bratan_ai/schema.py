@@ -311,9 +311,19 @@ def promises(db) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS promise_status ON promise(status, due)")
 
 
+def chosen_fallbacks(db) -> None:
+    """A fallback is chosen, like the provider it stands behind. Until now it was OpenAI, on or
+    off; OpenAI's own voice had its second try either way."""
+    db.execute("""INSERT OR IGNORE INTO setting SELECT 'stt_fallback', 'none' FROM setting
+        WHERE name='stt_openai_fallback' AND value='0'""")
+    db.execute("""INSERT OR IGNORE INTO setting SELECT 'tts_fallback', 'none' FROM setting
+        WHERE name='tts_openai_fallback' AND value='0' AND EXISTS (
+            SELECT 1 FROM setting WHERE name='tts_provider' AND value!='openai')""")
+
+
 MIGRATIONS = (baseline, trace_blobs, thread_spending, openai_prices, turn_spending,
               review_observations, voice_reserves, former_default_prompts, provider_prices,
-              unused_grants, promises)
+              unused_grants, promises, chosen_fallbacks)
 
 
 def migrate(db) -> int:

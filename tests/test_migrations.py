@@ -120,6 +120,23 @@ def test_a_configured_speech_rate_becomes_the_price_of_that_model(tmp_path):
     assert store.speech_tariff("inworld", "tts", "inworld-tts-2-flash") is None
 
 
+@pytest.mark.parametrize(("saved", "stt", "tts"), [
+    ({}, "openai", "openai"),
+    ({"stt_openai_fallback": "1", "tts_openai_fallback": "1", "tts_provider": "mistral"},
+     "openai", "openai"),
+    ({"stt_openai_fallback": "0", "tts_openai_fallback": "0", "tts_provider": "mistral"},
+     "none", "none"),
+    # OpenAI's own voice had its second try whatever the switch said.
+    ({"tts_openai_fallback": "0", "tts_provider": "openai"}, "openai", "openai"),
+    ({"tts_openai_fallback": "0"}, "openai", "openai"),
+], ids=["never set", "on", "off", "off with OpenAI's voice", "off with the default voice"])
+def test_the_switch_of_openais_fallback_becomes_a_choice(tmp_path, saved, stt, tts):
+    with closing(earlier(tmp_path, schema.chosen_fallbacks)) as db, db:
+        db.executemany("INSERT INTO setting VALUES (?, ?)", saved.items())
+    settings = Store(tmp_path).settings()
+    assert (settings["stt_fallback"], settings["tts_fallback"]) == (stt, tts)
+
+
 def test_a_migration_that_fails_leaves_the_database_as_it_was(tmp_path, monkeypatch):
     def broken(db):
         db.execute("CREATE TABLE half (done)")

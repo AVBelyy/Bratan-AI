@@ -109,8 +109,11 @@ SETTINGS = {
     "mistral_tts_model": Setting("model", "voxtral-mini-tts-3-1", "Enter a Mistral TTS model ID."),
     "mistral_voice": Setting("model", "voice_3156", "Enter a Mistral voice ID."),
     "mistral_expressiveness": Setting("number", 3, "Choose an expressiveness from 1 to 4.", 1, 4),
-    "stt_openai_fallback": Setting("flag", True, "Choose whether to fall back to OpenAI STT."),
-    "tts_openai_fallback": Setting("flag", True, "Choose whether to fall back to OpenAI TTS."),
+    # Who takes over when the provider is slow or fails. The provider itself then tries once more.
+    "stt_fallback": Setting("choice", "openai", "Choose a transcription fallback, or none.",
+                            choices=("none", "openai")),
+    "tts_fallback": Setting("choice", "openai", "Choose a speech fallback, or none.",
+                            choices=("none", "openai", "inworld", "mistral")),
     # Provider tariffs are separate from OpenAI's organization Costs API.
     "eleven_stt_rate": Setting("usd", 220_000, "Enter the ElevenLabs USD per audio hour.",
                                0, 10_000_000_000),

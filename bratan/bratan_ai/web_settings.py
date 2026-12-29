@@ -55,28 +55,35 @@ async def overview(request: Request) -> Response:
     })
 
 
-def speech_routes(values) -> dict:
-    """Each route's selected external speech adapter: (provider, the setting IDs its check
-    covers: the selector, the model and its other values, flags aside)."""
-    selected = {}
-    for component, route in ROUTES.items():
-        provider = values.get(route["selector"]) if route["selector"] else None
-        if adapter := EXTERNAL.get((provider, component)):
-            selected[component] = provider, {
-                key for key in (route["selector"], adapter["model"], *adapter.get("fields", []))
-                if SETTINGS[key].kind != "flag"}
-    return selected
+def providers_in_use(component, values) -> list[str]:
+    """Who serves a route with these settings: its provider, then its fallback."""
+    route = ROUTES[component]
+    if route["selector"] is None:
+        return list(route["adapters"])
+    return [values[route["selector"]], values[route["fallback"]["selector"]]]
+
+
+def speech_changes(prior, proposed):
+    """The external speech adapters that the proposed settings put to use or change, flags aside."""
+    for (provider, component), adapter in EXTERNAL.items():
+        if component not in ADAPTERS or provider not in providers_in_use(component, proposed):
+            continue
+        keys = [key for key in (adapter["model"], *adapter.get("fields", []))
+                if SETTINGS[key].kind != "flag"]
+        if (provider not in providers_in_use(component, prior)
+                or any(proposed[key] != prior[key] for key in keys)):
+            yield provider, component, adapter
 
 
 async def check_speech_routes(app: Runtime, prior: dict, changed: dict) -> None:
-    """An external provider's newly chosen model or voice must have a tariff and be accepted by
-    the provider: otherwise every call would go to the fallback. A change of the billing plan
-    alone is not checked: tariffs are entered for the plan in use."""
+    """A newly chosen external provider, also a fallback, and a new model or voice of one in use
+    must have a key and a tariff and be accepted by the provider: otherwise every call would do
+    without it. A change of the billing plan alone is not checked: tariffs are entered for the plan
+    in use."""
     proposed = {**prior, **changed}
-    for component, (provider, keys) in speech_routes(proposed).items():
-        if all(proposed[key] == prior[key] for key in keys):
-            continue
-        adapter = EXTERNAL[provider, component]
+    for provider, component, adapter in speech_changes(prior, proposed):
+        if not app.store.has_speech_key(provider):
+            raise AppError(f"Add the {provider} API key before selecting this provider.")
         model, plan = proposed[adapter["model"]], PROVIDERS[provider].get("plan")
         if (adapter.get("rate") not in changed and not app.store.awaits_price(provider)
                 and app.store.speech_tariff(provider, component, model,
@@ -184,13 +191,6 @@ async def settings(request: Request) -> Response:
             if "reply_voice" in body:
                 changed["reply_voice"] = reply_voice
     if not app.demo:
-        for component, route in ROUTES.items():
-            field = route["selector"]
-            provider = changed.get(field)
-            if ((provider, component) in EXTERNAL and provider != prior[field]
-                    and not app.store.has_speech_key(provider)):
-                raise AppError(f"Add the {provider} API key before selecting this provider.")
-    if not app.demo:
         await check_speech_routes(app, prior, changed)
     google_model = changed.get("google_answer_model", prior["google_answer_model"])
     if not app.demo and google_model != prior["google_answer_model"]:
@@ -198,13 +198,16 @@ async def settings(request: Request) -> Response:
     if "model" in changed and changed["model"] != prior["model"]:
         changed["maps_llm_verified"] = 0
     app.store.save_settings(**changed)
-    for provider, keys in speech_routes({**prior, **changed}).values():
-        if plan := PROVIDERS[provider].get("plan"):
-            keys = {*keys, plan}  # Its tariffs belong to a plan.
-        if any(changed.get(key, prior[key]) != prior[key] for key in keys):
-            app.speech_health.clear(provider)  # The settings it refused have changed.
-    # Old clients can still edit tariffs; record them against the selected model only.
     current = app.store.settings()
+    renewed = {provider for provider, *_ in speech_changes(prior, current)}
+    for component in ADAPTERS:
+        if (serving := providers_in_use(component, current)) != providers_in_use(component, prior):
+            renewed.update(serving)
+    for provider, facts in PROVIDERS.items():
+        plan = facts.get("plan")  # Its tariffs belong to one.
+        if provider in renewed or plan and current[plan] != prior[plan]:
+            app.speech_health.clear(provider)  # Calls try it again with its new settings or place.
+    # Old clients can still edit tariffs; record them against the selected model only.
     for (provider, component), adapter in EXTERNAL.items():
         if adapter.get("rate") in changed:
             app.store.manual_price(provider, component, current[adapter["model"]],
@@ -334,8 +337,8 @@ async def provider_prices(request: Request) -> Response:
         amount = None if body.get("clear") is True else rate.check(body.get("amount"))
         if amount is None and provider not in RATE_SOURCES:
             raise AppError(f"{label} needs an explicit model tariff.")
-        current, selector = app.store.settings(), ROUTES[component]["selector"]
-        in_use = (current.get(selector, provider) == provider
+        current = app.store.settings()
+        in_use = (provider in providers_in_use(component, current)
                   and current[adapter["model"]] == model)
         automatic = {row["kind"] for row in app.store.rate_rows(
             provider, component, model, manual=False)}

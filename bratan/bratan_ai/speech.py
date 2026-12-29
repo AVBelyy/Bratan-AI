@@ -284,8 +284,10 @@ class SpeechStream:
 
     def __init__(self, store, key: str, mark=None, voice: str = SPEECH_VOICE,
                  *, model: str = DEFAULT_MODELS["tts_model"],
-                 max_seconds: int = Options.reply_speech_seconds):
+                 max_seconds: int = Options.reply_speech_seconds,
+                 connect_timeout: float = CONNECT_TIMEOUT):
         self.store, self.key, self.voice, self.model = store, key, voice, model
+        self.connect_timeout = connect_timeout
         self.max_bytes = SPEECH_RATE * 2 * max_seconds
         self.mark = mark or self.log
         self.id = uuid4().hex[:16]
@@ -301,16 +303,16 @@ class SpeechStream:
     async def open(self) -> None:
         stages = ConnectStages(self.mark, "tts")
         self.mark("tts_connect_start", model=diagnostic_token(self.model),
-                  timeout_ms=CONNECT_TIMEOUT * 1000)
+                  timeout_ms=round(self.connect_timeout * 1000))
         url = speech_socket(self.model)
         try:
-            async with asyncio.timeout(CONNECT_TIMEOUT):
+            async with asyncio.timeout(self.connect_timeout):
                 await stages.dial(url)
                 self.socket = await connect(
                     url, additional_headers={"Authorization": f"Bearer {self.key}"},
                     # The reply and usage are final at response.done. Keep the close
                     # handshake from delaying delivery of otherwise complete audio.
-                    proxy=None, open_timeout=CONNECT_TIMEOUT, close_timeout=0.15,
+                    proxy=None, open_timeout=self.connect_timeout, close_timeout=0.15,
                     max_size=512 * 1024, **stages.options(),
                 )
         except (Exception, asyncio.CancelledError) as error:
@@ -446,6 +448,7 @@ class SpeechStream:
             else:
                 self.mark("tts_closed", ms=round((monotonic() - started) * 1000),
                           close_code=getattr(self.socket, "close_code", None), **stats)
+            self.socket = None  # Only now: a cancelled close is done again.
 
 
 TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions"

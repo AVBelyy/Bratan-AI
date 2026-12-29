@@ -606,7 +606,8 @@ class Voices:
         self.may_speak.set()
 
         class Speech:
-            def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds):
+            def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds,
+                         connect_timeout):
                 self.said, self.closed, self.number = [], False, len(voices.made)
                 self.mark = mark
                 voices.made.append(self)

@@ -695,7 +695,8 @@ def voice_fixtures(transcript, spoken):
             pass
 
     class Speech:
-        def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds):
+        def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds,
+                     connect_timeout):
             pass
 
         async def open(self):
@@ -771,7 +772,7 @@ def test_a_speaker_says_a_due_reminder_then_listens_for_a_snooze(tmp_path, caplo
 
             Transcriber, Speech = voice_fixtures("Отложи на десять минут", spoken)
             with (
-                patch("bratan_ai.reminders.stream_reply", synthesized),
+                patch("bratan_ai.speech_providers.stream_reply", synthesized),
                 patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
                 patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),

@@ -167,7 +167,7 @@ function showPrices({ admin_key: hasKey, synced, error, unpriced = 0 } = {}) {
   el("admin-key-change").textContent = hasKey ? "Change key" : "Add key";
   el("admin-key-clear").hidden = !hasKey;
   renderProviderPrices();
-  updateModelPrices();
+  updateModelCards();
 
 }
 

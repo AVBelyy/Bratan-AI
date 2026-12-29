@@ -32,8 +32,8 @@ through [MCP](#home-assistant-mcp), raw history in [history analysis](history.md
 
 OpenAI hears you and speaks by default. ElevenLabs can do the hearing, and Inworld or Mistral the
 speaking: save the key in **Settings → Providers**, then choose the provider in **Settings →
-Models** and enter its price there if Bratan can't read it. Keep the OpenAI fallback on, so that a
-failure there doesn't cost you the answer.
+Models** and enter its price there if Bratan can't read it. Choose a fallback there too, so that a
+failure doesn't cost you the answer.
 
 - **ElevenLabs**: a restricted API key with Speech to Text access. If the key can also read your
   workspace's usage analytics, Bratan takes the price from there once you have some usage.

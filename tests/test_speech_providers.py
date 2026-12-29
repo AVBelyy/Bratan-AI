@@ -450,7 +450,7 @@ def test_native_async_failure_wakes_waiting_consumer(tmp_path):
 def call_with(native, stream, openai, **options):
     """A call whose voice and OpenAI fallback open these streams."""
     def voice(provider, stream, native, **options):
-        def opened(mark):
+        def opened(mark, **_):
             stream.mark = mark
             return stream
 
@@ -461,8 +461,8 @@ def call_with(native, stream, openai, **options):
 
     return SimpleNamespace(
         household=False, options=SimpleNamespace(reply_speech_seconds=10),
-        voice=voice("inworld" if native else "openai", stream, native, **options),
-        openai_voice=voice("openai", openai, False))
+        voice=voice("inworld", stream, native, **options),
+        backup_voice=voice("openai", openai, False) if options.get("fallback", True) else None)
 
 
 def reply_speech(native, stream=None, fallback=None):

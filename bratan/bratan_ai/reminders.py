@@ -33,8 +33,8 @@ from .context import time_zone
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .settings import PARTS_OF_DAY, URGENCIES
-from .speech import SPEECH_RATE, stream_reply
-from .speech_providers import can_fallback, speech_route
+from .speech import SPEECH_RATE
+from .speech_providers import backup_voice, can_fallback, speech_route
 from .store import SPENDING, SpendingTab, charged_to
 from .toolkit import CAMERAS, NULL_STRING, STRING, Tool, enum, function, object_schema
 
@@ -412,7 +412,6 @@ def chime() -> bytes:
 
 async def synthesize(app, text: str) -> bytes:
     """The phrase in the voice that speakers reply with."""
-    key = app.store.require_key()
     settings = app.store.settings()
     pcm = bytearray()
 
@@ -420,21 +419,17 @@ async def synthesize(app, text: str) -> bytes:
         pcm.extend(chunk)
 
     async with asyncio.timeout(45):
-        voice = speech_route("tts", app, settings)
-        if voice.external:
-            try:
-                await voice.say(text, emit)
-                return bytes(pcm)
-            except SPEECH_ERRORS as error:
-                if not voice.fallback or not can_fallback(error):
-                    raise
-                # A reminder is buffered before playback, so retrying cannot repeat audio.
-                pcm.clear()
-                LOGGER.info("reminder tts_fallback provider=%s target=openai error=%s",
-                            voice.provider, type(error).__name__)
-        await stream_reply(app.store, key, text, emit, settings["reply_voice"],
-                           model=settings["tts_model"],
-                           max_seconds=app.options.reply_speech_seconds)
+        voice, backup = speech_route("tts", app, settings), backup_voice(app, settings)
+        try:
+            await voice.say(text, emit)
+        except SPEECH_ERRORS as error:
+            if backup is None or not can_fallback(error):
+                raise
+            # A reminder is buffered before playback, so retrying cannot repeat audio.
+            pcm.clear()
+            LOGGER.info("reminder tts_fallback provider=%s target=%s error=%s",
+                        voice.provider, backup.provider, type(error).__name__)
+            await backup.say(text, emit)
     return bytes(pcm)
 
 

@@ -36,7 +36,7 @@ from .provider import ROUND_LOG, DebugFrame
 from .reply_speech import SPEECH_ERRORS, ReplySpeech
 from .speech import SPEECH_RATE, Notice, speech_text, transcribe
 from .speech_check import DECIDE_MS, Note, SpeechCheck
-from .speech_providers import OpenAIVoice, can_fallback, speech_route
+from .speech_providers import backup_voice, can_fallback, speech_route
 from .store import NO_KEY, charged_to
 from .voice import VoiceConversation, VoiceTurn
 
@@ -158,7 +158,7 @@ TRAIL_EVENTS = frozenset({
     "stt_connect_failed", "stt_deadline", "stt_final",
     "tts_provider_skipped", "tts_connect_start", "tts_opened", "tts_context_created",
     "tts_connect_failed", "tts_connect_cancelled", "tts_connect_limit", "tts_hedge",
-    "tts_hedge_result", "tts_segment_failed", "tts_first_audio", "tts_failed",
+    "tts_hedge_result", "tts_segment_failed", "tts_fallback", "tts_first_audio", "tts_failed",
     "tts_failed_midstream",
 })
 REPLAY = "eleven_replay"  # A whole request on a fresh stream, by its name in all logs so far.
@@ -232,7 +232,7 @@ def speech_summary(trail) -> list[str]:
         elif event == "stt_final" and stt:
             stt[-1].append(f"transcript at {seconds(fields.get('ms'))}")
         elif event == "tts_provider_skipped":
-            tts_step(fields, f"{name} paused ({fields.get('reason')})")
+            tts.append(("primary", [f"{name} paused ({fields.get('reason')})"]))
         elif event == "tts_connect_start":
             tts_step(fields, f"{name} beside it" if fields.get("attempt") == "hedge" else None)
         elif event == "tts_hedge":
@@ -243,12 +243,12 @@ def speech_summary(trail) -> list[str]:
                                     "the first text, given up")
         elif event == "tts_hedge_result":
             winner = fields.get("winner")
-            if winner == "openai":
-                tts_step({"attempt": "hedge"}, "OpenAI beside it").append("used")
-            elif winner != "none":
-                tts_step({"attempt": "primary", "provider": winner}).append("used")
-            elif tts:
+            if winner == "none":
                 tts[-1][1].append("neither connected")
+            elif winner == fields.get("provider"):
+                tts_step({"attempt": "primary", "provider": winner}).append("used")
+            else:
+                tts_step({"attempt": "hedge"}, f"{provider_name(winner)} beside it").append("used")
         elif (event == "tts_context_created"
               or event == "tts_opened" and fields.get("provider") == "openai"):
             tts_step(fields).append(f"connected in {seconds(fields.get('connect_ms'))}")
@@ -258,6 +258,9 @@ def speech_summary(trail) -> list[str]:
             tts_step(fields).append("cancelled")
         elif event == "tts_segment_failed":
             tts_step(fields).append(f"failed ({fields.get('error')})")
+        elif event == "tts_fallback":
+            if not tts_step(fields)[-1].endswith((")", "given up")):  # The failure is told.
+                tts_step(fields).append(f"failed ({fields.get('reason') or fields.get('error')})")
         elif event == "tts_first_audio":
             tts_step(fields).append(f"first audio in {seconds(fields.get('ms'))}")
         elif event in ("tts_failed", "tts_failed_midstream") and tts:
@@ -954,11 +957,11 @@ class VoiceSession(VoiceConversation):
         self.options = app.options
         self.pause_ms = settings["live_pause_ms"]
         # The providers that hear this call's requests and say its replies, with OpenAI's upload
-        # and voice for when they cannot.
+        # and the fallback's voice for when they cannot.
         self.recognition = speech_route("stt", app, settings)
         self.upload_stt_model = settings["upload_stt_model"]
         self.voice = speech_route("tts", app, settings)
-        self.openai_voice = OpenAIVoice(app, settings)
+        self.backup_voice = backup_voice(app, settings)
         self.wake_sound_ms = wake_sound_ms  # Applies to the first turn of the call only.
         # The latest reply's quiet end, and how much of it was left to play when the speaker
         # reopened its microphone (None: not reported).
@@ -1425,7 +1428,7 @@ class VoiceSession(VoiceConversation):
                  "call_turn": speculation.call_turn, **timing}
         await self.capture(speculation.turn, DebugFrame("Voice turn timing", frame).view())
         await self.frames_saved(speculation.turn)
-        self.app.costs.spoken(self.voice)
+        self.app.costs.spoken(speculation.speech.voice)
 
     def speech_failed(self, route, speculation, reason):
         """A turn that speech left without an answer, for Settings: it has no chat to show it."""

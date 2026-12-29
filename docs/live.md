@@ -31,12 +31,12 @@ wake word takes it over from another speaker that only waits for a follow-up, or
 
 A shorter pause answers complete requests sooner, but cuts off people who stop to think.
 
-With fallback enabled, a slow or failed ElevenLabs request also goes to OpenAI's upload model,
-and the first transcript wins. If Inworld or Mistral is slow to connect or fails before reply
-audio, OpenAI says the reply; once audio has started, nothing is retried. Mistral sometimes takes
-over a second to connect, so its connection is opened one reply ahead. OpenAI also says local
-notices, in the request's language. A refused key, model or voice, or a missing tariff, pauses the
-provider for 10 minutes or until its settings change; **Settings → Models** shows why.
+With a fallback, a slow or failed ElevenLabs request also goes to OpenAI's upload model, and the
+first transcript wins. If the speech provider is slow to connect or fails before reply audio, its
+fallback says the reply: another provider, or the same one again. Once audio has started, nothing
+is retried. Only OpenAI says local notices in the request's language. A refused key, model or
+voice, or a missing tariff, pauses the provider for 10 minutes or until its settings change;
+**Settings → Models** shows why.
 
 ## Settings and limits
 

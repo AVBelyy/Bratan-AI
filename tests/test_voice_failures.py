@@ -282,13 +282,27 @@ def test_a_stream_that_heard_part_of_an_abandoned_request_takes_no_other():
      "STT: ElevenLabs replay, connect failed (OSError in tcp, 0.2 s) → "
      "ElevenLabs failed (AppError)"),
     ([("tts_connect_start", {"provider": "inworld"}),
-      ("tts_hedge_result", {"winner": "inworld"}),
+      ("tts_hedge_result", {"provider": "inworld", "winner": "inworld"}),
       ("tts_segment_failed", {"error": "AppError"}),
       ("tts_connect_start", {"provider": "openai", "attempt": "hedge"}),
       ("tts_connect_cancelled", {"provider": "openai", "attempt": "hedge"})],
      "TTS: Inworld, used, failed (AppError) → OpenAI beside it, cancelled"),
     ([("tts_connect_start", {"provider": "inworld"}), ("tts_hedge_result", {"winner": "none"})],
      "TTS: Inworld, neither connected"),
+    ([("tts_connect_start", {"provider": "mistral", "attempt": "primary"}),
+      ("tts_connect_start", {"provider": "inworld", "attempt": "hedge"}),
+      ("tts_hedge_result", {"provider": "mistral", "attempt": "primary", "winner": "inworld"})],
+     "TTS: Mistral → Inworld beside it, used"),
+    ([("tts_provider_skipped", {"provider": "mistral", "reason": "http_401"}),
+      ("tts_connect_start", {"provider": "inworld", "attempt": "primary"}),
+      ("tts_segment_failed", {"provider": "inworld", "attempt": "primary", "error": "OSError"}),
+      ("tts_fallback", {"provider": "inworld", "attempt": "primary", "error": "OSError"}),
+      ("tts_connect_start", {"provider": "inworld", "attempt": "retry"})],
+     "TTS: Mistral paused (http_401) → Inworld, failed (OSError) → Inworld"),
+    ([("tts_connect_start", {"provider": "mistral", "attempt": "primary"}),
+      ("tts_fallback", {"provider": "mistral", "attempt": "primary", "error": "TimeoutError"}),
+      ("tts_connect_start", {"provider": "inworld", "attempt": "retry"})],
+     "TTS: Mistral, failed (TimeoutError) → Inworld"),
 ])
 def test_a_trace_names_what_each_provider_came_to(trail, line):
     assert speech_summary([(event, 0, fields) for event, fields in trail]) == [line]

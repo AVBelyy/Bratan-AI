@@ -622,7 +622,7 @@ test("web search location shows the fields of the chosen source and saves them",
   });
   vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/app.js"), "utf8"), context,
     { filename: "app.js" });
-  Object.assign(context, { renderModelSettings() {}, renderProviderPrices() {}, updateModelPrices() {} });
+  Object.assign(context, { renderModelSettings() {}, renderProviderPrices() {}, updateModelCards() {} });
   await vm.runInContext("loadSettings()", context);
   // The location has its own Settings tab.
   assert.equal(vm.runInContext('JSON.stringify(dashboardRoutes.get("settings/location"))', context),
@@ -802,7 +802,7 @@ test("a speech provider's tariff is shown in the unit of its meter, for the plan
 });
 
 
-test("a provider without a price says whether calls wait for it or use the fallback", () => {
+test("a provider without a price says whether calls wait for it or do without the provider", () => {
   const context = vm.createContext({ document: { createElement: () => ({}) } });
   vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);
   const text = (awaited) => {
@@ -811,7 +811,7 @@ test("a provider without a price says whether calls wait for it or use the fallb
     return vm.runInContext('rateText("acme", "m", [], "tts")', context);
   };
   assert.equal(text(true), "No price yet · holds count toward limits");
-  assert.equal(text(false), "No tariff · requests use fallback if enabled");
+  assert.equal(text(false), "No tariff · not used until it has one");
 });
 
 
@@ -864,14 +864,14 @@ test("a model billed by tokens has a price for each kind, entered or automatic",
     ({ component: "answers", model: "acme-1", kind, micro_usd, source, scope: "", observed: "2026-12-24" })) } } });
   const context = vm.createContext({
     document: { createElement: (tag) => new Element(tag) },
-    showStatus() {}, showPrices: () => vm.runInContext("updateModelPrices()", context),
+    showStatus() {}, showPrices: () => vm.runInContext("updateModelCards()", context),
     post: async (path, body) => {
       sent.push([path, { ...body }]);
       prices[body.kind] = body.clear ? [3.75, "price_list"] : [Number(body.amount), "manual"];
       return { json: async () => costs() };
     },
     configuration: {
-      settings: {}, costs: costs(),
+      settings: {}, costs: costs(), speech_health: { acme: {}, other: {} },
       model_registry: {
         meters: { input: { amount: 1e6, unit: "1M input tokens" }, output: { amount: 1e6, unit: "1M output tokens" } },
         providers: { acme: { label: "Acme", key: "an Acme API key", synced: true } },
@@ -883,7 +883,7 @@ test("a model billed by tokens has a price for each kind, entered or automatic",
   vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8") + "; modelDraft = { acme_model: 'acme-1' };", context);
   const box = vm.runInContext(
     'rateControls("answers", "acme", { model: "acme_model", meters: ["input", "output"] })', context);
-  vm.runInContext("updateModelPrices()", context);
+  vm.runInContext("updateModelCards()", context);
   const [status, ...rows] = box.children;
   const shown = () => rows.map(({ children: [label, save, clear] }) =>
     [label.textContent, label.children[0].value, save.textContent, clear.hidden]);
@@ -898,6 +898,7 @@ test("a model billed by tokens has a price for each kind, entered or automatic",
   assert.equal(status.textContent,
     "$0.75 / 1M input tokens · $7.50 / 1M output tokens · List price and Manual tariff");
   assert.deepEqual(shown().map(([, value, , automatic]) => [value, automatic]), [["0.75", true], ["7.5", false]]);
+  assert.deepEqual(Object.keys(context.configuration.speech_health), ["other"]);  // Calls try it again.
   await clear.dispatch("click");
   assert.deepEqual(shown().map(([, value, , automatic]) => [value, automatic]), [["0.75", true], ["3.75", true]]);
   const target = { component: "answers", kind: "output", model: "acme-1" };
@@ -945,11 +946,109 @@ test("a paused speech provider says why and until when", () => {
   vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);
   context.health = { code: "not_found", message: "Unknown voice: Lev2 not found!",
     at: 1797926400, until: 1797927000 };
-  context.route = { fallback: { enabled: "tts_openai_fallback" } };
-  context.configuration = { settings: { tts_openai_fallback: true } };
-  assert.match(vm.runInContext("modelHealthText(health, route)", context),
-    /^Error at .+: Unknown voice: Lev2 not found! Calls use the OpenAI fallback until .+ or until these settings change\.$/);
-  context.configuration.settings.tts_openai_fallback = false;
-  assert.match(vm.runInContext("modelHealthText(health, route)", context),
-    /^Error at .+: Unknown voice: Lev2 not found!$/);
+  context.route = { selector: "tts_provider", fallback: { selector: "tts_fallback" } };
+  const text = (tts_provider, tts_fallback, paused = ["acme"]) => {
+    context.configuration = { settings: { tts_provider, tts_fallback },
+      speech_health: Object.fromEntries(paused.map((id) => [id, context.health])),
+      model_registry: { providers: { other: { label: "Other" } } } };
+    return vm.runInContext('modelHealthText(health, route, "acme")', context);
+  };
+  assert.match(text("acme", "other"),
+    /^Error at .+: Unknown voice: Lev2 not found! Calls use Other until .+ or until these settings change\.$/);
+  // Nobody else says it: no fallback, the same provider once more, or one that is paused as well.
+  // Nor does a paused fallback, or a provider that is not in use, send calls anywhere.
+  for (const args of [["acme", "none"], ["acme", "acme"], ["acme", "other", ["acme", "other"]],
+    ["other", "acme"], ["other", "none"]]) {
+    assert.match(text(...args), /^Error at .+: Unknown voice: Lev2 not found!$/, args);
+  }
+});
+
+
+test("a fallback is chosen like the provider, and the settings of each belong to it", async () => {
+  const cards = new Element("div");
+  const field = (key, kind = "model") => ({ key, label: key, help: "", kind });
+  const speech = {
+    acme: { model: "acme_model", fields: [field("acme_model"), field("acme_voice")], meters: [] },
+    openai: { model: "tts_model", fields: [field("tts_model"), field("reply_voice", "text")] },
+    zed: { model: "zed_model", meters: [], fields: [
+      field("zed_model"), field("zed_voice"), field("zed_native", "flag"), field("zed_level", "number")] },
+  };
+  const settings = { tts_provider: "acme", tts_fallback: "zed", acme_model: "acme-1", acme_voice: "Ann",
+    tts_model: "gpt-voice", reply_voice: "cedar", zed_model: "zed-1", zed_voice: "Zoe", zed_native: true, zed_level: 3,
+    stt_provider: "openai", stt_fallback: "none", live_model: "live-1", upload_model: "upload-1" };
+  const context = vm.createContext({
+    document: { createElement: (tag) => new Element(tag) }, el: () => cards,
+    option: (value, textContent) => Object.assign(new Element("option"), { value, textContent }),
+    configuration: { settings, speech_keys: { acme: true, zed: false }, speech_health: {}, model_registry: {
+      providers: { openai: { label: "OpenAI" }, acme: { label: "Acme", key: "an Acme API key" },
+        zed: { label: "Zed", key: "a Zed API key" } },
+      meters: {},
+      routes: {
+        tts: { label: "TTS", selector: "tts_provider", adapters: speech,
+          fallback: { selector: "tts_fallback", note: "Says the reply instead.", adapters: speech } },
+        stt: { label: "STT", selector: "stt_provider", adapters: {
+          openai: { model: "live_model", fields: [field("live_model")] } },
+          fallback: { selector: "stt_fallback", note: "", always_for: ["openai"], adapters: {
+            openai: { model: "upload_model", fields: [field("upload_model")] } } } },
+      } } },
+  });
+  vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);
+  vm.runInContext("renderModelSettings(configuration.settings)", context);
+  const row = (card, name) => cards.children[card].querySelectorAll(".setting-row")
+    .map(({ children: [caption, input] }) => ({ caption, input })).find(({ input }) => input.id === name);
+  const choose = async (card, name, value) => {
+    const { input } = row(card, name);
+    input.value = value;
+    await input.dispatch("change");
+  };
+  const fallback = (card = 0) => cards.children[card].querySelector(".model-fallback");
+  const told = () => cards.querySelectorAll(".model-health:not([hidden])").map(({ textContent }) => textContent);
+  const body = () => vm.runInContext("modelSettingsBody()", context);
+
+  // Under the choice, a line tells how the fallback is set. It unfolds to the same fields that
+  // the provider has when it is the first one.
+  const { caption, input: select } = row(0, "fallback-tts");
+  assert.equal(caption.textContent, "FallbackSays the reply instead.");
+  assert.deepEqual(select.children.map(({ value, textContent }) => [value, textContent]), [
+    ["none", "None"], ["acme", "Acme, once more"], ["openai", "OpenAI"], ["zed", "Zed"]]);
+  assert.deepEqual([select.value, select.disabled, fallback().open], ["zed", false, false]);
+  assert.equal(fallback().children[0].textContent, "Zed settings · zed-1 · Zoe");
+  assert.deepEqual(told(), ["Add a Zed API key in Settings → Providers."]);
+
+  // Its key is saved on another tab, and it is refused in a call later: the card follows both.
+  context.configuration.speech_keys.zed = true;
+  vm.runInContext("updateModelCards()", context);
+  assert.deepEqual(told(), []);
+  context.configuration.speech_health.zed = { at: 0, until: 600, code: "quota", message: "No credits." };
+  vm.runInContext("updateModelCards()", context);
+  assert.match(told().join(), /^Error at .+: No credits\.$/);
+  context.configuration.speech_health = {};
+  context.configuration.speech_keys.zed = false;
+
+  const { input: voice } = row(0, "model-zed_voice");
+  voice.value = "Zara";
+  await voice.dispatch("input");
+  await fallback().dispatch("input");  // The event bubbles in a browser.
+  assert.equal(fallback().children[0].textContent, "Zed settings · zed-1 · Zara");
+
+  // One chosen by hand is open. The settings of the one before stay with it.
+  await choose(0, "fallback-tts", "openai");
+  assert.equal(fallback().children[0].textContent, "OpenAI settings · gpt-voice · cedar");
+  assert.deepEqual([fallback().open, told()], [true, []]);
+  await choose(0, "provider-tts", "zed");
+  assert.deepEqual([row(0, "model-zed_voice").input.value, fallback().open], ["Zara", true]);
+  assert.deepEqual(told(), ["Add a Zed API key in Settings → Providers."]);
+
+  // The same provider has nothing else to set, and nobody has nothing.
+  for (const choice of ["zed", "none"]) {
+    await choose(0, "fallback-tts", choice);
+    assert.deepEqual([row(0, "fallback-tts").input.value, fallback()], [choice, null]);
+  }
+  assert.deepEqual({ ...body() }, { ...settings, tts_provider: "zed", tts_fallback: "none", zed_voice: "Zara" });
+
+  // OpenAI's upload always stands behind its live model: there is nothing to choose, but its model.
+  const upload = row(1, "fallback-stt").input;
+  assert.deepEqual([upload.value, upload.disabled], ["openai", true]);
+  assert.equal(upload.children[1].textContent, "OpenAI");
+  assert.equal(fallback(1).children[0].textContent, "OpenAI settings · upload-1");
 });

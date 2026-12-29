@@ -592,7 +592,7 @@ dialog::backdrop { background: #0008; }
 .model-rate a { font-size: .8rem; display: inline-block; margin-top: .4rem; }
 .model-health { margin: .4rem 0; padding: .45rem .6rem; border-left: 3px solid var(--review-line); background: var(--review); font-size: .85rem; overflow-wrap: anywhere; }
 .model-fallback { border-top: 1px solid var(--line); padding-top: .7rem; margin-top: .35rem; }
-.model-fallback summary { cursor: pointer; }
+.model-fallback summary { padding-bottom: .6rem; }
 .provider-card .heading-row p { margin: .4rem 0; }
 .provider-card #admin-key-panel { border-top: 1px solid var(--line); margin-top: .8rem; padding-top: .8rem; }
 .provider-rate-row { border-top: 1px solid var(--line); padding-block: .5rem; font-size: .85rem; overflow-wrap: anywhere; }

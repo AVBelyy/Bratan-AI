@@ -175,7 +175,8 @@ def services(transcripts, spoken=None, *, commit_error=None, speak_error=None):
             pass
 
     class Speech:
-        def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds):
+        def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds,
+                     connect_timeout):
             self.mark = mark
             self.voice = voice
 
@@ -204,7 +205,8 @@ def with_retry(Speech, retried):
     made = []
 
     class Retry:
-        def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds):
+        def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds,
+                     connect_timeout):
             self.mark = mark
 
         async def open(self):
@@ -214,6 +216,9 @@ def with_retry(Speech, retried):
             retried.append(script)
             await emit(b"cd" * len(script))
             return 2 * len(script)
+
+        async def finish(self):
+            pass
 
         async def close(self):
             pass
@@ -590,7 +595,7 @@ def test_eleven_resumed_speech_replays_whole_request(
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
             configure(runtime, save_household_voice=1, stt_provider="elevenlabs",
-                      stt_openai_fallback=int(fallback))
+                      stt_fallback="openai" if fallback else "none")
             runtime.store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
             runtime.store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
             model = SlowModel(remember=True)
@@ -706,7 +711,7 @@ def test_eleven_resumed_speech_continues_on_a_fresh_stream(
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
             configure(runtime, save_household_voice=1, stt_provider="elevenlabs",
-                      stt_openai_fallback=int(fallback), languages="uk,zh")
+                      stt_fallback="openai" if fallback else "none", languages="uk,zh")
             runtime.store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
             runtime.store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
             model = SlowModel(remember=True)
@@ -797,7 +802,7 @@ def test_eleven_request_before_the_stream_opens_waits_for_it(tmp_path, caplog, o
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
-            configure(runtime, stt_provider="elevenlabs", stt_openai_fallback=1)
+            configure(runtime, stt_provider="elevenlabs")
             runtime.store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
             runtime.store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
             model = SlowModel()
@@ -883,7 +888,7 @@ def test_the_agent_is_told_which_home_language_the_user_spoke(tmp_path, heard, t
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
-            configure(runtime, stt_provider="elevenlabs", stt_openai_fallback=1, languages="ru,en")
+            configure(runtime, stt_provider="elevenlabs", languages="ru,en")
             runtime.store.replace_speech_key("elevenlabs", "fixture-elevenlabs-" + "a" * 24)
             runtime.store.manual_price("elevenlabs", "stt", "scribe_v3_live", 220_000)
             model = runtime.provider = Model()
@@ -2224,7 +2229,7 @@ def test_without_the_fallback_inworld_gives_up_after_the_first_text(tmp_path, ca
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
-            inworld_session(runtime, tts_openai_fallback=0)
+            inworld_session(runtime, tts_fallback="none")
             socket = SpeakerSocket()
             session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, spoken = services(["Привет"])
@@ -2303,7 +2308,8 @@ def test_the_tts_fallback_connects_while_the_agent_is_still_writing(tmp_path, ca
             opened, retried = [], []
 
             class Fallback:
-                def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds):
+                def __init__(self, store, key, mark, voice="cedar", *, model, max_seconds,
+                             connect_timeout):
                     self.mark = mark
 
                 async def open(self):
@@ -2314,6 +2320,9 @@ def test_the_tts_fallback_connects_while_the_agent_is_still_writing(tmp_path, ca
                     retried.append(script)
                     await emit(b"cd" * len(script))
                     return 2 * len(script)
+
+                async def finish(self):
+                    pass
 
                 async def close(self):
                     pass
@@ -2414,6 +2423,8 @@ def test_the_trace_summary_names_each_attempt_of_each_speech_provider():
         ("tts_connect_failed", 2081, {"attempt": "primary", "provider": "inworld",
                                       "connect_ms": 2081, "stage": "tls",
                                       "error": "TimeoutError"}),
+        ("tts_fallback", 12000, {"attempt": "primary", "provider": "inworld",
+                                 "error": "TimeoutError"}),
         ("tts_connect_start", 12001, {"attempt": "retry", "provider": "openai"}),
         ("tts_opened", 15006, {"attempt": "retry", "provider": "openai", "connect_ms": 3006}),
         ("tts_first_audio", 15500, {"attempt": "retry", "provider": "openai", "ms": 420}),

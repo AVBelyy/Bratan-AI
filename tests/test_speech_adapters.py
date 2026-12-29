@@ -31,6 +31,9 @@ def test_every_speech_row_has_its_adapter_and_every_adapter_its_row():
         route = ROUTES[component]
         assert set(adapters) == set(route["adapters"])
         assert set(adapters) == set(SETTINGS[route["selector"]].choices)
+        behind = route["fallback"]
+        assert {"none", *behind.get("adapters", adapters)} == set(
+            SETTINGS[behind["selector"]].choices)
         for provider, adapter in adapters.items():
             assert adapter.provider == provider
             assert adapter.external is ((provider, component) in EXTERNAL)
@@ -45,6 +48,11 @@ def test_every_speech_row_has_its_adapter_and_every_adapter_its_row():
 def test_nothing_but_the_adapters_and_their_rows_names_an_external_provider(name):
     text = (APP / name).read_text().lower()
     assert [provider for provider, _ in EXTERNAL if provider in text] == []
+
+
+@pytest.mark.parametrize("name", ["reply_speech.py", "reminders.py"])
+def test_what_says_replies_and_reminders_names_no_provider_at_all(name):
+    assert "openai" not in (APP / name).read_text().lower()
 
 
 class Recognition(ExternalProvider):
@@ -114,7 +122,7 @@ class Voice(ExternalProvider):
     def __init__(self, app, settings):
         super().__init__(app, settings, "tts")
 
-    def stream(self, mark):
+    def stream(self, mark, *, connect_timeout=None):
         return self
 
     async def open(self):
@@ -159,30 +167,36 @@ def acme(monkeypatch):
         monkeypatch.setitem(ROUTES[component]["adapters"], "acme", row)
         monkeypatch.setitem(EXTERNAL, ("acme", component), row)
         monkeypatch.setitem(ADAPTERS[component], "acme", adapter)
-        selector = f"{component}_provider"
+    for selector in ("stt_provider", "tts_provider", "tts_fallback"):
         monkeypatch.setitem(SETTINGS, selector, replace(
             SETTINGS[selector], choices=(*SETTINGS[selector].choices, "acme")))
 
 
-def chosen(runtime):
+def chosen(runtime, voice="acme", behind="openai"):
     runtime.store.replace_speech_key("acme", "fixture-acme-" + "c" * 24)
     runtime.store.manual_price("acme", "stt", "acme-1", 300_000)
     runtime.store.manual_price("acme", "tts", "acme-1", 9_000_000)
-    configure(runtime, save_household_voice=1, stt_provider="acme", tts_provider="acme")
+    configure(runtime, save_household_voice=1, stt_provider="acme", tts_provider=voice,
+              tts_fallback=behind)
 
 
-@pytest.mark.parametrize("broken", [False, True])
-def test_a_new_provider_hears_a_call_and_says_its_replies(tmp_path, acme, caplog, broken):
+@pytest.mark.parametrize(("voice", "behind", "broken"), [
+    ("acme", "openai", False), ("acme", "openai", True), ("openai", "acme", True)])
+def test_a_new_provider_hears_a_call_and_says_its_replies(
+        tmp_path, acme, caplog, voice, behind, broken):
+    async def lost(emit):
+        raise OSError("lost")
+
     async def scenario():
         app = create_app(tmp_path, demo=True)
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
-            chosen(runtime)
+            chosen(runtime, voice, behind)
             socket = SpeakerSocket()
             session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
-            _, Speech, _, fallback = services([])
+            _, Speech, _, openai = services([], speak_error=lost if voice == "openai" else None)
             with (
-                patch.object(Voice, "broken", broken),
+                patch.object(Voice, "broken", broken and voice == "acme"),
                 patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
             ):
@@ -195,13 +209,14 @@ def test_a_new_provider_hears_a_call_and_says_its_replies(tmp_path, acme, caplog
                 socket.put(command="stop")
                 await call
             assert socket.audio
-            assert " ".join(fallback if broken else Voice.said) == DEMO_REPLY
-            assert not (Voice.said if broken else fallback)
+            said = {"acme": Voice.said, "openai": openai}
+            assert " ".join(said[behind if broken else voice]) == DEMO_REPLY
 
     with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
         asyncio.run(scenario())
-    said_by = ({"tts_provider": "openai", "tts_strategy": "openai"} if broken
-               else {"tts_provider": "acme", "tts_model": "acme-1", "tts_strategy": "whole"})
+    said_by = ({"tts_provider": "acme", "tts_model": "acme-1", "tts_strategy": "whole"}
+               if (behind if broken else voice) == "acme"
+               else {"tts_provider": "openai", "tts_strategy": "openai"})
     assert logged(caplog, "turn_summary", stt_provider="acme", stt_model="acme-1", **said_by)
 
 
@@ -212,12 +227,12 @@ def test_a_new_provider_says_reminders(tmp_path, acme, fallback):
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
             chosen(runtime)
-            runtime.store.save_settings(tts_openai_fallback=int(fallback))
+            runtime.store.save_settings(tts_fallback="openai" if fallback else "none")
 
             async def openai(store, key, text, emit, voice, *, model, max_seconds):
                 await emit(b"openai")
 
-            with (patch("bratan_ai.reminders.stream_reply", openai),
+            with (patch("bratan_ai.speech_providers.stream_reply", openai),
                   patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"})):
                 assert await synthesize(runtime, "Пора") == b"ac" * 4
                 with patch.object(Voice, "broken", True):
@@ -248,8 +263,9 @@ def test_settings_choose_check_price_and_describe_a_new_provider(tmp_path, acme)
                 return status, json.loads(body)
 
             choose = {"stt_provider": "acme", "acme_model": "acme-9"}
-            assert (await post("/api/settings", choose))[1]["error"] == (
-                "Add the acme API key before selecting this provider.")
+            for choice in (choose, {"tts_fallback": "acme"}):
+                assert (await post("/api/settings", choice))[1]["error"] == (
+                    "Add the acme API key before selecting this provider.")
             assert await post("/api/speech-key/acme", {"key": "fixture-acme-" + "c" * 24}) == (
                 200, {"has_key": True})
             assert (await post("/api/settings", choose))[1]["error"] == (

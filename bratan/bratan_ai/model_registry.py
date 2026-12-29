@@ -33,8 +33,9 @@ PROVIDERS = {
 
 
 # component -> installed adapter -> stable setting IDs. Keep dormant adapter parameters when
-# switching. OpenAI's STT upload is a separate, buffered fallback, not its streaming model.
-# An external adapter names its meters, and the setting older dashboards still send its rate in.
+# switching. An external adapter names its meters, and the setting older dashboards still send its
+# rate in. A fallback is one of the route's adapters, with the same settings, unless it names its
+# own: OpenAI's STT upload is a separate, buffered one, not its streaming model.
 ROUTES = {
     "stt": {
         "label": "Speech recognition (STT)", "selector": "stt_provider",
@@ -44,8 +45,8 @@ ROUTES = {
                            "rate": "eleven_stt_rate"},
         },
         "fallback": {
-            "provider": "openai", "model": "upload_stt_model", "enabled": "stt_openai_fallback",
-            "always_for": ["openai"], "note": "Transcribe buffered audio if live STT fails.",
+            "selector": "stt_fallback", "adapters": {"openai": {"model": "upload_stt_model"}},
+            "always_for": ["openai"], "note": "Transcribes buffered audio if live STT fails.",
         },
     },
     "llm": {
@@ -71,10 +72,9 @@ ROUTES = {
             },
         },
         "fallback": {
-            "provider": "openai", "model": "tts_model", "fields": ["reply_voice"],
-            "enabled": "tts_openai_fallback",
-            "note": "Use OpenAI before reply audio starts; local error notices also use it.",
-            "hide_for": ["openai"],
+            "selector": "tts_fallback",
+            "note": "Can take over until the audio starts. Only OpenAI can say Bratan's own "
+                    "errors in your language.",
         },
     },
     "web_search": {
@@ -134,9 +134,16 @@ def field(name: str) -> dict:
 
 def model_registry() -> dict:
     """Schema delivered to the browser, without secrets or installation-specific defaults."""
-    def describe(adapter):
-        return {**adapter, "fields": [field(name) for name in
-                                     [adapter["model"], *adapter.get("fields", [])]]}
+    def describe(adapters):
+        return {provider: {**adapter, "fields": [
+                    field(name) for name in (adapter["model"], *adapter.get("fields", []))]}
+                for provider, adapter in adapters.items()}
+
+    def fallback(route):
+        behind = route.get("fallback")
+        return behind and {**behind, "adapters": describe(
+            behind.get("adapters", route["adapters"]))}
+
     return {
         "providers": {name: {
             **provider, "synced": name == "openai" or name in RATE_SOURCES,
@@ -145,8 +152,6 @@ def model_registry() -> dict:
         "meters": {name: {"amount": amount, "unit": unit}
                    for name, (amount, unit) in METERS.items()},
         "routes": {name: {
-            **route, "adapters": {provider: describe(adapter)
-                                 for provider, adapter in route["adapters"].items()},
-            "fallback": describe(route["fallback"]) if "fallback" in route else None,
+            **route, "adapters": describe(route["adapters"]), "fallback": fallback(route),
         } for name, route in ROUTES.items()},
     }
