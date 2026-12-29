@@ -95,7 +95,9 @@ PROMISE_TOOLS = (
                                  "condition, where each counts. 'All windows' or 'everyone' is "
                                  "every one of them in an \"and\" condition, also those that "
                                  "match already, and so are entities listed together. Dark is "
-                                 "the sun's below_horizon."},
+                                 "the sun's below_horizon. What has not changed for a while is a "
+                                 "template with last_changed, such as {{ now() - "
+                                 "states['entity_…'].last_changed > timedelta(hours=12) }}."},
                 "event": {**NULL_STRING, "description": "One trigger, only for what leaves no "
                           "state behind: the start of a calendar event; a count or a time that "
                           "changes, {\"trigger\": \"state\", \"entity_id\": \"entity_…\"}; or a "

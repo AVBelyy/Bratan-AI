@@ -214,8 +214,33 @@ def test_thresholds_are_kept_in_home_assistants_units():
     assert program["above"] == 20
 
 
+@pytest.mark.parametrize("program", [
+    # Since when it is so, with what another device is, and by the names a template can give it.
+    "{{ now() - states['sensor.example_cellar'].last_changed > timedelta(hours=12) "
+    "and is_state('person.alex', 'home') }}",
+    "{{ (now() - states.sensor.example_cellar.last_updated).total_seconds() > 86400 "
+    "and states.sensor.example_power.state | float < 5 }}",
+    "{% set cellar = states['sensor.example_cellar'] %}{{ cellar is not none "
+    "and now() - cellar.last_changed > timedelta(days=1) and is_state('person.alex', 'home') }}",
+    {"condition": "numeric_state", "entity_id": handle(CELLAR), "above": 86400,
+     "value_template": "{{ (now() - state.last_changed).total_seconds() }}"},
+    "{{ has_value('sensor.example_cellar') and states['sensor.example_power'].state != '5' }}",
+])
+def test_a_template_that_reads_no_value_needs_no_unit(program):
+    kept, answer = written(program, at_home=home(temperature="°F", home_temperature="°C"))
+    assert answer is None and handle(CELLAR) in json.dumps(kept)
+    assert kept.get("above", 86400) == 86400
+
+
 @pytest.mark.parametrize(("program", "problem"), [
     ("{{ states('sensor.example_cellar') | float > 50 }}", "Use numeric_state"),
+    ("{{ now() - states['sensor.example_cellar'].last_changed > timedelta(hours=1) "
+     "and states['sensor.example_cellar'].state | float > 50 }}", "Use numeric_state"),
+    ("{% set cellar = states['sensor.example_cellar'] %}{{ cellar.state | float > 50 }}",
+     "Use numeric_state"),
+    ("{{ ['sensor.example_power', 'sensor.example_cellar'] | map('states') | map('float') | max "
+     "> 50 }}", "Use numeric_state"),
+    ("{{ states.sensor.example_cellar.attributes.lowest > 50 }}", "Use numeric_state"),
     ({"condition": "numeric_state", "entity_id": handle(CELLAR), "above": 50,
       "value_template": "{{ state.state }}"}, "Use numeric_state"),
     ({"condition": "numeric_state", "entity_id": [handle(CELLAR), handle(POWER)],

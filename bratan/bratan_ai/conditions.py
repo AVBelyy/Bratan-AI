@@ -25,6 +25,10 @@ HANDLE = re.compile(r"entity_[0-9a-f]{20}")
 # An entity ID in a program or, maybe after "states.", in a template.
 ENTITY = re.compile(r"(?<![\w.])(states\.)?([a-z0-9_]+\.[a-z0-9_]+)")
 TEMPLATE = ("{{", "{%")
+# How a template reads one device, such as states['…'].state or is_state('…', and what in the rest
+# of it reads a value. Before a dot or a bracket, "states" only finds a device.
+READ = re.compile(rf"\w+[\s.(\['\"]+({HANDLE.pattern})['\"\]\s]*(?:\.\w+)?")
+VALUE = re.compile(r"state(?!s\s*[.\[]|\.last_)|attributes")
 LONGEST = 4000
 EXAMPLES = {"event": '{"trigger": "state", "entity_id": "entity_…"}'}
 EXAMPLE = '{"condition": "state", "entity_id": "entity_…", "state": "on"}'
@@ -231,7 +235,7 @@ class Conditions:
             texts = [value for value in node.values()
                      if isinstance(value, str) and any(mark in value for mark in TEMPLATE)]
             compared = listed(node.get("entity_id"))
-            for handle in (*HANDLE.findall(" ".join(texts)), *(compared if texts else ())):
+            for handle in self.valued(" ".join(texts), compared):
                 if shown := self.entities[handle].shown_unit:
                     raise AppError(f"A template reads {self.entities[handle].name} in {shown}. "
                                    "Use numeric_state, which takes the catalog's unit.")
@@ -245,6 +249,13 @@ class Conditions:
                 for name in ("above", "below"):
                     if unit != to and numeric(node.get(name)):
                         node[name] = convert(float(node[name]), unit, to, device_class)
+
+    def valued(self, template: str, compared: list) -> list[str]:
+        """The devices of which a template may read the value, for which the unit counts. It does
+        not for since when a device is as it is, nor for one whose unit is the agent's too."""
+        rest = READ.sub(lambda read: read[0] if self.entities[read[1]].shown_unit else "",
+                        template)
+        return [*HANDLE.findall(rest), *compared] if VALUE.search(rest) else []
 
     def widen(self, program) -> None:
         """What people call one state can be several: who is at work is not at home either, and a
