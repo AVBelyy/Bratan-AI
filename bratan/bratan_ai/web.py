@@ -571,7 +571,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             options=options,
         )
         watcher = None if demo else asyncio.create_task(home.watch())
-        app.state.runtime.costs = Costs(store)
+        app.state.runtime.costs = Costs(store, home)
         prices = None if demo else asyncio.create_task(app.state.runtime.costs.run())
         later = []  # What acts by itself: each with its task.
         if not demo:

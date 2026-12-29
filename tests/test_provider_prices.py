@@ -2,10 +2,12 @@ import asyncio
 from datetime import UTC, datetime
 from itertools import count
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from bratan_ai.costs import Costs
+from bratan_ai.demo import DemoHome
+from bratan_ai.errors import AppError
 from bratan_ai.external_costs import (
     RATE_SOURCES,
     RateError,
@@ -13,6 +15,7 @@ from bratan_ai.external_costs import (
     fetch_eleven,
     fetch_gemini,
     fetch_mistral,
+    listed_price,
     price_from_cents,
 )
 from bratan_ai.rates import component_for, price_row
@@ -216,18 +219,34 @@ def say(store, characters):
                           billing="speech-estimate", snapshot=tariff)
 
 
+def listing(*prices):
+    """What OpenRouter lists of a model that others may serve too."""
+    return {"data": {"endpoints": [
+        {"provider_name": "Another", "pricing": {"prompt": "0.000001"}},
+        *({"provider_name": "Mistral", "pricing": {"prompt": price}} for price in prices)]}}
+
+
 class MistralHome:
-    """A home that says replies with Mistral, and Mistral's word on what its key has spent."""
+    """A home that says replies with Mistral, Mistral's word on what its key has spent, and
+    OpenRouter's on the price: None when it does not answer."""
 
-    def __init__(self, directory, cents):
+    def __init__(self, directory, cents, *, listed=None, zone="Europe/Paris"):
         self.store, self.cents, self.limit = mistral_store(directory), cents, {}
-        self.costs = Costs(self.store)
+        self.listed, self.spending = listed, 200
+        home = DemoHome()
+        home.clock_context = lambda: {"timezone": zone}
+        self.costs = Costs(self.store, home)
 
-    def told(self, url, *, headers, timeout, allow_redirects):
-        assert headers == {"Authorization": "Bearer fixture-mistral-" + "b" * 24}
+    def told(self, url, *, timeout, allow_redirects, headers=None):
         assert timeout and not allow_redirects
-        told = spending(round(self.cents) / 100, **self.limit)
-        return SimpleNamespace(status_code=200, json=lambda: told)
+        if url.startswith("https://openrouter.ai/"):
+            assert headers is None and url.endswith(
+                f"/mistralai/{self.store.settings()['mistral_tts_model']}/endpoints")
+            status, told = (200, listing(self.listed)) if self.listed else (503, {})
+        else:
+            assert headers == {"Authorization": "Bearer fixture-mistral-" + "b" * 24}
+            status, told = self.spending, spending(round(self.cents) / 100, **self.limit)
+        return SimpleNamespace(status_code=status, json=lambda: told)
 
     def read(self):
         with patch("bratan_ai.external_costs.requests.get", self.told):
@@ -243,6 +262,11 @@ class MistralHome:
     def price(self):
         tariff = self.store.speech_tariff("mistral", "tts", VOXTRAL)
         return tariff and tariff["micro_usd"]
+
+    @property
+    def source(self):
+        [price] = self.store.rate_rows("mistral", "tts", VOXTRAL)
+        return price["source"]
 
 
 def test_mistrals_price_is_what_its_key_spent_on_the_characters_it_got(tmp_path):
@@ -319,8 +343,8 @@ def test_the_api_limit_that_counts_the_longest_tells_the_spending(tmp_path, rese
            "products": ["api"]}
     told = spending(.5, resets=resets, more=[
         day, {**day, "resets_at": None, "products": ["vibe_and_studio"]}])
-    with patch("bratan_ai.external_costs.requests.get", answers((200, told))):
-        assert fetch_mistral(mistral_store(tmp_path), NOW)[1]["spent"] == .5
+    with patch("bratan_ai.external_costs.requests.get", answers((503, {}), (200, told))):
+        assert fetch_mistral(mistral_store(tmp_path), NOW, "UTC")[1]["spent"] == .5
 
 
 @pytest.mark.parametrize(("answer", "error"), [
@@ -330,21 +354,103 @@ def test_the_api_limit_that_counts_the_longest_tells_the_spending(tmp_path, rese
 ])
 def test_without_mistrals_spending_the_page_says_why(tmp_path, answer, error):
     store = mistral_store(tmp_path)
-    with patch("bratan_ai.external_costs.requests.get", answers(answer)):
-        asyncio.run(Costs(store).refresh_provider("mistral"))
+    with patch("bratan_ai.external_costs.requests.get", answers((503, {}), answer)):
+        asyncio.run(Costs(store, DemoHome()).refresh_provider("mistral"))
     shown = store.provider_prices()["mistral"]
     assert error in shown["error"] and not shown["awaited"]
 
 
 def test_receipts_go_on_waiting_when_a_reading_fails_but_not_with_a_new_key(tmp_path):
     store = mistral_store(tmp_path)
-    with patch("bratan_ai.external_costs.requests.get", answers((200, spending(.5)), (503, {}))):
+    with patch("bratan_ai.external_costs.requests.get", answers(
+            (503, {}), (200, spending(.5)), (503, {}), (503, {}))):
         for error in (None, "HTTP 503"):
-            asyncio.run(Costs(store).refresh_provider("mistral"))
+            asyncio.run(Costs(store, DemoHome()).refresh_provider("mistral"))
             shown = store.provider_prices()["mistral"]
             assert shown["awaited"] and (error or "") in (shown["error"] or "")
     store.replace_speech_key("mistral", "fixture-mistral-" + "c" * 24)
     assert not store.awaits_price("mistral")
+
+
+@pytest.mark.parametrize(("zone", "price"), [("Europe/Paris", 13), ("America/Chicago", 14.3)])
+def test_mistrals_list_price_is_known_before_the_first_reply(tmp_path, zone, price):
+    home = MistralHome(tmp_path, 50, listed="0.000013", zone=zone)
+    say(home.store, 1000)  # It waited for a price.
+    shown = home.read()
+    assert home.price == pytest.approx(price) and home.source == "openrouter"
+    assert not shown["error"] and not shown["metadata"]["price_status"]
+    assert not shown["metadata"]["check_status"]
+    assert home.store.usage()["daily"] == pytest.approx(price * 1000)
+
+
+@pytest.mark.parametrize(("body", "price"), [
+    (listing("0.0000143", "0.000013"), 13), (listing(), None), (listing("0"), None)])
+def test_mistrals_list_price_is_that_of_its_general_address(body, price):
+    with patch("bratan_ai.external_costs.requests.get", answers((200, body))):
+        if price:
+            assert listed_price(VOXTRAL) == pytest.approx(price)
+        else:
+            with pytest.raises(RateError, match="lists no price of Mistral's for " + VOXTRAL):
+                listed_price(VOXTRAL)
+
+
+def test_the_log_says_that_openrouter_does_not_answer_and_its_last_price_counts(tmp_path, caplog):
+    home = MistralHome(tmp_path, 50)
+    assert "read." in home.read()["metadata"]["check_status"] and home.price is None
+    assert "could not be read. OpenRouter returned HTTP 503." in caplog.text
+    home.listed = "0.000013"
+    assert not home.read()["metadata"]["check_status"]
+    home.listed = None
+    caplog.clear()
+    assert "the last one counts" in home.read()["metadata"]["check_status"]
+    assert home.price == pytest.approx(13) and home.source == "openrouter"
+    [warning] = caplog.records
+    assert warning.levelname == "WARNING" and "OpenRouter returned HTTP 503" in warning.message
+
+
+def test_a_list_price_counts_unchecked_when_the_spending_is_not_told(tmp_path, caplog):
+    home = MistralHome(tmp_path, 50, listed="0.000013")
+    home.spending = 401
+    shown = home.read()
+    assert home.price == pytest.approx(13) and not shown["error"]
+    assert "not checked against the key's spending. Mistral's spending API returned HTTP 401" in (
+        shown["metadata"]["check_status"])
+    assert "not checked" in caplog.text
+
+
+def test_the_keys_spending_disproves_a_wrong_list_price_until_it_changes(tmp_path, caplog):
+    home = MistralHome(tmp_path, 50, listed="0.000013")
+    home.read()
+    for _ in range(100):
+        home.reply(80)
+    assert home.source == "openrouter" and not caplog.records  # It is right.
+    home.listed = "0.00001"
+    for _ in range(100):
+        shown = home.reply(80)
+    assert home.source == "key_spending" and home.price == pytest.approx(13, rel=.03)
+    assert "lists $10.00, but the key was charged $1" in shown["metadata"]["check_status"]
+    assert "the key was charged" in caplog.text
+    # Next month it is still wrong, and once it changes it counts again.
+    home.limit, home.cents = {"resets": "2027-02-01T00:00:00Z"}, 0
+    home.read()
+    assert home.source == "key_spending"
+    home.listed = "0.000013"
+    assert not home.read()["metadata"]["check_status"] and home.source == "openrouter"
+    # A list price that the spending confirms after all counts too.
+    home.listed = "0.00001"
+    for _ in range(100):
+        home.reply(80)
+    assert home.source == "key_spending"
+    home.limit = {"resets": "2027-03-01T00:00:00Z"}
+    for _ in range(100):
+        home.reply(80, rate=10)
+    assert home.source == "openrouter" and home.price == pytest.approx(10)
+
+
+def test_a_price_waits_for_the_homes_place(tmp_path):
+    home = MistralHome(tmp_path, 50, listed="0.000013")
+    home.costs.home.refresh = AsyncMock(side_effect=AppError("Home Assistant is unavailable."))
+    assert home.read()["error"] == "Home Assistant is unavailable." and home.price is None
 
 
 @pytest.mark.parametrize(("read", "error"), [
@@ -358,7 +464,7 @@ def test_a_refresh_saves_the_prices_or_why_there_are_none(tmp_path, read, error)
     store = Store(tmp_path)
     store.replace_speech_key("elevenlabs", "x" * 40)
     with patch.dict(RATE_SOURCES, elevenlabs=read):
-        asyncio.run(Costs(store).refresh_provider("elevenlabs"))
+        asyncio.run(Costs(store, DemoHome()).refresh_provider("elevenlabs"))
     with store.connect() as db:
         saved = dict(db.execute("SELECT name, value FROM setting"))
     assert (saved.get("price_error.elevenlabs") or None) == error

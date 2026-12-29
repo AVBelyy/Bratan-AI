@@ -169,7 +169,7 @@ def test_receipts_from_before_openai_prices_keep_their_built_in_cost(tmp_path):
 
 def test_prices_are_refreshed_from_openai_and_kept_when_it_fails(tmp_path, monkeypatch):
     store = Store(tmp_path)
-    refresher = Costs(store)
+    refresher = Costs(store, None)
     reads = []
 
     def read(key, start):
@@ -387,7 +387,7 @@ def test_a_search_fee_without_a_count_takes_it_from_the_usage_api(tmp_path, coun
     read = Mock(side_effect=counts) if isinstance(counts, Exception) else Mock(return_value=counts)
     with patch("bratan_ai.costs.fetch_costs", lambda key, start: [("2026-12-14", fee)]), \
             patch("bratan_ai.costs.fetch_search_counts", read):
-        asyncio.run(Costs(store).refresh())
+        asyncio.run(Costs(store, None).refresh())
     status = store.prices()
     assert {row["kind"] for row in status["prices"]} == result and status["error"] == error
 

@@ -13,7 +13,8 @@ from datetime import UTC, datetime, timedelta
 
 import requests
 
-from .external_costs import RATE_SOURCES, RateError
+from .errors import AppError
+from .external_costs import PRICE_ERRORS, RATE_SOURCES, REGIONAL, RateError
 from .provider import get_openai
 from .web_search import WEB_SEARCH_MODEL
 
@@ -189,8 +190,8 @@ def check_key(key: str) -> None:
 class Costs:
     """Keeps OpenAI's prices current: on start, every hour, and when the Admin key changes."""
 
-    def __init__(self, store):
-        self.store = store
+    def __init__(self, store, home):
+        self.store, self.home = store, home
         self.lock = asyncio.Lock()
         self.external_locks = {provider: asyncio.Lock() for provider in RATE_SOURCES}
         self.readings = set()  # Refreshes that a reply has asked for.
@@ -243,15 +244,17 @@ class Costs:
         async with self.external_locks[provider]:
             now = datetime.now(UTC)
             try:
+                if provider in REGIONAL:  # Right after a start its place is not known yet.
+                    await self.home.refresh()
                 prices, metadata = await asyncio.to_thread(
-                    RATE_SOURCES[provider], self.store, now)
+                    RATE_SOURCES[provider], self.store, now, self.home.clock_context()["timezone"])
                 self.store.save_provider_prices(
                     provider, prices, now.isoformat(timespec="seconds"), metadata=metadata)
                 LOGGER.info("%s prices refreshed: %d rates", provider, len(prices))
-            except RateError as error:
+            except (AppError, RateError) as error:
                 self.store.pricing_failed(provider, str(error))
                 LOGGER.warning("%s prices not refreshed: %s", provider, error)
-            except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+            except PRICE_ERRORS:
                 self.store.pricing_failed(
                     provider, "Price data could not be read; cached rates kept.")
                 LOGGER.warning("%s prices not refreshed", provider)

@@ -26,6 +26,7 @@ from websockets.exceptions import (
     WebSocketException,
 )
 
+from .context import in_america
 from .diagnostics import ConnectStages, connection_stats
 from .errors import AppError
 from .model_registry import EXTERNAL, PROVIDERS, ROUTES
@@ -1314,7 +1315,7 @@ class MistralVoice(ExternalProvider):
 
     def __init__(self, app, settings):
         super().__init__(app, settings, "tts")
-        american = app.home.clock_context()["timezone"].startswith("America/")
+        american = in_america(app.home.clock_context()["timezone"])
         self.speech = partial(mistral_speech, self.store, self.key, settings, snapshot=self.price,
                               max_seconds=app.options.reply_speech_seconds,
                               host=MISTRAL_US_HOST if american else MISTRAL_HOST)

@@ -389,6 +389,10 @@ class Store:
         if any(row["provider"] != provider or not valid_rate(row["micro_usd"]) for row in rows):
             raise ValueError("Invalid provider prices.")
         with self.connect() as db:
+            # A price that is read takes the place of one read from another source.
+            db.executemany("""DELETE FROM model_price WHERE provider=:provider
+                AND component=:component AND model=:model AND kind=:kind AND scope=:scope
+                AND source NOT IN ('manual', 'legacy_configured') AND :source!='manual'""", rows)
             db.executemany("""INSERT OR REPLACE INTO model_price VALUES (
                 :provider,:component,:model,:kind,:source,:scope,:micro_usd,:line_item,:observed
             )""", rows)

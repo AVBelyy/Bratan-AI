@@ -8,6 +8,7 @@ const modelSuggestions = {};  // Each suggestion route's values, loaded once the
 const sourceLabels = {
   openai_costs: "Costs API", manual: "Manual tariff", legacy_configured: "Previous configured tariff",
   price_list: "List price", key_spending: "From the key's spending",
+  openrouter: "OpenRouter's list price",
 };
 const componentLabels = {
   stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", audio_llm: "Audio LLM",
@@ -328,7 +329,7 @@ function renderProviderPrices() {
       if (!entry.metadata?.observed_models) message += " · No billed " +
         components(provider).map((name) => componentLabels[name]).join(" or ") + " data in the last month.";
       if (entry.metadata?.plan) message += " · Plan: " + entry.metadata.plan;
-      for (const field of ["models_status", "subscription_status", "price_status"]) {
+      for (const field of ["models_status", "subscription_status", "price_status", "check_status"]) {
         if (entry.metadata?.[field]) message += " · " + entry.metadata[field];
       }
     }

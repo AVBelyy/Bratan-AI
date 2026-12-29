@@ -39,10 +39,9 @@ failure there doesn't cost you the answer.
   workspace's usage analytics, Bratan takes the price from there once you have some usage.
 - **Inworld**: a Standard key from Manage → API Keys, without write permissions. Copy its Base64
   credential as it is.
-- **Mistral**: an API key that only Bratan uses, with a spending limit from Admin Panel → Limits.
-  Mistral tells what such a key has spent, and Bratan works out the price from that: roughly
-  after about 20 replies, well after about 50. Voxtral 3.1 is a preview, so Mistral may train its
-  models on your replies.
+- **Mistral**: an API key that only Bratan uses, with a spending limit from Admin Panel → Limits,
+  so that Bratan can check the price against what the key has spent. Voxtral 3.1 is a preview, so
+  Mistral may train its models on your replies.
 
 ## Permissions and cameras
 
@@ -235,7 +234,8 @@ its own cost under its title. The prices come from different places:
 - **OpenAI**: what it charged your organization, read every hour with the Admin key.
 - **ElevenLabs**: its usage analytics or the price you entered, per hour of audio sent.
 - **Inworld**: the price you entered, per million characters.
-- **Mistral**: what its key has spent on the characters of your replies, or the price you entered.
+- **Mistral**: the price that OpenRouter lists, read every hour without a key, and 10% more in the
+  Americas; what the key has spent, if that says otherwise; or the price you entered.
 - **Google Gemini**: Google's list prices, read every hour, or the ones you entered, per million
   tokens. Discounts and the fee for more than 5,000 searches a month aren't counted.
 

@@ -73,7 +73,7 @@ def test_a_model_without_a_tariff_cannot_be_selected(tmp_path):
 def test_a_model_whose_price_is_still_to_be_read_can_be_selected(tmp_path, read):
     async def test(http, runtime):
         source = Mock(return_value=([], {})) if read else Mock(side_effect=RateError("No limit."))
-        with (patch.dict(RATE_SOURCES, mistral=source),
+        with (patch.dict(RATE_SOURCES, mistral=source), patch.object(runtime.home, "refresh"),
               patch("bratan_ai.speech_providers.MistralVoice.check", AsyncMock(return_value=None))):
             await http.post("/api/speech-key/mistral", {"key": "fixture-mistral-" + "c" * 24})
             status, body = await http.post("/api/settings", {"tts_provider": "mistral"})

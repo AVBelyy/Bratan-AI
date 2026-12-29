@@ -834,6 +834,7 @@ test("a provider's card tells when its prices were read and why one is missing",
   const synced = "2026-12-29T15:09:00+00:00", read = "Last sync: Dec 29, 15:09 UTC";
   assert.equal(text({ synced, metadata: { observed_models: 1, price_status: "" } }), read);
   assert.equal(text({ synced, metadata: { observed_models: 1, price_status: "Soon." } }), read + " · Soon.");
+  assert.equal(text({ synced, metadata: { observed_models: 1, check_status: "Unchecked." } }), read + " · Unchecked.");
   assert.equal(text({ synced, metadata: {} }), read + " · No billed TTS data in the last month.");
   assert.equal(text({ error: "No limit." }), "No limit.");
   const prices = [{ component: "tts", model: "m", kind: "characters", micro_usd: 9, source: "manual", scope: "",

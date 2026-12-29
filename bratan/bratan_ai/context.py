@@ -19,6 +19,11 @@ def time_zone(name) -> tuple[tzinfo, str]:
         return UTC, "UTC"
 
 
+def in_america(timezone: str) -> bool:
+    """Whether Mistral's servers in the United States are the near ones."""
+    return timezone.startswith("America/")
+
+
 def local_reading(reading, timezone):
     """Render authoritative aware timestamps in HA time; preserve historical key names."""
     zone, timezone = time_zone(timezone)
