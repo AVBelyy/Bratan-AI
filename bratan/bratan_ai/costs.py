@@ -193,6 +193,7 @@ class Costs:
         self.store = store
         self.lock = asyncio.Lock()
         self.external_locks = {provider: asyncio.Lock() for provider in RATE_SOURCES}
+        self.readings = set()  # Refreshes that a reply has asked for.
 
     def key(self) -> str:
         return self.store.admin_key()
@@ -254,6 +255,14 @@ class Costs:
                 self.store.pricing_failed(
                     provider, "Price data could not be read; cached rates kept.")
                 LOGGER.warning("%s prices not refreshed", provider)
+
+    def spoken(self, provider) -> None:
+        """A provider has said a reply. While its price is not known well, what that came to may
+        tell it better."""
+        if self.store.provider_prices()[provider]["metadata"].get("price_status"):
+            task = asyncio.create_task(self.refresh_provider(provider))
+            self.readings.add(task)
+            task.add_done_callback(self.readings.discard)
 
     async def run(self) -> None:
         """Refresh the prices hourly; saving an Admin key refreshes them at once."""

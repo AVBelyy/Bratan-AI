@@ -1418,6 +1418,7 @@ class VoiceSession(VoiceConversation):
                  "call_turn": speculation.call_turn, **timing}
         await self.capture(speculation.turn, DebugFrame("Voice turn timing", frame).view())
         await self.frames_saved(speculation.turn)
+        self.app.costs.spoken(self.voice.provider)
 
     def speech_failed(self, route, speculation, reason):
         """A turn that speech left without an answer, for Settings: it has no chat to show it."""
@@ -1493,6 +1494,7 @@ class VoiceSession(VoiceConversation):
         await self.send("ready")
         self.mark("ready")
         self.ready_at = self.timeline["ready"]
+        self.voice.prepare(self.mark)
         try:
             if self.announcement is not None and not await self.announce():
                 return
@@ -1593,10 +1595,11 @@ class VoiceSession(VoiceConversation):
             if self.stt_opening is not None and not self.stt_opening.done():
                 self.stt_opening.cancel()
                 await asyncio.gather(self.stt_opening, return_exceptions=True)
+            # Closing waits for the providers, up to 0.2 s, so it comes after the client heard
+            # that the call ended.
             if self.stt is not None:
-                # Closing waits for the provider, up to 0.2 s, so it comes after the client heard
-                # that the call ended.
                 await self.stt.close()
+            await self.voice.close()
             await asyncio.gather(*self.retired_stt, return_exceptions=True)
 
 

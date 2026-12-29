@@ -1,5 +1,6 @@
 import asyncio
 from datetime import UTC, datetime
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,8 @@ from bratan_ai.external_costs import (
     eleven_rates,
     fetch_eleven,
     fetch_gemini,
+    fetch_mistral,
+    price_from_cents,
 )
 from bratan_ai.rates import component_for, price_row
 from bratan_ai.store import Store
@@ -186,6 +189,162 @@ def test_without_googles_prices_the_page_says_why(tmp_path, store, status, error
             pytest.raises(RateError, match=error):
         fetch_gemini(google_store(tmp_path, **store), NOW)
     assert api.call_count == requests
+
+
+VOXTRAL = "voxtral-mini-tts-3-1"
+
+
+def spending(used, *, key="key-1", currency="USD", resets="2027-01-01T00:00:00Z", more=()):
+    """What Mistral tells of a key with a spending limit."""
+    limit = {"id": "limit-1", "currency": currency, "used": used, "resets_at": resets,
+             "products": ["api", "vibe_and_studio"]}
+    return {"api_keys": [{"api_key_id": key, "limits": [*more, limit]}]}
+
+
+def mistral_store(directory):
+    store = Store(directory)
+    store.replace_speech_key("mistral", "fixture-mistral-" + "b" * 24)
+    return store
+
+
+def say(store, characters):
+    """A reply's receipt, priced if its price is known."""
+    tariff = store.speech_tariff("mistral", "tts", VOXTRAL)
+    receipt = store.reserve(billing="speech-reserved", provider="mistral", model=VOXTRAL)
+    store.settle_external(receipt, "mistral", VOXTRAL, {"characters": characters},
+                          tariff and round(tariff["micro_usd"] * characters),
+                          billing="speech-estimate", snapshot=tariff)
+
+
+class MistralHome:
+    """A home that says replies with Mistral, and Mistral's word on what its key has spent."""
+
+    def __init__(self, directory, cents):
+        self.store, self.cents, self.limit = mistral_store(directory), cents, {}
+        self.costs = Costs(self.store)
+
+    def told(self, url, *, headers, timeout, allow_redirects):
+        assert headers == {"Authorization": "Bearer fixture-mistral-" + "b" * 24}
+        assert timeout and not allow_redirects
+        told = spending(round(self.cents) / 100, **self.limit)
+        return SimpleNamespace(status_code=200, json=lambda: told)
+
+    def read(self):
+        with patch("bratan_ai.external_costs.requests.get", self.told):
+            asyncio.run(self.costs.refresh_provider("mistral"))
+        return self.store.provider_prices()["mistral"]
+
+    def reply(self, characters, rate=13):
+        say(self.store, characters)
+        self.cents += characters * rate / 10_000
+        return self.read()
+
+    @property
+    def price(self):
+        tariff = self.store.speech_tariff("mistral", "tts", VOXTRAL)
+        return tariff and tariff["micro_usd"]
+
+
+def test_mistrals_price_is_what_its_key_spent_on_the_characters_it_got(tmp_path):
+    home = MistralHome(tmp_path, 41.37)  # The key was in use before.
+    shown = home.read()
+    sizes = (40 + number * 37 % 90 for number in count())
+    for replies in range(1, 40):
+        assert shown["awaited"] and "after about 20 replies" in shown["metadata"]["price_status"]
+        shown = home.reply(next(sizes))
+        if home.price:
+            break
+        # Each reply holds a cent until then, and none waits for OpenAI.
+        assert home.store.usage()["daily"] == replies * 10_000
+        assert home.store.prices()["unpriced"] == 0
+    assert replies > 10 and home.price == pytest.approx(13, rel=.1)
+    assert set(home.store.spending_history()["daily_breakdown"]) == {"speech_estimated"}
+
+    while status := shown["metadata"]["price_status"]:
+        assert "approximate until about 50 replies" in status and replies < 100
+        replies, shown = replies + 1, home.reply(next(sizes))
+    assert replies > 30 and home.price == pytest.approx(13, rel=.03)
+
+    # Next month's spending begins at nothing. The price stays until a better one is known.
+    home.limit, home.cents, known = {"resets": "2027-02-01T00:00:00Z"}, 0, home.price
+    for _ in range(200):
+        assert not home.reply(next(sizes), rate=26)["metadata"]["price_status"]
+        assert home.price == known or home.price == pytest.approx(26, rel=.03)
+    assert home.price == pytest.approx(26, rel=.01)
+
+
+@pytest.mark.parametrize(("readings", "prices"), [
+    ([(3, 0), (3, 500)], []),  # The spending did not go up.
+    ([(3, 0), (4, 500)], []),  # It did, by an unknown part of a cent.
+    ([(3, 0), (4, 500), (5, 1200)], []),  # A cent bought 250 to 1200 characters.
+    ([(3, 0), (4, 400), (4, 1100), (5, 1200)], []),  # 700 to 1200.
+    ([(3, 0), (4, 100), (5, 750), (5, 800), (6, 840)], [2e4 / 770]),  # Two cents: 700 to 840.
+    ([(3, 0), (4, 100), (5, 750), (5, 800), (6, 840), (7, 1640)], [2e4 / 770]),  # Not better.
+    # Less exact than the first, but good enough, and from more replies.
+    ([(3, 0), (4, 2), (4, 768), (5, 770), (23, 15000), (24, 15400)], [1e4 / 768, 2e5 / 15199]),
+    ([(3, 0), (4, 100), (4, 100), (9, 100)], []),  # Someone else's spending.
+    ([(3, 0), (4, 0), (5, 0)], []),  # The same, before the first reply.
+])
+def test_a_price_is_known_once_whole_cents_tell_it_well_enough(readings, prices):
+    (spent, characters), *readings = readings
+    seen = {"spent": spent / 100, "characters": characters, "error": .1}
+    found = [price_from_cents(seen, spent / 100, characters) for spent, characters in readings]
+    assert [price for price in found if price is not None] == pytest.approx(prices)
+
+
+@pytest.mark.parametrize(("limit", "model", "cents", "anew"), [
+    ({}, VOXTRAL, 50, False), ({"key": "key-2"}, VOXTRAL, 50, True), ({}, "voxtral-4", 50, True),
+    ({"resets": "2027-02-01T00:00:00Z"}, VOXTRAL, 50, True), ({}, VOXTRAL, 49, True)])
+def test_another_key_month_or_model_is_counted_anew(tmp_path, limit, model, cents, anew):
+    home = MistralHome(tmp_path, 50)
+    before = home.read()["metadata"]
+    home.limit, home.cents = limit, cents
+    home.store.save_settings(mistral_tts_model=model)
+    assert (home.read()["metadata"]["since"] != before["since"]) is anew
+
+
+def test_a_meter_adds_up_a_models_receipts_from_a_moment_on(tmp_path):
+    store = mistral_store(tmp_path)
+    say(store, 500)
+    since = datetime.now(UTC).isoformat()
+    for characters in (40, 2):
+        say(store, characters)
+    store.reserve(billing="speech-reserved", provider="mistral", model=VOXTRAL)  # Still speaking.
+    assert store.metered("mistral", VOXTRAL, "characters", since) == 42
+
+
+@pytest.mark.parametrize("resets", ["2027-01-01T00:00:00Z", None])
+def test_the_api_limit_that_counts_the_longest_tells_the_spending(tmp_path, resets):
+    day = {"id": "day", "currency": "USD", "used": .01, "resets_at": "2026-12-20T00:00:00Z",
+           "products": ["api"]}
+    told = spending(.5, resets=resets, more=[
+        day, {**day, "resets_at": None, "products": ["vibe_and_studio"]}])
+    with patch("bratan_ai.external_costs.requests.get", answers((200, told))):
+        assert fetch_mistral(mistral_store(tmp_path), NOW)[1]["spent"] == .5
+
+
+@pytest.mark.parametrize(("answer", "error"), [
+    ((200, {"api_keys": []}), "only if the key has a spending limit"),
+    ((200, spending(1, currency="EUR")), "bills this key in EUR"),
+    ((401, {}), "Mistral's spending API returned HTTP 401"),
+])
+def test_without_mistrals_spending_the_page_says_why(tmp_path, answer, error):
+    store = mistral_store(tmp_path)
+    with patch("bratan_ai.external_costs.requests.get", answers(answer)):
+        asyncio.run(Costs(store).refresh_provider("mistral"))
+    shown = store.provider_prices()["mistral"]
+    assert error in shown["error"] and not shown["awaited"]
+
+
+def test_receipts_go_on_waiting_when_a_reading_fails_but_not_with_a_new_key(tmp_path):
+    store = mistral_store(tmp_path)
+    with patch("bratan_ai.external_costs.requests.get", answers((200, spending(.5)), (503, {}))):
+        for error in (None, "HTTP 503"):
+            asyncio.run(Costs(store).refresh_provider("mistral"))
+            shown = store.provider_prices()["mistral"]
+            assert shown["awaited"] and (error or "") in (shown["error"] or "")
+    store.replace_speech_key("mistral", "fixture-mistral-" + "c" * 24)
+    assert not store.awaits_price("mistral")
 
 
 @pytest.mark.parametrize(("read", "error"), [

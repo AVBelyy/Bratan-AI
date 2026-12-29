@@ -52,7 +52,7 @@ function spendingLines(summary = {}) {
       amount: sum("web_search_unpriced") },
     { label: "Google answers · awaiting price", reserved: true, pending: true,
       amount: sum("google_answer_unpriced") },
-    { label: "Awaiting OpenAI prices", reserved: true, pending: true, amount: sum("unpriced") },
+    { label: "Awaiting prices", reserved: true, pending: true, amount: sum("unpriced") },
   ].filter((line) => line.amount).sort((left, right) =>
     Boolean(left.reserved) - Boolean(right.reserved) || right.amount - left.amount);
 }

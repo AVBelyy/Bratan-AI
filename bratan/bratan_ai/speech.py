@@ -172,6 +172,7 @@ async def stream_reply(store, key: str, reply: str, emit, voice: str = SPEECH_VO
 # Sentence punctuation, with any closing quotes or brackets, followed by whitespace; or a line
 # break. Decimals such as 25.6 stay whole.
 SENTENCE_END = re.compile(r"[.!?…][\"'»”)\]]*\s+|\n+")
+SENTENCE_ENDED = re.compile(r"(?:[.!?…][\"'»”)\]]*|\n)\s*\Z")  # Text that stops where one does.
 
 
 def sentences(text: str):

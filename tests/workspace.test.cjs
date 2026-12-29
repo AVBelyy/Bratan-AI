@@ -330,9 +330,9 @@ test("dashboard restores the thread from the URL and tracks thread changes", asy
     ...thread, spending: { ...thread.spending, speech_reported: 19_200, speech_reserved: 0, unpriced: 10_000 },
   }];
   await vm.runInContext("refreshThreads()", context);
-  assert.deepEqual([meta(0).children[1].textContent, meta(0).children[1].title], ["…", "Awaiting OpenAI prices"]);
+  assert.deepEqual([meta(0).children[1].textContent, meta(0).children[1].title], ["…", "Awaiting prices"]);
   assert.deepEqual([get("thread-cost").textContent, get("thread-cost").title],
-    ["≥2.4¢", "TTS 1.9¢\nText LLM 0.4¢\nSTT 0.1¢\nAwaiting OpenAI prices"]);
+    ["≥2.4¢", "TTS 1.9¢\nText LLM 0.4¢\nSTT 0.1¢\nAwaiting prices"]);
 
   responses["api/threads"] = [latest, {
     ...thread, spending: { ...thread.spending, speech_reserved: 0, web_search_unpriced: 10_000 },
@@ -799,6 +799,46 @@ test("a speech provider's tariff is shown in the unit of its meter, for the plan
     `rateText("acme", "m", modelRates("acme", "${component}", "m"))`, context);
   assert.equal(text("stt"), "$0.36 / audio hour · Observed analytics");
   assert.equal(text("tts"), "$9.00 / 1M characters · Manual tariff");
+});
+
+
+test("a provider without a price says whether calls wait for it or use the fallback", () => {
+  const context = vm.createContext({ document: { createElement: () => ({}) } });
+  vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);
+  const text = (awaited) => {
+    context.configuration = { model_registry: { routes: { tts: { fallback: {} } } },
+      costs: { providers: { acme: { awaited } } } };
+    return vm.runInContext('rateText("acme", "m", [], "tts")', context);
+  };
+  assert.equal(text(true), "No price yet · holds count toward limits");
+  assert.equal(text(false), "No tariff · requests use fallback if enabled");
+});
+
+
+test("a provider's card tells when its prices were read and why one is missing", () => {
+  const nodes = {}, text = (costs) => {
+    context.configuration.costs = { providers: { acme: costs } };
+    vm.runInContext("renderProviderPrices()", context);
+    return nodes["acme-price-status"].textContent;
+  };
+  const context = vm.createContext({
+    document: { createElement: (tag) => new Element(tag), querySelector: () => null },
+    el: (id) => nodes[id] ??= new Element("p"), priceTime: { format: () => "Dec 29, 15:09" },
+    priceMoney: { format: String },
+    configuration: { speech_keys: { acme: true }, settings: {}, model_registry: {
+      providers: { acme: { key: "an Acme API key", synced: true } },
+      meters: { characters: { amount: 1, unit: "character" } },
+      routes: { tts: { adapters: { acme: {} } } } } },
+  });
+  vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);
+  const synced = "2026-12-29T15:09:00+00:00", read = "Last sync: Dec 29, 15:09 UTC";
+  assert.equal(text({ synced, metadata: { observed_models: 1, price_status: "" } }), read);
+  assert.equal(text({ synced, metadata: { observed_models: 1, price_status: "Soon." } }), read + " · Soon.");
+  assert.equal(text({ synced, metadata: {} }), read + " · No billed TTS data in the last month.");
+  assert.equal(text({ error: "No limit." }), "No limit.");
+  const prices = [{ component: "tts", model: "m", kind: "characters", micro_usd: 9, source: "manual", scope: "",
+                    observed: synced }];
+  assert.equal(text({ error: "No limit.", prices }), "No limit. · Last rates retained.");
 });
 
 

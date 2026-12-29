@@ -52,7 +52,7 @@ You need Home Assistant OS and an OpenAI API key.
 1. Click the button above to add this repository to Home Assistant, then install **Bratan AI**.
    Start it and open its **Web UI**: **Devices → Inventory** has already filled in.
 2. In **Settings → Providers**, add your API key, and an OpenAI Admin key if you want **Usage**
-   to show what OpenAI charged. ElevenLabs, Inworld and Google Maps are optional extras.
+   to show what OpenAI charged. ElevenLabs, Inworld, Mistral and Google Maps are optional extras.
 3. Open **Chat** and ask away. Over HTTPS, **Start voice** lets you talk to Bratan from the
    browser.
 

@@ -32,10 +32,11 @@ wake word takes it over from another speaker that only waits for a follow-up, or
 A shorter pause answers complete requests sooner, but cuts off people who stop to think.
 
 With fallback enabled, a slow or failed ElevenLabs request also goes to OpenAI's upload model,
-and the first transcript wins. If Inworld is slow to connect or fails before reply audio, OpenAI
-says the reply; once audio has started, nothing is retried. OpenAI also says local notices, in the
-request's language. A refused key, model or voice, or a missing tariff, pauses the provider for
-10 minutes or until its settings change; **Settings → Models** shows why.
+and the first transcript wins. If Inworld or Mistral is slow to connect or fails before reply
+audio, OpenAI says the reply; once audio has started, nothing is retried. Mistral sometimes takes
+over a second to connect, so its connection is opened one reply ahead. OpenAI also says local
+notices, in the request's language. A refused key, model or voice, or a missing tariff, pauses the
+provider for 10 minutes or until its settings change; **Settings → Models** shows why.
 
 ## Settings and limits
 
@@ -100,7 +101,8 @@ the background (`floor`); `agent_round` and `agent_tool`, each model round and t
 `stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_fallback`, `provider_blocked` and
 `tts_failed_midstream`; `second_…`, the speech of a sentence added after a change;
 `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
-ElevenLabs and Inworld add connection, first-result and finish times, audio, usage and cost.
+ElevenLabs, Inworld and Mistral add connection, first-result and finish times, audio, usage and
+cost.
 
 The speech check runs Silero VAD on the microphone audio. Enforced, a sound without speech
 neither starts a turn, except the first after a wake word, nor resumes one (`speech_vetoed`).

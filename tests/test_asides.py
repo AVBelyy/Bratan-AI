@@ -477,7 +477,7 @@ def test_a_reply_whose_voice_is_in_trouble_keeps_its_connection(tmp_path, troubl
         async with spoken_call(tmp_path, Core(), model, asides=True, voices=voices) as call:
             if trouble == "paused":
                 call.speaker.voice = SimpleNamespace(
-                    provider="example", model="example",
+                    provider="openai", model="example", close=AsyncMock(),
                     blocked=lambda: {"code": "refused"})
             call.socket.speak()
             await wait_for(lambda: model.searches)

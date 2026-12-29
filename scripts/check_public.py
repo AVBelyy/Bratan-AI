@@ -48,13 +48,15 @@ def entity_id(others: list[str]) -> re.Pattern:
 ENTITY_ID = entity_id(OTHER_TYPES)
 WEB_ENTITY_ID = entity_id([kind for kind in OTHER_TYPES if kind not in WEB_WORDS])
 FIXTURE_ENTITY = re.compile(r"[a-z_]+\.example(?:_[a-z0-9_]+)?\Z")
-# Made-up names in the tests, the prefix of every phone's notification service, and a trigger.
+# Made-up names in the tests, the prefix of every phone's notification service, a trigger, and what
+# Mistral's speech is sent.
 FIXTURES = {
     "assist_satellite.bedroom", "assist_satellite.kitchen_speaker", "assist_satellite.study",
     "assist_satellite.study_speaker", "assist_satellite.unknown", "automation.other",
     "device_tracker.alex_gps", "device_tracker.alex_phone", "device_tracker.kim_watch",
-    "device_tracker.sams_tablet", "event.received", "notify.alex_phone", "notify.mobile_app_",
-    "notify.sams_tablet", "person.alex", "person.kim", "person.lee", "person.sam",
+    "device_tracker.sams_tablet", "event.received", "input_text.append", "input_text.end",
+    "input_text.flush", "notify.alex_phone", "notify.mobile_app_", "notify.sams_tablet",
+    "person.alex", "person.kim", "person.lee", "person.sam",
 }
 # An old version of tests/test_discovery.py, from before the check knew shades and selects.
 REVIEWED_BLOBS = {"3a590da14110c991dc0323813fb819be3d60645d"}

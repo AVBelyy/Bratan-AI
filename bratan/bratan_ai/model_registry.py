@@ -22,6 +22,9 @@ PROVIDERS = {
     "inworld": {"label": "Inworld", "key": "an Inworld API key",
                 "use": "Streaming reply speech (TTS).",
                 "plan": "inworld_plan", "pricing_url": "https://inworld.ai/pricing"},
+    "mistral": {"label": "Mistral", "key": "a Mistral API key",
+                "use": "Streaming reply speech (TTS).",
+                "pricing_url": "https://mistral.ai/pricing"},
     "gemini": {"label": "Google Gemini",
                "key": "a Google Cloud API key for the Agent Platform API",
                "use": "Replies from Google Search. Takes a Google Cloud API key for the Agent "
@@ -61,6 +64,11 @@ ROUTES = {
                 "fields": ["inworld_voice", "inworld_native_streaming"],
                 "meters": ["characters"], "rate": "inworld_tts_rate",
             },
+            "mistral": {
+                "model": "mistral_tts_model",
+                "fields": ["mistral_voice", "mistral_expressiveness"],
+                "meters": ["characters"],
+            },
         },
         "fallback": {
             "provider": "openai", "model": "tts_model", "fields": ["reply_voice"],
@@ -99,6 +107,8 @@ FIELDS = {
         "Native sentence streaming",
         "TTS-2 / TTS-2 Flash detect sentence boundaries; other models use manual chunking.",
     ),
+    "mistral_voice": ("Voice ID", "One of Mistral's voices, or one saved in your workspace."),
+    "mistral_expressiveness": ("Expressiveness", "From 1 to 4: livelier, but less steady."),
     "web_search_effort": ("Reasoning effort", "Independent of the primary Text LLM."),
     "web_search_max_output_tokens": ("Output limit (tokens)", "Includes reasoning tokens."),
     "google_answer_seconds": (
@@ -110,7 +120,8 @@ FIELDS = {
 
 
 # Fields whose values the provider can list: the dashboard route that suggests them.
-SUGGESTIONS = {"inworld_voice": "speech-voices/inworld"}
+SUGGESTIONS = {"inworld_voice": "speech-voices/inworld",
+               "mistral_voice": "speech-voices/mistral"}
 
 
 def field(name: str) -> dict:

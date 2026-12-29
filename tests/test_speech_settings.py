@@ -69,6 +69,21 @@ def test_a_model_without_a_tariff_cannot_be_selected(tmp_path):
     scenario(tmp_path, test)
 
 
+@pytest.mark.parametrize("read", [True, False])
+def test_a_model_whose_price_is_still_to_be_read_can_be_selected(tmp_path, read):
+    async def test(http, runtime):
+        source = Mock(return_value=([], {})) if read else Mock(side_effect=RateError("No limit."))
+        with (patch.dict(RATE_SOURCES, mistral=source),
+              patch("bratan_ai.speech_providers.MistralVoice.check", AsyncMock(return_value=None))):
+            await http.post("/api/speech-key/mistral", {"key": "fixture-mistral-" + "c" * 24})
+            status, body = await http.post("/api/settings", {"tts_provider": "mistral"})
+        assert status == (200 if read else 400)
+        if not read:
+            assert json.loads(body)["error"].startswith("Set a tariff for voxtral-mini-tts-3-1")
+
+    scenario(tmp_path, test)
+
+
 @pytest.mark.parametrize(("change", "check", "reason"), [
     ({"inworld_voice": "Lev2"}, "check_inworld", "Unknown voice: Lev2 not found!"),
     ({"stt_provider": "elevenlabs", "eleven_stt_model": "scribe_v9"}, "check_eleven",

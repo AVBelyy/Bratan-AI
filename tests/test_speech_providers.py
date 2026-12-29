@@ -678,6 +678,19 @@ def test_eleven_without_a_key_or_tariff_pauses_elevenlabs(tmp_path, key, model, 
     asyncio.run(scenario())
 
 
+def test_eleven_hears_while_its_price_is_still_to_be_read(tmp_path):
+    async def scenario():
+        store = Store(tmp_path)
+        store.save_provider_prices("elevenlabs", [], "2026-12-29T15:00:00+00:00")
+        stt = ElevenTranscriber(store, "fixture", lambda e, **f: None, model="scribe_new")
+        with patch("bratan_ai.speech_providers.connect", connected(eleven_socket())):
+            await stt.open()
+        assert stt.available
+        await stt.close()
+
+    asyncio.run(scenario())
+
+
 def test_eleven_session_start_clears_a_pause_and_account_errors_pause_it_again(tmp_path):
     async def scenario():
         health = ProviderHealth()
@@ -1035,7 +1048,7 @@ def test_a_replay_and_the_settings_check_ask_for_the_language_too(tmp_path):
         assert transcript == "Hi" and transcript.language == "English"
         connect = Mock(side_effect=checked(eleven_socket()))
         with patch("bratan_ai.speech_providers.connect", connect):
-            assert await route.check("fixture", store.settings()) is None
+            assert await route.check() is None
         assert "include_language_detection=true" in connect.call_args.args[0]
 
     asyncio.run(scenario())

@@ -7,7 +7,7 @@ const modelSuggestions = {};  // Each suggestion route's values, loaded once the
 // Any other price was read from its provider's usage analytics.
 const sourceLabels = {
   openai_costs: "Costs API", manual: "Manual tariff", legacy_configured: "Previous configured tariff",
-  price_list: "List price",
+  price_list: "List price", key_spending: "From the key's spending",
 };
 const componentLabels = {
   stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", audio_llm: "Audio LLM",
@@ -152,7 +152,8 @@ function callFailureText(failure) {
 function rateText(provider, model, rates, component) {
   if (!rates.length) return provider === "openai"
     ? "Awaiting reported prices · holds count toward limits"
-    : configuration.model_registry.routes[component].fallback
+    : configuration.model_registry.routes[component].fallback &&
+      !configuration.costs?.providers?.[provider]?.awaited
       ? "No tariff · requests use fallback if enabled" : "No price yet · holds count toward limits";
   const billed = rates[0].model;
   const amount = provider === "openai" ? priceSummary(billed, rates)
@@ -320,14 +321,14 @@ function renderProviderPrices() {
   for (const provider of Object.keys(providers).filter((id) => providers[id].synced)) {
     const entry = configuration.costs?.providers?.[provider] || {};
     const key = provider === "openai" ? configuration.costs.admin_key : configuration.speech_keys?.[provider];
-    let message = entry.error ? entry.error + " · Last rates retained."
+    let message = entry.error ? entry.error + (entry.prices?.length ? " · Last rates retained." : "")
       : entry.synced ? "Last sync: " + priceTime.format(new Date(entry.synced)) + " UTC"
       : !key ? "Add a key to sync prices." : "Waiting for first sync.";
     if (provider !== "openai" && entry.synced && !entry.error) {
       if (!entry.metadata?.observed_models) message += " · No billed " +
         components(provider).map((name) => componentLabels[name]).join(" or ") + " data in the last month.";
       if (entry.metadata?.plan) message += " · Plan: " + entry.metadata.plan;
-      for (const field of ["models_status", "subscription_status"]) {
+      for (const field of ["models_status", "subscription_status", "price_status"]) {
         if (entry.metadata?.[field]) message += " · " + entry.metadata[field];
       }
     }

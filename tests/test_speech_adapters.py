@@ -68,9 +68,8 @@ class Recognition(ExternalProvider):
     def timeout(backlog_seconds, *, connecting=False):
         return 1
 
-    @staticmethod
-    async def check(key, settings):
-        return "no such model" if settings["acme_model"] == "acme-9" else None
+    async def check(self):
+        return "no such model" if self.model == "acme-9" else None
 
 
 class Stream:
@@ -136,8 +135,7 @@ class Voice(ExternalProvider):
         await self.open()
         await self.speak(text, emit)
 
-    @staticmethod
-    async def check(key, settings):
+    async def check(self):
         return None
 
     @staticmethod

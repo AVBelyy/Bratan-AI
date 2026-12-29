@@ -78,12 +78,12 @@ async def check_speech_routes(app: Runtime, prior: dict, changed: dict) -> None:
             continue
         adapter = EXTERNAL[provider, component]
         model, plan = proposed[adapter["model"]], PROVIDERS[provider].get("plan")
-        if (adapter.get("rate") not in changed and app.store.speech_tariff(
-                provider, component, model, plan=proposed[plan] if plan else None) is None):
+        if (adapter.get("rate") not in changed and not app.store.awaits_price(provider)
+                and app.store.speech_tariff(provider, component, model,
+                                            plan=proposed[plan] if plan else None) is None):
             raise AppError(f"Set a tariff for {model} in this card before selecting it.")
         # Nothing is synthesized or transcribed, so the check costs nothing.
-        if reason := await ADAPTERS[component][provider].check(
-                app.store.speech_key(provider), proposed):
+        if reason := await ADAPTERS[component][provider](app, proposed).check():
             raise AppError(f"{PROVIDERS[provider]['label']} refused these settings: {reason}")
 
 

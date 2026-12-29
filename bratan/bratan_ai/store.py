@@ -267,7 +267,9 @@ class Store:
 
     def replace_speech_key(self, provider: str, key: str) -> None:
         self.speech_vaults[provider].save(key)
-        self._changed(f"{provider}_key")
+        with self.connect() as db:  # Whether this key may read the prices is not known yet.
+            db.execute("DELETE FROM setting WHERE name=?", (f"price_sync.{provider}",))
+        self._changed(f"{provider}_key", "setting")
 
     def clear_speech_key(self, provider: str) -> None:
         self.speech_vaults[provider].clear()
@@ -434,6 +436,19 @@ class Store:
     def pricing_failed(self, provider, message):
         self.save_settings(**{f"price_error.{provider}": message})
 
+    def awaits_price(self, provider) -> bool:
+        """Whether receipts can wait for this provider's price: its key has let Bratan read it, so
+        nobody has to enter one."""
+        return f"price_sync.{provider}" in self._values()
+
+    def metered(self, provider, model, kind, since) -> int:
+        """How much of a meter the provider's receipts from then on add up to."""
+        with self.connect() as db:
+            return db.execute("""
+                SELECT COALESCE(SUM(json_extract(quantities, '$[0].' || ?)), 0) FROM usage
+                WHERE created>=? AND provider=? AND model=?
+            """, (kind, since, provider, model)).fetchone()[0]
+
     def reprice(self, provider="openai") -> int:
         """Price only waiting receipts for this provider, not historic settled charges."""
         with self.connect() as db:
@@ -463,6 +478,7 @@ class Store:
             "error": values.get(f"price_error.{provider}") or (
                 (values.get("costs_error") or None) if provider == "openai" else None),
             "metadata": json.loads(values.get(f"price_metadata.{provider}", "{}")),
+            "awaited": self.awaits_price(provider),
             "prices": [row for row in rows if row["provider"] == provider],
         } for provider in PROVIDERS}
 
@@ -480,8 +496,8 @@ class Store:
                            "prices": matches})
         with self.connect() as db:
             unpriced = db.execute(
-                "SELECT COUNT(*) FROM usage WHERE settled=1 AND price_source IS NULL"
-            ).fetchone()[0]
+                "SELECT COUNT(*) FROM usage WHERE settled=1 AND price_source IS NULL "
+                "AND provider='openai'").fetchone()[0]
         return {"synced": providers["openai"]["synced"], "error": providers["openai"]["error"],
                 "prices": rows, "models": models, "unpriced": unpriced, "providers": providers}
 

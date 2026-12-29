@@ -6,6 +6,7 @@ opens its streams, so that a call or a reminder works with any of them alike (sp
 import asyncio
 import base64
 import json
+import re
 import time
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -18,7 +19,12 @@ from uuid import uuid4
 import requests
 from babel import Locale, UnknownLocaleError
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosedOK, InvalidStatus, WebSocketException
+from websockets.exceptions import (
+    ConnectionClosed,
+    ConnectionClosedOK,
+    InvalidStatus,
+    WebSocketException,
+)
 
 from .diagnostics import ConnectStages, connection_stats
 from .errors import AppError
@@ -27,6 +33,7 @@ from .rates import METERS, price_row
 from .speech import (
     LOGGER,
     SEGMENT_TIMEOUT,
+    SENTENCE_ENDED,
     SPEECH_RATE,
     SPOKEN,
     SpeechStream,
@@ -34,6 +41,7 @@ from .speech import (
     diagnostic_token,
     error_fields,
     speech_parts,
+    speech_text,
 )
 from .store import CALL_HOLD
 from .streaming import LiveTranscriber
@@ -41,6 +49,13 @@ from .streaming import LiveTranscriber
 ELEVEN_SOCKET = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
 INWORLD_SOCKET = "wss://api.inworld.ai/tts/v1/voice:streamBidirectional"
 INWORLD_VOICES = "https://api.inworld.ai/tts/v1/voices"
+# Mistral's own choice of place, and the United States: 0.3 s sooner in America, for 10% more.
+MISTRAL_HOST, MISTRAL_US_HOST = "api.mistral.ai", "api.us.mistral.ai"
+# The languages that Mistral can be told to speak. Untold it goes by the text, and misreads one
+# that is only digits, such as "21:30." or "−3°" (Dec 29).
+MISTRAL_LANGUAGES = frozenset(
+    "ar bg ca cs da de el en es fi fil fr hi hr hu id is it ja ko lv nl no pl pt ro ru sk sl sv "
+    "ta th tr uk vi yue zh".split())
 # Only models documented to accept the native strategy. Free-form model IDs retain manual mode.
 INWORLD_SENTENCE_MODELS = frozenset({"inworld-tts-2", "inworld-tts-2-flash"})
 ELEVEN_RATE = 16000
@@ -57,17 +72,26 @@ ELEVEN_COMMIT_TIMEOUT = 1.5
 ELEVEN_BACKLOG_TIMEOUT = 0.15  # Seconds more per second of backlog.
 # A transcript's language label follows it: on Dec 22 a median 15 ms later, 99.8% within 150 ms.
 ELEVEN_LABEL_TIMEOUT = 0.15
-# Inworld's limit once the reply's first text is ready. A call opens it at the tentative end of
-# speech, long before that, so there it may take up to INWORLD_OPEN_CEILING.
+# Inworld's and Mistral's limit once the reply's first text is ready. A call opens them at the
+# tentative end of speech, long before that, so there they may take up to TTS_OPEN_CEILING.
+# Mistral opens in a median 0.6 s, but one time in twenty in 1.6 to 2.7 s (Dec 29).
 INWORLD_CONNECT_TIMEOUT = 2
-INWORLD_OPEN_CEILING = 30
+MISTRAL_CONNECT_TIMEOUT = 3
+TTS_OPEN_CEILING = 30
+# Mistral keeps finished sentences until about a hundred characters have come. A writer silent for
+# this long after one, such as for a tool, has it said now.
+MISTRAL_PATIENCE = 0.15
+# How long a connection opened ahead of its reply may take to show that it still works.
+MISTRAL_PONG_TIMEOUT = 1
 # Errors that recur on every request until the key, the account or the settings change.
 ELEVEN_ACCOUNT_ERRORS = frozenset({"auth_error", "quota_exceeded", "unaccepted_terms"})
 INWORLD_REFUSALS = {3: "invalid_argument", 5: "not_found", 7: "permission_denied",
                     16: "unauthenticated"}
 BLOCK_SECONDS = 600
-# Inworld takes square brackets for steering tags and drops the words in them (Dec 22).
-INWORLD_BRACKETS = str.maketrans("[]", "()")
+# Inworld and Mistral take square brackets for steering tags and drop the words in them.
+STEERING_BRACKETS = str.maketrans("[]", "()")
+# Mistral makes a nonsense syllable of an emoji (in 4 of 12 replies on Dec 29).
+EMOJI = re.compile("(?:[\u2300-\u27bf\u2b00-\u2bff\U0001f000-\U0001faff][\ufe0f\u200d]*)+")
 SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
 
 
@@ -221,7 +245,7 @@ class ElevenTranscriber:
         stages = ConnectStages(self.log, "stt")
         self.log("stt_connect_start", timeout_ms=round(ELEVEN_CONNECT_TIMEOUT * 1000))
         try:
-            if self.snapshot is None:
+            if self.snapshot is None and not self.store.awaits_price("elevenlabs"):
                 self.refuse("no_tariff", f"Set a price for {self.model} in Settings → Models.")
             if not self.key:
                 self.refuse("no_key", "Add an ElevenLabs API key in Settings.")
@@ -502,14 +526,16 @@ def inworld_voices(key) -> list[dict]:
 class InworldSpeech:
     """Bidirectional TTS using one context per reply and flushes at sentence boundaries."""
 
-    strategy_name = "manual"
+    provider, strategy_name = "inworld", "manual"
+    refusals = (400, 401, 403)  # The HTTP statuses that a wrong key or setting gets every time.
 
     def __init__(self, store, key, mark=None, *, model, voice, max_seconds,
                  tariff=None, snapshot=None, health=None, connect_timeout=INWORLD_CONNECT_TIMEOUT):
         self.store, self.key, self.model, self.voice = store, key, model, voice
         self.health = health
         self.connect_timeout = connect_timeout
-        self.snapshot = tariff_snapshot(store, "inworld", "tts", model, tariff, snapshot)
+        self.label = PROVIDERS[self.provider]["label"]
+        self.snapshot = tariff_snapshot(store, self.provider, "tts", model, tariff, snapshot)
         self.tariff = self.snapshot["micro_usd"] * 1e6 if self.snapshot else None
         self.mark = mark or self.log
         self.id = uuid4().hex[:16]
@@ -524,12 +550,12 @@ class InworldSpeech:
                     "".join(f" {key}={value}" for key, value in fields.items()))
 
     def note(self, event, **fields):
-        self.mark(event, provider="inworld", model=self.model, **fields)
+        self.mark(event, provider=self.provider, model=self.model, **fields)
 
     def refuse(self, code, message, status=400):
-        """A key, account or settings error: calls skip Inworld for a while."""
+        """A key, account or settings error: calls skip the provider for a while."""
         if self.health is not None:
-            self.health.block("inworld", code, message)
+            self.health.block(self.provider, code, message)
         raise AppError(message, status)
 
     async def send(self, event):
@@ -538,44 +564,53 @@ class InworldSpeech:
     def strategy(self):
         return {"autoMode": False}
 
+    def address(self) -> tuple[str, str]:
+        """The URL to connect to, and what authorizes it."""
+        return INWORLD_SOCKET, "Basic " + self.key
+
+    async def create(self, stages):
+        """The reply's context, on the open connection."""
+        try:
+            await self.send({"create": {
+                "voiceId": self.voice, "modelId": self.model, **self.strategy(),
+                "audioConfig": {"audioEncoding": "PCM", "sampleRateHertz": SPEECH_RATE},
+            }})
+            self.note("tts_opened", connect_ms=stages.ms(), context_id=self.id)
+            created = await self.result()
+        except ConnectionClosedOK as error:
+            if refused_key(error):
+                self.refuse("closed", "Inworld closed the connection without creating "
+                            "the speech context. Check the API key.", 502)
+            raise
+        if "contextCreated" not in created:
+            raise AppError("Inworld did not create the speech context.", 502)
+
     async def open(self):
         """Connect and create the reply's context, before its text exists. A refused key, voice
         or model fails here, while the fallback can still say the whole reply."""
         stages = ConnectStages(self.note, "tts")
         self.note("tts_connect_start", timeout_ms=round(self.connect_timeout * 1000))
         try:
-            if self.snapshot is None:
+            if self.snapshot is None and not self.store.awaits_price(self.provider):
                 self.refuse("no_tariff", f"Set a price for {self.model} in Settings → Models.")
             if not self.key:
-                self.refuse("no_key", "Add an Inworld API key in Settings.")
+                self.refuse("no_key", f"Add {PROVIDERS[self.provider]['key']} in Settings.")
+            url, authorization = self.address()
             async with asyncio.timeout(self.connect_timeout):
-                await stages.dial(INWORLD_SOCKET)
+                await stages.dial(url)
                 try:
                     self.socket = await connect(
-                        INWORLD_SOCKET, additional_headers={"Authorization": "Basic " + self.key},
+                        url, additional_headers={"Authorization": authorization},
                         proxy=None, open_timeout=self.connect_timeout, close_timeout=0.15,
                         max_size=1024 * 1024, **stages.options(),
                     )
                 except InvalidStatus as error:
                     status = error.response.status_code
-                    if status in (400, 401, 403):
+                    if status in self.refusals:
                         self.refuse(f"http_{status}",
-                                    f"Inworld refused the connection (HTTP {status}).", 502)
+                                    f"{self.label} refused the connection (HTTP {status}).", 502)
                     raise
-                try:
-                    await self.send({"create": {
-                        "voiceId": self.voice, "modelId": self.model, **self.strategy(),
-                        "audioConfig": {"audioEncoding": "PCM", "sampleRateHertz": SPEECH_RATE},
-                    }})
-                    self.note("tts_opened", connect_ms=stages.ms(), context_id=self.id)
-                    created = await self.result()
-                except ConnectionClosedOK as error:
-                    if refused_key(error):
-                        self.refuse("closed", "Inworld closed the connection without creating "
-                                    "the speech context. Check the API key.", 502)
-                    raise
-                if "contextCreated" not in created:
-                    raise AppError("Inworld did not create the speech context.", 502)
+                await self.create(stages)
             self.note("tts_context_created", context_id=self.id, strategy=self.strategy_name,
                       connect_ms=stages.ms())
         except (Exception, asyncio.CancelledError) as error:
@@ -612,7 +647,7 @@ class InworldSpeech:
         self.segments += 1
         number = self.segments
         # Space keeps words separate across flushes in one context.
-        text = str(script).translate(INWORLD_BRACKETS) + " "
+        text = str(script).translate(STEERING_BRACKETS) + " "
         submitted_chars = len(text.encode("utf-16-le")) // 2
         receipt = self.store.reserve(
             max(CALL_HOLD, priced(self.snapshot, submitted_chars) or 0), billing="speech-reserved",
@@ -720,6 +755,7 @@ class InworldNativeSpeech(InworldSpeech):
     """
 
     strategy_name = "sentence_boundary"
+    patience = None  # The seconds without more text after which to call nudge(), if any.
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -739,7 +775,7 @@ class InworldNativeSpeech(InworldSpeech):
         amount = max(CALL_HOLD, priced(self.snapshot, total) or 0)
         if self.receipt is None:
             self.receipt = self.store.reserve(amount, billing="speech-reserved",
-                                              provider="inworld", model=self.model)
+                                              provider=self.provider, model=self.model)
         elif amount > self.hold:
             self.store.grow_reservation(self.receipt, amount)
         self.hold = amount
@@ -750,15 +786,31 @@ class InworldNativeSpeech(InworldSpeech):
         """Raise what ended the context, if it has ended."""
         if self.reader is not None and self.reader.done():
             self.reader.result()
-            raise AppError("Inworld speech context closed early.", 502)
+            raise AppError(f"{self.label} speech context closed early.", 502)
+
+    def begins(self) -> bool:
+        """Whether the next text is the first that the provider gets."""
+        return self.reader is None
+
+    async def write(self, text):
+        await self.send({"sendText": {"text": text}})
+
+    async def nudge(self):
+        """The writer has paused: have the provider say what it could."""
+
+    async def cancel(self):
+        """Give up what is not said yet, and collect its usage."""
+        await self.send({"cancelContext": {}})
+        if not self.reader.done():
+            await asyncio.shield(self.reader)
 
     async def speak(self, script, emit):
         """Enqueue the exact filtered fragment; no inserted spaces or per-fragment flushes."""
         if not script:
             return 0
         self.check_open()
-        text = str(script).translate(INWORLD_BRACKETS)
-        if self.reader is None:
+        text = str(script).translate(STEERING_BRACKETS)
+        if self.begins():
             # Inworld says nothing for text without a letter or digit, so a reply's start waits
             # for its first word: a reply with none goes to the fallback instead.
             text = self.held + text
@@ -771,8 +823,8 @@ class InworldNativeSpeech(InworldSpeech):
         if self.reader is None:
             self.started = monotonic()
             self.reader = asyncio.create_task(self.receive(emit))
-            self.note("tts_native_started", strategy="sentence_boundary")
-        await self.send({"sendText": {"text": text}})
+            self.note("tts_native_started", strategy=self.strategy_name)
+        await self.write(text)
         return 0
 
     async def next_segment(self, queue):
@@ -785,7 +837,11 @@ class InworldNativeSpeech(InworldSpeech):
             return await queue.get()
         pending = asyncio.create_task(queue.get())
         try:
-            await asyncio.wait((pending, self.reader), return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait((pending, self.reader), timeout=self.patience,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                await self.nudge()
+                await asyncio.wait((pending, self.reader), return_when=asyncio.FIRST_COMPLETED)
             if not pending.done():
                 self.check_open()
             return await pending
@@ -822,7 +878,7 @@ class InworldNativeSpeech(InworldSpeech):
 
     def check_spoken(self):
         if self.held:
-            raise AppError("The reply has nothing Inworld can say.", 502, code="unspeakable")
+            raise AppError(f"The reply has nothing {self.label} can say.", 502, code="unspeakable")
 
     async def finish(self):
         if self.socket is None or self.finished:
@@ -840,7 +896,7 @@ class InworldNativeSpeech(InworldSpeech):
         if not self.context_closed or not self.total:
             raise AppError("Inworld returned no audio or incomplete speech.", 502)
         self.finished = True
-        self.note("tts_context_finished", ms=ms(self.started), strategy="sentence_boundary")
+        self.note("tts_context_finished", ms=ms(self.started), strategy=self.strategy_name)
 
     def settle(self):
         if self.receipt is None:
@@ -849,27 +905,23 @@ class InworldNativeSpeech(InworldSpeech):
         chars = max(self.used, self.submitted) if estimated else self.used
         cost = priced(self.snapshot, chars)
         self.store.settle_external(
-            self.receipt, "inworld", self.model, {"characters": chars}, cost,
+            self.receipt, self.provider, self.model, {"characters": chars}, cost,
             billing="speech-estimate" if estimated else "speech", snapshot=self.snapshot)
         self.receipt = None
         self.note("tts_usage", characters=chars, reported_characters=self.used,
                   submitted_characters=self.submitted, micro_usd=cost,
                   usd_per_million=self.tariff / 1e6 if self.tariff is not None else None,
-                  estimated=estimated, strategy="sentence_boundary")
+                  estimated=estimated, strategy=self.strategy_name)
 
     async def close(self):
         async with self.close_lock:
             try:
                 if self.socket is not None and self.reader is not None and not self.context_closed:
                     self.cancelled = True  # Discard late PCM; still collect usage.
-                    try:
+                    with suppress(*SPEECH_ERRORS):
                         # Bounded wait: a resumed user utterance must not wait for synthesis.
                         async with asyncio.timeout(0.25):
-                            await self.send({"cancelContext": {}})
-                            if not self.reader.done():
-                                await asyncio.shield(self.reader)
-                    except SPEECH_ERRORS:
-                        pass
+                            await self.cancel()
                     self.note("tts_native_cancelled", acknowledged=self.context_closed)
             finally:
                 if self.reader is not None:
@@ -877,6 +929,194 @@ class InworldNativeSpeech(InworldSpeech):
                     await asyncio.gather(self.reader, return_exceptions=True)
                 self.settle()
                 await super().close()
+
+
+class MistralSpeech(InworldNativeSpeech):
+    """One session per reply, its text sent as the agent writes it, as to Inworld's native
+    streaming. Mistral decides by itself when it has enough text to begin, and is told when a
+    generation is complete: at the reply's end, and after a sentence at which the writer pauses.
+    Closing the connection gives up what is not said yet."""
+
+    provider, strategy_name, patience = "mistral", "responsive", MISTRAL_PATIENCE
+    refusals = (400, 401, 402, 403)  # 402: no credits left. 403: an unknown model.
+
+    def __init__(self, *args, host, expressiveness, language, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.host, self.expressiveness, self.language = host, expressiveness, language
+        self.ahead = None  # The task that opens it before its reply comes, if one does.
+        self.text = ""  # Of the generation that is being written.
+        self.due = 0  # Generations whose audio has not ended.
+        self.header, self.rest = True, b""  # Each is a WAV; the bytes kept for the next event.
+
+    def address(self):
+        return (f"wss://{self.host}/v1/audio/speech/realtime?"
+                + urlencode({"model": self.model})), "Bearer " + self.key
+
+    def prepare(self):
+        """Open it now, for a reply that comes later."""
+        self.ahead = asyncio.create_task(super().open())
+
+    async def open(self):
+        ahead, self.ahead = self.ahead, None
+        if ahead is not None:
+            started, waited = monotonic(), not ahead.done()
+            with suppress(*SPEECH_ERRORS):
+                await ahead
+                async with asyncio.timeout(MISTRAL_PONG_TIMEOUT):
+                    await (await self.socket.ping())  # It may have died without a word.
+                if not waited:  # Its own lines went to the call's log, not to this reply's.
+                    self.note("tts_context_created", context_id=self.id, ahead=True,
+                              strategy=self.strategy_name, connect_ms=ms(started))
+                return
+            await super().close()
+        await super().open()
+
+    async def close(self):
+        if self.ahead is not None:
+            self.ahead.cancel()
+            await asyncio.gather(self.ahead, return_exceptions=True)
+        await super().close()
+
+    async def send(self, event):
+        await self.socket.send(json.dumps(event))
+
+    async def result(self):
+        event = json.loads(await self.socket.recv())
+        if event.get("type") == "error":
+            error = event.get("error") or {}
+            self.note("tts_provider_error", code=error.get("code"))
+            raise AppError(provider_message(error.get("message"))
+                           or "Mistral rejected the speech request.", 502)
+        return event
+
+    async def create(self, stages):
+        try:
+            # Its "pcm" has 32-bit samples; a WAV has the 16-bit ones that the speakers play.
+            await self.send({"type": "session.update", "session": {
+                "voice": self.voice, "expressiveness": self.expressiveness,
+                "language": self.language,
+                "response_format": "wav", "streaming_mode": "responsive"}})
+            self.note("tts_opened", connect_ms=stages.ms(), context_id=self.id)
+            while (await self.result()).get("type") != "session.updated":
+                pass  # It greets with session.created.
+        except ConnectionClosed as error:
+            # It closes a session alike for an unknown voice, which every reply would get, and for
+            # a passing "Internal server error" (1 of 295 openings on Dec 29).
+            reason = provider_message(error.rcvd and error.rcvd.reason)
+            if "not found" in reason:
+                self.refuse("session", reason, 502)
+            raise
+        if self.health is not None:
+            self.health.clear(self.provider)
+
+    def begins(self):
+        """Each generation waits for its first word: of a lone "…" or line break Mistral makes
+        nothing, or many seconds of babble."""
+        return not self.text
+
+    async def write(self, text):
+        def ending(emoji):
+            """An emoji after a word stands for the end of its sentence."""
+            before = (self.text + text[:emoji.start()]).rstrip()
+            return "." if before[-1:].isalnum() else ""
+
+        if not self.text:
+            self.due += 1
+        text = EMOJI.sub(ending, text)
+        self.text += text
+        if text:
+            await self.send({"type": "input_text.append", "text": text})
+
+    async def nudge(self):
+        if SENTENCE_ENDED.search(self.text):
+            self.text = ""
+            with suppress(OSError, WebSocketException):  # The reader tells of a lost connection.
+                await self.send({"type": "input_text.flush"})
+
+    async def cancel(self):
+        """Closing the connection does it."""
+
+    def samples(self, data) -> bytes:
+        """The whole 16-bit samples in data, without the header of a new generation."""
+        data = self.rest + data
+        if self.header:
+            start = data.find(b"data") + 8  # The samples follow this name and their size.
+            if not 8 <= start <= len(data):
+                self.rest = data
+                return b""
+            data, self.header = data[start:], False
+        end = len(data) // 2 * 2
+        self.rest = data[end:]
+        return data[:end]
+
+    async def receive(self, emit):
+        while True:
+            event = await self.result()
+            if event.get("type") == "speech.audio.delta":
+                audio = self.samples(base64.b64decode(event.get("audio_data") or "", validate=True))
+                if self.total + len(audio) > self.max_bytes:
+                    raise AppError("Mistral sent excessive audio.", 502)
+                if audio and not self.cancelled:
+                    if not self.total:
+                        self.note("tts_first_audio", ms=ms(self.started))
+                    self.total += len(audio)
+                    await emit(audio)
+            elif event.get("type") == "speech.audio.done":
+                self.due -= 1
+                self.segments += 1
+                self.header, self.rest = True, b""
+                self.note("tts_native_batch", batch=self.segments, characters=self.submitted)
+                if self.closing and not self.due:
+                    return
+
+    async def finish(self):
+        if self.socket is None or self.finished:
+            return
+        if self.reader is None:
+            self.check_spoken()
+        else:
+            self.check_open()
+            self.closing = True
+            if self.due:
+                await self.send({"type": "input_text.end"})
+                async with asyncio.timeout(SEGMENT_TIMEOUT):
+                    await asyncio.shield(self.reader)
+            if not self.total:
+                raise AppError("Mistral returned no audio.", 502)
+            self.context_closed = True
+            self.note("tts_context_finished", ms=ms(self.started), strategy=self.strategy_name)
+        self.finished = True
+
+
+def mistral_speech(store, key, settings, mark=None, *, host=MISTRAL_HOST,
+                   **options) -> MistralSpeech:
+    return MistralSpeech(
+        store, key, mark, model=settings["mistral_tts_model"], voice=settings["mistral_voice"],
+        host=host, expressiveness=settings["mistral_expressiveness"],
+        # Replies in the home's other languages are still said in theirs.
+        language=next((code for code in home_languages(settings["languages"])
+                       if code in MISTRAL_LANGUAGES), None),
+        **{"connect_timeout": MISTRAL_CONNECT_TIMEOUT, **options})
+
+
+def mistral_voices(key) -> list[dict]:
+    """The voices this Mistral key may use, for the voice field's suggestions."""
+    voices = []
+    try:
+        for offset in range(0, 1000, 100):  # A page has at most 100.
+            response = requests.get(
+                f"https://{MISTRAL_HOST}/v1/audio/voices",
+                params={"limit": 100, "offset": offset},
+                headers={"Authorization": "Bearer " + key}, timeout=(4, 8))
+            response.raise_for_status()
+            page = response.json()["items"]
+            voices += [{"id": voice.get("slug") or voice["id"], "name": voice["name"],
+                        "languages": voice.get("languages") or []} for voice in page]
+            if len(page) < 100:
+                break
+    except (requests.RequestException, ValueError, KeyError, TypeError) as error:
+        raise AppError("Mistral's voices could not be loaded.", 502) from error
+    return voices
 
 
 class OpenAIRecognition:
@@ -899,7 +1139,17 @@ class OpenAIRecognition:
                                model=self.model)
 
 
-class ExternalProvider:
+class CallProvider:
+    """What a call tells the provider that says its replies. Most connect fast enough without."""
+
+    def prepare(self, mark):
+        """The call has begun: a reply may follow. mark writes to the call's log."""
+
+    async def close(self):
+        """The call is over."""
+
+
+class ExternalProvider(CallProvider):
     """A provider with a key and a tariff of its own, as one call uses it. With the home's
     fallback on, OpenAI stands behind it: beside it when it is slow, instead of it when it fails
     or while its key, account or settings are refused (ProviderHealth)."""
@@ -952,12 +1202,11 @@ class ElevenRecognition(ExternalProvider):
     def timeout(backlog_seconds, *, connecting=False) -> float:
         return eleven_request_timeout(backlog_seconds, connecting=connecting)
 
-    @staticmethod
-    async def check(key, settings) -> str | None:
-        return await check_eleven(key, settings["eleven_stt_model"], settings["languages"])
+    async def check(self) -> str | None:
+        return await check_eleven(self.key, self.model, self.languages)
 
 
-class OpenAIVoice:
+class OpenAIVoice(CallProvider):
     """OpenAI's Realtime speech: a sentence at a time. It can say the app's own notices in the
     listener's language, and a second connection says what the first could not."""
 
@@ -1003,7 +1252,7 @@ class InworldVoice(ExternalProvider):
         adapter = InworldNativeSpeech if self.native else InworldSpeech
         return adapter(self.store, self.key, mark, voice=self.voice, model=self.model,
                        snapshot=self.price, max_seconds=self.max_seconds, health=self.health,
-                       connect_timeout=INWORLD_OPEN_CEILING)
+                       connect_timeout=TTS_OPEN_CEILING)
 
     async def say(self, text, emit):
         """Finished text, such as a reminder, in parts: only text still being written gains from
@@ -1018,18 +1267,82 @@ class InworldVoice(ExternalProvider):
         finally:
             await speech.close()
 
-    @staticmethod
-    async def check(key, settings) -> str | None:
-        return await check_inworld(key, settings["inworld_tts_model"], settings["inworld_voice"])
+    async def check(self) -> str | None:
+        return await check_inworld(self.key, self.model, self.voice)
 
     @staticmethod
     def voices(key) -> list[dict]:
         return inworld_voices(key)
 
 
+class MistralVoice(ExternalProvider):
+    """Mistral says exactly the text it gets, as it is written. One opening in twenty takes it
+    1.6 to 2.7 s, longer than a reply's first text does, so a call has the connection of its next
+    reply open ahead."""
+
+    provider, strategy = "mistral", "responsive"
+    native = literal = True
+    open_limit = MISTRAL_CONNECT_TIMEOUT
+
+    def __init__(self, app, settings):
+        super().__init__(app, settings, "tts")
+        american = app.home.clock_context()["timezone"].startswith("America/")
+        self.speech = partial(mistral_speech, self.store, self.key, settings, snapshot=self.price,
+                              max_seconds=app.options.reply_speech_seconds,
+                              host=MISTRAL_US_HOST if american else MISTRAL_HOST)
+        self.mark = self.next = None  # The call's log, and the speech of its next reply.
+
+    def prepare(self, mark):
+        self.mark = mark
+        if not self.blocked():
+            self.next = self.reply(partial(mark, ahead=True))
+            self.next.prepare()
+
+    def reply(self, mark) -> MistralSpeech:
+        return self.speech(mark, health=self.health, connect_timeout=TTS_OPEN_CEILING)
+
+    def stream(self, mark):
+        """A reply's speech, opened long before its first text, which starts its open_limit."""
+        speech, self.next = self.next or self.reply(mark), None
+        speech.mark = mark
+        if self.mark is not None:
+            self.prepare(self.mark)
+        return speech
+
+    async def close(self):
+        speech, self.mark, self.next = self.next, None, None
+        if speech is not None:
+            await speech.close()
+
+    async def say(self, text, emit):
+        """Finished text, such as a reminder."""
+        speech = self.speech()
+        try:
+            await speech.open()
+            await speech.speak(speech_text(text), emit)
+            await speech.finish()
+        finally:
+            await speech.close()
+
+    async def check(self) -> str | None:
+        """Mistral's reason it cannot speak with these settings, or None when a session takes
+        them. No text is sent, so it costs nothing."""
+        speech = self.speech(connect_timeout=10)
+        try:
+            await speech.open()
+        except AppError as error:
+            return str(error)
+        except SPEECH_ERRORS as error:
+            raise AppError("Mistral could not be reached to check the voice.", 502) from error
+        finally:
+            await speech.close()
+
+    voices = staticmethod(mistral_voices)
+
+
 ADAPTERS = {
     "stt": {"openai": OpenAIRecognition, "elevenlabs": ElevenRecognition},
-    "tts": {"openai": OpenAIVoice, "inworld": InworldVoice},
+    "tts": {"openai": OpenAIVoice, "inworld": InworldVoice, "mistral": MistralVoice},
 }
 
 

@@ -17,6 +17,14 @@ GOOGLE_PRICES = "https://cloudbilling.googleapis.com/v1beta/"
 GEMINI_GROUP = "skuGroups/5d5c5e81-0f88-48bc-9bbb-bf7edc9c8d6a/skus"
 GEMINI_ENTRY = re.compile(r"(Gemini .+) Global Text (Input|Output) - (?:Online )?Predictions")
 GOOGLE_PRICE_KEY = "Google's prices need a Google Maps key that allows the Cloud Billing API."
+# Mistral tells no prices, but what an API key has spent, a second after each reply and to the
+# cent, if the key has a spending limit.
+MISTRAL_SPENDING = "https://api.mistral.ai/v1/billing/spending-limits/me"
+MISTRAL_LIMIT = ("Mistral tells what a key has spent only if the key has a spending limit. Add one "
+                 "in its Admin Panel, under Limits.")
+# How far off a price from that may be: the first one, known after about 20 replies, and one that
+# is good enough, after about 50.
+FIRST_PRICE_ERROR, PRICE_ERROR = 0.1, 0.03
 
 
 class RateError(Exception):
@@ -129,5 +137,57 @@ def fetch_gemini(store, now):
     return prices, {"observed_models": 1}
 
 
+def price_from_cents(seen, spent, characters) -> float | None:
+    """What a character costs in micro-USD, if that is now known better, or well enough.
+    seen has the last reading of the spending and of the characters sent so far, and how far off
+    the price may be; it is renewed here.
+
+    The spending comes in whole cents, so it is known best when it goes up. The characters sent by
+    then lie between those of two readings: halfway, give or take half of the difference. The price
+    is what was spent between the first such moment and the latest."""
+    price = None
+    if spent > seen["spent"]:
+        half = (characters - seen["characters"]) / 2
+        first = seen.setdefault("first", [spent, characters - half, half])
+        sent = characters - half - first[1]
+        if sent and first[2] + half <= sent * max(seen["error"], PRICE_ERROR):
+            price, seen["error"] = (spent - first[0]) * 1e6 / sent, (first[2] + half) / sent
+    seen.update(spent=spent, characters=characters)
+    return price
+
+
+def fetch_mistral(store, now):
+    """The price of the model in use, from what the key has spent on the characters it was sent."""
+    model = store.settings()["mistral_tts_model"]
+    response = requests.get(
+        MISTRAL_SPENDING, headers={"Authorization": "Bearer " + store.speech_key("mistral")},
+        timeout=TIMEOUT, allow_redirects=False)
+    limits = [(key["api_key_id"], limit) for key in
+              json_response(response, "Mistral's spending API")["api_keys"]
+              for limit in key["limits"] if "api" in limit["products"]]
+    if not limits:
+        raise RateError(MISTRAL_LIMIT)
+    # The one that counts the longest, if there are more: null never starts again.
+    key, limit = max(limits, key=lambda row: row[1]["resets_at"] or "never")
+    if limit["currency"] != "USD":
+        raise RateError(f"Mistral bills this key in {limit['currency']}: enter a price in USD.")
+    spent, counted = float(limit["used"]), [key, limit["id"], limit["resets_at"], model]
+    seen = store.provider_prices()["mistral"]["metadata"]
+    known = store.rate_rows("mistral", "tts", model, manual=False)
+    if seen.get("counted") != counted or spent < seen["spent"]:
+        # Another key, month or model is counted from now on.
+        seen = {"counted": counted, "since": now.isoformat(), "spent": spent, "characters": 0,
+                "error": PRICE_ERROR if known else FIRST_PRICE_ERROR}
+    price = price_from_cents(
+        seen, spent, store.metered("mistral", model, "characters", seen["since"]))
+    prices = [] if price is None else [price_row(
+        "mistral", "tts", model, "characters", "key_spending", price, now.date().isoformat())]
+    seen["price_status"] = (
+        "" if seen["error"] <= PRICE_ERROR else
+        "The price is approximate until about 50 replies." if known or prices else
+        "The price shows after about 20 replies.")
+    return prices, {**seen, "observed_models": 1}
+
+
 # The external providers whose prices are read, not entered: (store, now) -> price rows, metadata.
-RATE_SOURCES = {"elevenlabs": fetch_eleven, "gemini": fetch_gemini}
+RATE_SOURCES = {"elevenlabs": fetch_eleven, "gemini": fetch_gemini, "mistral": fetch_mistral}
