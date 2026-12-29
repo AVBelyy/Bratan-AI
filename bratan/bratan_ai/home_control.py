@@ -2,12 +2,12 @@
 
 import asyncio
 import json
+from collections import Counter
 from contextlib import contextmanager
 from itertools import chain, count
 
 from .controls import (
     came_near,
-    expected_outcome,
     in_order,
     motions,
     native_value,
@@ -40,17 +40,27 @@ class DeviceControl:
     ANSWER_SECONDS = 4  # How long a conversation waits for the answer itself,
     TURN_SECONDS = 10  # or for one without which the device does not get its next command.
 
-    def expected_change(self, entity: Entity, desired) -> dict | None:
-        """What change() returns of a device that does as it is told, by the state it is in now,
-        as control_home reports it; None when that is unclear. Reads and sends nothing."""
+    def expected_changes(self, changes: list) -> list[dict]:
+        """What can be told of changes, as change() takes them, before they are made: a device is
+        already so, cannot do that now, or sets out for it. Any other is "in_progress", as is one
+        that gets several commands. Reads and sends nothing."""
+        commands = Counter(entity_id for entity_id, _ in {
+            (entity.id, service_for(entity, desired)) for entity, desired in changes})
+        return [self._expected(entity, desired) if commands[entity.id] == 1
+                else {"outcome": "in_progress"} for entity, desired in changes]
+
+    def _expected(self, entity: Entity, desired) -> dict:
         key = self._identities.get(entity.identity, entity.id)
-        if (row := self._states.get(key)) is None:
-            return None
+        row = self._states.get(key)
         try:
             asked, service = self._admit(entity, desired, self._registry.get(key), row)
         except AppError as error:
             return blocked(error)
-        return expected_outcome(row, asked, service)
+        if state_matches(row, asked, service):
+            return {"outcome": "already_set", "state": row["state"]}
+        ways = motions(row, asked, service)
+        return ({"outcome": "moving", "state": ways.pop()} if len(ways) == 1
+                else {"outcome": "in_progress"})
 
     async def change(self, changes: list, is_allowed) -> list[dict]:
         """Make the changes, (entity, desired) each, over one connection: all devices at once, and

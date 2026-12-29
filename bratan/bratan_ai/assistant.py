@@ -4,10 +4,12 @@ import copy
 import json
 import logging
 import time
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import count
 
 from . import prompts
 from .consent import ConsentEvaluator, entity_scope, look_actions, proposal_plan
@@ -104,13 +106,16 @@ def control_mode(store, batch, catalog=None):
     return max(modes, key=RESTRICTION.index, default="allow"), list(dict.fromkeys(blocked))
 
 
+def change_line(entity, desired, result) -> dict:
+    return {"name": entity.name, "area": entity.area, "target": action_label(desired), **result}
+
+
 def change_reports(batch, results) -> list[dict]:
     """The result of a home change, a line for each change of a device as it was until then. The
     first that it had to make tells how it was, for a request to put it back."""
     lines, told = [], set()
     for (entity, desired), result in zip(batch, results, strict=True):
-        lines.append({"name": entity.name, "area": entity.area, "target": action_label(desired),
-                      **result})
+        lines.append(change_line(entity, desired, result))
         if entity.identity not in told and result["outcome"] not in {"already_set", "blocked"}:
             told.add(entity.identity)
             lines[-1]["before"] = entity.settings()
@@ -318,6 +323,7 @@ class HomeTools:
         self.google_earlier = []  # What it was asked in this conversation, and its answers.
         self.answer = None  # A reply that a final tool has begun, for reply() to pass on.
         self.wrote = False  # A tool that changes something was called, whatever came of it.
+        self.change = None  # The devices at work for this turn (HomeChange).
         self.on_write_wait = None
         self.aside = None  # Says a few words while a lookup runs (voice_session.Aside).
         self._definitions = None
@@ -598,6 +604,11 @@ class HomeTools:
                 self.clarification = answer["pending"]
             return answer
         if mode == "allow":
+            if self.home.watching:
+                self.change = HomeChange(self, arguments, batch)
+                self.action_issued = True
+                return self.change.told
+            await self.confirmed("control_home")  # Its states may be old: the result is awaited.
             self.action_issued = True
             return {"applied": await change_batch(self.home, self.store, batch)}
         first, desired = batch[0]
@@ -616,30 +627,6 @@ class HomeTools:
             ],
         }
 
-    async def expected_result(self, call) -> dict | None:
-        """What a control_home call returns if every device does as it is told, by the states they
-        are in now. None when that is unclear, or when the call will not change devices at once:
-        it is invalid, blocked, or waits for a target or an approval. Changes nothing."""
-        if (call["name"] != "control_home" or call["name"] not in self.allowed()
-                or not self.home.watching):  # Without live events the states can be old.
-            return None
-        try:
-            arguments = json.loads(call.get("arguments", "{}"))
-            batch, mode, _ = await self.plan_changes(
-                arguments if isinstance(arguments, dict) else {})
-            if mode != "allow":
-                return None
-            commands = {(entity.id, service_for(entity, desired)) for entity, desired in batch}
-            if len(commands) > len({entity.id for entity, _ in batch}):
-                return None  # What a device shows between two commands is unclear.
-            results = [self.home.expected_change(entity, desired) for entity, desired in batch]
-        except (AppError, json.JSONDecodeError):
-            return None
-        if None in results:
-            return None
-        return {"applied": change_reports(
-            [(self.home.current_value(entity), desired) for entity, desired in batch], results)}
-
     def observe(self, name, arguments, result):
         self.observations.append(
             {
@@ -649,15 +636,22 @@ class HomeTools:
             }
         )
 
+    async def confirmed(self, name):
+        """Wait until the user's turn is confirmed: nothing changes before that."""
+        if self.write_gate is not None and not self.write_gate.is_set():
+            if self.on_write_wait:
+                self.on_write_wait(name)
+            await self.write_gate.wait()
+
     async def run(self, name, arguments):
         aside = None
         if self.aside is not None and name in self.allowed() and REGISTRY[name].aside:
             aside = self.aside
             aside.prepare(arguments.get("spoken"))
-        if name in WRITE_TOOLS and self.write_gate is not None and not self.write_gate.is_set():
-            if self.on_write_wait:
-                self.on_write_wait(name)
-            await self.write_gate.wait()
+        if self.change is not None and name in self.allowed() - PUBLIC_TOOLS:
+            await self.change.task  # What this finds is the home after the change.
+        if name in WRITE_TOOLS and name != "control_home":  # That is checked first, then waits.
+            await self.confirmed(name)
         self.wrote |= name in WRITE_TOOLS
         started, result, outcome = time.monotonic(), {}, "failed"
         try:
@@ -667,6 +661,8 @@ class HomeTools:
                 and name in {"control_home", "request_camera"}
                 and result.get("status") == "waiting_for_user_confirmation"
             ):
+                await self.confirmed(name)
+                started = time.monotonic()
                 result = await self.approve_proposal(result)
             outcome = "error" if result.get("error") else diagnostic_token(result.get("status"))
         except asyncio.CancelledError:
@@ -677,11 +673,11 @@ class HomeTools:
             if aside is not None and (name not in FINAL_TOOLS
                                       or "web_search" not in self.allowed()):
                 aside.end()
-            late = sum(change["outcome"] == "sent" for change in result.get("applied", ()))
             log_step("tool", name=diagnostic_token(name), outcome=outcome or "ok",
-                     devices=device_count(arguments, result), **({"late": late} if late else {}),
+                     devices=device_count(arguments, result),
                      ms=round((time.monotonic() - started) * 1000))
-        if name != "recall_context" and name not in PUBLIC_TOOLS:
+        begun = self.change is not None and result is self.change.told  # The rest is up to it.
+        if name != "recall_context" and name not in PUBLIC_TOOLS and not begun:
             self.observe(name, arguments, result)
         return result
 
@@ -1362,93 +1358,64 @@ def traced_outputs(calls, outputs, returned, *, after_maps) -> list[dict]:
     return trace
 
 
-class Draft:
-    """The round after a home change, asked for while the devices still carry the change out, as if
-    they do as they are told. It stands only if their real result is the same to the letter: the
-    round would then have sent this very request, only later. Until that is known its words go to
-    `ahead` alone, and its tools do not run."""
+class HomeChange:
+    """A control_home call that the devices carry out while the agent already answers. It is told
+    at once what they set out to do, and once they are done what became of it otherwise."""
 
-    def __init__(self, expected: list[dict], events, ahead=None):
-        self.expected, self.ahead = expected, ahead
-        self.started = time.monotonic()
-        self.text = ""  # Its words while it may not stand.
-        self.rest = asyncio.Queue()  # Its other events, then the words it still writes.
-        self.outcome = self.failure = None
-        self.task = asyncio.create_task(self.write(events))
+    WELL = {"in_progress", "moving", "verified", "already_set"}  # They do as they are told.
 
-    async def write(self, events):
-        await asyncio.sleep(0)  # The devices' commands go out before this request is built.
+    def __init__(self, tools: HomeTools, arguments: dict, batch: list[tuple]):
+        self.tools, self.arguments, self.batch = tools, arguments, batch
+        self.told = {"applied": [
+            change_line(entity, desired, result) for (entity, desired), result in zip(
+                batch, tools.home.expected_changes(batch), strict=True)]}
+        if any(line["outcome"] == "in_progress" for line in self.told["applied"]):
+            self.told["note"] = prompts.UNDER_WAY
+        self.result = self.ms = None  # What became of it, and how long the devices took.
+        self.task = asyncio.create_task(self.carry_out())
+
+    async def carry_out(self):
+        tools = self.tools
+        await tools.confirmed("control_home")
+        started, outcome, lines = time.monotonic(), "interrupted", []
         try:
-            async for event in events:
-                if self.outcome is None and isinstance(event, str):
-                    self.text += event
-                    if self.ahead is not None:
-                        self.ahead.write(event)
-                    continue
-                self.rest.put_nowait(event)
-                if (self.outcome is None and self.ahead is not None
-                        and isinstance(event, ModelResult) and not function_calls(event)):
-                    self.ahead.end()
-        except Exception as error:  # noqa: BLE001 - raised again if the draft stands
-            self.failure = error
-        self.rest.put_nowait(None)
+            lines = await change_batch(tools.home, tools.store, self.batch)
+            outcome, self.result = "ok", {"applied": lines}
+        except AppError as error:
+            outcome, self.result = "failed", {"error": str(error)}
+        finally:
+            self.ms = round((time.monotonic() - started) * 1000)
+            found = Counter(line["outcome"] for line in lines)
+            log_step("change", outcome=outcome, devices=len(lines), late=found["sent"],
+                     failed=found["unknown"] + found["blocked"], ms=self.ms)
+        tools.observe("control_home", self.arguments, self.result)
 
-    def settle(self, returned: list[dict]) -> bool:
-        """Whether it stands, now that the real result is known."""
-        self.outcome = ("failed" if self.failure is not None
-                        else "used" if returned == self.expected else "dropped")
-        self.ahead_ms = round((time.monotonic() - self.started) * 1000)
-        log_step("draft", outcome=self.outcome, chars=len(self.text), ms=self.ahead_ms)
-        if self.outcome != "used" and self.ahead is not None:
-            self.ahead.drop()
-        return self.outcome == "used"
+    def news(self) -> dict | None:
+        """What the agent did not say of it: an error, or the devices that did otherwise."""
+        if "error" in self.result:
+            return self.result
+        lines = [{key: value for key, value in line.items() if key != "before"}
+                 for told, line in zip(self.told["applied"], self.result["applied"], strict=True)
+                 if (told["outcome"] in self.WELL) != (line["outcome"] in self.WELL)]
+        return {"applied": lines} if lines else None
 
-    async def events(self):
-        """The round's events once it stands."""
-        if self.text:
-            yield self.text
-        while (event := await self.rest.get()) is not None:
-            yield event
-        if self.failure is not None:
-            raise self.failure
-
-    def frame(self) -> DebugFrame:
-        data = {"outcome": self.outcome, "ahead_ms": self.ahead_ms}
-        if self.outcome != "used":
-            data |= {"expected": [json.loads(item["output"]) for item in self.expected],
-                     "text": self.text}
-        if self.failure is not None:
-            data["error"] = type(self.failure).__name__
-        return DebugFrame("Answer drafted during the change", data)
+    def complaint(self) -> str:
+        """What was not done, if anything, in the app's own words: the agent cannot tell it."""
+        names = dict.fromkeys(line["name"] for line in self.result.get("applied", ())
+                              if line["outcome"] not in self.WELL)
+        return self.result.get("error", f"Not confirmed: {', '.join(names)}." if names else "")
 
     async def close(self):
         self.task.cancel()
         await asyncio.gather(self.task, return_exceptions=True)
 
 
-async def draft_answer(provider, tools, context, calls, *, last, debug, ahead) -> Draft | None:
-    """Ask for the round after these calls before they run, when their result can be told."""
-    try:
-        expected = await tools.expected_result(calls[0]) if len(calls) == 1 else None
-    except Exception:  # A head start is all that is lost: the change itself goes on.
-        LOGGER.exception("Could not tell the result of a home change ahead")
-        return None
-    if expected is None:
-        return None
-    returned = call_outputs(calls, {calls[0]["call_id"]: expected})
-    return Draft(returned, provider.stream(
-        [*context, *returned], set() if last else tools.allowed() - ONE_REQUEST - FINAL_TOOLS,
-        debug=debug, definitions=tools.definitions(),
-    ), ahead)
-
-
 async def reply(
-    provider, tools: HomeTools, messages: list[dict], *, debug=False, ahead=None
+    provider, tools: HomeTools, messages: list[dict], *, debug=False, pause=None
 ) -> AsyncIterator:
     """The answer as the agent writes it: ("delta", words), and ("debug", frame) for its trace.
-    `ahead` gets the words of a draft while they may not stand: write(words), end() when the draft
-    is complete and drop() when it does not stand. The words of one that stands come as deltas
-    too, the first of which repeats all that write() got."""
+    It tells of a home change while the devices are at it. `pause` is called when those words are
+    over: more follow only if a device then did not do as they say."""
     context = await turn_context(provider, tools, messages)
     if tools.attachment_note:  # What a promise has looked at before it answers.
         context = with_attachments(context, tools)
@@ -1465,48 +1432,58 @@ async def reply(
                 },
             ).view(),
         )
-    draft, drafts, said = None, [], False
+    said, news = False, None  # What the last round has to add about the devices.
     try:
-        for round_number in range(ROUNDS):
-            result = None
+        for round_number in count(1):
+            result, wrote = None, False
             after_maps = tools.has_maps_result
-            events = draft.events() if draft is not None else provider.stream(
-                context, tools.allowed() if round_number < ROUNDS - 1 else set(),
+            last = news is not None or round_number == ROUNDS
+            async for event in provider.stream(
+                context, set() if last else tools.allowed(),
                 debug=debug and not after_maps, definitions=tools.definitions(),
-            )
-            async for event in events:
+            ):
                 if isinstance(event, str):
-                    said = True
+                    said = wrote = True
                     yield "delta", event
                 elif isinstance(event, DebugFrame):
                     yield "debug", event.view()
                 elif isinstance(event, RoundTiming):
                     if debug:  # Timings hold no content, so rounds after a Maps result keep them.
                         yield "debug", DebugFrame("OpenAI round timing", {
-                            "round": round_number + 1,
+                            "round": round_number,
                             "summary": [RoundClock.summary(event.data)], **event.data,
                         }).view()
                 else:
                     result = event
-            if result is None:
+            if result is None or news is not None and not wrote:
                 raise AppError("OpenAI did not complete the response.", 502)
+            context.extend(result.output)
             calls = function_calls(result)
             if not calls:
-                return
-            context.extend(result.output)
+                if tools.change is None or news is not None:
+                    return
+                if pause is not None:
+                    pause()
+                await tools.change.task
+                if debug:
+                    yield "debug", DebugFrame("What the devices did", {
+                        **tools.change.result, "ms": tools.change.ms}).view()
+                if (news := tools.change.news()) is None:
+                    return
+                yield "delta", "\n\n"
+                context.append({"role": "developer", "content":
+                                prompts.CHANGE_NEWS + json.dumps(news, ensure_ascii=False)})
+                continue
+            if last:
+                raise AppError("The assistant reached its tool-call limit.", 502)
             final = next((call for call in calls
                           if call["name"] in FINAL_TOOLS & tools.allowed()), None)
-            draft = await draft_answer(provider, tools, context, calls, debug=debug, ahead=ahead,
-                                       last=round_number + 1 >= ROUNDS - 1)
-            if draft is not None:
-                drafts.append(draft)
             outputs = await run_calls(tools, [final] if final else calls)
             if final:
                 outputs = {call["call_id"]: {"error": NOT_RUN + final["name"]}
                            for call in calls} | outputs
             returned = call_outputs(calls, outputs)
             context.extend(returned)
-            stands = draft is not None and draft.settle(returned)
             if tools.attachments:
                 context = with_attachments(context, tools)
             if debug:
@@ -1514,8 +1491,6 @@ async def reply(
                     yield "debug", frame
                 yield "debug", DebugFrame("Home Assistant tool results", traced_outputs(
                     calls, outputs, returned, after_maps=after_maps)).view()
-                if draft is not None:
-                    yield "debug", draft.frame().view()
             tools.debug_frames.clear()
             if (answer := tools.answer) is not None:
                 if said:
@@ -1528,9 +1503,12 @@ async def reply(
                 if debug:
                     yield "debug", DebugFrame("Google answer timing", answer.view()).view()
                 return
-            if not stands:
-                draft = None  # One that does not stand ends beside the round that replaces it.
-        raise AppError("The assistant reached its tool-call limit.", 502)
+    except Exception as error:
+        if tools.change is not None:  # The devices go on without an answer.
+            await tools.change.task
+            if complaint := tools.change.complaint():
+                raise AppError(complaint, 502) from error
+        raise
     finally:
-        for draft in drafts:
-            await draft.close()
+        if tools.change is not None:
+            await tools.change.close()

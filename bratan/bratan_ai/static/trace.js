@@ -18,7 +18,7 @@ const BratanTrace = (() => {
     close: "M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z",
   };
   const WRITES = /^(control|create|update|propose|request)_/;  // The tools that change something.
-  const GOOD = ["verified", "already_set", "moving", "sent"];
+  const GOOD = ["verified", "already_set", "moving", "sent", "in_progress"];
   const BAD = /^(needs_|invalid|unsupported|blocked|uncertain|unknown|unavailable|insufficient|failed|error)/;
   const HEARD = /^(stt|speech|speculations|cancelled|upload|tentative|confirmed)/;  // The timing's fields about STT.
   const TROUBLE = / → |fail|no transcript|not connected|paused/;  // In a speech route: more than one plain attempt.
@@ -242,7 +242,7 @@ const BratanTrace = (() => {
     const heard = bubble("heard", "STT"), said = bubble("said", "TTS"), other = bubble("note", "");
     const input = bubble("model", "Text LLM input", "model"), output = bubble("model", "Text LLM output", "model");
     const frames = [], names = new Map(), calls = new Map(), rounds = [];
-    let voice, request, amount, drafted, finished = NaN, seen = 0;
+    let voice, request, amount, change, finished = NaN, seen = 0;
     element.append(heard.element, input.element, steps, output.element, other.element, said.element);
     const events = () => [allEvents()];
     if (spoken) {
@@ -330,8 +330,8 @@ const BratanTrace = (() => {
       for (const item of items) {
         const args = parse(item.arguments), text = describe(args, names), title = words(item.name);
         const step = bubble(WRITES.test(item.name) ? "act" : "look", title);
-        const show = (result, ms = 0, ...results) => step.set(text, result, ms,
-          () => [part("Arguments", args), ...results.map((value) => part("Result", value))]);
+        const show = (result, ms = 0, told, done) => step.set(text, result, ms, () => [part("Arguments", args),
+          ...(told ? [part("Result", told)] : []), ...(done ? [part("What the devices did", done)] : [])]);
         show(live ? { text: "…" } : NOTHING);
         calls.set(item.call_id, { args, round, show });
         round.calls.push(title);
@@ -350,8 +350,7 @@ const BratanTrace = (() => {
         if (!request) amount = size(JSON.stringify([data.input, data.tools ?? []]));
         request ??= data;
         if (rounds.length && !rounds.at(-1).end) rounds.pop();  // Refused, and sent again without cache options.
-        rounds.push({ start: drafted ?? now, drafted: Boolean(drafted), calls: [] });
-        drafted = undefined;
+        rounds.push({ start: now, calls: [] });
       } else if (label === "OpenAI round timing") {
         // What follows a Google Maps result is not kept, only its timing.
         if (data.round > rounds.length) {
@@ -362,7 +361,7 @@ const BratanTrace = (() => {
       } else if (label === "OpenAI Responses output" && rounds.length) {
         const round = rounds.at(-1), asked = data.filter((item) => item.type === "function_call");
         finished = now;
-        round.end = round.drafted && round.timing ? Math.min(now, round.start + round.timing.done_ms) : now;
+        round.end = now;
         round.output = data;
         if (asked.length) addCalls(asked, round);
       } else if (label === "Home Assistant tool results") {
@@ -372,15 +371,17 @@ const BratanTrace = (() => {
           const value = parse(item.output);
           call.round.toolsEnd = now;
           call.show(outcome(value, call.args), now - call.round.end, value);
+          if (value?.applied) change = { ...call, told: value };
           calls.delete(item.call_id);
         }
+      } else if (label === "What the devices did" && change) {
+        finished = now;  // The agent waits for them, though its words are out.
+        change.show(outcome(data, change.args), data.ms, change.told, data);
       } else if (label === "Voice turn timing") {
         // The agent's last output is on both clocks, so it tells when the speech ended on this one.
         voice = { data, rounds: [...rounds], zero: finished - data.agent_finished_ms };
         showVoice(data);
       } else if (!QUIET.test(label)) {
-        // An answer written while the devices still worked: its round began that much earlier.
-        if (label.startsWith("Answer drafted") && data.outcome === "used") drafted = now - data.ahead_ms;
         if (label === "Google answer timing") finished = now;  // Google wrote the end of this reply.
         const step = bubble("note", label);
         step.set("", typeof data?.approved === "boolean" ? { text: data.approved ? "approved" : "not approved" } :

@@ -542,7 +542,7 @@ def said_of(native, answer, **turn):
     """What the speech is given to say of a committed turn that the agent answers so."""
     async def scenario():
         spec = Speculation.__new__(Speculation)
-        spec.speech, spec.replaced = reply_speech(native), None
+        spec.speeches = [reply_speech(native)]
         spec.said, spec.aside = [], Aside(spec)
         spec.prepared = asyncio.Event()
         spec.answering = asyncio.Event()
@@ -552,7 +552,7 @@ def said_of(native, answer, **turn):
             "work": SimpleNamespace(answer_source="model"), **turn})
         consumed = []
 
-        async def speak(segments):
+        async def speak(segments, after):
             while (part := await segments.get()) is not None:
                 consumed.append(part)
 
@@ -566,7 +566,7 @@ def said_of(native, answer, **turn):
 
 @pytest.mark.parametrize("native", [True, False])
 def test_streamed_answer_routes_filtered_text_with_or_without_chunker(native):
-    async def answer(consumed, turn, on_delta, ahead):
+    async def answer(consumed, turn, on_delta, pause):
         await on_delta("Да. ")
         await asyncio.sleep(0)
         assert consumed == (["Да. "] if native else [])
@@ -579,7 +579,7 @@ def test_streamed_answer_routes_filtered_text_with_or_without_chunker(native):
 @pytest.mark.parametrize("native", [True, False])
 @pytest.mark.parametrize("notice", [True, False])
 def test_an_error_after_the_first_words_is_said_after_them(native, notice):
-    async def answer(consumed, turn, on_delta, ahead):
+    async def answer(consumed, turn, on_delta, pause):
         await on_delta("Да. ")
 
     result = "It stopped."
@@ -592,7 +592,7 @@ def test_an_error_after_the_first_words_is_said_after_them(native, notice):
     (RuntimeError("private"), "The backend request failed. Check its debug trace."),
     (asyncio.CancelledError(), "It was stopped.")])
 def test_an_answer_that_crashes_or_is_stopped_is_still_said(caplog, error, said):
-    async def answer(consumed, turn, on_delta, ahead):
+    async def answer(consumed, turn, on_delta, pause):
         raise error
 
     assert said_of(False, answer, result="It was stopped.", notice=True) == [said]

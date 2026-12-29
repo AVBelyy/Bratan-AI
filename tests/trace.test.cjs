@@ -104,6 +104,29 @@ test("a turn that Google answers counts from the end of its answer", async () =>
     ["Pause1.0 s", "STT0.1 s", "Input0.2 s", "Text LLM3.9 s", "TTS0.4 s"]);
 });
 
+test("a home change is under way while the answer is written, and ends in its own step", async () => {
+  const begun = { applied: [{ name: "Lamp", outcome: "in_progress" }] }, did = frame("What the devices did");
+  const frames = [request(.5), timing(1.4, 1), output(1.4, [lamp]), results(1.4, { lamp: begun })];
+  assert.equal(lines(show(frames))[1], "Control home Lamp · turn on → in progress");
+  const answered = [...frames, request(1.4), timing(2.3, 2), output(2.3, [reply])];
+  assert.equal(lines(show([...answered, did(2.4, { error: "Not allowed.", ms: 20 })]))[1], "! Control home Lamp · turn on → Not allowed.");
+  const view = show([...answered, did(2.7, { applied: [{ name: "Lamp", outcome: "verified" }], ms: 1100 }), spoken(6, {
+    stt_model: "scribe", outcome: "answered", tentative_endpoint_ms: 200, stt_final_ms: 300, confirmed_ms: 1000,
+    agent_first_text_ms: 2100, agent_finished_ms: 2700, tts_model: "gpt-voice", tts_first_audio_ms: 2400, ttfu_ms: 2500,
+  })]);
+  assert.deepEqual(lines(view), [
+    "STT scribe [0.1 s]",
+    "Text LLM input gpt-6-luna · low ← 20k tokens, 95% cached [0.2 s]",
+    "Control home Lamp · turn on → verified [1.1 s]",
+    "Text LLM output 2 rounds [1.8 s]",
+    "TTS gpt-voice → first sound at 2.5 s [0.3 s]",
+  ]);
+  const step = bubbles(view)[2];
+  await step.unfold();
+  assert.deepEqual(step.querySelectorAll(".trace-part").map((head) => head.children[0].textContent),
+    ["Arguments", "Result", "What the devices did"]);
+});
+
 test("a live turn waits for what comes next, and an ended one for nothing", () => {
   const view = show([request(0), output(1, [lamp])], { live: true, spoken: true });
   const input = "Text LLM input gpt-6-luna · low ← 140 B";

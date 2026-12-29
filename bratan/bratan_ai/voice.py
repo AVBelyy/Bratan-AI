@@ -207,9 +207,9 @@ class VoiceConversation:
         if turn.writer is not None:
             await asyncio.gather(turn.writer, return_exceptions=True)
 
-    async def answer(self, turn: SpokenTurn, on_delta=None, ahead=None) -> None:
-        """Produce the answer text; `ahead` gets the words of a draft (assistant.reply). Before
-        commit() write tools wait and nothing is saved."""
+    async def answer(self, turn: SpokenTurn, on_delta=None, pause=None) -> None:
+        """Produce the answer text; `pause` is called when it may have ended (assistant.reply).
+        Before commit() write tools wait and nothing is saved."""
         if turn.failure is not None:
             turn.result, turn.notice = turn.failure, True
             return
@@ -221,7 +221,7 @@ class VoiceConversation:
                             turn.tools,
                             [SPOKEN_REPLY, *self.notes, *turn.messages],
                             debug=self.debug or turn.saved,
-                            ahead=ahead,
+                            pause=pause,
                         )) as answer):
                 turn.work.answer_source = "model"
                 async for kind, value in answer:

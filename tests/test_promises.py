@@ -697,13 +697,11 @@ def test_a_change_for_later_is_not_made_now(tmp_path):
         for moment, made in (("later", []), ("now", [(LAMP, "on")])):
             tools = agent(app)
             await tools.catalog()
-            arguments = {"moment": moment, **changes}
-            ahead = await tools.expected_result(
-                {"name": "control_home", "arguments": json.dumps(arguments)})
-            answer = await tools.run("control_home", arguments)
+            answer = await tools.run("control_home", {"moment": moment, **changes})
+            assert (answer.get("status") == "not_now") == (tools.change is None) == (not made)
+            if made:
+                await tools.change.task
             assert app.home.changes == made
-            assert (answer.get("status") == "not_now") == (moment == "later")
-            assert moment == "now" or ahead is None  # No answer is drafted for it either.
 
     asyncio.run(scenario())
 

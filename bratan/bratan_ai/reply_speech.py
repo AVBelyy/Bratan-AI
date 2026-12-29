@@ -21,8 +21,8 @@ class ReplySpeech:
     """One reply's speech. Its connection opens at once, long before the reply's first text;
     start() begins to wait for that text. add() and write() give it text and end() closes it;
     its PCM goes to `pcm`, with None after the last. A native provider gets the text as it is
-    written, any other a sentence or more at a time. After hold() the PCM waits for release():
-    its text may not stand, and another speech then says the reply on the same `pcm`."""
+    written, any other a sentence or more at a time. After pause() it says what it has, and
+    another speech may go on with the reply on the same `pcm`."""
 
     def __init__(self, session, mark, pcm=None):
         self.session, self.mark = session, mark
@@ -37,7 +37,7 @@ class ReplySpeech:
         self.chunker = None if self.native else SentenceChunker()
         self.segments = asyncio.Queue()
         self.pcm = asyncio.Queue() if pcm is None else pcm
-        self.held = None  # The PCM that waits for release(), after hold().
+        self.paused = False
         self.pcm_bytes = 0
         self.spoken_text = []
         self.failure = None
@@ -57,28 +57,15 @@ class ReplySpeech:
             self.mark_tts("tts_unavailable", error=type(error).__name__)
             raise
 
-    def start(self):
-        self.task = asyncio.create_task(self.speak(self.segments))
+    def start(self, after=None):
+        """Say the text as it comes, once the task of the speech before this one is done."""
+        self.task = asyncio.create_task(self.speak(self.segments, after))
 
     def idle(self) -> bool:
         """Whether the provider that Settings chose is connected and has nothing to say yet."""
-        return (self.voice is self.session.voice and self.held is None and not self.spoken_text
+        return (self.voice is self.session.voice and not self.spoken_text
                 and self.opening.done() and not self.opening.cancelled()
                 and self.opening.exception() is None)
-
-    def hold(self):
-        self.held = []
-
-    def release(self):
-        held, self.held = self.held, None
-        for pcm in held:
-            self.put(pcm)
-
-    def put(self, pcm):
-        if self.held is None:
-            self.pcm.put_nowait(pcm)
-        else:
-            self.held.append(pcm)
 
     def write(self, text: str):
         """More of the reply as the agent writes it."""
@@ -98,12 +85,22 @@ class ReplySpeech:
         """A whole script, such as a notice from the app."""
         self.segments.put_nowait(script)
 
-    def end(self):
+    def pause(self):
+        self.flush()
+        self.paused = True
         self.segments.put_nowait(None)
 
-    async def speak(self, segments):
+    def end(self):
+        if self.paused and self.task.done():
+            self.pcm.put_nowait(None)
+        self.paused = False
+        self.segments.put_nowait(None)
+
+    async def speak(self, segments, after=None):
         ended, backup, rest = False, None, []
         try:
+            if after is not None:
+                await asyncio.wait({after})
             try:
                 segment = await self.first_text(segments)
                 backup = await self.connected(segment)
@@ -160,7 +157,8 @@ class ReplySpeech:
                 self.opening.cancel()  # Nothing is left for it to say.
                 await asyncio.gather(self.opening, return_exceptions=True)
             await self.stream.close()
-            self.put(None)
+            if not self.paused:
+                self.pcm.put_nowait(None)
 
     def note_spoken(self, segment):
         if not self.spoken_text:
@@ -295,9 +293,8 @@ class ReplySpeech:
         await say(chunker.flush() if chunker is not None else [])
 
     def note_synthesis_start(self):
-        # Queue the marker with this reply's audio, ahead of any that is held: the speaker can
-        # connect to it meanwhile. An abandoned attempt never advances the speaker's ring, and
-        # synthesis proceeds without waiting for the speaker.
+        # Queue the marker with this reply's audio. An abandoned attempt never advances the
+        # speaker's ring, and synthesis proceeds without waiting for the speaker.
         if self.session.household:
             self.pcm.put_nowait(b"")
 
@@ -305,7 +302,7 @@ class ReplySpeech:
         if self.pcm_bytes + len(pcm) > SPEECH_RATE * 2 * self.session.options.reply_speech_seconds:
             raise AppError("The reply is too long to play. Ask for a shorter answer.", 502)
         self.pcm_bytes += len(pcm)
-        self.put(pcm)
+        self.pcm.put_nowait(pcm)
 
     def speaking(self) -> bool:
         return self.task is not None and not self.task.done()

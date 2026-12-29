@@ -20,8 +20,8 @@ wake word takes it over from another speaker that only waits for a follow-up, or
    once. Changes to devices, setup, reminders, promises or memories wait.
 4. **Wait through a pause** (3 seconds by default) confirms the turn. Without words, Bratan keeps
    listening. Otherwise it closes the microphone, saves your words in the chat, lets the waiting
-   work run and streams the reply. While devices change, their answer is already prepared; you
-   hear it only if they report just what it expects.
+   work run and streams the reply. It says what the devices are doing without waiting for them,
+   and a sentence follows if one of them didn't do it.
 5. If you start speaking again before the pause ends, Bratan drops the speculative answer and
    transcribes the whole request again, on a fresh ElevenLabs stream or by OpenAI's upload model.
    Nothing has changed, but a search may have gone out.
@@ -94,12 +94,12 @@ spoke), `first_onset_ms` (from `ready` to the first speech), the speech check's 
 Speaker calls without an `answered` or `stopped` turn point to false wakes.
 
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
-the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time
-and, for a change, how many devices were `late` to confirm it; `agent_rerouted`, a round that
-went over HTTP because OpenAI's WebSocket did not answer;
-`agent_draft`, whether an answer prepared during a change was `used`, `dropped` or `failed`;
+the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time;
+`agent_change`, the time that devices took, and how many `failed` or were `late` to confirm it;
+`agent_rerouted`, a round that went over HTTP because OpenAI's WebSocket did not answer;
 `stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_fallback`, `provider_blocked` and
-`tts_failed_midstream`; `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
+`tts_failed_midstream`; `second_…`, the speech of a sentence added after a change;
+`write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
 ElevenLabs and Inworld add connection, first-result and finish times, audio, usage and cost.
 
 The speech check runs Silero VAD on the microphone audio. Enforced, a sound without speech

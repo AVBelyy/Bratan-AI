@@ -37,7 +37,7 @@ from bratan_ai.voice import VoiceConversation
 from core_socket import Core
 from openai_prices import price
 from test_app import HTTP
-from test_drafts import Model, answered, call, heard, saved_turn, spoken_call
+from test_home_changes import Model, answered, call, heard, saved_turn, spoken_call
 from test_speaker import logged, session_app, wait_for
 from test_speech_settings import scenario as with_settings
 from test_voice import spoken_turn

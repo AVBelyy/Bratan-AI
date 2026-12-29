@@ -2,7 +2,6 @@
 how their state shows that they did it."""
 
 import asyncio
-import json
 from dataclasses import replace
 
 import pytest
@@ -277,7 +276,18 @@ def one(row, action, value, *, units=CELSIUS, report=...):
     return asyncio.run(scenario())
 
 
-VERIFIED, SENT, SET = ({"outcome": outcome} for outcome in ("verified", "sent", "already_set"))
+def expected(*changes):
+    """What can be told of changes, each as in change(), before they are made."""
+    core = Core(*(row for row, *_ in changes))
+    core.home.units = replace(core.home.units, temperature=CELSIUS)
+    items = {item.id: item for item in core.home.catalog_snapshot()}
+    return core.home.expected_changes([
+        (items[row["entity_id"]], desired_value(items[row["entity_id"]], action, value))
+        for row, action, value in changes])
+
+
+VERIFIED, SENT, SET, BEGUN = ({"outcome": outcome} for outcome in (
+    "verified", "sent", "already_set", "in_progress"))
 
 
 @pytest.mark.parametrize(("row", "action", "value", "command", "state"), [
@@ -298,6 +308,7 @@ VERIFIED, SENT, SET = ({"outcome": outcome} for outcome in ("verified", "sent", 
     (light(), "color_temperature", 2700, ("turn_on", {"color_temp_kelvin": 2700}), "on"),
 ])
 def test_a_setting_goes_out_as_home_assistant_takes_it(row, action, value, command, state):
+    assert expected((row, action, value)) == [BEGUN]
     assert one(row, action, value) == ({**VERIFIED, "state": state}, [command])
 
 
@@ -320,7 +331,9 @@ def test_a_setting_goes_out_as_home_assistant_takes_it(row, action, value, comma
     (light(color_mode="color_temp", color_temp_kelvin=2732), "color_temperature", 2700),
 ])
 def test_what_a_device_shows_already_is_not_sent(row, action, value):
-    assert one(row, action, value) == ({**SET, "state": row["state"]}, [])
+    result = {**SET, "state": row["state"]}
+    assert expected((row, action, value)) == [result]
+    assert one(row, action, value) == (result, [])
 
 
 @pytest.mark.parametrize(("row", "action", "value", "sent"), [
@@ -385,58 +398,14 @@ def test_a_result_says_what_the_device_shows_instead(row, action, value, report,
     assert one(row, action, value, report=report)[0] == {**result, "state": row["state"]}
 
 
-@pytest.mark.parametrize(("row", "action", "value", "outcome", "state"), [
-    (cooler("cool"), "temperature", 22, "verified", "cool"),
-    (cooler("off"), "temperature", 22, "verified", "off"),
-    (cooler("cool", temperature=72), "temperature", 22, "already_set", "cool"),
-    (cooler("off"), "mode", "heat", "verified", "heat"),
-    (cooler("cool"), "turn_off", None, "verified", "off"),
-    (heater(), "mode", "performance", "verified", "performance"),
-    (humidifier(), "mode", "sleep", "verified", "on"),
-    (humidifier(), "humidity", 60, "verified", "on"),
-    (fan("off", 0), "mode", "Breeze", "verified", "on"),
-    (player("playing", volume_level=0.1), "volume", 30, "verified", "playing"),
-    (player("idle"), "play", None, "verified", "playing"),
-    (player("playing"), "pause", None, "verified", "paused"),
-    (light("off"), "color", "#FF0000", "verified", "on"),
-    (light("off"), "color_temperature", 2700, "verified", "on"),
-])
-def test_an_answer_can_be_written_while_a_setting_changes(row, action, value, outcome, state):
-    async def scenario():
-        core = Core(row)
-        core.home.units = replace(core.home.units, temperature=CELSIUS)
-        [item] = core.home.catalog_snapshot()
-        expected = core.home.expected_change(item, desired_value(item, action, value))
-        assert expected == {"outcome": outcome, "state": state} and not core.sent
-        assert await change(core, (row, action, value)) == [expected]
-
-    asyncio.run(scenario())
-
-
-def test_what_a_thermostat_or_player_does_when_it_is_turned_on_is_not_foretold():
-    for row in (cooler(), player("off"), device(
-            "water_heater", "boiler", "off", supported_features=8)):
-        core = Core(row)
-        assert core.home.expected_change(core.home.catalog_snapshot()[0], "on") is None
-
-
-def test_an_answer_waits_for_a_device_that_takes_several_commands(tmp_path):
-    async def scenario():
-        core, tools, [ac, lit] = tools_for(tmp_path, cooler(), light("off"))
-
-        async def expected(handle, *changes):
-            return await tools.expected_result({"name": "control_home", "arguments": json.dumps({
-                "changes": [{"targets": [handle], "action": action, "value": value}
-                            for action, value in changes]})})
-
-        assert await expected(ac, ("mode", "cool"), ("temperature", 22)) is None
-        assert (await expected(ac, ("mode", "cool")))["applied"][0]["state"] == "cool"
-        # A lamp gets everything at once.
-        assert [change["outcome"] for change in (await expected(
-            lit, ("brightness", 30), ("color_temperature", 2700)))["applied"]] == ["verified"] * 2
-        core.home.stop()
-
-    asyncio.run(scenario())
+def test_a_device_with_several_commands_is_under_way_until_the_last():
+    ac, lit = cooler(), light(brightness=77)
+    assert expected((ac, "temperature", 24)) == [{**SET, "state": "off"}]
+    # What the thermostat shows between its two commands is unclear.
+    assert expected((ac, "mode", "cool"), (ac, "temperature", 24)) == [BEGUN] * 2
+    # A lamp gets everything at once.
+    assert expected((lit, "brightness", 30), (lit, "color_temperature", 2700)) == [
+        {**SET, "state": "on"}, BEGUN]
 
 
 def test_a_device_that_cannot_do_it_now_gets_no_command():
@@ -454,7 +423,7 @@ def test_a_device_that_cannot_do_it_now_gets_no_command():
                 for row, desired in zip(rows, settings, strict=True)]
         expected = [{"outcome": "blocked", "reason": reason}
                     for reason in (NOT_NOW, NOT_SENT, NOT_NOW, NOT_NOW)]
-        assert [core.home.expected_change(*change) for change in plan] == expected
+        assert core.home.expected_changes(plan) == expected
         assert await core.home.change(plan, lambda: True) == expected
         assert not core.sent
         core.home.stop()
@@ -729,6 +698,16 @@ def tools_for(tmp_path, *rows, units=CELSIUS):
         items[row["entity_id"]] for row in rows]
 
 
+async def carried_out(tools, *changes):
+    """The lines of a home change, given as (target, action, value) each, once it is made."""
+    tools.action_issued = False
+    await tools.control_home({"changes": [
+        {"targets": [target], "action": action, "value": value}
+        for target, action, value in changes]})
+    await tools.change.task
+    return tools.change.result["applied"]
+
+
 def test_a_plan_can_give_one_device_several_changes(tmp_path):
     async def scenario():
         core, tools, [ac] = tools_for(tmp_path, cooler())
@@ -743,14 +722,12 @@ def test_a_plan_can_give_one_device_several_changes(tmp_path):
             await tools.control_home({"changes": [
                 {"targets": None, "action": "temperature", "value": "warm"}]})
         assert not core.sent and not tools.action_issued  # The model may correct its call.
-        assert await tools.control_home({"changes": [
-            {"targets": [ac], "action": "temperature", "value": 22},
-            {"targets": [ac], "action": "mode", "value": "cool"}]}) == {"applied": [
-                {"name": "Example ac", "area": "", "target": "temperature 22 °C",
-                 **VERIFIED, "state": "cool",
-                 "before": {"state": "off", "temperature": 24, "temperature_unit": "°C"}},
-                {"name": "Example ac", "area": "", "target": "mode cool",
-                 **VERIFIED, "state": "cool"}]}
+        assert await carried_out(tools, (ac, "temperature", 22), (ac, "mode", "cool")) == [
+            {"name": "Example ac", "area": "", "target": "temperature 22 °C",
+             **VERIFIED, "state": "cool",
+             "before": {"state": "off", "temperature": 24, "temperature_unit": "°C"}},
+            {"name": "Example ac", "area": "", "target": "mode cool",
+             **VERIFIED, "state": "cool"}]
         core.home.stop()
 
     asyncio.run(scenario())
@@ -763,24 +740,19 @@ def test_a_changed_device_can_be_put_back_as_it_was(tmp_path):
             tmp_path, orange, cooler("cool", current_temperature=80, hvac_action="cooling"),
             humidifier(current_humidity=52), lamp("on", "gone"))
 
-        async def change(*changes):
-            tools.action_issued = False
-            return (await tools.control_home({"changes": [
-                {"targets": [target], "action": action, "value": value}
-                for target, action, value in changes]}))["applied"]
-
         core.show("light.example_gone", "unavailable")
-        on, bright, white, off, dry, refused = await change(
-            (lit, "turn_on", None), (lit, "brightness", 100), (lit, "color_temperature", 5000),
-            (ac, "turn_off", None), (damp, "humidity", 60), (gone, "turn_off", None))
+        on, bright, white, off, dry, refused = await carried_out(
+            tools, (lit, "turn_on", None), (lit, "brightness", 100),
+            (lit, "color_temperature", 5000), (ac, "turn_off", None), (damp, "humidity", 60),
+            (gone, "turn_off", None))
         # The first change that the device had to make tells all of it, without what it measures.
         assert on["outcome"] == "already_set" and "before" not in on and "before" not in white
         assert bright["before"] == {"state": "on", "brightness_pct": 45.1, "color": "#FFA125"}
         assert off["before"] == {"state": "cool", "temperature": 24, "temperature_unit": "°C"}
         assert dry["before"] == {"state": "on", "humidity": 40, "mode": "auto"}
         assert refused["outcome"] == "blocked" and "before" not in refused  # It stays as it is.
-        back = await change((lit, "brightness", bright["before"]["brightness_pct"]),
-                            (lit, "color", bright["before"]["color"]))
+        back = await carried_out(tools, (lit, "brightness", bright["before"]["brightness_pct"]),
+                                 (lit, "color", bright["before"]["color"]))
         assert core.sent[-1][2] == {"brightness_pct": 45, "rgb_color": [255, 161, 37]}
         assert back[0]["before"] == {
             "state": "on", "brightness_pct": 100, "color_temp_kelvin": 5000}
@@ -789,16 +761,17 @@ def test_a_changed_device_can_be_put_back_as_it_was(tmp_path):
     asyncio.run(scenario())
 
 
-def test_what_is_told_ahead_of_a_device_is_how_it_is_now(tmp_path):
+def test_a_change_goes_by_how_its_devices_are_now(tmp_path):
     async def scenario():
-        row = light(brightness=115)
-        core, tools, [lit] = tools_for(tmp_path, row)
-        await tools.catalog()  # The turn has read the home, and then the lamp is dimmed.
+        row, other = light(brightness=115), lamp("on", "other")
+        core, tools, [lit, out] = tools_for(tmp_path, row, other)
+        await tools.catalog()  # The turn has read the home, and then both are changed by hand.
         core.show(row["entity_id"], ("on", {"brightness": 51}))
-        call = {"changes": [{"targets": [lit], "action": "brightness", "value": 100}]}
-        told = await tools.expected_result({"name": "control_home", "arguments": json.dumps(call)})
-        assert told["applied"][0]["before"]["brightness_pct"] == 20
-        assert told == await tools.control_home(call)
+        core.show(other["entity_id"], "off")
+        bright, _ = await carried_out(tools, (lit, "brightness", 100), (out, "turn_off", None))
+        assert [line["outcome"] for line in tools.change.told["applied"]] == [
+            "in_progress", "already_set"]
+        assert bright["before"]["brightness_pct"] == 20 and len(core.sent) == 1
         core.home.stop()
 
     asyncio.run(scenario())
@@ -835,9 +808,9 @@ def test_each_lamp_of_a_group_gets_the_color_temperature_that_it_has(tmp_path):
                       entity_id=[narrow["entity_id"], wide["entity_id"]])
         core, tools, [_, lone, both] = tools_for(tmp_path, narrow, wide, group)
         warm = {"targets": [both], "action": "color_temperature", "value": 2200}
-        result = await tools.control_home({"changes": [
-            warm, {"targets": [lone], "action": "brightness", "value": 30}]})
-        assert {(change["name"], change["target"]) for change in result["applied"]} == {
+        lines = await carried_out(tools, (both, "color_temperature", 2200),
+                                  (lone, "brightness", 30))
+        assert {(line["name"], line["target"]) for line in lines} == {
             ("Example narrow", "color temperature 2700 K"),
             ("Example wide", "color temperature 2200 K"), ("Example wide", "brightness 30%")}
         assert sorted(data["color_temp_kelvin"] for _, _, data in core.sent) == [2200, 2700]
@@ -937,7 +910,7 @@ def test_what_a_player_offered_when_the_app_started_stays_in_the_catalog():
         [item] = core.home.catalog_snapshot()
         assert capabilities(item) == ["pause", "volume"]
         # It has nothing to pause, so that it does not matter that it cannot now.
-        assert core.home.expected_change(item, "paused") == {**SET, "state": "idle"}
+        assert core.home.expected_changes([(item, "paused")]) == [{**SET, "state": "idle"}]
         core.home.stop()
 
     asyncio.run(scenario())

@@ -86,10 +86,9 @@ open or close, play or pause; brightness, position, speed, volume, temperature, 
 a mode or another option. What a device takes, and within what limits, comes from Home Assistant's
 services and metadata, never from words in its name. The backend checks every handle exactly.
 
-After a change, Bratan waits until Home Assistant shows the value, or the nearest one that the
-device has. A device gets its mode before a temperature, and the next command after the last. A
-moving cover is reported as moving, and a device that still shows nothing after Home Assistant has
-carried out its command as not confirmed yet.
+The model says what the devices are doing while Bratan waits until Home Assistant shows each value,
+or the nearest one that the device has. It hears of a device that didn't do it, and adds a sentence.
+A device gets its mode before a temperature, and the next command after the last.
 
 When the target is unclear, the model calls `control_home` without targets. Nothing runs: Bratan
 keeps the plan, the model asks which device, and a short answer in the next turn completes it.

@@ -405,25 +405,3 @@ def motions(row: dict, desired, service: str) -> set[str]:
     if service == "select_option":
         return set()
     return {"open": {"opening"}, "closed": {"closing"}}.get(desired, set())
-
-
-def expected_outcome(row: dict, desired, service: str) -> dict | None:
-    """What a device in this state reports for a command that works; None if that is unclear."""
-    if state_matches(row, desired, service):
-        return {"outcome": "already_set", "state": row["state"]}
-    if ways := motions(row, desired, service):
-        return {"outcome": "moving", "state": ways.pop()} if len(ways) == 1 else None
-    state, action = row["state"], setting_of(desired)
-    if service in {"set_hvac_mode", "set_operation_mode"}:
-        state = desired["value"]
-    elif action in {"brightness", "speed"}:
-        state = "on" if desired["value"] else "off"
-    elif action in {"color", "color_temperature"} or service == "set_preset_mode":
-        state = "on"
-    elif not action:
-        # What a thermostat or a player does once it is on is up to it.
-        if desired == "on" and row["entity_id"].partition(".")[0] in {
-                "climate", "media_player", "water_heater"}:
-            return None
-        state = desired
-    return {"outcome": "verified", "state": state}

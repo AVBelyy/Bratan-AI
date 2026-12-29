@@ -35,7 +35,7 @@ in the dashboard, or talk to speakers around the home.
 | You say | Bratan |
 | --- | --- |
 | “What's the temperature in here?” | Answers for the room the speaker is in. |
-| “Dim the living room lights to 30% and close the blinds.” | Checks the plan, runs it and reports what changed. |
+| “Dim the living room lights to 30% and close the blinds.” | Checks the plan, runs it and says if a device didn't follow. |
 | “How much electricity did we use this week compared to last week?” | Compares the weeks from the recorder's statistics. |
 | “Is the car in the driveway?” | Takes one camera frame, with your consent, and looks. |
 | “Remind me in the kitchen at six to start dinner.” | The kitchen speaker says it at six. Snooze it by voice. |

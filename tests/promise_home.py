@@ -174,6 +174,9 @@ class Home(HomeBase):
     def clock_context(self):
         return {"now": moment(self.now()), "weekday": "Monday", "timezone": ZONE}
 
+    def expected_changes(self, changes):
+        return [{"outcome": "in_progress"} for _ in changes]
+
     async def change(self, changes, is_allowed):
         """Each device does what it is told, unless `wants` has other outcomes for it."""
         results = []

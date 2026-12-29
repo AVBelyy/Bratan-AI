@@ -755,7 +755,7 @@ def test_round_timings_reach_the_trace_even_after_a_maps_lookup():
         entities = []
         has_maps_result = True
         attachments, attachment_note = [], None
-        debug_frames = []
+        debug_frames, change = [], None
         home = type("Home", (), {"mcp": None})()
 
         def allowed(self):

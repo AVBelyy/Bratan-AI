@@ -80,7 +80,7 @@ class Tool:
     optional: bool = False
     # Whether it works until Settings → Prompt and tools says otherwise.
     on: bool = True
-    # Asks a public service: waits for a confirmed voice turn and runs alone.
+    # Asks a public service: runs alone, without waiting for a confirmed voice turn or for devices.
     public: bool = False
     # A lookup that takes seconds: a speaker says its `spoken` argument meanwhile.
     aside: bool = False

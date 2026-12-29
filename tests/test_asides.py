@@ -13,9 +13,9 @@ from bratan_ai.errors import AppError
 from bratan_ai.satellite import Satellites
 from bratan_ai.tools import REGISTRY
 from core_socket import Core, lamp
-from test_drafts import Model, Voices, change, heard, saved_turn, spoken_call
-from test_drafts import call as asks
 from test_google_maps import KEY, SEARCH, FixtureMaps
+from test_home_changes import Model, Voices, change, heard, saved_turn, spoken_call
+from test_home_changes import call as asks
 from test_speaker import logged, wait_for
 
 WORDS = "Looking up the news."
@@ -273,15 +273,18 @@ def test_a_turn_with_several_lookups_speaks_of_the_first(tmp_path):
 
 
 def test_a_search_after_a_home_change_speaks_too(tmp_path):
-    """The change's draft asks for the search: nothing of the answer has been written yet."""
+    """The round after the change asks for it: nothing of the answer has been written yet. It does
+    not wait for the devices."""
     async def scenario():
         core = Core(lamp("on"))
+        core.ready.clear()
         model = Finder(change(([lamp()], "turn_off", None)), answer=lambda items, number: (
             [search(call_id="call-2")] if number == 1 else [ANSWER]))
         async with spoken_call(tmp_path, core, model, asides=True) as call:
             call.socket.speak()
             await call.socket.event("aside")
             assert core.sent and model.searches
+            core.ready.set()
             model.found.set()
             await call.socket.event("audio_end")
             assert aside(call.socket) == [WORDS] and heard(call.socket) == ANSWER
@@ -436,15 +439,14 @@ def test_a_reply_stopped_during_the_search_is_saved_and_said_no_more(tmp_path, w
 
 def test_a_search_that_follows_a_stopped_reply_is_silent(tmp_path):
     async def scenario():
-        core = Core(lamp("on"))
-        core.ready.clear()
+        core, going = Core(lamp("on")), asyncio.Event()
         model = Finder(change(([lamp()], "turn_off", None)), answer=lambda items, number: (
-            [search(call_id="call-2")] if number == 1 else [ANSWER]))
+            [going, search(call_id="call-2")] if number == 1 else [ANSWER]))
         async with spoken_call(tmp_path, core, model, asides=True) as call:
             call.socket.speak()
             await wait_for(lambda: core.sent)
             await stopped(call)
-            core.ready.set()
+            going.set()
             await wait_for(lambda: model.searches)
             model.found.set()
             await asyncio.gather(call.speaker.previous_answer)

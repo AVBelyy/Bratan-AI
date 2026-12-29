@@ -65,8 +65,10 @@ def test_tools_keep_one_order_and_names():
 
 @pytest.mark.parametrize("name", REGISTRY)
 def test_only_a_tool_that_changes_something_waits_for_the_end_of_a_spoken_request(tmp_path, name):
+    """control_home checks its call first (test_home_changes)."""
     async def scenario():
-        tools, waits = HomeTools(Home(), Store(tmp_path), "reader"), name in WRITE_TOOLS
+        tools = HomeTools(Home(), Store(tmp_path), "reader")
+        waits = name in WRITE_TOOLS - {"control_home"}
         tools._run, tools.write_gate = AsyncMock(return_value={"status": "ok"}), asyncio.Event()
         running = asyncio.create_task(tools.run(name, {}))
         await asyncio.sleep(0)
@@ -102,7 +104,7 @@ def test_the_log_names_each_tool_with_its_devices_and_time_but_not_its_content(t
         asyncio.run(scenario())
     lines = [re.sub(r"ms=\d+$", "ms=", record.getMessage()) for record in caplog.records]
     assert lines == ["model event=tool name=control_home outcome=failed devices=0 ms=",
-                     "model event=tool name=control_home outcome=ok devices=2 late=1 ms=",
+                     "model event=tool name=control_home outcome=ok devices=2 ms=",
                      "model event=tool name=read_home outcome=ok devices=1 ms=",
                      "model event=tool name=web_search outcome=error devices=0 ms=",
                      "model event=tool name=search_places outcome=partial devices=0 ms="]
