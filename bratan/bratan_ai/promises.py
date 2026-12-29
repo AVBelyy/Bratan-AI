@@ -153,6 +153,7 @@ PROMISE_TOOLS = (
 STEPS = ("control_home", "tell", "ask", "create_promise")
 WAITING = ("waiting", "running")
 NOTHING = "Nothing was created. "
+NOT_WAITING = "No promise has that id. Use the ids of the promises that wait."
 
 
 def lasting_seconds(value) -> float | None:
@@ -210,6 +211,8 @@ class Promises:
             raise AppError("Put fewer promises within each other.")
         old = None if depth or arguments.get("replaces") is None else self.known(
             arguments["replaces"])
+        if old and old["status"] == "cancelled" and ("replaced", old["id"]) not in tools.doubted:
+            raise AppError(NOT_WAITING, 404)  # What took its place may wait, and would stay.
         moment = start or datetime.now(zone_of(self.home))
         # As things are now: the turn may have changed something since it read the home.
         home = Conditions(self.home, await self.home.catalog())
@@ -256,6 +259,7 @@ class Promises:
             insert(db, "promise", "p_", promise)
         if old:  # It may have come due already: then the agent can tell that.
             ended = self.save(old["id"], status="cancelled")
+            tools.doubted.add(("replaced", old["id"]))  # Two can take its place in one turn.
             result["replaces"] = {"does": old["summary"],
                                   "status": "cancelled" if ended else old["status"]}
         self.changed()
@@ -442,7 +446,7 @@ class Promises:
     def known(self, identifier) -> dict:
         promise = self.get(identifier.strip()) if isinstance(identifier, str) else None
         if promise is None:
-            raise AppError("No promise has that id. Use the ids of the promises that wait.", 404)
+            raise AppError(NOT_WAITING, 404)
         return promise
 
     def cancel(self, identifier) -> dict:

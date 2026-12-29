@@ -734,6 +734,28 @@ def test_a_changed_promise_takes_the_place_of_the_old_one(tmp_path):
     asyncio.run(scenario())
 
 
+def test_what_has_lost_its_place_is_not_replaced_again(tmp_path):
+    async def scenario():
+        app = books(tmp_path, home())
+
+        async def made(tools, minutes, replaces=None):
+            answer = await tools.run("create_promise", promise(
+                at=after(minutes), replaces=replaces))
+            return answer["promise"]["id"]
+
+        first = await made(agent(app), 5)
+        second = await made(agent(app), 6, first)
+        # An earlier chat still knows the first one. The second would wait on beside a third.
+        with pytest.raises(AppError, match="Use the ids of the promises that wait"):
+            await made(agent(app), 7, first)
+        assert [row["id"] for row in app.promises.waiting()] == [second]
+        turn = agent(app)  # But in one turn two can take the place of one.
+        both = [await made(turn, minutes, second) for minutes in (8, 9)]
+        assert [row["id"] for row in app.promises.waiting()] == both
+
+    asyncio.run(scenario())
+
+
 def test_the_agent_sees_what_it_has_promised(tmp_path):
     class Provider:
         async def stream(self, items, allowed, **kwargs):

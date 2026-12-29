@@ -284,7 +284,7 @@ class HomeTools:
         # The cameras that a promise may look through, by handle, and whether it may switch each
         # of them on. The user decides that when it is made.
         self.looks = dict(looks)
-        self.doubted = set()  # Devices whose use in a promise was checked in this turn.
+        self.doubted = set()  # What this turn has checked for its promises, such as devices.
         self.observations, self.attachments = [], []
         self.entities = None
         self.household_setup = household_setup and user == HOUSEHOLD
