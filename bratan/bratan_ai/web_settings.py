@@ -281,6 +281,7 @@ async def maps_key(request: Request) -> Response:
         app.store.clear_maps_key()
     elif isinstance(key := body.get("key"), str):
         app.store.replace_maps_key(key.strip())
+        await app.costs.refresh_provider(GOOGLE)  # This key reads Google's prices.
     else:
         raise AppError("Enter a Google Maps API key.")
     return JSONResponse({"has_key": app.store.has_maps_key()})

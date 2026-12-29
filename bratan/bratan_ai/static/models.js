@@ -352,12 +352,13 @@ function renderProviderPrices() {
 }
 
 async function syncModelPrices(button) {
+  const provider = button.dataset.priceRefresh;
   button.disabled = true;
   try {
-    const response = await post("provider-prices/" + button.dataset.priceRefresh, { refresh: true });
+    const response = await post("provider-prices/" + provider, { refresh: true });
     configuration.costs = await response.json();
     showPrices(configuration.costs);
-    showStatus("secrets", "Price sync completed.");
+    showStatus("secrets", configuration.costs.providers[provider].error || "Price sync completed.");
   } catch (error) { showStatus("secrets", error.message); }
   finally { button.disabled = false; }
 }

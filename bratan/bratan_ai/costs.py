@@ -213,7 +213,7 @@ class Costs:
                 self.store.costs_failed(str(error))
                 LOGGER.warning("OpenAI prices were not refreshed: %s", error)
                 return
-            except (requests.RequestException, ValueError, KeyError, TypeError) as error:
+            except PRICE_ERRORS as error:
                 self.store.costs_failed("OpenAI's Costs API could not be read.")
                 LOGGER.warning("OpenAI prices were not refreshed: %s", type(error).__name__)
                 return
@@ -222,12 +222,12 @@ class Costs:
                    for _, result in charges):
                 try:
                     counts = await asyncio.to_thread(fetch_search_counts, key, start)
-                except (CostsError, requests.RequestException, ValueError, KeyError, TypeError):
+                except (CostsError, *PRICE_ERRORS):
                     LOGGER.warning("OpenAI web search counts could not be read.")
             try:
                 prices = prices_from(charges, counts)
                 priced = self.store.save_prices(prices, now.isoformat(timespec="seconds"))
-            except (ValueError, TypeError, KeyError):
+            except PRICE_ERRORS:
                 self.store.costs_failed("OpenAI returned invalid price data; cached rates kept.")
                 LOGGER.warning("OpenAI returned invalid price data")
                 return
@@ -254,22 +254,29 @@ class Costs:
             except (AppError, RateError) as error:
                 self.store.pricing_failed(provider, str(error))
                 LOGGER.warning("%s prices not refreshed: %s", provider, error)
-            except PRICE_ERRORS:
+            except PRICE_ERRORS as error:
                 self.store.pricing_failed(
                     provider, "Price data could not be read; cached rates kept.")
-                LOGGER.warning("%s prices not refreshed", provider)
+                LOGGER.warning("%s prices not refreshed: %s", provider, type(error).__name__)
 
-    def spoken(self, provider) -> None:
-        """A provider has said a reply. While its price is not known well, what that came to may
-        tell it better."""
-        if self.store.provider_prices()[provider]["metadata"].get("price_status"):
+    def spoken(self, voice) -> None:
+        """A provider has said a reply. While its price is not known, or not well, what that came
+        to may tell it better."""
+        provider = voice.provider
+        if provider in RATE_SOURCES and (
+                self.store.provider_prices()[provider]["metadata"].get("price_status")
+                or self.store.speech_tariff(provider, "tts", voice.model) is None):
             task = asyncio.create_task(self.refresh_provider(provider))
             self.readings.add(task)
             task.add_done_callback(self.readings.discard)
 
     async def run(self) -> None:
         """Refresh the prices hourly; saving an Admin key refreshes them at once."""
+        providers = ("openai", *RATE_SOURCES)
         while True:
-            await asyncio.gather(*(self.refresh_provider(provider) for provider in
-                                   ("openai", *RATE_SOURCES)))
+            errors = await asyncio.gather(*map(self.refresh_provider, providers),
+                                          return_exceptions=True)
+            for provider, error in zip(providers, errors, strict=True):
+                if error:  # Nothing that goes wrong with one may end the reading of them all.
+                    LOGGER.error("%s prices not refreshed", provider, exc_info=error)
             await asyncio.sleep(REFRESH_SECONDS)

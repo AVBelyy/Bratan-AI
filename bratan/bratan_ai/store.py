@@ -273,6 +273,7 @@ class Store:
 
     def clear_speech_key(self, provider: str) -> None:
         self.speech_vaults[provider].clear()
+        self.pricing_failed(provider, "")  # Without a key no reading would clear an old error.
         self._changed(f"{provider}_key")
 
     def maps_key(self) -> str:
@@ -453,21 +454,29 @@ class Store:
                 WHERE created>=? AND provider=? AND model=?
             """, (kind, since, provider, model)).fetchone()[0]
 
-    def reprice(self, provider="openai") -> int:
-        """Price only waiting receipts for this provider, not historic settled charges."""
+    def waiting(self, provider) -> list[sqlite3.Row]:
+        """The provider's receipts that wait for a price."""
         with self.connect() as db:
-            waiting = db.execute("""
+            return db.execute("""
                 SELECT id, model, component, quantities FROM usage
                 WHERE settled=1 AND price_source IS NULL AND quantities IS NOT NULL
                 AND provider=?
             """, (provider,)).fetchall()
-            priced = []
-            for row in waiting:
-                cost, snapshot = self.quote(provider, row["component"] or "*",
-                                            row["model"], json.loads(row["quantities"]))
-                if cost is not None:
-                    source = next(iter(snapshot.values()), {}).get("source", "no_usage")
-                    priced.append((cost, source, json.dumps(snapshot), row["id"]))
+
+    def waiting_models(self, provider) -> set[str]:
+        """The models they are for. Some may no longer be in use."""
+        return {row["model"] for row in self.waiting(provider)}
+
+    def reprice(self, provider="openai") -> int:
+        """Price only waiting receipts for this provider, not historic settled charges."""
+        priced = []
+        for row in self.waiting(provider):
+            cost, snapshot = self.quote(provider, row["component"] or "*",
+                                        row["model"], json.loads(row["quantities"]))
+            if cost is not None:
+                source = next(iter(snapshot.values()), {}).get("source", "no_usage")
+                priced.append((cost, source, json.dumps(snapshot), row["id"]))
+        with self.connect() as db:
             db.executemany("""UPDATE usage SET micro_usd=?, price_source=?, rate_snapshot=?
                 WHERE id=? AND price_source IS NULL""", priced)
         return len(priced)
@@ -761,16 +770,20 @@ class Store:
 
     def settle_external(self, receipt: int, provider: str, model: str, quantity: dict,
                         cost: int | None, *, billing: str, snapshot=None) -> None:
-        """Settle external speech at the snapshot selected when the request was dispatched."""
+        """Settle external speech at the snapshot selected when the request was dispatched, or at
+        a price that has become known since."""
         component = component_for(billing)
-        source = (snapshot or {}).get("source", "legacy_configured") if cost is not None else None
+        rates = {snapshot["kind"]: snapshot} if snapshot else {}
+        if cost is None:
+            cost, rates = self.quote(provider, component, model, quantity)
+        source = next(iter(rates.values()), {}).get("source", "no_usage")
         with self.connect() as db:
             db.execute("""
                 UPDATE usage SET settled=1, model=?, quantities=?, billing=?,
                     micro_usd=COALESCE(?,micro_usd), price_source=?, provider=?, component=?,
                     rate_snapshot=? WHERE id=? AND settled=0
-            """, (model, json.dumps([quantity]), billing, cost, source, provider, component,
-                  json.dumps({snapshot["kind"]: snapshot}) if snapshot else None, receipt))
+            """, (model, json.dumps([quantity]), billing, cost, None if cost is None else source,
+                  provider, component, json.dumps(rates) if rates else None, receipt))
 
     def settle(self, receipt: int, input_tokens: int, output_tokens: int,
                cache_read: int | None = None, cache_write: int | None = None,

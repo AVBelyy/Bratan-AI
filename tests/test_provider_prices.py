@@ -1,4 +1,6 @@
 import asyncio
+import json
+import sqlite3
 from datetime import UTC, datetime
 from itertools import count
 from types import SimpleNamespace
@@ -20,6 +22,7 @@ from bratan_ai.external_costs import (
 )
 from bratan_ai.rates import component_for, price_row
 from bratan_ai.store import Store
+from test_speaker import wait_for
 
 NOW = datetime(2026, 12, 19, tzinfo=UTC)
 
@@ -210,11 +213,11 @@ def mistral_store(directory):
     return store
 
 
-def say(store, characters):
+def say(store, characters, model=VOXTRAL):
     """A reply's receipt, priced if its price is known."""
-    tariff = store.speech_tariff("mistral", "tts", VOXTRAL)
-    receipt = store.reserve(billing="speech-reserved", provider="mistral", model=VOXTRAL)
-    store.settle_external(receipt, "mistral", VOXTRAL, {"characters": characters},
+    tariff = store.speech_tariff("mistral", "tts", model)
+    receipt = store.reserve(billing="speech-reserved", provider="mistral", model=model)
+    store.settle_external(receipt, "mistral", model, {"characters": characters},
                           tariff and round(tariff["micro_usd"] * characters),
                           billing="speech-estimate", snapshot=tariff)
 
@@ -228,11 +231,11 @@ def listing(*prices):
 
 class MistralHome:
     """A home that says replies with Mistral, Mistral's word on what its key has spent, and
-    OpenRouter's on the price: None when it does not answer."""
+    OpenRouter's on the price: None when it does not answer. It may not know some models."""
 
     def __init__(self, directory, cents, *, listed=None, zone="Europe/Paris"):
         self.store, self.cents, self.limit = mistral_store(directory), cents, {}
-        self.listed, self.spending = listed, 200
+        self.listed, self.spending, self.unknown = listed, 200, set()
         home = DemoHome()
         home.clock_context = lambda: {"timezone": zone}
         self.costs = Costs(self.store, home)
@@ -240,15 +243,20 @@ class MistralHome:
     def told(self, url, *, timeout, allow_redirects, headers=None):
         assert timeout and not allow_redirects
         if url.startswith("https://openrouter.ai/"):
-            assert headers is None and url.endswith(
-                f"/mistralai/{self.store.settings()['mistral_tts_model']}/endpoints")
-            status, told = (200, listing(self.listed)) if self.listed else (503, {})
+            model = url.split("/")[-2]
+            assert headers is None and url.endswith(f"/mistralai/{model}/endpoints")
+            assert model in {self.store.settings()["mistral_tts_model"],
+                             *self.store.waiting_models("mistral")} - self.asked
+            self.asked.add(model)
+            status, told = (404, {}) if model in self.unknown else (
+                (200, listing(self.listed)) if self.listed else (503, {}))
         else:
             assert headers == {"Authorization": "Bearer fixture-mistral-" + "b" * 24}
             status, told = self.spending, spending(round(self.cents) / 100, **self.limit)
         return SimpleNamespace(status_code=status, json=lambda: told)
 
     def read(self):
+        self.asked = set()  # Once for each model.
         with patch("bratan_ai.external_costs.requests.get", self.told):
             asyncio.run(self.costs.refresh_provider("mistral"))
         return self.store.provider_prices()["mistral"]
@@ -295,6 +303,7 @@ def test_mistrals_price_is_what_its_key_spent_on_the_characters_it_got(tmp_path)
         assert not home.reply(next(sizes), rate=26)["metadata"]["price_status"]
         assert home.price == known or home.price == pytest.approx(26, rel=.03)
     assert home.price == pytest.approx(26, rel=.01)
+    assert home.read()["metadata"]["check_status"] == "OpenRouter's list price could not be read."
 
 
 @pytest.mark.parametrize(("readings", "prices"), [
@@ -370,6 +379,106 @@ def test_receipts_go_on_waiting_when_a_reading_fails_but_not_with_a_new_key(tmp_
             assert shown["awaited"] and (error or "") in (shown["error"] or "")
     store.replace_speech_key("mistral", "fixture-mistral-" + "c" * 24)
     assert not store.awaits_price("mistral")
+    store.clear_speech_key("mistral")  # Its error goes with it.
+    assert store.provider_prices()["mistral"]["error"] is None
+
+
+def test_replies_of_a_model_that_was_left_get_its_price_once_it_is_known(tmp_path, caplog):
+    home = MistralHome(tmp_path, 50, listed="0.000013", zone="America/Chicago")
+    home.unknown = {"voxtral-4"}
+    home.store.save_settings(mistral_tts_model="voxtral-4")
+    home.read()
+    assert "lists no price of Mistral's for voxtral-4" in caplog.text
+    say(home.store, 1000, "voxtral-4")
+    home.store.save_settings(mistral_tts_model=VOXTRAL)
+    for _ in range(2):
+        shown = home.read()
+        assert home.price == pytest.approx(14.3) and not shown["error"]
+        assert shown["metadata"]["check_status"] == (
+            "Earlier replies wait for a price. "
+            "OpenRouter lists no price of Mistral's for voxtral-4.")
+        assert home.store.waiting_models("mistral") == {"voxtral-4"}
+    home.unknown, home.listed = set(), None  # That matters more.
+    assert "OpenRouter's list price could not" in home.read()["metadata"]["check_status"]
+    home.listed = "0.000013"
+    assert not home.read()["metadata"]["check_status"]
+    assert not home.store.waiting("mistral")
+    [receipt] = home.store.spending_history()["metered_receipts"]
+    assert (receipt[1], receipt[8]) == (14_300, "openrouter")
+
+
+def test_answers_of_a_google_model_that_was_left_get_its_prices_too(tmp_path):
+    store = google_store(tmp_path)
+    for model in ("gemini-4-neon", "gemini-4-argon"):
+        store.settle_usage(store.reserve(billing="google-answer", provider="gemini"), model,
+                           {"input": 100, "output": 10}, provider="gemini")
+    with patch("bratan_ai.external_costs.requests.get", google_price_api({
+            f"Gemini {name} Global Text {kind} - Predictions": {"units": units}
+            for name, units in (("3.8 Flash", "1"), ("4 Neon", "2"), ("5 Xenon", "3"))
+            for kind in ("Input", "Output")})):
+        prices, _ = fetch_gemini(store, NOW)
+    assert {(row["model"], row["kind"], row["micro_usd"]) for row in prices} == {
+        (model, kind, price) for model, price in (("gemini-3.8-flash", 1), ("gemini-4-neon", 2))
+        for kind in ("input", "output")}
+
+
+@pytest.mark.parametrize(("known", "characters", "cost", "source"), [
+    (True, 100, 1300, "openrouter"), (False, 100, 10_000, None), (False, 0, 0, "no_usage")])
+def test_a_reply_that_began_without_a_price_takes_one_known_by_its_end(
+        tmp_path, known, characters, cost, source):
+    store = mistral_store(tmp_path)
+    receipt = store.reserve(billing="speech-reserved", provider="mistral", model=VOXTRAL)
+    if known:
+        store.save_provider_prices("mistral", [price_row(
+            "mistral", "tts", VOXTRAL, "characters", "openrouter", 13, "2026-12-29")])
+    store.settle_external(receipt, "mistral", VOXTRAL, {"characters": characters}, None,
+                          billing="speech-estimate")
+    with store.connect() as db:
+        [(settled, by, rates)] = db.execute(
+            "SELECT micro_usd, price_source, rate_snapshot FROM usage")
+    assert (settled, by) == (cost, source)
+    assert (rates and json.loads(rates)["characters"]["micro_usd"]) == (13 if known else None)
+    assert bool(store.waiting("mistral")) is (source is None)
+
+
+@pytest.mark.parametrize(("provider", "known", "status", "reads"), [
+    ("mistral", True, "", 0), ("mistral", True, "Approximate.", 1), ("mistral", False, "", 1),
+    ("inworld", False, "", 0), ("openai", False, "", 0)])
+def test_a_reply_asks_for_its_price_until_that_is_known_well(
+        tmp_path, provider, known, status, reads):
+    async def scenario():
+        costs = Costs(mistral_store(tmp_path), DemoHome())
+        costs.store.save_provider_prices("mistral", [price_row(
+            "mistral", "tts", VOXTRAL, "characters", "openrouter", 13, "2026-12-29")] * known,
+            "now", metadata={"price_status": status})
+        costs.refresh_provider = AsyncMock()
+        costs.spoken(SimpleNamespace(provider=provider, model=VOXTRAL))
+        await asyncio.gather(*costs.readings)
+        assert costs.refresh_provider.await_count == reads
+
+    asyncio.run(scenario())
+
+
+def test_nothing_that_goes_wrong_with_one_provider_ends_the_hourly_reading(tmp_path, caplog):
+    async def scenario():
+        store = mistral_store(tmp_path)
+        store.replace_speech_key("elevenlabs", "x" * 40)
+        store.replace_speech_key("gemini", "gemini-key-" + "g" * 30)
+        read = Mock(return_value=([], {}))
+        with patch("bratan_ai.costs.REFRESH_SECONDS", 0), patch.dict(
+                RATE_SOURCES, mistral=read, elevenlabs=Mock(side_effect=IndexError),
+                gemini=Mock(side_effect=sqlite3.OperationalError("The disk is full."))):
+            running = asyncio.create_task(Costs(store, DemoHome()).run())
+            await wait_for(lambda: read.call_count > 2)
+            running.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await running
+        assert "elevenlabs prices not refreshed: IndexError" in caplog.text
+        assert "gemini prices not refreshed\nTraceback" in caplog.text
+        assert "OperationalError: The disk is full." in caplog.text
+        assert "could not be read" in store.provider_prices()["elevenlabs"]["error"]
+
+    asyncio.run(scenario())
 
 
 def test_a_price_that_is_read_replaces_only_one_read_for_the_same_use(tmp_path):
@@ -407,10 +516,11 @@ def test_mistrals_list_price_is_known_before_the_first_reply(tmp_path, zone, pri
     assert home.store.usage()["daily"] == pytest.approx(price * 1000)
 
 
-@pytest.mark.parametrize(("body", "price"), [
-    (listing("0.0000143", "0.000013"), 13), (listing(), None), (listing("0"), None)])
-def test_mistrals_list_price_is_that_of_its_general_address(body, price):
-    with patch("bratan_ai.external_costs.requests.get", answers((200, body))):
+@pytest.mark.parametrize(("status", "body", "price"), [
+    (200, listing("0.0000143", "0.000013"), 13), (200, listing(), None), (200, listing("0"), None),
+    (404, {"error": {"message": "Model not found"}}, None)])
+def test_mistrals_list_price_is_that_of_its_general_address(status, body, price):
+    with patch("bratan_ai.external_costs.requests.get", answers((status, body))):
         if price:
             assert listed_price(VOXTRAL) == pytest.approx(price)
         else:
@@ -430,9 +540,15 @@ def test_the_log_says_that_openrouter_does_not_answer_and_its_last_price_counts(
     assert home.price == pytest.approx(13) and home.source == "openrouter"
     [warning] = caplog.records
     assert warning.levelname == "WARNING" and "OpenRouter returned HTTP 503" in warning.message
+    for _ in range(100):  # However long that lasts, the spending only checks it.
+        home.reply(80)
+    assert home.price == pytest.approx(13, abs=1e-9) and home.source == "openrouter"
     home.store.save_settings(mistral_tts_model="voxtral-4")  # It was not the price of this one.
     assert "after about 20 replies" in home.read()["metadata"]["price_status"]
     assert not home.store.rate_rows("mistral", "tts", "voxtral-4")
+    home.store.save_settings(mistral_tts_model=VOXTRAL)  # Its price is still known.
+    assert "the last one counts" in home.read()["metadata"]["check_status"]
+    assert home.price == pytest.approx(13)
 
 
 def test_a_list_price_counts_unchecked_when_the_spending_is_not_told(tmp_path, caplog):
@@ -503,7 +619,8 @@ def test_a_price_waits_for_the_homes_place(tmp_path):
                                    "2026-12-19")], {"plan": "creator"})), None),
     (Mock(side_effect=RateError("ElevenLabs analytics returned HTTP 401.")),
      "ElevenLabs analytics returned HTTP 401."),
-    (Mock(side_effect=ValueError), "Price data could not be read; cached rates kept."),
+    *((Mock(side_effect=error), "Price data could not be read; cached rates kept.")
+      for error in (ValueError, ZeroDivisionError, TimeoutError)),
 ])
 def test_a_refresh_saves_the_prices_or_why_there_are_none(tmp_path, read, error):
     store = Store(tmp_path)

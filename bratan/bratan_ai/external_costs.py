@@ -43,7 +43,8 @@ class RateError(Exception):
     """Sanitized provider price/metadata failure."""
 
 
-PRICE_ERRORS = (RateError, requests.RequestException, ValueError, KeyError, TypeError,
+# Whatever may go wrong with a provider's answer, such as a list that is suddenly empty.
+PRICE_ERRORS = (RateError, OSError, ValueError, LookupError, ArithmeticError, TypeError,
                 AttributeError)
 
 
@@ -132,28 +133,29 @@ def google_prices(key, path, **params):
 
 
 def fetch_gemini(store, now, _timezone=""):
-    """The list prices of the model in use. Google's price API refuses the Gemini key."""
+    """The list prices of the model in use, and of others whose answers still wait for a price.
+    Google's price API refuses the Gemini key."""
     key, model = store.maps_key(), store.settings()["google_answer_model"]
     if not key:
         raise RateError(GOOGLE_PRICE_KEY)
-    entries, page = {}, None
+    entries, page = defaultdict(dict), None
     while page != "":
         listed = google_prices(key, GEMINI_GROUP, pageSize=1000, pageToken=page)
         for entry in listed["skuGroupSkus"]:
-            name = GEMINI_ENTRY.fullmatch(entry["displayName"])
-            if name and name[1].lower().replace(" ", "-") == model:
-                entries[name[2].lower()] = entry["skuId"]
+            if name := GEMINI_ENTRY.fullmatch(entry["displayName"]):
+                entries[name[1].lower().replace(" ", "-")][name[2].lower()] = entry["skuId"]
         page = listed.get("nextPageToken", "")
-    if entries.keys() != {"input", "output"}:
+    if entries[model].keys() != {"input", "output"}:
         raise RateError(f"Google lists no prices for {model}: enter them in Settings → Models.")
     prices = []
-    for kind, sku in entries.items():
-        rate = google_prices(key, f"skus/{sku}/price", currencyCode="USD")["rate"]
-        price = rate["tiers"][0]["listPrice"]
-        usd = int(price.get("units", 0)) + price.get("nanos", 0) / 1e9
-        prices.append(price_row("gemini", "google_answer", model, kind, "price_list",
-                                usd * 1e6 / int(rate["unitInfo"]["unitQuantity"]["value"]),
-                                now.date().isoformat()))
+    for name in {model} | store.waiting_models("gemini"):
+        for kind, sku in entries[name].items():
+            rate = google_prices(key, f"skus/{sku}/price", currencyCode="USD")["rate"]
+            price = rate["tiers"][0]["listPrice"]
+            usd = int(price.get("units", 0)) + price.get("nanos", 0) / 1e9
+            prices.append(price_row("gemini", "google_answer", name, kind, "price_list",
+                                    usd * 1e6 / int(rate["unitInfo"]["unitQuantity"]["value"]),
+                                    now.date().isoformat()))
     return prices, {"observed_models": 1}
 
 
@@ -180,8 +182,9 @@ def listed_price(model) -> float:
     """What OpenRouter says Mistral asks for a character at its general address, in micro-USD."""
     response = requests.get(OPENROUTER + f"mistralai/{model}/endpoints", timeout=TIMEOUT,
                             allow_redirects=False)
-    prices = [float(endpoint["pricing"]["prompt"]) * 1e6
-              for endpoint in json_response(response, "OpenRouter")["data"]["endpoints"]
+    listed = [] if response.status_code == 404 else (
+        json_response(response, "OpenRouter")["data"]["endpoints"])
+    prices = [float(endpoint["pricing"]["prompt"]) * 1e6 for endpoint in listed
               if endpoint["provider_name"] == "Mistral"]
     if not prices or not valid_rate(min(prices)) or not min(prices):
         raise RateError(f"OpenRouter lists no price of Mistral's for {model}.")
@@ -207,19 +210,20 @@ def mistral_spending(store):
 
 def fetch_mistral(store, now, timezone):
     """The price of the model in use: the list price, unless what the key has spent on the
-    characters it was sent disproves it. Without a list price the spending alone tells it."""
+    characters it was sent disproves it. Without a list price the spending alone tells it.
+    Other models whose replies still wait for a price get their list price."""
     model = store.settings()["mistral_tts_model"]
     seen = store.provider_prices()["mistral"]["metadata"]
     known = store.rate_rows("mistral", "tts", model, manual=False)
-    listed, note = dict([seen.get("listed", (model, None))]).get(model), ""
+    regional = MISTRAL_REGIONAL if in_america(timezone) else 1
+    found, note = None, ""
     try:
-        listed = listed_price(model)
+        price = listed_price(model) * regional
     except PRICE_ERRORS as error:
-        note = "OpenRouter's list price could not be read" + ("; the last one counts." if listed
+        price = next((row["micro_usd"] for row in known if row["source"] == "openrouter"), None)
+        note = "OpenRouter's list price could not be read" + ("; the last one counts." if price
                                                              else ".")
         LOGGER.warning("%s %s", note, reason(error))
-    price = listed and listed * (MISTRAL_REGIONAL if in_america(timezone) else 1)
-    found = None
     try:
         key, limit = mistral_spending(store)
         spent = float(limit["used"])
@@ -247,18 +251,23 @@ def fetch_mistral(store, now, timezone):
             found, source = seen["disproved"][2], "key_spending"
             note = f"OpenRouter lists ${price:.2f}, but the key was charged ${found:.2f}."
             LOGGER.warning("Mistral's price per 1M characters: %s", note)
-    prices = [] if found is None else [price_row(
-        "mistral", "tts", model, "characters", source, found, now.date().isoformat())]
+    rates = [] if found is None else [(model, source, found)]
+    for other in store.waiting_models("mistral") - {model}:
+        try:
+            rates.append((other, "openrouter", listed_price(other) * regional))
+        except PRICE_ERRORS as error:
+            note = note or "Earlier replies wait for a price. " + reason(error)
+    prices = [price_row("mistral", "tts", name, "characters", origin, rate, now.date().isoformat())
+              for name, origin, rate in rates]
     rough = not price and seen["error"] > PRICE_ERROR
     status = ("" if not rough else
-              "The price is approximate until about 50 replies." if known or prices else
+              "The price is approximate until about 50 replies." if known or found else
               "The price shows after about 20 replies.")
-    return prices, {**seen, "listed": [model, listed], "price_status": status,
-                    "check_status": note, "observed_models": 1}
+    return prices, {**seen, "price_status": status, "check_status": note, "observed_models": 1}
 
 
 # The external providers whose prices are read, not entered:
 # (store, now, the home's time zone) -> price rows, metadata.
 RATE_SOURCES = {"elevenlabs": fetch_eleven, "gemini": fetch_gemini, "mistral": fetch_mistral}
 REGIONAL = {"mistral"}  # Those whose price depends on where the home is.
-MODEL_IN_USE = {"gemini", "mistral"}  # Those whose prices are read only for the model in use.
+MODEL_IN_USE = {"gemini", "mistral"}  # Those asked only for its prices: a new one needs a reading.

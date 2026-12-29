@@ -843,6 +843,21 @@ test("a provider's card tells when its prices were read and why one is missing",
 });
 
 
+test("a price sync says that it is completed only if the prices were read", async () => {
+  const told = [];
+  let error = null;
+  const context = vm.createContext({
+    configuration: {}, showPrices() {}, showStatus: (_, message) => told.push(message),
+    post: async () => ({ json: async () => ({ providers: { acme: { error } } }) }),
+  });
+  vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);
+  for (error of [null, "Acme returned HTTP 401."]) {
+    await context.syncModelPrices({ dataset: { priceRefresh: "acme" } });
+  }
+  assert.deepEqual(told, ["Price sync completed.", "Acme returned HTTP 401."]);
+});
+
+
 test("a model billed by tokens has a price for each kind, entered or automatic", async () => {
   const sent = [], prices = { input: [0.75, "price_list"], output: [3.75, "price_list"] };
   const costs = () => ({ providers: { acme: { prices: Object.entries(prices).reverse().map(([kind, [micro_usd, source]]) =>

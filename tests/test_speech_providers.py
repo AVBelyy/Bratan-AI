@@ -612,8 +612,8 @@ def greeting(event):
     return socket
 
 
-def http_error(status):
-    return InvalidStatus(Response(status, "Refused", Headers()))
+def http_error(status, body=b""):
+    return InvalidStatus(Response(status, "Refused", Headers(), body))
 
 
 def test_provider_health_pauses_a_provider_until_it_expires_or_is_cleared():

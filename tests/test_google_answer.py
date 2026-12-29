@@ -875,6 +875,8 @@ def test_a_key_that_works_is_saved_and_its_prices_are_read_at_once(tmp_path, goo
         assert runtime.store.speech_key("gemini") == KEY
         assert google.requests[-1].url.endswith(f"/{MODEL}:countTokens")
         assert len(runtime.store.rate_rows("gemini", "google_answer", MODEL)) == 2
+        maps = {"key": "maps-key-" + "m" * 30}  # The key that reads them.
+        assert (await http.post("/api/maps-key", maps))[0] == 200 and read.call_count == 2
 
     with_settings(tmp_path, test)
 

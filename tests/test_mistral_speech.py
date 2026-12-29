@@ -375,7 +375,13 @@ def closing(reason):
 
 REFUSALS = [
     (lambda: connected(closing("Voice 'x' not found.")), "session", "Voice 'x' not found."),
-    (lambda: refusing(http_error(402)), "http_402", "Mistral refused the connection (HTTP 402)."),
+    *((lambda status=status, body=body: refusing(http_error(status, body)), f"http_{status}",
+       f"Mistral refused the connection (HTTP {status}). {told}") for status, body, told in (
+        (401, b'{"detail": "Invalid API Key"}', "Invalid API Key"),
+        (402, b'{"message": "The key has reached its limit.", "code": 2313}',
+         "The key has reached its limit."),
+        (402, b"<html>", "A spending limit is reached, or no credits are left."),
+        (403, b"", "Check the model ID and what the key may use."))),
     (lambda: connected(mistral(settings=[{"type": "error", "error": {"message": "No."}}])),
      None, "No."),
 ]
@@ -386,7 +392,8 @@ REFUSALS = [
     (lambda: connected(closing("Internal server error")), None, "Internal server error"),
     (lambda: connected(closing(None)), None, "no close frame"),
     (lambda: refusing(http_error(503)), None, "503"),
-], ids=["voice", "credits", "settings", "its own failure", "dropped", "down"])
+], ids=["voice", "key", "limit", "credits", "model", "settings", "its own failure", "dropped",
+        "down"])
 def test_mistral_refusals_at_open_pause_mistral(tmp_path, connect, code, message):
     async def scenario():
         health = ProviderHealth()
@@ -431,7 +438,7 @@ def test_a_mistral_session_ends_its_pause(tmp_path):
 
 @pytest.mark.parametrize(("connect", "reason"), [
     (lambda: connected(mistral()), None), *((connect, message) for connect, _, message in REFUSALS),
-], ids=["accepted", "voice", "credits", "settings"])
+], ids=["accepted", "voice", "key", "limit", "credits", "model", "settings"])
 def test_check_mistral_opens_a_session_without_text(tmp_path, connect, reason):
     async def scenario():
         with patch("bratan_ai.speech_providers.connect", connect()):

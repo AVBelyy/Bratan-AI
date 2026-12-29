@@ -168,6 +168,16 @@ def provider_message(value) -> str:
     return " ".join(value.split())[:300] if isinstance(value, str) else ""
 
 
+def refusal_reason(body) -> str:
+    """What a provider's HTTP refusal says in words, such as which spending limit is reached and
+    when it resets."""
+    try:
+        told = json.loads(body or b"{}")
+        return provider_message(told.get("message") or told.get("detail"))
+    except (ValueError, AttributeError):
+        return ""
+
+
 def eleven_url(model, languages) -> str:
     """A transcription stream. For a home that set its languages, each transcript comes again
     with the language it was heard in."""
@@ -545,7 +555,9 @@ class InworldSpeech:
     """Bidirectional TTS using one context per reply and flushes at sentence boundaries."""
 
     provider, strategy_name = "inworld", "manual"
-    refusals = (400, 401, 403)  # The HTTP statuses that a wrong key or setting gets every time.
+    # The HTTP statuses that a wrong key or setting gets every time, with advice for those that
+    # may come without words.
+    refusals = dict.fromkeys((400, 401, 403), "")
 
     def __init__(self, store, key, mark=None, *, model, voice, max_seconds,
                  tariff=None, snapshot=None, health=None, connect_timeout=INWORLD_CONNECT_TIMEOUT):
@@ -625,8 +637,9 @@ class InworldSpeech:
                 except InvalidStatus as error:
                     status = error.response.status_code
                     if status in self.refusals:
-                        self.refuse(f"http_{status}",
-                                    f"{self.label} refused the connection (HTTP {status}).", 502)
+                        advice = refusal_reason(error.response.body) or self.refusals[status]
+                        self.refuse(f"http_{status}", f"{self.label} refused the connection "
+                                    f"(HTTP {status}). {advice}".rstrip(), 502)
                     raise
                 await self.create(stages)
             self.note("tts_context_created", context_id=self.id, strategy=self.strategy_name,
@@ -956,7 +969,9 @@ class MistralSpeech(InworldNativeSpeech):
     Closing the connection gives up what is not said yet."""
 
     provider, strategy_name, patience = "mistral", "responsive", MISTRAL_PATIENCE
-    refusals = (400, 401, 402, 403)  # 402: no credits left. 403: an unknown model.
+    refusals = {400: "", 401: "Check the API key.",
+                402: "A spending limit is reached, or no credits are left.",
+                403: "Check the model ID and what the key may use."}
 
     def __init__(self, *args, host, expressiveness, language, **kwargs):
         super().__init__(*args, **kwargs)
