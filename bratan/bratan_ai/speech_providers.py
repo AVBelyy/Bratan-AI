@@ -83,6 +83,10 @@ TTS_OPEN_CEILING = 30
 # Mistral keeps finished sentences until about a hundred characters have come. A writer silent for
 # this long after one, such as for a tool, has it said now.
 MISTRAL_PATIENCE = 0.15
+# Mistral's Dmitri is 5 dB quieter than Inworld's Timofey (46 phrases, Dec 29), and Mistral has no
+# setting for it. Peaks above the knee, a share of full scale, are rounded: 5 dB would clip them.
+MISTRAL_GAIN = 10 ** (5 / 20)
+MISTRAL_KNEE = 0.7
 # How long a connection opened ahead of its reply may take to show that it still works.
 MISTRAL_PONG_TIMEOUT = 1
 # Errors that recur on every request until the key, the account or the settings change.
@@ -99,6 +103,17 @@ SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException
 
 def ms(start):
     return round((monotonic() - start) * 1000)
+
+
+def louder(audio: bytes) -> bytes:
+    """Mistral's 16-bit samples as loud as Inworld's, none of them clipped."""
+    import numpy as np  # Here, as in wake_check, which has it loaded when Bratan starts.
+
+    level = np.frombuffer(audio, "<i2") * (MISTRAL_GAIN / 32768)
+    size, room = np.abs(level), 1 - MISTRAL_KNEE
+    rounded = MISTRAL_KNEE + room * np.tanh((size - MISTRAL_KNEE) / room)
+    level = np.where(size > MISTRAL_KNEE, np.copysign(rounded, level), level)
+    return np.rint(level * 32768).astype("<i2").tobytes()
 
 
 def known_locales(languages):
@@ -1071,7 +1086,7 @@ class MistralSpeech(InworldNativeSpeech):
                     if not self.total:
                         self.note("tts_first_audio", ms=ms(self.started))
                     self.total += len(audio)
-                    await emit(audio)
+                    await emit(louder(audio))
             elif event.get("type") == "speech.audio.done":
                 self.due -= 1
                 self.segments += 1

@@ -19,6 +19,7 @@ from bratan_ai.speech_providers import (
     ADAPTERS,
     ProviderHealth,
     can_fallback,
+    louder,
     mistral_speech,
     speech_route,
 )
@@ -32,6 +33,7 @@ from websockets.exceptions import ConnectionClosedError, WebSocketException
 from websockets.frames import Close
 
 PCM = bytes(range(240))
+LOUD = louder(PCM)
 WAV = (b"RIFF\xff\xff\xff\xffWAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 24_000, 48_000, 2, 16)
        + b"data\xff\xff\xff\xff" + PCM)
 DONE = {"type": "speech.audio.done"}
@@ -145,7 +147,7 @@ def test_mistral_gets_a_reply_as_it_is_written(tmp_path):
             "voice": "voice_3156", "expressiveness": 3, "response_format": "wav",
             "streaming_mode": "responsive"}  # The words tell the language.
         assert texts(socket) == [["Свет ", "в спальне ", "выключен."]]
-        assert socket.sent[-1] == {"type": "input_text.end"} and sound(output) == PCM
+        assert socket.sent[-1] == {"type": "input_text.end"} and sound(output) == LOUD
         assert store.usage()["unsettled"] == 0
         assert store.usage()["daily"] == ceil(24 * 14.3)  # It does not report the characters.
         assert "speech_estimated" in store.spending_history()["daily_breakdown"]
@@ -179,9 +181,21 @@ def test_mistral_is_told_a_language_only_for_a_reply_without_a_word(
         assert len(told) == (2 if language else 1)
         assert all(session["voice"] == "voice_3156" for session in told)
         assert "".join("".join(generation) for generation in texts(socket)) == given
-        assert sound(output) == PCM
+        assert sound(output) == LOUD
 
     asyncio.run(scenario())
+
+
+def test_mistral_is_louder_without_clipping():
+    quiet = [0, 1, -1, 100, -100, 12_000, -12_000]
+    loud = [15_000, 20_000, 26_000, 32_767]
+    samples = [*quiet, *loud, *(-sample for sample in loud), -32_768]
+    said = struct.unpack(f"<{len(samples)}h", louder(struct.pack(f"<{len(samples)}h", *samples)))
+    assert said[:7] == (0, 2, -2, 178, -178, 21_339, -21_339)  # 5 dB more.
+    peaks = said[7:11]
+    assert list(peaks) == sorted(set(peaks)) and 26_000 < peaks[0] < peaks[-1] < 32_767
+    assert said[11:15] == tuple(-peak for peak in peaks) and said[15] >= -32_767
+    assert louder(b"") == b""
 
 
 @pytest.mark.parametrize("size", [1, 7, 43, 45, 1000])
@@ -195,7 +209,7 @@ def test_mistral_sound_is_whole_however_it_is_cut(tmp_path, size):
             await speech.speak("Готово.", output)
             await speech.finish()
             await speech.close()
-        assert sound(output) == PCM
+        assert sound(output) == LOUD
         assert not any(len(call.args[0]) % 2 for call in output.await_args_list)
 
     asyncio.run(scenario())
@@ -219,7 +233,7 @@ def test_mistral_does_not_get_what_it_misreads(tmp_path, parts, given):
                 await speech.speak(part, output)
             await speech.finish()
             await speech.close()
-        assert texts(socket) == [given] and sound(output) == PCM
+        assert texts(socket) == [given] and sound(output) == LOUD
 
     asyncio.run(scenario())
 
@@ -254,7 +268,7 @@ def test_mistral_says_a_sentence_after_which_the_writer_pauses(tmp_path, start, 
             await speech.finish()
             await speech.close()
         assert texts(socket) == given
-        assert sound(output) == PCM * len([generation for generation in given if generation])
+        assert sound(output) == LOUD * len([generation for generation in given if generation])
 
     asyncio.run(scenario())
 
@@ -271,7 +285,7 @@ def test_a_reply_ends_with_the_last_of_its_mistral_generations(tmp_path):
             await speech.speak("Окна закрыты.", output)
             await speech.finish()
             await speech.close()
-        assert sound(output) == PCM * 2
+        assert sound(output) == LOUD * 2
 
     asyncio.run(scenario())
 
@@ -463,7 +477,7 @@ def test_mistral_says_replies_and_reminders_of_a_home_that_chose_it(tmp_path):
         socket, output = mistral(), AsyncMock()
         with patch("bratan_ai.speech_providers.connect", connected(socket)):
             await voice.say(text, output)
-        assert texts(socket) == [[text]] and sound(output) == PCM and socket.closed
+        assert texts(socket) == [[text]] and sound(output) == LOUD and socket.closed
         stream = voice.stream(Mock())
         assert stream.health is app.speech_health
         assert stream.connect_timeout > voice.open_limit  # A call opens it before the text.
@@ -498,7 +512,7 @@ async def reply(voice, mark=None):
     await speech.speak("Готово.", output)
     await speech.finish()
     await speech.close()
-    assert sound(output) == PCM and socket.closed
+    assert sound(output) == LOUD and socket.closed
     return socket
 
 
@@ -643,7 +657,7 @@ def test_a_whole_call_says_its_reply_on_a_connection_opened_before_the_request(t
             [spoken] = [row for row in runtime.store.spending_history()["metered_receipts"]
                         if row[6] == "mistral"]
             assert spoken[1] == ceil(len(DEMO_REPLY) * 14.3) and spoken[8] == "key_spending"
-        assert b"".join(speaker.audio) == PCM
+        assert b"".join(speaker.audio) == LOUD
         assert "".join(texts(sockets[0])[0]) == DEMO_REPLY
         assert len(sockets) == 2 and all(socket.closed for socket in sockets)
 
