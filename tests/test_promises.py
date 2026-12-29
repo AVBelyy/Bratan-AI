@@ -584,6 +584,22 @@ def test_a_reminder_can_look_through_a_camera(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("step", [tell, ask])
+@pytest.mark.parametrize(("icon", "kept"), [
+    ("mdi:cat", "mdi:cat"),
+    ("cat", None),  # The push has Bratan's own icon then, as for a reminder.
+    (None, None),
+])
+def test_a_push_of_a_promise_has_the_icon_that_was_asked_for(tmp_path, step, icon, kept):
+    async def scenario():
+        app = books(tmp_path, home())
+        made = await agent(app).run("create_promise", promise(step(icon=icon), at=after(5)))
+        [later] = json.loads(app.promises.get(made["promise"]["id"])["plan"])["do"]
+        assert later["arguments"]["to"]["icon"] == kept
+
+    asyncio.run(scenario())
+
+
 def test_a_tool_that_is_off_cannot_be_promised(tmp_path):
     async def scenario():
         app = books(tmp_path, home())

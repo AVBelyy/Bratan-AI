@@ -57,7 +57,9 @@ def step(tool: str, description: str, arguments: dict) -> dict:
 
 RECIPIENT = {"person": {**NULL_STRING, "description": "Null for the requester, else the household "
                         "member's name."},
-             "delivery": enum(*DELIVERIES), "room": NULL_STRING}
+             "delivery": enum(*DELIVERIES), "room": NULL_STRING,
+             "icon": {**NULL_STRING, "description": "An MDI icon for the push, such as mdi:cart, "
+                      "or null."}}
 PROMISE_TOOLS = (
     Tool(
         function(

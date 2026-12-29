@@ -83,12 +83,13 @@ def switch(*entity_ids, action="turn_on", value=None) -> dict:
 
 def tell(text="Dinner is ready", **fields) -> dict:
     return {"tool": "tell", "arguments": {"text": text, "person": None, "delivery": "push",
-                                          "room": None, "urgency": "normal", **fields}}
+                                          "room": None, "icon": None, "urgency": "normal",
+                                          **fields}}
 
 
 def ask(request="What is the weather?", **fields) -> dict:
     return {"tool": "ask", "arguments": {"request": request, "person": None, "delivery": "push",
-                                         "room": None, **fields}}
+                                         "room": None, "icon": None, **fields}}
 
 
 def promise(*steps, **fields) -> dict:
