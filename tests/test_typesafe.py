@@ -185,9 +185,12 @@ def test_it_waits_as_long_as_typesafe_says(jev, side, clock):
 @pytest.mark.parametrize(("status", "body", "words"), [
     (401, {}, "TypeSafe rejected the API key."),
     (403, {}, "TypeSafe does not let this key use Jev."),
-    (400, {"error": {"message": "Unknown\n model."}},
-     "TypeSafe answered jev-1.16.0 with HTTP 400. Unknown model."),
-    (422, {"error": "No state."}, "TypeSafe answered jev-1.16.0 with HTTP 422. No state."),
+    (400, {"detail": {"error_type": "api_usage_error", "message": "Unknown\n model: jev-9"}},
+     "TypeSafe answered jev-1.16.0 with HTTP 400. Unknown model: jev-9"),
+    (400, {"detail": "Not JSON."}, "TypeSafe answered jev-1.16.0 with HTTP 400. Not JSON."),
+    (422, {"detail": [{"type": "missing", "loc": ["body", "state"], "msg": "Field required"}]},
+     "TypeSafe answered jev-1.16.0 with HTTP 422. Field required"),
+    (422, {"detail": []}, "TypeSafe answered jev-1.16.0 with HTTP 422."),
     (413, None, "TypeSafe answered jev-1.16.0 with HTTP 413.")])
 def test_what_every_request_would_meet_is_shown_in_settings(jev, side, status, body, words):
     side.replies = [reply(status, body)]
@@ -316,7 +319,7 @@ def test_it_is_chosen_only_with_a_key(tmp_path, side):
 def test_a_choice_that_typesafe_refuses_is_not_saved(tmp_path, side, change):
     async def test(http, runtime, prices):
         before = runtime.store.settings()
-        side.replies = [reply(400, {"error": {"message": "Unknown model."}})]
+        side.replies = [reply(400, {"detail": {"message": "Unknown model."}})]
         status, body = await http.post("/api/settings", change)
         assert status == 502 and "HTTP 400. Unknown model." in shown(body)["error"]
         assert runtime.store.settings() == before

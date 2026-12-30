@@ -34,8 +34,9 @@ def refusal(status: int, model: str, body) -> str:
              429: "TypeSafe reached a rate or spending limit.", 529: "TypeSafe is overloaded."}
     if status in known:
         return known[status]
-    error = body.get("error") if isinstance(body, dict) else None
-    told = error.get("message") if isinstance(error, dict) else error
+    told = body.get("detail") if isinstance(body, dict) else None
+    told = told[0] if told and isinstance(told, list) else told  # One for each field it refuses.
+    told = told.get("message", told.get("msg")) if isinstance(told, dict) else told
     return f"TypeSafe answered {model} with HTTP {status}." + (
         f" {' '.join(told.split())[:200]}" if isinstance(told, str) else "")
 
