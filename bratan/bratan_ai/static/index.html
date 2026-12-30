@@ -29,6 +29,7 @@
       <button type="button" data-view="chat" aria-current="page">Chat</button>
       <button type="button" data-view="home">Devices</button>
       <button type="button" data-view="reminders">Reminders</button>
+      <button type="button" data-view="knowledge">Memories</button>
       <button type="button" data-view="spending">Usage</button>
       <button type="button" data-view="settings">Settings</button>
     </nav>
@@ -233,6 +234,26 @@
       </section>
     </section>
 
+    <section id="knowledge" aria-labelledby="memories-title" hidden>
+      <h2 class="page-title" id="memories-title">Memories</h2>
+      <div class="panel settings-panel">
+        <div class="heading-row">
+          <p class="muted">Shared across chat and voice.</p>
+          <button type="button" id="memory-add" class="primary">Add memory</button>
+        </div>
+        <form id="memory-form" hidden>
+          <label for="memory-text">Memory</label>
+          <textarea id="memory-text" maxlength="2000" rows="3" required></textarea>
+          <div class="button-row">
+            <button type="submit" class="primary">Save memory</button>
+            <button type="button" id="memory-cancel">Cancel</button>
+          </div>
+        </form>
+        <p id="knowledge-status" class="status" role="status"></p>
+        <div id="memory-list"></div>
+      </div>
+    </section>
+
     <section id="spending" aria-labelledby="spending-title" data-chart-library="static/vendor/echarts-6.1.0.min.js" hidden>
       <h2 class="page-title" id="spending-title">Usage</h2>
       <div class="heading-row usage-group"><label for="usage-group">Group by</label><select id="usage-group"><option value="model">Model</option><option value="provider">Provider</option><option value="component">Component</option></select></div>
@@ -267,7 +288,6 @@
         <button type="button" data-settings-view="voice-settings" aria-current="page">Voice</button>
         <button type="button" data-settings-view="models">Models</button>
         <button type="button" data-settings-view="secrets">Providers</button>
-        <button type="button" data-settings-view="knowledge">Memories</button>
         <button type="button" data-settings-view="location-settings">Location and units</button>
         <button type="button" data-settings-view="advanced-settings">Prompt and tools</button>
       </nav>
@@ -301,22 +321,6 @@
           <label class="setting-row"><span>Keep wake word clips <small>For checking wake word detection: about two seconds of audio up to each wake word, from every speaker that heard it, and how the call went. Kept for the app’s wake_clip_ttl option. <a href="api/wake-clips" download id="wake-clips-link">Download clips</a></small></span><input id="save-wake-clips" type="checkbox"></label>
           <div class="button-row"><button type="submit" class="primary" disabled>Save voice settings</button><p id="voice-status" class="status" role="status"></p></div>
         </form>
-      </section>
-      <section class="panel settings-panel" id="knowledge" aria-labelledby="memories-title" hidden>
-        <div class="heading-row">
-          <div><h3 id="memories-title">Memories</h3><p class="muted">Shared across chat and voice.</p></div>
-          <button type="button" id="memory-add" class="primary">Add memory</button>
-        </div>
-        <form id="memory-form" hidden>
-          <label for="memory-text">Memory</label>
-          <textarea id="memory-text" maxlength="2000" rows="3" required></textarea>
-          <div class="button-row">
-            <button type="submit" class="primary">Save memory</button>
-            <button type="button" id="memory-cancel">Cancel</button>
-          </div>
-        </form>
-        <p id="knowledge-status" class="status" role="status"></p>
-        <div id="memory-list"></div>
       </section>
       <section class="settings-panel" id="models" aria-label="Models" hidden>
         <form id="model-form">

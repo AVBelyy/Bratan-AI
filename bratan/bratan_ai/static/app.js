@@ -481,6 +481,7 @@ let settingsView = "voice-settings";
 const dashboardRoutes = new Map([
   ["chat", ["chat"]],
   ["reminders", ["reminders"]],
+  ["memories", ["knowledge"]],
   ["usage", ["spending"]],
   ["devices/inventory", ["home", "inventory"]],
   ["devices/speakers", ["home", "speakers"]],
@@ -490,7 +491,7 @@ const dashboardRoutes = new Map([
   ["settings/providers", ["settings", "secrets"]],
   ["settings/openai", ["settings", "secrets"]],
   ["settings/secrets", ["settings", "secrets"]],
-  ["settings/memories", ["settings", "knowledge"]],
+  ["settings/memories", ["knowledge"]],  // Its address before it became a page.
   ["settings/location", ["settings", "location-settings"]],
   ["settings/prompt-and-tools", ["settings", "advanced-settings"]],
 ]);
@@ -595,7 +596,6 @@ function showSettings(id) {
   settingsView = id;
   showPanel("data-settings-view", id);
   if (id !== "secrets") closeKeyForm();
-  if (id === "knowledge") return loadKnowledge().catch((error) => showStatus("knowledge", error.message));
   if (id === "advanced-settings" && el("tool-schemas").open) {
     loadKnowledge().catch((error) => showStatus("tools", error.message));
   }
@@ -614,6 +614,7 @@ function showView(id, panel) {
   if (id === "settings") return showSettings(panel);
   if (id === "spending") return loadUsage().catch((error) => showStatus("spending", error.message));
   if (id === "reminders") return loadReminders().catch((error) => showStatus("reminders", error.message));
+  if (id === "knowledge") return loadKnowledge().catch((error) => showStatus("knowledge", error.message));
   return openChatRoute(panel);
 }
 

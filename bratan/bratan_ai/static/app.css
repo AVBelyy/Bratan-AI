@@ -385,7 +385,7 @@ dialog::backdrop { background: #0008; }
   .shell { width: calc(100% - 20px); }
   .header { margin-bottom: .6rem; }
   .header > nav { justify-content: space-between; gap: 0; }
-  .header > nav button { min-height: 44px; padding-inline: .32rem; font-size: .92rem; }
+  .header > nav button { min-height: 44px; padding-inline: .2rem; font-size: clamp(.78rem, 3.5vw, .92rem); }
   /* The conversation takes what the header leaves, so the message field stays on the screen. */
   body:has(> main > #chat:not([hidden])) { display: flex; flex-direction: column; height: 100dvh; min-height: 28rem; }
   body:has(> main > #chat:not([hidden])) > main { flex: 1; min-height: 0; }

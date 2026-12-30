@@ -82,7 +82,7 @@ follow-ups can build on them. Hold the trash icon for a second to move a chat to
 you can restore it until it expires.
 
 Memories hold nicknames, preferences and routines, shared by Chat and voice. Ask Bratan to
-remember something, or edit memories in **Settings → Memories**. **Settings → Prompt and tools**
+remember something, or edit them on the **Memories** page. **Settings → Prompt and tools**
 edits the system prompt and turns tools on or off.
 
 ## Web search

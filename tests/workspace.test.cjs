@@ -624,6 +624,9 @@ test("web search location shows the fields of the chosen source and saves them",
     { filename: "app.js" });
   Object.assign(context, { renderModelSettings() {}, renderProviderPrices() {}, updateModelCards() {} });
   await vm.runInContext("loadSettings()", context);
+  // Memories are a page of their own, also at their old address in Settings.
+  assert.equal(vm.runInContext('JSON.stringify([dashboardRoutes.get("memories"), dashboardRoutes.get("settings/memories")])',
+    context), '[["knowledge"],["knowledge"]]');
   // The location has its own Settings tab.
   assert.equal(vm.runInContext('JSON.stringify(dashboardRoutes.get("settings/location"))', context),
     '["settings","location-settings"]');
