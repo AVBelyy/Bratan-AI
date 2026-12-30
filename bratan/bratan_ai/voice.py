@@ -24,9 +24,6 @@ from .provider import DebugFrame
 from .store import SPENDING, SpendingTab
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
-SPOKEN_REPLY = {
-    "role": "developer", "content": "Delivery channel: voice. Write simple spoken prose.",
-}
 # An unsaved call keeps its recent exchanges in memory, up to this many bytes of text.
 HISTORY_BYTES = 24_000
 
@@ -218,7 +215,7 @@ class VoiceConversation:
                         aclosing(reply(
                             self.app.provider,
                             turn.tools,
-                            [SPOKEN_REPLY, *self.notes, *turn.messages],
+                            [*self.notes, *turn.messages],
                             debug=self.debug or turn.saved,
                             pause=pause,
                         )) as answer):

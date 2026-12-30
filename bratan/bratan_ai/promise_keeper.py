@@ -670,7 +670,8 @@ class PromiseKeeper:
     async def ask(self, arguments: dict, promise: dict, moment: datetime) -> list[dict]:
         """Answer a request as if it had come now, and deliver the answer."""
         async for _ in self.attempts(promise, self.ASK_TRIES):
-            tools = self.tools(promise, request_text=arguments["request"])
+            tools = self.tools(promise, request_text=arguments["request"],
+                               read_aloud=bool(arguments["to"]["speaker"]))
             try:
                 answer = speech_text(await self.answer(tools, promise, arguments)).strip()
             except (AppError, TimeoutError) as error:

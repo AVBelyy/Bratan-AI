@@ -1552,7 +1552,9 @@ def test_an_answer_on_a_speaker_or_none_at_all(world):
                 await w.promise(ask(room="Kitchen"), at=after(1))
                 await w.later(61)
             assert w.said == [("Snow.", "assist_satellite.kitchen_speaker")]
-        assert "for a home speaker to say" in str(model.requests[0][0])
+        note, told = model.requests[0][0][-2:]
+        assert note["content"].endswith("for a home speaker to say.")
+        assert told["content"] == prompts.READ_ALOUD  # The same voice as in a call reads it.
         assert model.payers == [None] * 3  # They were not promised in a conversation.
         with w.app.store.connect() as db:
             assert db.execute("SELECT spoken FROM reminder").fetchone()[0] == "Snow."
