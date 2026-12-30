@@ -18,6 +18,7 @@ from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.prompts import READ_ALOUD
 from bratan_ai.provider import ModelResult
 from bratan_ai.speech import Notice, Transcript
+from bratan_ai.voice import SPOKEN_REPLY
 from bratan_ai.voice_session import MAX_REQUEST_BLOCKS, MIC_BLOCK, TurnDetector, VoiceSession
 from bratan_ai.web import create_app
 from starlette.websockets import WebSocketState
@@ -867,6 +868,7 @@ def test_the_agent_is_told_how_to_speak_and_which_home_language_it_heard(tmp_pat
 
         async def stream(self, items, *args, **kwargs):
             asked = next(i for i, item in enumerate(items) if item.get("content") == text)
+            self.before = items[:asked]
             self.rounds.append([item["content"] for item in items[asked + 1:]
                                 if item.get("role") == "developer"])
             if len(self.rounds) == 1:
@@ -914,6 +916,7 @@ def test_the_agent_is_told_how_to_speak_and_which_home_language_it_heard(tmp_pat
                     await call
         assert "include_language_detection=true" in connect.await_args.args[0]
         assert spoken == ["Noon."] and model.rounds == [[READ_ALOUD + told]] * 2
+        assert SPOKEN_REPLY in model.before  # After the words it sent reminders to a speaker.
 
     asyncio.run(scenario())
 

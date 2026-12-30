@@ -24,6 +24,11 @@ from .provider import DebugFrame
 from .store import SPENDING, SpendingTab
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
+# It stays before the conversation. After the user's words, beside prompts.READ_ALOUD, it made the
+# model choose a speaker as the delivery of a reminder (3 of 5 times, December 30).
+SPOKEN_REPLY = {
+    "role": "developer", "content": "Delivery channel: voice. Write simple spoken prose.",
+}
 # An unsaved call keeps its recent exchanges in memory, up to this many bytes of text.
 HISTORY_BYTES = 24_000
 
@@ -215,7 +220,7 @@ class VoiceConversation:
                         aclosing(reply(
                             self.app.provider,
                             turn.tools,
-                            [*self.notes, *turn.messages],
+                            [SPOKEN_REPLY, *self.notes, *turn.messages],
                             debug=self.debug or turn.saved,
                             pause=pause,
                         )) as answer):
