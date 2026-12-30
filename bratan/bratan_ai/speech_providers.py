@@ -544,7 +544,7 @@ def refused_key(error: ConnectionClosedOK) -> bool:
 
 
 def inworld_voices(key) -> list[dict]:
-    """The voices this Inworld key may use, for the voice field's suggestions."""
+    """The voices this Inworld key may use, for the voice field."""
     try:
         response = requests.get(INWORLD_VOICES, headers={"Authorization": "Basic " + key},
                                 timeout=(4, 8))
@@ -1160,21 +1160,21 @@ def mistral_speech(store, key, settings, mark=None, *, host=MISTRAL_HOST,
         **{"connect_timeout": MISTRAL_CONNECT_TIMEOUT, **options})
 
 
-def mistral_voices(key) -> list[dict]:
-    """The voices this Mistral key may use, for the voice field's suggestions."""
-    voices = []
+def mistral_voices(key, host) -> list[dict]:
+    """The voices this Mistral key may use, for the voice field, from the address that says the
+    replies: another has the same slugs, but other ids (measured Dec 29)."""
+    voices, page = [], {"page_size": 100}  # The most it takes.
     try:
-        for offset in range(0, 1000, 100):  # A page has at most 100.
-            response = requests.get(
-                f"https://{MISTRAL_HOST}/v1/audio/voices",
-                params={"limit": 100, "offset": offset},
-                headers={"Authorization": "Bearer " + key}, timeout=(4, 8))
+        for _ in range(10):
+            response = requests.get(f"https://{host}/v2/audio/voices", params=page,
+                                    headers={"Authorization": "Bearer " + key}, timeout=(4, 8))
             response.raise_for_status()
-            page = response.json()["items"]
+            listed = response.json()
             voices += [{"id": voice.get("slug") or voice["id"], "name": voice["name"],
-                        "languages": voice.get("languages") or []} for voice in page]
-            if len(page) < 100:
+                        "languages": voice.get("languages") or []} for voice in listed["data"]]
+            if not listed.get("next_page_token"):
                 break
+            page = {**page, "page_token": listed["next_page_token"]}
     except (requests.RequestException, ValueError, KeyError, TypeError) as error:
         raise AppError("Mistral's voices could not be loaded.", 502) from error
     return voices
@@ -1337,9 +1337,8 @@ class InworldVoice(ExternalProvider):
     async def check(self) -> str | None:
         return await check_inworld(self.key, self.model, self.voice)
 
-    @staticmethod
-    def voices(key) -> list[dict]:
-        return inworld_voices(key)
+    def voices(self) -> list[dict]:
+        return inworld_voices(self.key)
 
 
 class MistralVoice(ExternalProvider):
@@ -1354,9 +1353,9 @@ class MistralVoice(ExternalProvider):
     def __init__(self, app, settings):
         super().__init__(app, settings, "tts")
         american = in_america(app.home.clock_context()["timezone"])
+        self.host = MISTRAL_US_HOST if american else MISTRAL_HOST
         self.speech = partial(mistral_speech, self.store, self.key, settings, snapshot=self.price,
-                              max_seconds=app.options.reply_speech_seconds,
-                              host=MISTRAL_US_HOST if american else MISTRAL_HOST)
+                              max_seconds=app.options.reply_speech_seconds, host=self.host)
         self.mark = self.next = None  # The call's log, and the speech of its next reply.
 
     def prepare(self, mark):
@@ -1403,7 +1402,8 @@ class MistralVoice(ExternalProvider):
         finally:
             await speech.close()
 
-    voices = staticmethod(mistral_voices)
+    def voices(self) -> list[dict]:
+        return mistral_voices(self.key, self.host)
 
 
 ADAPTERS = {

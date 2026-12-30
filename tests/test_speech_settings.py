@@ -246,19 +246,22 @@ def test_a_provider_and_its_fallback_change_places_without_a_check(tmp_path):
     scenario(tmp_path, test)
 
 
-def test_inworld_voices_are_suggested_for_the_saved_key(tmp_path):
-    voices = [{"id": "Timofey", "name": "Timofey", "languages": ["ru"]},
-              {"id": "custom__1", "name": "My voice", "languages": []}]
+def test_voices_are_listed_by_name_with_the_homes_languages_first(tmp_path):
+    voices = [{"id": code, "name": name, "languages": languages} for code, name, languages in (
+        ("v1", "Zoe", ["en_us"]), ("v2", "Anna", ["de"]), ("v3", "hugo", ["en_GB"]),
+        ("v4", "My voice", []), ("v5", "Timofey", ["ru"]), ("v6", "Lena", ["de", "ru"]))]
 
     async def test(http, runtime):
+        runtime.store.save_settings(languages="ru,en-US")
         with patch("bratan_ai.speech_providers.inworld_voices", return_value=voices) as listed:
             status, body = await http.get("/api/speech-voices/inworld")
             assert status == 200
-            assert json.loads(body)["values"] == [
-                {"id": "Timofey", "label": "Timofey · ru"},
-                {"id": "custom__1", "label": "My voice"}]
+            assert [(value["id"], value["label"]) for value in json.loads(body)["values"]] == [
+                ("v6", "Lena · de, ru"), ("v5", "Timofey · ru"), ("v3", "hugo · en_GB"),
+                ("v1", "Zoe · en_us"), ("v4", "My voice"), ("v2", "Anna · de")]
             listed.assert_called_once_with("fixture-inworld-" + "b" * 24)
-            assert (await http.get("/api/speech-voices/elevenlabs"))[0] == 404
+            for provider in ("elevenlabs", "openai"):
+                assert (await http.get(f"/api/speech-voices/{provider}"))[0] == 404
 
     scenario(tmp_path, test)
 

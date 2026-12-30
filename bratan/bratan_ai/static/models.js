@@ -1,9 +1,9 @@
 "use strict";
 
 let modelDraft = {};
-let modelPriceControls = [], modelProblems = [];
+let modelPriceControls = [], modelProblems = [], modelChoices = [];
 const savedMoney = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-const modelSuggestions = {};  // Each suggestion route's values, loaded once they are found.
+const modelLists = {};  // The values and names that each route of them told, once it told any.
 // Any other price was read from its provider's usage analytics.
 const sourceLabels = {
   openai_costs: "Costs API", manual: "Manual tariff", legacy_configured: "Previous configured tariff",
@@ -52,16 +52,19 @@ function effectiveModel(key) {
   return model === "inherit" && key === "web_search_model" ? modelDraft.model?.trim() : model;
 }
 
-function suggestModelValues(path, list) {
-  modelSuggestions[path] ??= api(path).then((response) => response.json())
+// Fill in a field's choices, such as a provider's voices, once they are known. Until then, and if it
+// is not among them, the chosen one is shown by its id.
+function listChoices({ list, select }) {
+  modelLists[list] ??= api(list).then((response) => response.json())
     .then((data) => data.values || []).catch(() => []);
-  modelSuggestions[path].then((values) => {
-    if (!values.length) delete modelSuggestions[path];  // Try again once a key is saved.
-    list.replaceChildren(...values.map(({ id, label }) => {
-      const entry = option(id, label);
-      entry.label = label;
-      return entry;
-    }));
+  modelLists[list].then((values) => {
+    if (!values.length) delete modelLists[list];  // Try again once a key is saved.
+    if (!values.length || select.children.length > 1) return;
+    const chosen = select.value, listed = values.some(({ id }) => id === chosen);
+    select.replaceChildren(...(listed ? [] : [option(chosen, chosen)]),
+      ...values.map(({ id, label }) => option(id, label)));
+    select.value = chosen;
+    select.dispatchEvent(new Event("input", { bubbles: true }));  // A folded fallback names it too.
   });
 }
 
@@ -90,19 +93,22 @@ function cacheNote() {
 }
 
 function buildModelField(field) {
-  const { key, label, help, kind, choices, min, max, step, suggest } = field;
+  const { key, label, help, kind, choices, min, max, step, list } = field;
   const row = modelNode("div", "", "setting-row");
   const caption = modelNode("label", label);
   caption.htmlFor = "model-" + key;
   const cache = key === "prompt_cache_minutes";
   if (help || cache) caption.append(modelNode("small", help || cacheNote()));
-  const input = modelNode(kind === "choice" || cache ? "select" : "input");
+  const input = modelNode(kind === "choice" || cache || list ? "select" : "input");
   input.id = caption.htmlFor;
   if (kind === "choice") {
     for (const value of choices) input.append(option(value, value === "default" ? "Provider default"
       : value === "inherit" ? "Use Text LLM setting" : value));
   } else if (cache) {
     for (const minutes of choices) input.append(option(minutes, cacheChoice(minutes)));
+  } else if (list) {
+    input.append(option(modelDraft[key], modelDraft[key]));
+    modelChoices.push({ list, select: input });
   } else if (kind === "number") {
     input.type = "number";
     input.min = min; input.max = max; input.step = step;
@@ -123,13 +129,6 @@ function buildModelField(field) {
   });
   input.addEventListener("change", updateModelCards);
   row.append(caption, input);
-  if (suggest) {
-    const list = modelNode("datalist");
-    list.id = input.id + "-values";
-    input.setAttribute("list", list.id);
-    row.append(list);
-    suggestModelValues(suggest, list);
-  }
   return row;
 }
 
@@ -192,6 +191,7 @@ function rateText(provider, model, rates, component) {
 // Keys, prices and paused providers change while the cards are shown, and what is being typed in
 // them must stay.
 function updateModelCards() {
+  modelChoices.forEach(listChoices);
   for (const { line, route, provider } of modelProblems) {
     line.textContent = providerProblem(route, provider);
     line.hidden = !line.textContent;
@@ -296,16 +296,18 @@ function fallbackControls(component, route, provider, open) {
     })];
   if (!spare || spare.model === route.adapters[provider].model) return controls;
   const details = modelNode("details", "", "model-fallback"), summary = modelNode("summary");
-  const names = spare.fields.filter(({ kind }) => kind !== "flag" && kind !== "number");
+  const rows = spare.fields.map(buildModelField);
+  const named = rows.map((row) => row.children[1])
+    .filter(({ type }) => type !== "checkbox" && type !== "number");
   const summarize = () => {
-    summary.textContent = [providerLabel(behind) + " settings", ...names.map(({ key }) => modelDraft[key])]
-      .join(" · ");
+    summary.textContent = [providerLabel(behind) + " settings", ...named.map(({ selectedOptions, value }) =>
+      selectedOptions?.[0]?.textContent ?? value)].join(" · ");
   };
   summarize();
   details.dataset.component = component;
   details.open = open;
   details.addEventListener("input", summarize);
-  details.append(summary, ...spare.fields.map(buildModelField), rateControls(component, behind, spare));
+  details.append(summary, ...rows, rateControls(component, behind, spare));
   return [...controls, problemLine(route, behind), details];
 }
 
@@ -314,7 +316,7 @@ function renderModelCards(chosen) {
   const parent = el("model-cards");
   const expanded = new Set([...parent.querySelectorAll(".model-fallback")]
     .filter((details) => details.open).map((details) => details.dataset.component)).add(chosen);
-  modelPriceControls = []; modelProblems = [];
+  modelPriceControls = []; modelProblems = []; modelChoices = [];
   const cards = [];
   for (const [component, route] of Object.entries(configuration.model_registry.routes)) {
     const providers = Object.keys(route.adapters);

@@ -16,7 +16,7 @@ from .rates import METERS
 from .runtime import Runtime, json_body, runtime
 from .settings import CHECKED, EFFORTS, SETTINGS, Setting, bounds
 from .speech import check_voice
-from .speech_providers import ADAPTERS
+from .speech_providers import ADAPTERS, home_languages
 from .store import NO_KEY
 from .streaming import check_languages
 
@@ -260,19 +260,28 @@ async def speech_key(request: Request) -> Response:
 
 
 async def speech_voices(request: Request) -> Response:
-    """The voices a provider's saved key may use, as suggestions for the voice field."""
+    """The voices a provider's saved key may use, by name. Those that speak the home's languages
+    come first."""
     app = runtime(request)
     provider = request.path_params["provider"]
-    listed = getattr(ADAPTERS["tts"].get(provider), "voices", None)
-    if listed is None:
+    adapter = ADAPTERS["tts"].get(provider)
+    if not hasattr(adapter, "voices"):
         raise AppError("This provider has no voice list.", 404)
     if app.demo or not app.store.has_speech_key(provider):
         return JSONResponse({"values": []})
-    voices = await asyncio.to_thread(listed, app.store.speech_key(provider))
+    settings = app.store.settings()
+    home = list(home_languages(settings["languages"]))
+
+    def order(voice):
+        spoken = [re.split("[-_]", code)[0].lower() for code in voice["languages"]]
+        nearest = min((home.index(code) for code in spoken if code in home), default=len(home))
+        return nearest, spoken, voice["name"].casefold()
+
+    voices = await asyncio.to_thread(adapter(app, settings).voices)
     return JSONResponse({"values": [
         {"id": voice["id"], "label": " · ".join(filter(None, (voice["name"],
                                                               ", ".join(voice["languages"]))))}
-        for voice in voices]})
+        for voice in sorted(voices, key=order)]})
 
 
 async def maps_key(request: Request) -> Response:

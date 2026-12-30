@@ -146,8 +146,7 @@ class Voice(ExternalProvider):
     async def check(self):
         return None
 
-    @staticmethod
-    def voices(key):
+    def voices(self):
         return [{"id": "one", "name": "One", "languages": ["ru"]}]
 
 

@@ -16,7 +16,6 @@ from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.options import Options
 from bratan_ai.rates import price_row
 from bratan_ai.speech_providers import (
-    ADAPTERS,
     ProviderHealth,
     can_fallback,
     louder,
@@ -460,19 +459,23 @@ def test_an_unreachable_mistral_check_is_an_error_not_a_refusal(tmp_path, connec
     asyncio.run(scenario())
 
 
-def test_mistral_lists_the_voices_of_a_key():
+@pytest.mark.parametrize(("zone", "host"), [
+    ("America/New_York", "api.us.mistral.ai"), ("Europe/Paris", "api.mistral.ai")])
+def test_mistral_lists_the_voices_of_a_key_where_it_says_the_replies(tmp_path, zone, host):
     known = {"id": "uuid", "slug": "voice_3156", "name": "Dmitri", "languages": ["ru"]}
-    pages = [[known] * 100, [{"id": "uuid", "name": "Mine"}]]
-    voices = ADAPTERS["tts"]["mistral"].voices
+    voice = voice_of(household(tmp_path, zone))
     with patch("bratan_ai.speech_providers.requests.get") as get:
-        get.return_value.json.side_effect = [{"items": page} for page in pages]
-        listed = voices("fixture")
-        assert [call.kwargs["params"]["offset"] for call in get.call_args_list] == [0, 100]
+        get.return_value.json.side_effect = [
+            {"data": [known], "next_page_token": "more"},
+            {"data": [{"id": "uuid", "name": "Mine"}], "next_page_token": None}]
+        assert voice.voices() == [{"id": "voice_3156", "name": "Dmitri", "languages": ["ru"]},
+                                  {"id": "uuid", "name": "Mine", "languages": []}]
+        assert [(call.args, call.kwargs["params"]) for call in get.call_args_list] == [
+            ((f"https://{host}/v2/audio/voices",), {"page_size": 100, **page})
+            for page in ({}, {"page_token": "more"})]
         get.return_value.json.side_effect = [{}]
         with pytest.raises(AppError, match="could not be loaded"):
-            voices("fixture")
-    assert listed[0] == {"id": "voice_3156", "name": "Dmitri", "languages": ["ru"]}
-    assert listed[100:] == [{"id": "uuid", "name": "Mine", "languages": []}]
+            voice.voices()
 
 
 def test_mistral_says_replies_and_reminders_of_a_home_that_chose_it(tmp_path):

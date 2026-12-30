@@ -743,38 +743,64 @@ test("each time to keep the prompt cache tells what it saves a month", () => {
 });
 
 
-test("the Inworld voice field suggests the voices of the saved key", async () => {
-  function element(tag) {
-    return {
-      tag, children: [], listeners: new Map(), attributes: {},
-      append(...children) { this.children.push(...children); },
-      replaceChildren(...children) { this.children = children; },
-      setAttribute(name, value) { this.attributes[name] = value; },
-      addEventListener(name, callback) { this.listeners.set(name, callback); },
-    };
-  }
-  const requested = [];
+test("a provider's voice is chosen by its name", async () => {
+  const cards = new Element("div"), asked = [];
+  const voice = { key: "acme_voice", label: "Voice", kind: "model", list: "speech-voices/acme" };
+  const adapters = { acme: { model: "acme_model", fields: [voice] }, zed: { model: "zed_model", fields: [] } };
+  const settings = { provider: "acme", fallback: "none", acme_voice: "voice_2" };
+  let told = [];  // No key is saved yet.
   const context = vm.createContext({
-    document: { createElement: element },
-    option(value, label) { return Object.assign(element("option"), { value, textContent: label }); },
+    Event, document: { createElement: (tag) => new Element(tag) }, el: () => cards,
+    option: (value, textContent) => Object.assign(new Element("option"), { value, textContent }),
     api: async (path) => {
-      requested.push(path);
-      return { json: async () => ({ values: [{ id: "Timofey", label: "Timofey · ru" }] }) };
+      asked.push(path);
+      if (!told) throw new Error("The voices could not be loaded.");
+      return { json: async () => ({ values: told }) };
     },
+    configuration: { settings, model_registry: { providers: { acme: { label: "Acme" }, zed: { label: "Zed" } },
+      meters: {}, routes: { tts: { label: "TTS", selector: "provider", adapters,
+        fallback: { selector: "fallback", adapters } } } } },
   });
   vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);
-  context.field = { key: "inworld_voice", label: "Voice", kind: "model",
-    suggest: "speech-voices/inworld" };
-  const first = vm.runInContext("buildModelField(field)", context);
-  const second = vm.runInContext("buildModelField(field)", context);
-  await new Promise((done) => setTimeout(done, 0));
-  const [, input, list] = first.children;
-  assert.equal(input.attributes.list, list.id);
-  assert.equal(list.tag, "datalist");
-  assert.deepEqual(list.children.map(({ value, label }) => [value, label]),
-    [["Timofey", "Timofey · ru"]]);
-  assert.equal(second.children[2].children.length, 1);
-  assert.deepEqual(requested, ["speech-voices/inworld"]);  // Loaded once.
+  const run = async (code) => {
+    vm.runInContext(code, context);
+    await new Promise((done) => setTimeout(done, 0));
+  };
+  const select = () => cards.querySelectorAll(".setting-row").map((row) => row.children[1])
+    .find(({ id }) => id === "model-acme_voice");
+  const shown = () => [select().value, select().children.map(({ value, textContent }) => [value, textContent])];
+
+  // By its id for as long as nobody told its name. It is asked for again each time.
+  await run("renderModelSettings(configuration.settings)");
+  assert.deepEqual(shown(), ["voice_2", [["voice_2", "voice_2"]]]);
+  told = null;
+  await run("updateModelCards()");
+  assert.deepEqual(shown(), ["voice_2", [["voice_2", "voice_2"]]]);
+  told = [{ id: "voice_1", label: "Ann · en" }, { id: "voice_2", label: "Dmitri · ru" }];
+  await run("updateModelCards()");
+  const named = told.map(({ id, label }) => [id, label]);
+  assert.deepEqual(shown(), ["voice_2", named]);
+
+  // Then never again, and a choice stays.
+  select().value = "voice_1";
+  await select().dispatch("input");
+  await run("updateModelCards()");
+  assert.deepEqual(shown(), ["voice_1", named]);
+  assert.equal(vm.runInContext("modelSettingsBody()", context).acme_voice, "voice_1");
+  assert.deepEqual(asked, Array(3).fill("speech-voices/acme"));
+
+  // Behind another provider the line of its folded settings has the name too.
+  await run("Object.assign(modelDraft, { provider: 'zed', fallback: 'acme' }); renderModelCards()");
+  const line = () => cards.querySelector(".model-fallback").children[0].textContent;
+  assert.equal(line(), "Acme settings · Ann · en");
+  select().value = "voice_2";
+  select().dispatchEvent(new Event("input", { bubbles: true }));
+  assert.equal(line(), "Acme settings · Dmitri · ru");
+
+  // One that is not among them, such as a deleted voice, is not exchanged for another.
+  await run("renderModelSettings({ ...configuration.settings, acme_voice: 'gone' })");
+  assert.deepEqual(shown(), ["gone", [["gone", "gone"], ...named]]);
+  assert.deepEqual([asked.length, vm.runInContext("modelChoices.length", context)], [3, 1]);
 });
 
 

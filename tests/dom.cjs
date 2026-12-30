@@ -36,6 +36,7 @@ class Element {
     for (const child of this.children) child.remove();
     this.nodes = [];
     this.append(...nodes);
+    if (this.tag === "select") this.value = this.children[0]?.value ?? "";  // As in a browser.
   }
   remove() {
     if (this.parent) this.parent.nodes = this.parent.nodes.filter((node) => node !== this);
@@ -57,6 +58,14 @@ class Element {
   querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   addEventListener(name, listener) { this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener]); }
+  get selectedOptions() {
+    return this.tag === "select" ? this.children.filter(({ value }) => value === this.value) : undefined;
+  }
+  dispatchEvent(event) {
+    for (let node = this; node; node = event.bubbles ? node.parent : undefined) {
+      for (const listener of node.listeners.get(event.type) ?? []) listener({ target: this });
+    }
+  }
   dispatch(name) { return Promise.all((this.listeners.get(name) ?? []).map((listener) => listener({ target: this }))); }
   unfold() {  // What a tap on the line of a closed <details> does.
     this.open = true;

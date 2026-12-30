@@ -102,12 +102,12 @@ FIELDS = {
     "effort": ("Reasoning effort", "Provider default lets the model choose."),
     "max_output_tokens": ("Reply limit (tokens)", "Includes reasoning tokens."),
     "reply_voice": ("Voice ID", "OpenAI voice name."),
-    "inworld_voice": ("Voice ID", "Case-sensitive Inworld voice ID."),
+    "inworld_voice": ("Voice", "One of Inworld's voices, or one saved in your workspace."),
     "inworld_native_streaming": (
         "Native sentence streaming",
         "TTS-2 / TTS-2 Flash detect sentence boundaries; other models use manual chunking.",
     ),
-    "mistral_voice": ("Voice ID", "One of Mistral's voices, or one saved in your workspace."),
+    "mistral_voice": ("Voice", "One of Mistral's voices, or one saved in your workspace."),
     "mistral_expressiveness": ("Expressiveness", "From 1 to 4: livelier, but less steady."),
     "web_search_effort": ("Reasoning effort", "Independent of the primary Text LLM."),
     "web_search_max_output_tokens": ("Output limit (tokens)", "Includes reasoning tokens."),
@@ -119,9 +119,8 @@ FIELDS = {
 }
 
 
-# Fields whose values the provider can list: the dashboard route that suggests them.
-SUGGESTIONS = {"inworld_voice": "speech-voices/inworld",
-               "mistral_voice": "speech-voices/mistral"}
+# Fields whose values the provider lists: the dashboard route that tells them and their names.
+LISTS = {"inworld_voice": "speech-voices/inworld", "mistral_voice": "speech-voices/mistral"}
 
 
 def field(name: str) -> dict:
@@ -129,7 +128,7 @@ def field(name: str) -> dict:
     label, help_text = FIELDS.get(name, ("Model ID", ""))
     return {"key": name, "label": label, "help": help_text, "kind": setting.kind,
             "choices": setting.choices, "min": setting.minimum, "max": setting.maximum,
-            "step": setting.step, "suggest": SUGGESTIONS.get(name)}
+            "step": setting.step, "list": LISTS.get(name)}
 
 
 def model_registry() -> dict:
