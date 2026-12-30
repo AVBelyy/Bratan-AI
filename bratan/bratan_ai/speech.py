@@ -28,7 +28,8 @@ SPEECH_RATE = 24_000
 SPEECH_VOICE = "cedar"
 SPEECH_PART_LIMIT = 380
 CONNECT_TIMEOUT = 5
-SEGMENT_TIMEOUT = 30
+# A voice that has text to say and gives no sound for so long will not say the rest.
+SILENCE_LIMIT = 10
 # Realtime speech carries about 20 audio tokens a second: the count for a segment whose usage
 # OpenAI did not report.
 AUDIO_TOKENS_PER_SECOND = 20
@@ -340,7 +341,7 @@ class SpeechStream:
         pcm, used, requested, started, first_ms = 0, None, False, monotonic(), None
         stage, last_event, response_id = "send", None, None
         self.mark("tts_segment_start", segment=number, chars=len(script),
-                  timeout_ms=SEGMENT_TIMEOUT * 1000)
+                  timeout_ms=SILENCE_LIMIT * 1000)
         try:
             await self.socket.send(json.dumps({"type": "response.create", "response": {
                 "conversation": "none", "output_modalities": ["audio"],
@@ -352,7 +353,7 @@ class SpeechStream:
             }}))
             requested = True
             stage = "wait_first_audio"
-            async with asyncio.timeout(SEGMENT_TIMEOUT):
+            async with asyncio.timeout(SILENCE_LIMIT) as silence:
                 async for raw in self.socket:
                     event = json.loads(raw)
                     kind = event.get("type")
@@ -378,6 +379,7 @@ class SpeechStream:
                         pcm += len(audio)
                         self.total += len(audio)
                         await emit(audio)
+                        silence.reschedule(asyncio.get_running_loop().time() + SILENCE_LIMIT)
                     elif kind == "response.done":
                         response = event["response"]
                         used = speech_usage(response.get("usage"))

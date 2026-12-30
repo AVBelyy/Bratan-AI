@@ -158,8 +158,8 @@ TRAIL_EVENTS = frozenset({
     "stt_connect_failed", "stt_deadline", "stt_final",
     "tts_provider_skipped", "tts_connect_start", "tts_opened", "tts_context_created",
     "tts_connect_failed", "tts_connect_cancelled", "tts_connect_limit", "tts_hedge",
-    "tts_hedge_result", "tts_segment_failed", "tts_fallback", "tts_first_audio", "tts_failed",
-    "tts_failed_midstream",
+    "tts_hedge_result", "tts_silent", "tts_segment_failed", "tts_fallback", "tts_first_audio",
+    "tts_failed", "tts_failed_midstream",
 })
 REPLAY = "eleven_replay"  # A whole request on a fresh stream, by its name in all logs so far.
 STT_MODES = {"live": "live", REPLAY: "replay", "upload": "upload"}
@@ -244,11 +244,11 @@ def speech_summary(trail) -> list[str]:
         elif event == "tts_hedge_result":
             winner = fields.get("winner")
             if winner == "none":
-                tts[-1][1].append("neither connected")
-            elif winner == fields.get("provider"):
-                tts_step({"attempt": "primary", "provider": winner}).append("used")
-            else:
+                tts[-1][1].append("both failed")
+            elif fields.get("beside"):
                 tts_step({"attempt": "hedge"}, f"{provider_name(winner)} beside it").append("used")
+            else:
+                tts_step({"attempt": "primary", "provider": winner}).append("used")
         elif (event == "tts_context_created"
               or event == "tts_opened" and fields.get("provider") == "openai"):
             tts_step(fields).append(f"connected in {seconds(fields.get('connect_ms'))}")
@@ -256,6 +256,8 @@ def speech_summary(trail) -> list[str]:
             tts_step(fields).append(f"connect failed ({failure(fields)})")
         elif event == "tts_connect_cancelled" and fields.get("attempt") == "hedge":
             tts_step(fields).append("cancelled")
+        elif event == "tts_silent":
+            tts_step(fields).append(f"silent for {seconds(fields.get('after_ms'))}")
         elif event == "tts_segment_failed":
             tts_step(fields).append(f"failed ({fields.get('error')})")
         elif event == "tts_fallback":

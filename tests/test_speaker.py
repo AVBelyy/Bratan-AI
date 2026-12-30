@@ -2185,7 +2185,19 @@ def test_inworld_has_its_limit_from_the_replys_first_text(tmp_path, caplog):
     assert not logged(caplog, "tts_fallback") and not logged(caplog, "tts_hedge")
 
 
-def test_openai_says_the_reply_when_it_connects_before_a_slow_inworld(tmp_path, caplog):
+def silent_inworld():
+    """It takes a reply's text and says nothing."""
+    from test_speech_providers import RealtimeSocket
+
+    return connected(RealtimeSocket(lambda event: [
+        {"result": {"contextCreated": {}}}] if "create" in event else []))
+
+
+@pytest.mark.parametrize(("connect", "event", "told"), [
+    (lambda: slowly(None), "tts_hedge", "not connected 0.1 s after the first text"),
+    (silent_inworld, "tts_silent", "connected in 0.0 s, silent for 0.1 s"),
+], ids=["slow", "silent"])
+def test_openai_says_the_reply_when_it_connects_first(tmp_path, caplog, connect, event, told):
     async def scenario():
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
@@ -2195,8 +2207,9 @@ def test_openai_says_the_reply_when_it_connects_before_a_slow_inworld(tmp_path, 
             session = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, spoken = services(["Привет"])
             with (
-                patch("bratan_ai.speech_providers.connect", slowly(None)),
+                patch("bratan_ai.speech_providers.connect", connect()),
                 patch("bratan_ai.reply_speech.TTS_HEDGE", 0.05),
+                patch("bratan_ai.reply_speech.SILENCE_HEDGE", 0.05),
                 patch("bratan_ai.speech_providers.LiveTranscriber", Transcriber),
                 patch("bratan_ai.speech_providers.SpeechStream", Speech),
                 patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}),
@@ -2217,11 +2230,11 @@ def test_openai_says_the_reply_when_it_connects_before_a_slow_inworld(tmp_path, 
 
     with caplog.at_level(logging.INFO, logger="uvicorn.error.voice"):
         summary = asyncio.run(scenario())
-    assert logged(caplog, "tts_hedge", provider="inworld", after_ms=50)
+    assert logged(caplog, event, provider="inworld", after_ms=50)
     assert logged(caplog, "tts_hedge_result", winner="openai")
-    assert logged(caplog, "tts_connect_cancelled", provider="inworld")
-    assert summary[1] == ("TTS: Inworld, not connected 0.1 s after the first text → "
-                          "OpenAI beside it, used")
+    assert bool(logged(caplog, "tts_connect_cancelled", provider="inworld")) == (
+        event == "tts_hedge")
+    assert summary[1] == f"TTS: Inworld, {told} → OpenAI beside it, used"
 
 
 def test_without_the_fallback_inworld_gives_up_after_the_first_text(tmp_path, caplog):

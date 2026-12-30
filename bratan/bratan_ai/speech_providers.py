@@ -34,8 +34,8 @@ from .rates import METERS, price_row
 from .speech import (
     CONNECT_TIMEOUT,
     LOGGER,
-    SEGMENT_TIMEOUT,
     SENTENCE_ENDED,
+    SILENCE_LIMIT,
     SPEECH_RATE,
     SPOKEN,
     SpeechStream,
@@ -699,7 +699,7 @@ class InworldSpeech:
             await self.send({"sendText": {"text": text}})
             requested = True
             await self.send({"flushContext": {}})
-            async with asyncio.timeout(SEGMENT_TIMEOUT):
+            async with asyncio.timeout(SILENCE_LIMIT) as silence:
                 while True:
                     result = await self.result()
                     chunk = result.get("audioChunk") or {}
@@ -719,6 +719,7 @@ class InworldSpeech:
                         pcm += len(audio)
                         self.total += len(audio)
                         await emit(audio)
+                        silence.reschedule(asyncio.get_running_loop().time() + SILENCE_LIMIT)
                     if "flushCompleted" in result:
                         if not pcm:
                             raise AppError("Inworld returned no audio.", 502)
@@ -800,7 +801,7 @@ class InworldNativeSpeech(InworldSpeech):
         self.receipt = None
         self.hold = self.submitted = self.used = 0
         self.reported = self.closing = self.cancelled = self.context_closed = False
-        self.started = None
+        self.started = self.heard_at = None
         self.held = ""  # The reply's start while it has no letter or digit.
         self.close_lock = asyncio.Lock()
 
@@ -903,6 +904,7 @@ class InworldNativeSpeech(InworldSpeech):
                     if not self.total:
                         self.note("tts_first_audio", ms=ms(self.started))
                     self.total += len(audio)
+                    self.heard_at = monotonic()
                     await emit(audio)
             if "flushCompleted" in result:
                 self.segments += 1
@@ -917,6 +919,17 @@ class InworldNativeSpeech(InworldSpeech):
         if self.held:
             raise AppError(f"The reply has nothing {self.label} can say.", 502, code="unspeakable")
 
+    async def hear_out(self):
+        """Wait for the audio still to come, for as long as some does. An interruption leaves the
+        reader to close(), which collects the usage."""
+        self.heard_at = monotonic()
+        while not self.reader.done():
+            left = self.heard_at + SILENCE_LIMIT - monotonic()
+            if left <= 0:
+                raise TimeoutError(f"{self.label} gave no sound for {SILENCE_LIMIT} s.")
+            await asyncio.wait({self.reader}, timeout=left)
+        self.reader.result()
+
     async def finish(self):
         if self.socket is None or self.finished:
             return
@@ -927,9 +940,7 @@ class InworldNativeSpeech(InworldSpeech):
         self.check_open()
         self.closing = True
         await self.send({"closeContext": {}})
-        # Shield so interruption can still send cancelContext and drain usage acknowledgements.
-        async with asyncio.timeout(SEGMENT_TIMEOUT):
-            await asyncio.shield(self.reader)
+        await self.hear_out()
         if not self.context_closed or not self.total:
             raise AppError("Inworld returned no audio or incomplete speech.", 502)
         self.finished = True
@@ -1108,6 +1119,7 @@ class MistralSpeech(InworldNativeSpeech):
                     if not self.total:
                         self.note("tts_first_audio", ms=ms(self.started))
                     self.total += len(audio)
+                    self.heard_at = monotonic()
                     await emit(louder(audio))
             elif event.get("type") == "speech.audio.done":
                 self.due -= 1
@@ -1130,8 +1142,7 @@ class MistralSpeech(InworldNativeSpeech):
                     await self.configure(language=self.language)
                     await self.append(self.numbers)
                 await self.send({"type": "input_text.end"})
-                async with asyncio.timeout(SEGMENT_TIMEOUT):
-                    await asyncio.shield(self.reader)
+                await self.hear_out()
             if not self.total:
                 raise AppError("Mistral returned no audio.", 502)
             self.context_closed = True

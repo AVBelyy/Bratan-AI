@@ -32,11 +32,11 @@ wake word takes it over from another speaker that only waits for a follow-up, or
 A shorter pause answers complete requests sooner, but cuts off people who stop to think.
 
 With a fallback, a slow or failed ElevenLabs request also goes to OpenAI's upload model, and the
-first transcript wins. If the speech provider is slow to connect or fails before reply audio, its
-fallback says the reply: another provider, or the same one again. Once audio has started, nothing
-is retried. Only OpenAI says local notices in the request's language. A refused key, model or
-voice, or a missing tariff, pauses the provider for 10 minutes or until its settings change;
-**Settings → Models** shows why.
+first transcript wins. If the speech provider connects late, is silent for 3 seconds or fails
+before reply audio, its fallback says the reply: another provider, or the same one again. Once
+audio has started, nothing is retried, and 10 seconds of silence end the reply. Only OpenAI says
+local notices in the request's language. A refused key, model or voice, or a missing tariff, pauses
+the provider for 10 minutes or until its settings change; **Settings → Models** shows why.
 
 ## Settings and limits
 
@@ -98,7 +98,7 @@ Other useful events: `speech_started` and `speech_resumed`, with the sound's lev
 the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time;
 `agent_change`, the time that devices took, and how many `failed` or were `late` to confirm it;
 `agent_rerouted`, a round that went over HTTP because OpenAI's WebSocket did not answer;
-`stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_fallback`, `provider_blocked` and
+`stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_silent`, `tts_fallback`, `provider_blocked` and
 `tts_failed_midstream`; `second_…`, the speech of a sentence added after a change;
 `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
 ElevenLabs, Inworld and Mistral add connection, first-result and finish times, audio, usage and

@@ -1,5 +1,5 @@
 """Saying a reply while it is still being written, by the provider that Settings chose, with its
-fallback behind it when the provider is slow to connect or fails before the reply's audio starts."""
+fallback behind it when the provider is slow or fails before the reply's audio starts."""
 
 import asyncio
 from time import monotonic
@@ -15,6 +15,10 @@ SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException
 # A provider still connecting this long after the reply's first text gets its fallback beside it,
 # and the first connection to open says the reply.
 TTS_HEDGE = 0.3
+# One that is connected and gives no sound for this long gets its fallback beside it too, which says
+# the reply if it connects before the first sound. The slowest first sound of 608 replies (measured
+# in December 2026) came after 2.9 s.
+SILENCE_HEDGE = 3
 
 
 class ReplySpeech:
@@ -40,6 +44,7 @@ class ReplySpeech:
         self.pcm = asyncio.Queue() if pcm is None else pcm
         self.paused = False
         self.pcm_bytes = 0
+        self.sound = asyncio.get_running_loop().create_future()  # Done at the reply's first sound.
         self.spoken_text = []
         self.failure = None
         self.task = None
@@ -119,20 +124,24 @@ class ReplySpeech:
                 if backup is not None:
                     # The fallback opened first: it says the reply from its first text on.
                     self.note_spoken(segment)
-                    rest = [segment]
-                else:
-                    while segment is not None:
-                        self.note_spoken(segment)
-                        if self.foreign(segment):
-                            raise AppError("Local notice requires language-aware rendering.",
-                                           502, code="notice_translation")
-                        await self.stream.speak(segment, self.emit)
-                        segment = (await self.stream.next_segment(segments) if self.native
-                                   else await segments.get())
+                while backup is None and segment is not None:
+                    self.note_spoken(segment)
+                    if self.foreign(segment):
+                        raise AppError("Local notice requires language-aware rendering.",
+                                       502, code="notice_translation")
+                    speaking = self.stream.speak(segment, self.emit)
+                    if self.native:
+                        await speaking  # It only sends the text.
+                        segment = await self.stream.next_segment(segments)
+                    elif (backup := await self.heard(speaking)) is None:
+                        segment = await segments.get()
+                if backup is None:
                     ended = True
                     if self.spoken_text:
-                        await self.stream.finish()
-                    return
+                        backup = await self.heard(self.stream.finish())
+                    if backup is None:
+                        return
+                rest = self.unheard()
             except SPEECH_ERRORS as error:
                 code = getattr(error, "code", None)
                 if self.pcm_bytes:
@@ -149,11 +158,8 @@ class ReplySpeech:
                               target=self.backup.provider)
                 if segment is not None and not self.spoken_text:
                     self.note_spoken(segment)  # The connection failed after the reply's first text.
-                # Native may already have submitted many text fragments without emitting PCM.
-                # Preserve ALL of them, verbatim, on fallback rather than only the last fragment.
-                rest = list(self.spoken_text) if self.native else self.spoken_text[-1:]
-                if code == "notice_translation":
-                    rest = self.spoken_text[-1:]
+                rest = (self.spoken_text[-1:] if code == "notice_translation"
+                        else self.unheard())
             self.voice = self.backup
             try:
                 try:
@@ -183,6 +189,12 @@ class ReplySpeech:
         language, but not the provider. Once the provider is heard, it goes on as it can."""
         return (isinstance(segment, Notice) and bool(segment.sample) and not self.pcm_bytes
                 and self.voice.literal and self.backup is not None and not self.backup.literal)
+
+    def unheard(self) -> list:
+        """The text of a reply without a sound yet, for the fallback. A native provider may have got
+        much of it, all of which is kept as it was written. Any other gets a part at a time: those
+        before the last had nothing to say."""
+        return list(self.spoken_text) if self.native else self.spoken_text[-1:]
 
     def note_spoken(self, segment):
         if not self.spoken_text:
@@ -220,7 +232,9 @@ class ReplySpeech:
             if done:
                 self.opening.result()
                 return None
-            return await self.race(deadline)
+            self.mark_tts("tts_hedge", after_ms=round(TTS_HEDGE * 1000),
+                          target=self.backup.provider)
+            return await self.race({self.opening}, deadline)
         done, _ = await asyncio.wait({self.opening}, timeout=limit)
         if not done:
             await self.give_up_opening()
@@ -233,39 +247,67 @@ class ReplySpeech:
         await asyncio.gather(self.opening, return_exceptions=True)
         self.mark_tts("tts_connect_limit", after_ms=round(self.voice.open_limit * 1000))
 
-    async def race(self, deadline):
-        """The provider, still connecting, against its fallback, opened beside it now."""
-        self.mark_tts("tts_hedge", after_ms=round(TTS_HEDGE * 1000), target=self.backup.provider)
+    async def heard(self, saying):
+        """Wait until the provider has said this. Before the reply's first sound it has
+        SILENCE_HEDGE to give one; then its fallback opens beside it, and takes the reply over if
+        it connects before that sound: its open stream is returned, and None otherwise."""
+        if self.backup is None or self.sound.done():
+            await saying
+            return None
+        saying, backup = asyncio.ensure_future(saying), None
+        try:
+            done, _ = await asyncio.wait({saying, self.sound}, timeout=SILENCE_HEDGE,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                self.mark_tts("tts_silent", after_ms=round(SILENCE_HEDGE * 1000),
+                              target=self.backup.provider)
+                backup = await self.race({saying, self.sound})
+            if backup is None:
+                await saying
+            else:
+                saying.cancel()
+                await self.stream.close()  # At once, or a sound of it now would still be heard.
+            return backup
+        finally:
+            saying.cancel()
+            await asyncio.gather(saying, return_exceptions=True)
+
+    async def race(self, ready, deadline=None):
+        """The provider against its fallback, opened beside it now. The provider wins when one of
+        `ready` is done, and is out when one of them fails or at its deadline, if it has one. The
+        fallback wins when it is connected: its open stream is returned, and None otherwise."""
         loop = asyncio.get_running_loop()
         started = monotonic()
-        provider, other = self.voice, self.backup
-        backup = self.connect(other, "hedge", connect_timeout=CONNECT_TIMEOUT)
+        backup = self.connect(self.backup, "hedge", connect_timeout=CONNECT_TIMEOUT)
         opening_backup = asyncio.ensure_future(backup.open())
-        waiting, winner = {self.opening, opening_backup}, None
+        waiting, winner = {*ready, opening_backup}, None
         try:
             while waiting and winner is None:
-                timeout = max(0, deadline - loop.time()) if self.opening in waiting else None
+                timeout = (None if deadline is None or not ready <= waiting
+                           else max(0, deadline - loop.time()))
                 done, waiting = await asyncio.wait(waiting, timeout=timeout,
                                                    return_when=asyncio.FIRST_COMPLETED)
                 if not done:  # The provider's limit passed; the fallback may still open.
-                    waiting.discard(self.opening)
+                    waiting -= ready
                     await self.give_up_opening()
-                # The provider first when both opened at once: it is the voice the home chose.
-                for task, voice in ((self.opening, provider), (opening_backup, other)):
-                    if task in done and task.exception() is None:
-                        winner = voice
-                        break
-            self.mark_tts("tts_hedge_result", winner=winner.provider if winner else "none",
-                          ms=round((monotonic() - started) * 1000))
+                # The provider first when both are ready at once: it is the voice the home chose.
+                for tasks, stream in ((ready, self.stream), ({opening_backup}, backup)):
+                    if done & tasks:
+                        waiting -= tasks
+                        if any(task.exception() is None for task in done & tasks):
+                            winner = stream
+                            break
+            beside = winner is backup
+            voice = self.backup if beside else self.voice
+            self.mark_tts("tts_hedge_result", winner=voice.provider if winner else "none",
+                          beside=beside, ms=round((monotonic() - started) * 1000))
             if winner is None:
                 raise AppError("The voice service could not connect.", 502,
                                code="no_speech_connection")
-            if winner is provider:
-                return None
-            self.voice = other
-            return backup
+            self.voice = voice
+            return backup if beside else None
         finally:
-            if winner is not other:
+            if winner is not backup:
                 opening_backup.cancel()
                 await asyncio.gather(opening_backup, return_exceptions=True)
                 await backup.close()
@@ -324,6 +366,8 @@ class ReplySpeech:
             raise AppError("The reply is too long to play. Ask for a shorter answer.", 502)
         self.pcm_bytes += len(pcm)
         self.pcm.put_nowait(pcm)
+        if not self.sound.done():
+            self.sound.set_result(None)
 
     def speaking(self) -> bool:
         return self.task is not None and not self.task.done()
