@@ -13,11 +13,14 @@ from bratan_ai.assistant import Proposal
 from bratan_ai.entities import Entity
 from bratan_ai.journal import HOUSEHOLD, Journal
 from bratan_ai.provider import ModelResult
+from bratan_ai.rates import price_row
 from bratan_ai.store import SpendingTab, Store, charged_to
+from bratan_ai.typesafe import Jev
 from bratan_ai.voice_session import VoiceSession
 from openai_prices import price
 from test_app import HTTP
 from test_speaker import SpeakerSocket, configure, services, session_app, wait_for
+from test_typesafe import KEY, MODEL, reply
 
 
 def charges(store):
@@ -43,6 +46,27 @@ class PayingModel:
         self.store.settle(receipt, 2_000, 40, 1_500, 0)
         yield self.text
         yield ModelResult([])
+
+
+class ChoosingModel(PayingModel):
+    """The same beside Jev, which reads 5,000 tokens to find that a request needs nothing."""
+
+    def __init__(self, store, text="Done."):
+        super().__init__(store, text)
+        store.replace_speech_key("typesafe", KEY)
+        store.save_settings(selection_provider="typesafe")
+        store.save_provider_prices("typesafe", [price_row(
+            "typesafe", "selection", MODEL, "input", "openrouter", .042, "2026-12-30")])
+        self.jev = Jev(store)
+        self.jev.send = self.choose
+
+    def choose(self, method, address, *, data, **options):
+        return reply(body={"usage": {"input_tokens": 5_000}, "answers": {
+            name: {"noul": .01} for name in json.loads(data)["questions"]}})
+
+
+both_models = pytest.mark.parametrize(("model", "chosen"), [
+    (PayingModel, {}), (ChoosingModel, {"selection_reported": 210})])
 
 
 def test_receipts_are_charged_to_the_conversation_being_served(tmp_path):
@@ -153,13 +177,14 @@ def test_conversations_from_before_charging_say_since_when(tmp_path):
     assert (rows[later]["spending"], rows[later]["spending_since"]) == ({}, None)
 
 
-def test_a_chat_charges_its_thread_and_a_threadless_request_charges_none(tmp_path):
+@both_models
+def test_a_chat_charges_its_thread_and_a_threadless_request_charges_none(tmp_path, model, chosen):
     async def scenario():
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
             price(runtime.store)
-            runtime.provider = PayingModel(runtime.store)
+            runtime.provider = model(runtime.store)
             client = HTTP(app)
             _, raw = await client.post("/api/threads", {})
             thread = json.loads(raw)["id"]
@@ -171,14 +196,23 @@ def test_a_chat_charges_its_thread_and_a_threadless_request_charges_none(tmp_pat
             await client.ask("Hello without a thread")
             _, raw = await client.request("/api/threads")
             [row] = json.loads(raw)
-            assert row["spending"] == {"text_reported": 170}
+            one = {"text_reported": 85, **chosen}
+            two = {category: 2 * amount for category, amount in one.items()}
+            assert row["spending"] == two
             _, raw = await client.request("/api/threads/" + thread)
             page = json.loads(raw)
-            assert page["thread"]["spending"] == {"text_reported": 170}
-            assert list(charges(runtime.store).values()) == [thread, thread, None]
-            # Each turn's model call names that turn.
-            assert list(turns(runtime.store).values()) == [
-                *(turn["id"] for turn in page["turns"]), None]
+            assert page["thread"]["spending"] == two
+            assert [*charges(runtime.store).values()] == [
+                owner for owner in (thread, thread, None) for _ in one]
+            # Each turn's model calls name that turn.
+            assert [*turns(runtime.store).values()] == [
+                turn for turn in (*(turn["id"] for turn in page["turns"]), None) for _ in one]
+            # The day and the month have them all, and the caps count them.
+            history, usage = runtime.store.spending_history(), runtime.store.usage()
+            for period in ("daily", "monthly"):
+                assert history[period + "_breakdown"] == {
+                    category: 3 * amount for category, amount in one.items()}
+                assert usage[period] == 3 * sum(one.values())
 
     asyncio.run(scenario())
 
@@ -244,10 +278,10 @@ def paid_services(store, transcripts):
     return PaidTranscriber, PaidSpeech, transcribers
 
 
-async def speaker_call(runtime, transcripts):
+async def speaker_call(runtime, transcripts, model=PayingModel):
     """A paired speaker hears each transcript in turn, plays each reply, and is stopped."""
     store = runtime.store
-    runtime.provider = PayingModel(store, "Готово.")
+    runtime.provider = model(store, "Готово.")
     Transcriber, Speech, transcribers = paid_services(store, list(transcripts))
     socket = SpeakerSocket()
     speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
@@ -296,25 +330,27 @@ def test_a_speaker_call_charges_the_thread_it_opens_with_what_it_spent_before(tm
     asyncio.run(scenario())
 
 
-def test_each_utterance_of_a_speaker_call_is_spent_on_its_own_turn(tmp_path):
+@both_models
+def test_each_utterance_of_a_speaker_call_is_spent_on_its_own_turn(tmp_path, model, chosen):
     async def scenario():
         app = session_app(tmp_path)
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
             price(runtime.store)
             configure(runtime, save_household_voice=1)
-            await speaker_call(runtime, ["Привет", "Пока"])
+            await speaker_call(runtime, ["Привет", "Пока"], model)
 
             [thread] = runtime.journal.list(HOUSEHOLD)
             page = runtime.journal.page(thread["id"], HOUSEHOLD)
             first, second = (turn["id"] for turn in page["turns"])
-            # Hearing, answering and speaking each utterance: one receipt each, on its turn.
+            # Hearing, choosing, answering and speaking: one receipt each, on its turn.
             with runtime.store.connect() as db:
                 rows = db.execute(
                     "SELECT turn_id, billing FROM usage ORDER BY turn_id, billing").fetchall()
             assert [tuple(row) for row in rows] == [
                 (turn, billing) for turn in (first, second)
-                for billing in ("", "speech", "transcription-estimate")
+                for billing in ("", *(["selection"] if chosen else []), "speech",
+                                "transcription-estimate")
             ]
 
     asyncio.run(scenario())
