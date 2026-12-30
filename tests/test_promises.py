@@ -340,7 +340,7 @@ def test_a_few_promises_fit_within_each_other(tmp_path):
 @pytest.mark.parametrize(("arguments", "problem"), [
     (promise(at=after(1), summary=" "), "Write the summary"),
     (promise(at=after(1), summary=None), "Write the summary"),
-    (promise(), "exactly one of at, becomes_true and event"),
+    (promise(), "exactly one of at, becomes_true, event and said"),
     (promise(at=after(1), becomes_true=is_(DOOR, "on")), "exactly one of"),
     (promise(at=after(1), lasting={"amount": 5, "unit": "minutes"}), "lasting goes with"),
     (promise(becomes_true=is_(DOOR, "on"), lasting={"amount": 0, "unit": "hours"}),

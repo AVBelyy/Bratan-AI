@@ -24,6 +24,9 @@ const promiseStatuses = {
 const promiseProblems = {
   not_done: "no answer from",
   not_allowed: "not allowed for",
+  gone: "not in Home Assistant any more:",
+  cannot_do_it: "not possible for",
+  nothing_fits: "no device fits:",
   turned_off: "home control is off",
   too_late: "too late for a home change",
   unknown: "unclear whether to do it",
@@ -70,8 +73,10 @@ function promiseOutcome(outcome) {
 // A promise with its moment, and folded, the program that Home Assistant and Bratan run.
 function showPromise(item, timeZone) {
   const days = item.days?.map((day) => day[0].toUpperCase() + day.slice(1)).join(", ");
+  const moment = item.said ? "When you say “" + item.said + "”"
+    : item.status === "waiting" && "When it happens at home";
   const details = [promiseStatuses[item.status],
-    item.due ? reminderTime(item.due, timeZone) : item.status === "waiting" && "When it happens at home",
+    item.due ? reminderTime(item.due, timeZone) : moment,
     item.days?.length === 7 ? "Every day" : days ?? (item.repeats && "Every time"),
     item.until && "Until " + reminderTime(item.until, timeZone),
     item.last && "Last came due " + reminderTime(item.last, timeZone),

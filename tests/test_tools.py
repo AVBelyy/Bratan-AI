@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from bratan_ai.assistant import (
+    HOME_CHANGES,
     HomeTools,
     affected_entities,
     capture_camera_frame,
@@ -55,7 +56,7 @@ def test_tools_keep_one_order_and_names():
     assert WRITE_TOOLS == {
         "update_device_setup", "update_room_setup", "control_home", "request_camera",
         "propose_memory", "create_reminder", "update_reminder", "create_promise",
-        "cancel_promise",
+        "run_promise", "cancel_promise",
     }
     assert PUBLIC_TOOLS == {"web_search", "search_places", "lookup_weather", "google_answer"}
     assert OPTIONAL_TOOLS == {"search_places", "lookup_weather", "google_answer"}
@@ -65,10 +66,10 @@ def test_tools_keep_one_order_and_names():
 
 @pytest.mark.parametrize("name", REGISTRY)
 def test_only_a_tool_that_changes_something_waits_for_the_end_of_a_spoken_request(tmp_path, name):
-    """control_home checks its call first (test_home_changes)."""
+    """Those that change the home check their call first (test_home_changes)."""
     async def scenario():
         tools = HomeTools(Home(), Store(tmp_path), "reader")
-        waits = name in WRITE_TOOLS - {"control_home"}
+        waits = name in WRITE_TOOLS - HOME_CHANGES
         tools._run, tools.write_gate = AsyncMock(return_value={"status": "ok"}), asyncio.Event()
         running = asyncio.create_task(tools.run(name, {}))
         await asyncio.sleep(0)

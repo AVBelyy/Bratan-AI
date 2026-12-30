@@ -131,11 +131,16 @@ test("a promise shows its moment, what came of it and its program", async () => 
     [item("Weekdays", "waiting", { due, repeats: true, days: week.slice(0, 2) }), `${moment} · Mon, Tue`],
     [item("Daily", "waiting", { due, repeats: true, days: week }), `${moment} · Every day`],
     [item("Leaving", "waiting", { repeats: true, until: due }), `When it happens at home · Every time · Until ${moment}`],
+    [item("Going to bed", "waiting", { said: "good night", repeats: true, last: due }),
+      `When you say “good night” · Every time · Last came due ${moment}`],
     [item("Steps", "running", { last: due }), `In progress · Last came due ${moment}`],
     [item("Skipped", "done", { outcome: { skipped: true } }), "Done · Its condition did not hold"],
     [item("Dead", "failed", { outcome: { problems: [{ reason: "not_done", devices: ["Lamp", "Fan"] }, { reason: "new_kind" }] } }),
       "Not done · no answer from Lamp, Fan; new kind"],
+    [item("Changed", "failed", { outcome: { problems: ["gone", "cannot_do_it", "nothing_fits"].map((reason) => ({ reason, devices: ["Lamp"] })) } }),
+      "Not done · not in Home Assistant any more: Lamp; not possible for Lamp; no device fits: Lamp"],
     [item("Dropped", "cancelled"), "Cancelled"],
+    [item("Said once", "done", { said: "good morning" }), "Done · When you say “good morning”"],
   ];
   const ongoing = ({ status }) => status === "waiting" || status === "running";
   const items = cases.map(([one]) => one);

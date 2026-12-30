@@ -529,12 +529,10 @@ class PromiseKeeper:
                 if not self.promises.save(identifier, among=("running",), step=number):
                     return  # It was cancelled meanwhile.
                 if late and step["tool"] != "tell":
-                    problem = {"reason": "too_late"}
+                    found = [{"reason": "too_late"}]
                 else:
-                    problem = await getattr(self, step["tool"])(
-                        step["arguments"], promise, moment)
-                if problem:
-                    problems.append({"step": step["tool"], **problem})
+                    found = await getattr(self, step["tool"])(step["arguments"], promise, moment)
+                problems += [{"step": step["tool"], **problem} for problem in found]
         except Exception as error:
             # A defect must not leave the promise marked as being kept.
             LOGGER.exception("promise id=%s failed", identifier)
@@ -612,23 +610,21 @@ class PromiseKeeper:
         return HomeTools(app.home, app.store, promise["owner"], allow_memory=False,
                          speaker_entity=None if origin == "chat" else origin, unattended=True,
                          history_worker=app.history_worker, knowledge=app.knowledge,
-                         language=plan.get("language"), looks=plan.get("looks", {}), **options)
+                         promises=self.promises, language=plan.get("language"),
+                         looks=plan.get("looks", {}), **options)
 
-    async def control_home(self, arguments: dict, promise: dict, moment: datetime) -> dict | None:
-        """Change the devices, and try those that did not take it a few more times. Returns what
-        was not done."""
-        app, left, problem = self.app, None, None
+    async def control_home(self, arguments: dict, promise: dict, moment: datetime) -> list[dict]:
+        """Change the devices that there are now, and try those that did not take it a few more
+        times. Returns what was not done."""
+        app, plan, done, problems = self.app, json.loads(promise["plan"]), set(), []
         async for attempt in self.attempts(promise, self.TRIES):
             tools = self.tools(promise)
             if not tools.enabled("control_home"):
-                return {"reason": "turned_off"}
+                return [{"reason": "turned_off"}]
             try:
-                batch, mode, answer = await tools.plan_changes(arguments)
-                if mode != "allow":
-                    return {"reason": "not_allowed", "devices": answer.get("blocked", [])
-                            if answer else [entity.name for entity, _ in batch]}
-                batch = [change for change in batch if left is None or change[0].identity in left]
-                reports = await change_batch(app.home, app.store, batch)
+                batch, left = await tools.promised_changes(arguments["changes"], plan)
+                batch = [change for change in batch if change[0].identity not in done]
+                reports = await change_batch(app.home, app.store, batch) if batch else []
                 # A device that took its command twice and shows nothing may have nothing to show.
                 taken = {"already_set", "verified", "moving"} | ({"sent"} if attempt else set())
                 home = Conditions(app.home, await tools.catalog())
@@ -636,39 +632,42 @@ class PromiseKeeper:
                     batch, reports, strict=True) if line["outcome"] not in taken
                     and not await home.is_already(entity, desired)}
             except AppError as error:
-                problem = {"reason": str(error)}
+                problems = [{"reason": str(error)}]
                 continue
-            if not failed:
-                return None
-            left = failed.keys()
-            problem = {"reason": "not_done", "devices": list(dict.fromkeys(failed.values()))}
-        return problem
+            done |= {entity.identity for entity, _ in batch} - failed.keys()
+            if failed:
+                left["not_done"] = list(dict.fromkeys(failed.values()))
+            problems = [{"reason": reason, "devices": names} for reason, names in left.items()]
+            if left.keys() <= {"not_allowed"}:  # Another try would not change that.
+                break
+        return problems
 
-    async def tell(self, arguments: dict, promise: dict, moment: datetime) -> None:
+    async def tell(self, arguments: dict, promise: dict, moment: datetime) -> list[dict]:
         self.say(arguments["text"], arguments["to"], promise, moment)
+        return []
 
     def say(self, text: str, to: dict, promise: dict, moment: datetime) -> None:
         """Reminders bring it, on a speaker or a phone, and it can be put off as one."""
         self.promises.reminders.add(text, moment, to, owner=promise["owner"],
                                     origin=promise["origin"], thread_id=promise["thread_id"])
 
-    async def create_promise(self, arguments, promise: dict, moment: datetime) -> dict | None:
-        problem = None
+    async def create_promise(self, arguments, promise: dict, moment: datetime) -> list[dict]:
+        problems = []
         async for _ in self.attempts(promise, self.TRIES):
             try:
                 async with charged_to(self.tab(promise)):
                     result = await self.promises.create(arguments, self.tools(promise))
-                return None if result["status"] == "scheduled" else {"reason": result["status"]}
+                return [] if result["status"] == "scheduled" else [{"reason": result["status"]}]
             except AppError as error:
-                problem = {"reason": str(error)}
-        return problem
+                problems = [{"reason": str(error)}]
+        return problems
 
     @staticmethod
     def tab(promise: dict, turn_id: int | None = None) -> SpendingTab | None:
         """The conversation that a promise was made in pays for it."""
         return SpendingTab(promise["thread_id"], turn_id) if promise["thread_id"] else None
 
-    async def ask(self, arguments: dict, promise: dict, moment: datetime) -> dict | None:
+    async def ask(self, arguments: dict, promise: dict, moment: datetime) -> list[dict]:
         """Answer a request as if it had come now, and deliver the answer."""
         async for _ in self.attempts(promise, self.ASK_TRIES):
             tools = self.tools(promise, request_text=arguments["request"])
@@ -681,8 +680,8 @@ class PromiseKeeper:
             if answer and prompts.NO_MESSAGE not in answer:
                 self.say(answer[:MAX_ANSWER], {**arguments["to"], "spoken": answer}, promise,
                          moment)
-            return None
-        return {"reason": "no_answer"}
+            return []
+        return [{"reason": "no_answer"}]
 
     async def answer(self, tools: HomeTools, promise: dict, arguments: dict) -> str:
         """The agent's answer, as a turn of the conversation that the promise was made in."""

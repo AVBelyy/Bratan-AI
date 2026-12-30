@@ -229,13 +229,21 @@ class Conditions:
             kind(trigger) == "state" and "attribute" not in trigger
             and (trigger.get("to") is None) != (trigger.get("from") is None))
 
-    def use_home_units(self, program) -> None:
-        """The agent knows measurements in the units of Settings, Home Assistant in its own."""
+    def as_written(self, program) -> str:
+        """A program that is kept, as the agent would write it."""
+        program = json.loads(json.dumps(program))
+        self.use_home_units(program, back=True)
+        return json.dumps(program, ensure_ascii=False)
+
+    def use_home_units(self, program, *, back=False) -> None:
+        """The agent knows measurements in the units of Settings, Home Assistant in its own.
+        `back` turns what is kept into the agent's again, without a device that is gone."""
         for node in nodes(program):
             texts = [value for value in node.values()
                      if isinstance(value, str) and any(mark in value for mark in TEMPLATE)]
-            compared = listed(node.get("entity_id"))
-            for handle in self.valued(" ".join(texts), compared):
+            compared = [handle for handle in listed(node.get("entity_id"))
+                        if handle in self.entities]
+            for handle in () if back else self.valued(" ".join(texts), compared):
                 if shown := self.entities[handle].shown_unit:
                     raise AppError(f"A template reads {self.entities[handle].name} in {shown}. "
                                    "Use numeric_state, which takes the catalog's unit.")
@@ -246,6 +254,7 @@ class Conditions:
             if len(changes) > 1:
                 raise AppError("Compare devices with different units in separate conditions.")
             for unit, to, device_class in changes:
+                unit, to = (to, unit) if back else (unit, to)
                 for name in ("above", "below"):
                     if unit != to and numeric(node.get(name)):
                         node[name] = convert(float(node[name]), unit, to, device_class)

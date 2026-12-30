@@ -76,9 +76,16 @@ def after(amount, unit="minutes") -> dict:
     return when(delay=amount, delay_unit=unit)
 
 
-def switch(*entity_ids, action="turn_on", value=None) -> dict:
+def switch(*targets, action="turn_on", value=None) -> dict:
+    """A home change of devices by their entity IDs, or of a kind of them."""
+    [*targets] = targets if isinstance(targets[0], dict) else [[handle(item) for item in targets]]
     return {"tool": "control_home", "arguments": {"changes": [
-        {"targets": [handle(item) for item in entity_ids], "action": action, "value": value}]}}
+        {"targets": target, "action": action, "value": value} for target in targets]}}
+
+
+def kind(type_, **fields) -> dict:
+    return {"type": type_, "integration": None, "device_class": None, "name": None, "rooms": None,
+            "except": None, **fields}
 
 
 def tell(text="Dinner is ready", **fields) -> dict:
@@ -98,9 +105,18 @@ def promise(*steps, **fields) -> dict:
         if isinstance(fields.get(name), dict):
             fields[name] = json.dumps(fields[name])
     return {"summary": "Tell it", "at": None, "weekdays": None, "becomes_true": None,
-            "event": None, "lasting": None, "only_if": None, "until": None, "repeat": False,
-            "replaces": None,
-            "do": list(steps) or [tell()], **fields}
+            "event": None, "said": None, "lasting": None, "only_if": None, "until": None,
+            "repeat": False, "replaces": None, "do": list(steps) or [tell()], **fields}
+
+
+def part(type_=None, room=None, device_=None) -> dict:
+    """An item of except: what is all of this."""
+    return {"type": type_, "room": room, "device": device_ and handle(device_)}
+
+
+def heard(identifier, *, leave=None, how="said_now") -> dict:
+    """The arguments of run_promise."""
+    return {"heard": how, "id": identifier, "except": leave}
 
 
 def books(directory, place) -> SimpleNamespace:
@@ -175,7 +191,8 @@ class Home(HomeBase):
         return {"now": moment(self.now()), "weekday": "Monday", "timezone": ZONE}
 
     def expected_changes(self, changes):
-        return [{"outcome": "in_progress"} for _ in changes]
+        return [{"outcome": "already_set" if self.entities[entity.id].state == desired
+                 else "in_progress"} for entity, desired in changes]
 
     async def change(self, changes, is_allowed):
         """Each device does what it is told, unless `wants` has other outcomes for it."""

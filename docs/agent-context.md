@@ -37,10 +37,10 @@ explicitly:
 - the rules for using the tools, which can't be edited;
 - the home catalog: the rooms with their aliases, the configured default devices, and up to 96 KB
   of entity rows;
-- your memories, up to 24 KB.
+- your memories, up to 24 KB, and the promises for your words.
 
 Then come the parts that change: a pending action that waits for a missing target, the clock and
-time zone, upcoming reminders, promises that wait or ended in the last day, the speaker's room, the
+time zone, upcoming reminders, other promises that wait or ended lately, the speaker's room, the
 conversation with its recent results, the language you spoke if ElevenLabs heard one of the home's,
 and a confirmation card that is waiting for an answer.
 
@@ -67,7 +67,7 @@ have to convert times from UTC.
 | `propose_memory` | Save a memory the user asked for, or rewrite one |
 | `analyze_history`, `read_history_result` | Answer questions about the past: see [history analysis](history.md) |
 | `create_reminder`, `update_reminder`, `list_reminders` | Schedule, change and list reminders |
-| `create_promise`, `cancel_promise` | Keep an action for [later](guide.md#promises), with its moment in Home Assistant's own conditions and triggers |
+| `create_promise`, `run_promise`, `cancel_promise` | Keep an action for [later](guide.md#promises), do one now that you said its words, or cancel it |
 | `web_search` | Search the public web, once per turn |
 | `google_answer` | Let [Google answer](guide.md#answers-by-google) in the model's place; off by default |
 | `search_places`, `lookup_weather` | Find places and forecasts with [Google Maps](google-maps.md) |
@@ -84,7 +84,7 @@ of a turn.
 `control_home` takes a list of changes, each with exact targets, an action and a value: power,
 open or close, play or pause; brightness, position, speed, volume, temperature, humidity or color;
 a mode or another option. What a device takes, and within what limits, comes from Home Assistant's
-services and metadata, never from words in its name. The backend checks every handle exactly.
+services and metadata, never from words in its name.
 
 The model says what the devices are doing while Bratan waits until Home Assistant shows each value,
 or the nearest one that the device has. It hears of a device that didn't do it, and adds a sentence.
@@ -92,15 +92,15 @@ A device gets its mode before a temperature, and the next command after the last
 
 When the target is unclear, the model calls `control_home` without targets. Nothing runs: Bratan
 keeps the plan, the model asks which device, and a short answer in the next turn completes it.
-A new question or a cancellation doesn't run it. Only configured default devices count as
-defaults; a memory about using a lamp for reading doesn't make it the default lamp.
+A new question or a cancellation doesn't run it. Only configured default devices count as defaults.
 
 Before anything runs, Bratan validates every target and value. Groups expand to their member
 devices, and missing members, truncated groups, contradictory changes and plans over 32 devices are
 refused. A confirmation card keeps that exact list of devices, so a later change to a group can't
-add devices to an approved request. Permissions apply to each device and are checked again just
-before it changes, with its identity, availability and features. Changes are not atomic: each device
-reports its own result and what it showed before; nothing is retried blindly.
+add devices to an approved request. A promise finds its devices when it is kept and leaves out what
+is gone or can't change. Permissions apply to each device and are checked again just before it
+changes, with its identity, availability and features. Changes are not atomic: each device reports
+its own result and what it showed before.
 
 There is no tool for arbitrary service calls or code.
 

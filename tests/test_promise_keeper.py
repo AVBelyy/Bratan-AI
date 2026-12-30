@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from bratan_ai import promise_keeper, promises, prompts
+from bratan_ai.assistant import HomeTools
 from bratan_ai.consent import ConsentEvaluator
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD
@@ -30,7 +31,9 @@ from promise_home import (
     books,
     device,
     handle,
+    heard,
     is_,
+    kind,
     moment,
     number,
     promise,
@@ -1249,6 +1252,102 @@ def test_what_is_not_allowed_any_more_is_not_done(world):
     keeps(scenario())
 
 
+def test_a_kind_is_what_there_is_at_the_moment(world):
+    async def scenario():
+        w = world()
+        for lamp, room in (("light.example_desk", "Study"), ("light.example_hall", "Hall")):
+            w.home.entities[lamp] = device(lamp, "on", area=room, area_id=room.lower())
+        async with w.running():
+            kept = await w.promise(
+                switch(kind("light", rooms=["Study"]), action="turn_off"),
+                switch(kind("switch")), at=after(1))
+            # The lamp of the study goes, another comes, and the room has a new name.
+            await w.show("light.example_desk", None)
+            for lamp in ("light.example_shelf", "light.example_corner"):
+                w.home.entities[lamp] = device(lamp, "on", area="Office", area_id="study")
+            await w.later(61)
+            assert sorted(w.home.changes) == [
+                ("light.example_corner", "off"), ("light.example_shelf", "off"), (PLUG, "on")]
+            assert w.get(kept)["outcome"] == {} and w.said == []
+
+    keeps(scenario())
+
+
+@pytest.mark.parametrize(("later", "tries", "problem"), [
+    ("gone", 6, {"reason": "gone", "devices": ["Lamp"]}), ("back", 2, None),
+    ("block", 1, {"reason": "not_allowed", "devices": ["Lamp"]}),
+    ("unfit", 6, {"reason": "cannot_do_it", "devices": ["Lamp"]}),
+    ("nothing", 6, {"reason": "nothing_fits", "devices": ["fan"]}),
+])
+def test_one_device_does_not_hold_up_the_others_at_the_moment(
+        world, monkeypatch, later, tries, problem):
+    async def scenario():
+        w, looks, look = world(), [], HomeTools.promised_changes
+        fan = device("fan.example_fan", name="Fan", actions=device(LAMP).actions)
+        w.home.entities[fan.id] = fan
+        steps = [switch(LAMP, PLUG)]
+        if later == "nothing":
+            steps = [switch(kind("fan"), kind("switch"))]
+        async with w.running():
+            kept = await w.promise(*steps, at=after(1), summary="Light up")
+            lamp = w.home.entities[LAMP]
+            await w.show(LAMP if later != "nothing" else fan.id, None)
+            if later == "block":
+                w.home.entities[LAMP] = lamp
+                w.app.store.save_control_permission("light", "", "block")
+            elif later == "unfit":
+                w.home.entities[LAMP] = device(LAMP, actions=())
+
+            async def counted(tools, *arguments):
+                looks.append(await look(tools, *arguments))
+                if later == "back":  # As when its integration has started.
+                    w.home.entities[LAMP] = lamp
+                return looks[-1]
+
+            monkeypatch.setattr(HomeTools, "promised_changes", counted)
+            await w.later(61)
+            # The other one was changed at the first try, and only then.
+            assert w.home.changes == [(PLUG, "on")] + [(LAMP, "on")] * (later == "back")
+            assert len(looks) == tries
+            if problem is None:
+                assert w.get(kept)["status"] == "done" and w.said == []
+            else:
+                assert w.get(kept)["outcome"]["problems"] == [
+                    {"step": "control_home", **problem}]
+                assert w.said == [(f"⚠️ Light up ({problem['devices'][0]})", ALEX_ID)]
+
+    keeps(scenario())
+
+
+def test_what_the_user_said_goes_on_with_the_keeper(world):
+    """The steps of a promise for words that are for others, or for later."""
+    async def scenario():
+        w = world(house(people=(ALEX, KIM)))
+        async with w.running():
+            kept = await w.promise(
+                switch(LAMP), tell("Sleep well"), tell("Alex goes to bed", person="Kim"),
+                {"tool": "create_promise", "arguments": promise(
+                    switch(kind("switch"), action="turn_off"), at=after(10), summary="All off")},
+                said="good night", repeat=True, only_if=is_(DOOR, "off"))
+            assert w.home.changes == [] and w.book.next_moment() is None
+            for night in (1, 2):
+                w.home.show(PLUG, "on")
+                tools = agent(w.app)
+                await tools.run("run_promise", heard(kept))
+                await tools.change.task
+                w.home.show(DOOR, "on")  # That was asked before, and does not count again.
+                await w.settle()
+                assert w.said == [("Alex goes to bed", "person.kim")] * night
+                [later, _] = w.book.waiting()
+                assert later["summary"] == "All off" and w.get(kept)["fired"] == night
+                await w.later(601)
+                assert w.home.changes[-1] == (PLUG, "off") and len(w.book.waiting()) == 1
+                w.home.show(DOOR, "off")
+            assert w.said == [("Alex goes to bed", "person.kim")] * 2
+
+    keeps(scenario())
+
+
 def test_a_defect_does_not_leave_a_promise_running(world, caplog):
     async def scenario():
         w = world()
@@ -1351,11 +1450,13 @@ def test_a_request_is_answered_at_its_moment(world, answers, said):
         w.app.provider = model = Model(*answers)
         thread = w.app.journal.create("user-alex")["id"]
         async with w.running():
+            await w.promise(said="good night", repeat=True)
             kept = await w.promise(ask("What is the weather?"), at=after(1))
             w.book.save(kept, thread_id=thread)
             await w.later(61)
             assert w.get(kept)["status"] == "done" and w.said == [(said, ALEX_ID)]
         items, allowed, _ = model.requests[-1]
+        assert prompts.WORDS in str(items)  # It begins like the user's requests, for the cache.
         assert items[-2]["content"] == "What is the weather?"
         assert items[-1]["content"].endswith("for a notification on their phone.")
         assert "find_entities" in allowed and not allowed & WRITE_TOOLS

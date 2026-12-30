@@ -33,6 +33,7 @@ from .google_maps import HOME, MAPS_NAMES, MapsTurn, trace_result, validate_plac
 from .google_maps import result as maps_result
 from .history import HistoryAnalysis
 from .journal import HOUSEHOLD, refused_plan, utcnow
+from .kinds import affected_entities, as_of_now
 from .provider import DebugFrame, ModelResult, RoundClock, RoundTiming, log_step
 from .setup import SETUP_WRITES, HomeSetup, SetupConfirmation
 from .store import Store
@@ -42,7 +43,10 @@ from .tools import FINAL_TOOLS, OPTIONAL_TOOLS, PUBLIC_TOOLS, REGISTRY, TOOLS, W
 LOGGER = logging.getLogger("uvicorn.error").getChild("assistant")
 ROUNDS = 6  # Model rounds in one reply; the last may not call tools.
 # A turn makes one such request: the home changes at most once, and a review card is left alone.
+# Beside that, it can keep promises that wait for the user's words.
 ONE_REQUEST = {"control_home", "request_camera"} | SETUP_WRITES
+# These are planned at once and wait by themselves for the end of a spoken request.
+HOME_CHANGES = {"control_home", "run_promise"}
 NO_PLACE = {"status": "needs_public_location",
             "reason": "Ask the user for a city or public landmark for this search."}
 NOT_RUN = "Not run. Call it again if the request still needs it: nothing runs beside "
@@ -58,26 +62,6 @@ class Proposal:
     camera: bool = False
     power: Entity | None = None
     question: str = ""
-
-
-def affected_entities(entity, catalog):
-    if not entity.members:
-        return [entity]  # Only a group needs the index of the whole home.
-    by_id = {item.id: item for item in catalog}
-    found, pending = {}, [entity]
-    while pending:
-        item = pending.pop()
-        if item.identity in found:
-            continue
-        found[item.identity] = item
-        for key in item.members:
-            child = by_id.get(key)
-            if child is None or not capabilities(child):
-                raise AppError(
-                    "A group's full device scope is unavailable. Choose individual devices.", 409
-                )
-            pending.append(child)
-    return list(found.values())
 
 
 RESTRICTION = ("allow", "consent", "confirm", "block")
@@ -108,6 +92,15 @@ def control_mode(store, batch, catalog=None):
 
 def change_line(entity, desired, result) -> dict:
     return {"name": entity.name, "area": entity.area, "target": action_label(desired), **result}
+
+
+def lines_of(name, batch, lines) -> list[dict]:
+    """The lines of a home change that a tool made. The agent has not chosen the devices of a
+    promise itself, so theirs say which they are and of what type: a lamp may have the name of a
+    fan."""
+    return lines if name == "control_home" else [
+        {"handle": entity_handle(entity), "type": entity.domain, **line}
+        for (entity, _), line in zip(batch, lines, strict=True)]
 
 
 def change_reports(batch, results) -> list[dict]:
@@ -287,6 +280,8 @@ class HomeTools:
         # of them on. The user decides that when it is made.
         self.looks = dict(looks)
         self.doubted = set()  # What this turn has checked for its promises, such as devices.
+        self.kept = set()  # The promises for words that it has kept, by their ids.
+        self.asked_for = set()  # The devices that control_home changes, by their identities.
         self.observations, self.attachments = [], []
         self.entities = None
         self.household_setup = household_setup and user == HOUSEHOLD
@@ -599,6 +594,12 @@ class HomeTools:
             raise AppError("Choose at most 32 resolved devices in one plan.")
         return batch, mode, None
 
+    async def promised_changes(self, changes, plan) -> tuple[list, dict]:
+        """A promise's home changes as of now, and what they leave out (kinds.as_of_now)."""
+        rules = self.store.control_permissions()
+        return as_of_now(changes, await self.catalog(), plan, lambda device: permission(
+            rules, control_domain(device), device.area_id or device.area, "allow") == "allow")
+
     async def control_home(self, arguments):
         batch, mode, answer = await self.plan_changes(arguments)
         if answer is not None:
@@ -606,13 +607,9 @@ class HomeTools:
                 self.clarification = answer["pending"]
             return answer
         if mode == "allow":
-            if self.home.watching:
-                self.change = HomeChange(self, arguments, batch)
-                self.action_issued = True
-                return self.change.told
-            await self.confirmed("control_home")  # Its states may be old: the result is awaited.
             self.action_issued = True
-            return {"applied": await change_batch(self.home, self.store, batch)}
+            self.asked_for |= {entity.identity for entity, _ in batch}
+            return await self.carry_out("control_home", arguments, batch)
         first, desired = batch[0]
         self.proposal = Proposal(
             first,
@@ -628,6 +625,18 @@ class HomeTools:
                 for e, target in batch
             ],
         }
+
+    async def carry_out(self, name, arguments, batch, begin=None) -> dict:
+        """Change these devices for a tool, once the user's turn is confirmed: `begin` is called
+        then. The result comes at once, before they do it, if Home Assistant tells of changes."""
+        if self.home.watching:
+            self.change = HomeChange(self, name, arguments, batch, begin)
+            return self.change.told
+        await self.confirmed(name)  # Its states may be old: the result is awaited.
+        if begin is not None:
+            begin()
+        lines = await change_batch(self.home, self.store, batch)
+        return {"applied": lines_of(name, batch, lines)}
 
     def observe(self, name, arguments, result):
         self.observations.append(
@@ -650,9 +659,9 @@ class HomeTools:
         if self.aside is not None and name in self.allowed() and REGISTRY[name].aside:
             aside = self.aside
             aside.prepare(arguments.get("spoken"))
-        if self.change is not None and name in self.allowed() - PUBLIC_TOOLS:
+        if self.change is not None and name in self.allowed() - PUBLIC_TOOLS - HOME_CHANGES:
             await self.change.task  # What this finds is the home after the change.
-        if name in WRITE_TOOLS and name != "control_home":  # That is checked first, then waits.
+        if name in WRITE_TOOLS - HOME_CHANGES:  # Those are checked first, then wait.
             await self.confirmed(name)
         self.wrote |= name in WRITE_TOOLS
         started, result, outcome = time.monotonic(), {}, "failed"
@@ -969,8 +978,11 @@ class HomeTools:
     async def create_promise(self, arguments):
         return await self.promises.create(arguments, self)
 
+    async def run_promise(self, arguments):
+        return await self.promises.run(arguments, self)
+
     async def cancel_promise(self, arguments):
-        return self.promises.cancel(arguments.get("id"))
+        return self.promises.cancel(arguments.get("id"), self)
 
     async def read_knowledge(self, arguments):
         result = self.knowledge.read(
@@ -987,6 +999,11 @@ class HomeTools:
 
     async def propose_memory(self, arguments):
         text, known = arguments.get("text"), arguments.get("updates")
+        if {"create_promise", "run_promise"} <= self.available() and (
+                self.promises.get(known)
+                or arguments.get("about") == "routine" and "routine" not in self.doubted):
+            self.doubted.add("routine")
+            return {"status": "not_saved", "note": prompts.NO_MEMORY}
         if not known:
             identifier = self.knowledge.save(text, self.user, "requested")
             return {"status": "saved", "memory_id": identifier}
@@ -1187,8 +1204,13 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
                 "content": prompts.MEMORIES + json.dumps(knowledge, ensure_ascii=False),
             }
         )
+    if (tools.promises is not None and tools.enabled("run_promise")
+            and (words := tools.promises.words())):
+        context.append({"role": "developer", "content": prompts.WORDS
+                        + json.dumps(words, ensure_ascii=False, separators=(",", ":"))})
     # Implicit caching ends at the latest message, which changes every turn. Cache the
-    # instructions, catalog and memories explicitly; the clock and conversation follow.
+    # instructions, catalog, memories and the promises for words explicitly; the clock and
+    # conversation follow.
     context[-1] = cache_breakpoint(context[-1])
     # Without a configured, compatible Maps provider, preserve the existing public web-search
     # behavior rather than treating weather/place requests as disabled operations.
@@ -1243,8 +1265,7 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
             and (not tools.knowledge or tools.knowledge.enabled("list_reminders"))
             and (upcoming := tools.reminders.context())):
         context.append({"role": "developer", "content": upcoming})
-    if (tools.promises is not None
-            and (not tools.knowledge or tools.knowledge.enabled("cancel_promise"))
+    if (tools.promises is not None and not tools.unattended and tools.enabled("cancel_promise")
             and (kept := tools.promises.context())):
         context.append({"role": "developer", "content": kept})
     if tools.speaker_entity:
@@ -1363,28 +1384,39 @@ def traced_outputs(calls, outputs, returned, *, after_maps) -> list[dict]:
 
 
 class HomeChange:
-    """A control_home call that the devices carry out while the agent already answers. It is told
-    at once what they set out to do, and once they are done what became of it otherwise."""
+    """Changes that the devices carry out while the agent already answers. It is told at once what
+    they set out to do, and once they are done what became of it otherwise. Those of a second tool
+    in the same turn, such as a promise and what the user wants besides, begin after the first."""
 
     WELL = {"in_progress", "moving", "verified", "already_set"}  # They do as they are told.
 
-    def __init__(self, tools: HomeTools, arguments: dict, batch: list[tuple]):
-        self.tools, self.arguments, self.batch = tools, arguments, batch
-        self.told = {"applied": [
+    def __init__(self, tools: HomeTools, name: str, arguments: dict, batch: list[tuple],
+                 begin=None):
+        self.tools, self.name, self.arguments, self.batch = tools, name, arguments, batch
+        self.begin, self.earlier = begin, tools.change
+        self.told = {"applied": lines_of(name, batch, [
             change_line(entity, desired, result) for (entity, desired), result in zip(
-                batch, tools.home.expected_changes(batch), strict=True)]}
+                batch, tools.home.expected_changes(batch), strict=True)])}
         if any(line["outcome"] == "in_progress" for line in self.told["applied"]):
             self.told["note"] = prompts.UNDER_WAY
         self.result = self.ms = None  # What became of it, and how long the devices took.
         self.task = asyncio.create_task(self.carry_out())
 
+    def all(self) -> list:
+        """The changes of this turn so far, the first one first."""
+        return [*(self.earlier.all() if self.earlier else ()), self]
+
     async def carry_out(self):
         tools = self.tools
-        await tools.confirmed("control_home")
+        await tools.confirmed(self.name)
+        if self.begin is not None:
+            self.begin()
+        if self.earlier is not None:
+            await asyncio.wait([self.earlier.task])
         started, outcome, lines = time.monotonic(), "interrupted", []
         try:
             lines = await change_batch(tools.home, tools.store, self.batch)
-            outcome, self.result = "ok", {"applied": lines}
+            outcome, self.result = "ok", {"applied": lines_of(self.name, self.batch, lines)}
         except AppError as error:
             outcome, self.result = "failed", {"error": str(error)}
         finally:
@@ -1392,26 +1424,36 @@ class HomeChange:
             found = Counter(line["outcome"] for line in lines)
             log_step("change", outcome=outcome, devices=len(lines), late=found["sent"],
                      failed=found["unknown"] + found["blocked"], ms=self.ms)
-        tools.observe("control_home", self.arguments, self.result)
+        tools.observe(self.name, self.arguments, self.result)
 
     def news(self) -> dict | None:
-        """What the agent did not say of it: an error, or the devices that did otherwise."""
-        if "error" in self.result:
-            return self.result
-        lines = [{key: value for key, value in line.items() if key != "before"}
-                 for told, line in zip(self.told["applied"], self.result["applied"], strict=True)
-                 if (told["outcome"] in self.WELL) != (line["outcome"] in self.WELL)]
-        return {"applied": lines} if lines else None
+        """What the agent did not say of the turn's changes: an error, or the devices that did
+        otherwise."""
+        news = {}
+        for change in self.all():
+            if "error" in change.result:
+                news |= change.result
+                continue
+            if lines := [{key: value for key, value in line.items() if key != "before"}
+                         for told, line in zip(change.told["applied"], change.result["applied"],
+                                               strict=True)
+                         if (told["outcome"] in self.WELL) != (line["outcome"] in self.WELL)]:
+                news.setdefault("applied", []).extend(lines)
+        return news or None
 
     def complaint(self) -> str:
         """What was not done, if anything, in the app's own words: the agent cannot tell it."""
-        names = dict.fromkeys(line["name"] for line in self.result.get("applied", ())
+        results = [change.result for change in self.all()]
+        names = dict.fromkeys(line["name"] for result in results
+                              for line in result.get("applied", ())
                               if line["outcome"] not in self.WELL)
-        return self.result.get("error", f"Not confirmed: {', '.join(names)}." if names else "")
+        return " ".join([*(result["error"] for result in results if "error" in result),
+                         *([f"Not confirmed: {', '.join(names)}."] if names else ())])
 
     async def close(self):
-        self.task.cancel()
-        await asyncio.gather(self.task, return_exceptions=True)
+        for change in self.all():
+            change.task.cancel()
+            await asyncio.gather(change.task, return_exceptions=True)
 
 
 async def reply(
@@ -1468,10 +1510,11 @@ async def reply(
                     return
                 if pause is not None:
                     pause()
-                await tools.change.task
-                if debug:
-                    yield "debug", DebugFrame("What the devices did", {
-                        **tools.change.result, "ms": tools.change.ms}).view()
+                for change in tools.change.all():
+                    await change.task
+                    if debug:
+                        yield "debug", DebugFrame("What the devices did", {
+                            **change.result, "ms": change.ms}).view()
                 if (news := tools.change.news()) is None:
                     return
                 yield "delta", "\n\n"

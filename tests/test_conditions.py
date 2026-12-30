@@ -54,6 +54,26 @@ def received(entity_id, *kinds):
             "options": {"event_type": list(kinds)}}
 
 
+def test_what_is_kept_can_be_written_again():
+    """As the agent knows it: with its units, and also when a device of it is gone."""
+    program = {"condition": "and", "conditions": [
+        number(CELLAR, above=50, below=68), number(OVEN, above=30), is_(DOOR, "on")]}
+    kept, _ = written(program, "only_if")
+    assert kept["conditions"][0] == number(CELLAR, above=10, below=20)
+    place = home()
+    for gone, above in ("", 50), (CELLAR, 10):
+        place.entities.pop(gone, None)
+        told = Conditions(place, place.entities.values()).as_written(kept)
+        assert json.loads(told)["conditions"][0]["above"] == above
+        assert json.loads(told)["conditions"][1:] == program["conditions"][1:]
+    assert kept["conditions"][0]["above"] == 10
+    # Nor does a template stop it that was written while the units were others.
+    program = {"condition": "template", "value_template":
+               f"{{{{ states('{handle(CELLAR)}') | float > 60 }}}}"}
+    place = home()
+    assert json.loads(Conditions(place, place.entities.values()).as_written(program)) == program
+
+
 @pytest.mark.parametrize(("text", "what", "program"), [
     (is_(DOOR, "on"), "becomes_true", is_(DOOR, "on")),
     # A list with one condition, an entity ID in place of the handle, and a bare template.

@@ -81,9 +81,9 @@ Chat and voice use the same agent. A chat keeps its turns, tool results and came
 follow-ups can build on them. Hold the trash icon for a second to move a chat to **Trash**, where
 you can restore it until it expires.
 
-Memories hold nicknames, preferences and routines, shared by Chat and voice. Ask Bratan to
-remember something, or edit them on the **Memories** page. **Settings → Prompt and tools**
-edits the system prompt and turns tools on or off.
+Memories hold nicknames and preferences, shared by Chat and voice. Ask Bratan to remember
+something, or edit them on the **Memories** page. **Settings → Prompt and tools** edits the system
+prompt and turns tools on or off.
 
 ## Web search
 
@@ -162,17 +162,17 @@ deliveries. Its **Delivery** settings set the times for "morning", "afternoon", 
 ## Promises
 
 Bratan can also do something later: "turn off the TV in 20 minutes", "when I leave, turn off the
-lights", "whenever the washer finishes, tell me", "every morning at eight, tell me the weather".
-A promise waits for a time or for anything that a Home Assistant condition or trigger can tell. Its
-steps change devices, tell you something, answer a request or make a further promise. The
+lights", "every morning at eight, tell me the weather", "when I say good night, close the shades".
+A promise waits for a time, your words or anything that a Home Assistant condition or trigger can
+tell. It changes devices, tells you something, answers a request or makes a further promise. The
 **Reminders** page lists promises too, each with its **Program**.
 
-- A promise is kept once unless you ask for every time.
+- A promise is kept once, or every time if you ask for that or it waits for your words.
+- "All Hue lamps" or "the shades" are those of that moment, new ones included.
 - Devices that change only after a "yes" can't be promised. An answer can use a new camera frame if
   you clearly allow that when you make the promise.
 - A phone counts as gone after three minutes away, and an unavailable device as unchanged until it
   is back, so a lost connection triggers nothing.
-- A phone is often home minutes before you are, which suits lights better than spoken words.
 - After a restart, Bratan catches up, except with events such as a button press. What is over an
   hour late is only told, not done.
 - If something couldn't be done, or a promise came due so often that it now rests for an hour, your
