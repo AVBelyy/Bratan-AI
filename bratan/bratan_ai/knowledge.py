@@ -12,6 +12,7 @@ from .tools import REGISTRY
 SECRET = re.compile(
     r"\b(?:sk-[a-z0-9_-]{15,}|gh[pousr]_[a-z0-9_]{15,}|github_pat_[a-z0-9_]{15,})", re.I
 )
+DELETED = "This memory was deleted. To keep it, save it as a new one."
 
 
 def memory_text(body: str) -> str:
@@ -55,7 +56,7 @@ class Knowledge:
         with self.store.connect() as db:
             entry = db.execute("SELECT * FROM memory WHERE id=?", (identifier,)).fetchone()
             if not entry:
-                raise AppError("Memory is unavailable.", 404)
+                raise AppError(DELETED, 404)
             if operation == "forget":
                 db.execute("DELETE FROM memory WHERE id=?", (identifier,))
             elif operation == "approve":
@@ -144,7 +145,7 @@ class Knowledge:
             if reference:
                 row = next((row for row in rows if row["id"] == reference), None)
                 if row is None:
-                    raise AppError("Memory is unavailable.", 404)
+                    raise AppError(DELETED, 404)
                 return dict(row)
             selected = [dict(row) for row in rows[offset : offset + 8]]
             end = offset + len(selected)

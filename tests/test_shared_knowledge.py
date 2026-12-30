@@ -104,8 +104,8 @@ def test_every_agent_receives_legacy_and_new_memories_without_private_threads(tm
     ("One", "One, but later", {"replaced": "One"}, {"One, but later", "Two"}),
     ("One", "Two", "already saved", {"One", "Two"}),
     ("One", " ", "between 1 and 2,000", {"One", "Two"}),
-    ("Not approved", "Three", "Memory is unavailable", {"One", "Two"}),
-    ("unknown", "Three", "Memory is unavailable", {"One", "Two"}),
+    ("Not approved", "Three", "This memory was deleted", {"One", "Two"}),
+    ("unknown", "Three", "This memory was deleted", {"One", "Two"}),
 ])
 def test_the_agent_adds_a_memory_or_writes_one_anew(tmp_path, updates, text, answer, left):
     knowledge = Knowledge(Store(tmp_path))
@@ -116,6 +116,7 @@ def test_the_agent_adds_a_memory_or_writes_one_anew(tmp_path, updates, text, ans
     if isinstance(answer, str):
         with pytest.raises(AppError, match=answer):
             asyncio.run(call)
+        assert "propose_memory" in tools.allowed()  # What the error advises can be done at once.
     else:
         saved = asyncio.run(call)
         told = {row["id"]: row["text"] for row in knowledge.read("reader")["items"]}
@@ -135,7 +136,7 @@ def test_memory_tool_has_no_skill_selector():
     (lambda known, memory: known.save("Key sk-" + "x" * 20, "reader", "requested"), "secrets page"),
     (lambda known, memory: known.save("Fine", "reader", "requested", entity_ref="x" * 256),
      "Invalid entity reference"),
-    (lambda known, memory: known.update("unknown", "reader", "forget"), "Memory is unavailable"),
+    (lambda known, memory: known.update("unknown", "reader", "forget"), "This memory was deleted"),
     (lambda known, memory: known.update(memory, "reader", "edit", "Another"), "already saved"),
     (lambda known, memory: known.update(memory, "reader", "archive"), "Choose an action"),
     (lambda known, memory: known.read("reader", offset=-1), "nonnegative"),
@@ -165,7 +166,7 @@ def test_an_imported_memory_is_read_once_approved(tmp_path):
     (lambda k, _: k.save(" ", "reader", "requested"), "between 1 and 2,000"),
     (lambda k, _: k.save("sk-" + "x" * 40, "reader", "requested"), "separate secrets page"),
     (lambda k, _: k.save("One", "reader", "requested", entity_ref=7), "Invalid entity reference"),
-    (lambda k, _: k.update("gone", "reader", "edit", "Two"), "Memory is unavailable"),
+    (lambda k, _: k.update("gone", "reader", "edit", "Two"), "This memory was deleted"),
     (lambda k, memory: k.update(memory, "reader", "edit", "Two"), "already saved"),
     (lambda k, memory: k.update(memory, "reader", "polish"), "Choose an action"),
     (lambda k, _: k.read("reader", offset=-1), "nonnegative memory offset"),
