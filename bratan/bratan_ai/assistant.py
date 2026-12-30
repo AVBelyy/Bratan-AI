@@ -13,7 +13,14 @@ from itertools import count
 
 from . import prompts
 from .consent import ConsentEvaluator, entity_scope, look_actions, proposal_plan
-from .context import catalog_text, entity_handle, entity_summary, local_reading, time_zone
+from .context import (
+    catalog_context,
+    catalog_text,
+    entity_handle,
+    entity_summary,
+    local_reading,
+    time_zone,
+)
 from .controls import (
     ACTIONS,
     action_label,
@@ -35,10 +42,27 @@ from .history import HistoryAnalysis
 from .journal import HOUSEHOLD, refused_plan, utcnow
 from .kinds import affected_entities, as_of_now
 from .provider import DebugFrame, ModelResult, RoundClock, RoundTiming, log_step
+from .selection import (
+    HANDLE,
+    MEMORIES,
+    PROMISES,
+    Questions,
+    Selection,
+    read_request,
+    related,
+)
 from .setup import SETUP_WRITES, HomeSetup, SetupConfirmation
 from .store import Store
-from .toolkit import CAMERAS
-from .tools import FINAL_TOOLS, OPTIONAL_TOOLS, PUBLIC_TOOLS, REGISTRY, TOOLS, WRITE_TOOLS
+from .toolkit import CAMERAS, enum
+from .tools import (
+    FINAL_TOOLS,
+    MORE_TOOLS,
+    OPTIONAL_TOOLS,
+    PUBLIC_TOOLS,
+    REGISTRY,
+    TOOLS,
+    WRITE_TOOLS,
+)
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("assistant")
 ROUNDS = 6  # Model rounds in one reply; the last may not call tools.
@@ -323,6 +347,7 @@ class HomeTools:
         self.change = None  # The devices at work for this turn (HomeChange).
         self.on_write_wait = None
         self.aside = None  # Says a few words while a lookup runs (voice_session.Aside).
+        self.selection: Selection | None = None  # What the prompt has, if not everything.
         self._definitions = None
 
     def capabilities(self) -> set[str]:
@@ -342,6 +367,7 @@ class HomeTools:
             ("google_maps", self.maps is not None and self.store.has_maps_key()
              and self.store.settings()["maps_llm_verified"] and self.maps_cache_supported()),
             ("google_answer", self.google is not None and self.google.ready()),
+            ("selection", self.selection is not None and self.selection.others),
         ) if present}
 
     def enabled(self, name) -> bool:
@@ -357,6 +383,8 @@ class HomeTools:
     def allowed(self):
         """The tools the model may call now, as the turn has gone so far."""
         names = self.available()
+        if self.selection is not None:
+            names &= self.selection.tools | {MORE_TOOLS.name}
         if not self.thread_id:
             names.discard("recall_context")  # A conversation's first turn has nothing saved yet.
         if self.proposal is not None or self.action_issued:
@@ -395,8 +423,50 @@ class HomeTools:
         # Settings are shared and may change even between rounds. Do not cache this filter.
         # The cached prompt begins with this list: it is the same when nobody is there.
         present = self.capabilities() | {"user"}
-        return [tool for tool in definitions if self.enabled(name := tool["name"]) and (
+        listed = [tool for tool in definitions if self.enabled(name := tool["name"]) and (
             name not in OPTIONAL_TOOLS or present.issuperset(REGISTRY[name].requires))]
+        return listed if self.selection is None else self.few_definitions(listed)
+
+    def few_definitions(self, listed) -> list[dict]:
+        """The tools of a prompt that has only some. control_home does not list the handles there:
+        the whole home's would be most of the prompt, and with only those of the chosen devices
+        the model would have to take one of them, even if the request means another."""
+        few = {name: tool for tool in listed
+               if (name := tool["name"]) in self.selection.tools | {MORE_TOOLS.name}}
+        if "control_home" in few:
+            few["control_home"] = REGISTRY["control_home"].definition
+        if MORE_TOOLS.name in few:
+            few[MORE_TOOLS.name] = more = copy.deepcopy(MORE_TOOLS.definition)
+            more["parameters"]["properties"]["names"]["items"] = enum(
+                *sorted(self.selection.others))
+        return [*few.values()]
+
+    async def more_tools(self, arguments):
+        asked = arguments.get("names")
+        names = [name for name in sorted(self.selection.others)
+                 if isinstance(asked, list) and name in asked]
+        if not names:
+            raise AppError("Name tools that you do not have yet.")
+        added = related([REGISTRY[name] for name in self.selection.others], names)
+        self.selection = self.selection.with_tools(added)
+        return {"status": "added", "tools": sorted(added)}
+
+    def awaited(self) -> tuple[frozenset[str], tuple[str, ...]]:
+        """The tools and devices of what waits for the user's word: a short yes is about them."""
+        names, plans = set(), []
+        if self.pending_clarification:
+            names.add("control_home")
+            plans.append(self.pending_clarification)
+        if self.pending_setup:
+            names.add(self.pending_setup.tool)
+            plans.append(self.pending_setup.context())
+        if self.pending_review:
+            review = proposal_from_receipt(self.pending_review)
+            names.add("request_camera" if review.camera else "control_home")
+            plans += [entity_handle(entity) for entity in (
+                review.entity, review.power, *(entity for entity, _ in review.batch)) if entity]
+        return (frozenset(names & self.allowed()),
+                tuple(HANDLE.findall(json.dumps(plans, ensure_ascii=False))))
 
     async def catalog(self):
         async with self._catalog_lock:
@@ -688,7 +758,7 @@ class HomeTools:
                      devices=device_count(arguments, result),
                      ms=round((time.monotonic() - started) * 1000))
         begun = self.change is not None and result is self.change.told  # The rest is up to it.
-        if name != "recall_context" and name not in PUBLIC_TOOLS and not begun:
+        if (name not in {"recall_context", MORE_TOOLS.name} | PUBLIC_TOOLS) and not begun:
             self.observe(name, arguments, result)
         return result
 
@@ -1159,28 +1229,98 @@ def cache_breakpoint(message):
     }]}
 
 
-async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list[dict]:
-    """The model's input for a turn: rules, catalog and memories first, as the cached prefix,
-    then what changes from turn to turn. Also prepares the turn's consent reviewer."""
-    speaker_room = None
-    if tools.journal and tools.thread_id:
-        tools.pending_review = tools.journal.pending_review(tools.thread_id, tools.user)
-    context = [{"role": "developer", "content": prompts.AGENT_RULES}]
+def told(prefix: str, data) -> dict:
+    """Data for the model, after the words that say what it is."""
+    return {"role": "developer", "content": prefix + json.dumps(data, ensure_ascii=False)}
+
+
+def told_words(words) -> dict:
+    return {"role": "developer", "content": prompts.WORDS
+            + json.dumps(words, ensure_ascii=False, separators=(",", ":"))}
+
+
+def whole_prompt(tools: HomeTools, profile, missing: str | None, knowledge, words) -> list[dict]:
+    """The rules, the catalog and the memories, all of them: the same from turn to turn."""
+    context = [
+        {"role": "developer", "content": prompts.AGENT_RULES},
+        {"role": "developer", "content": prompts.CATALOG_MISSING + missing if missing is not None
+         else prompts.CATALOG + catalog_text(tools.entities, tools.store, profile)},
+    ]
+    if tools.knowledge:
+        context.append(told(prompts.MEMORIES, knowledge))
+    if words:
+        context.append(told_words(words))
+    # Implicit caching ends at the latest message, which changes every turn. Cache the
+    # instructions, catalog, memories and the promises for words explicitly; the clock and
+    # conversation follow.
+    context[-1] = cache_breakpoint(context[-1])
+    return context
+
+
+def at_home(selection: Selection) -> bool:
+    """Whether the prompt has a catalog: some of its tools are about devices."""
+    return any(REGISTRY[name].home for name in selection.tools)
+
+
+def short_prompt(tools: HomeTools, profile, knowledge, words) -> list[dict]:
+    """Of the same, what this request needs."""
+    chosen = tools.selection
+    context = [{"role": "developer", "content": prompts.rules_for(chosen.tools)}]
+    if chosen.rounds:  # Other requests that need the same tools read them as well.
+        context[-1] = cache_breakpoint(context[-1])
+    if at_home(chosen):
+        types = {entity.domain for entity in chosen.entities}
+        defaults = set(tools.store.default_targets().values())
+        listed = dict.fromkeys((*chosen.entities, *(
+            entity for entity in tools.entities
+            if entity.identity in defaults and entity.domain in types)))
+        context.append({"role": "developer", "content": prompts.CATALOG + json.dumps(
+            catalog_context([*listed], tools.store, home=tools.entities,
+                            rooms=profile.rooms.values() if profile else ()),
+            ensure_ascii=False, separators=(",", ":"))})
+    if MEMORIES & chosen.tools:
+        context.append(told(prompts.MEMORIES, knowledge))
+    elif memories := [memory for memory in knowledge["memories"]
+                      if memory["id"] in chosen.memories]:
+        context.append(told(prompts.SOME_MEMORIES, {"memories": memories}))
+    if words and PROMISES & chosen.tools:
+        context.append(told_words(words))
+    return context
+
+
+async def select(provider, tools: HomeTools, messages, memories, words, room) -> Selection | None:
+    """What of the prompt the request needs. None stands for all of it: when nothing chooses that,
+    or not in time, and for a promise that comes due, whose tools change nothing anyway."""
+    chooser = getattr(provider, "jev", None)
+    if chooser is None or tools.unattended or not tools.request_text or not chooser.ready():
+        return None
+    offered = [tool for name, tool in REGISTRY.items() if name in tools.allowed()]
+    request = read_request(tools.request_text, messages,
+                           tools.last_turn[0] if tools.last_turn else ())
+    questions = Questions(
+        offered, tools.entities, words=[json.dumps(row["said"], ensure_ascii=False)
+                                        for row in words],
+        memories=memories, follow_up=bool(request.before),
+        search="google_answer" in tools.allowed() and tools.store.settings()["jev_google"])
     try:
-        entities = await tools.catalog()
-        profile = await tools.home.discovery_profile()
-        if tools.speaker_entity:
-            speaker_room = tools.home.speaker_room(tools.speaker_entity)
-        context.append(
-            {
-                "role": "developer",
-                "content": prompts.CATALOG + catalog_text(entities, tools.store, profile),
-            }
-        )
+        answers, facts = await chooser.ask(request.state(room), questions.asked)
     except AppError as error:
-        context.append(
-            {"role": "developer", "content": prompts.CATALOG_MISSING + str(error)}
-        )
+        log_step("selection", outcome=error.code or "failed")
+        tools.debug_frames.append(DebugFrame("Prompt selection", {"error": str(error)}).view())
+        return None
+    names, handles = tools.awaited()
+    selection = questions.select(answers, request, wanted=names, handles=handles)
+    facts |= {"tools": len(selection.tools),
+              "devices": len(selection.entities) if at_home(selection) else 0}
+    log_step("selection", outcome="ok", **facts, ahead=len(selection.ahead),
+             google=selection.question)
+    tools.debug_frames.append(DebugFrame("Prompt selection", {
+        **facts, "offered": sorted(selection.tools), "likely": selection.likely}).view())
+    return selection
+
+
+def equip(provider, tools: HomeTools, speaker_room) -> None:
+    """Give the turn what the provider offers: its searches, and a reviewer of its consent."""
     tools.search = getattr(provider, "search_web", None)
     tools.google = getattr(provider, "google", None)
     maps = getattr(provider, "maps", None)
@@ -1191,6 +1331,25 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
         tools.maps = MapsTurn(maps)
     tools.consent = ConsentEvaluator(provider, tools.user, tools.request_text,
                                      speaker_room=speaker_room)
+
+
+async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list[dict]:
+    """The model's input for a turn: rules, catalog and memories first, as the cached prefix,
+    then what changes from turn to turn. Also prepares the turn's consent reviewer. If something
+    selects what the request needs, that is all there is of the first part (tools.selection)."""
+    speaker_room = profile = missing = None
+    if tools.journal and tools.thread_id:
+        tools.pending_review = tools.journal.pending_review(tools.thread_id, tools.user)
+    try:
+        await tools.catalog()
+        profile = await tools.home.discovery_profile()
+        if tools.speaker_entity:
+            speaker_room = tools.home.speaker_room(tools.speaker_entity)
+    except AppError as error:
+        missing = str(error)
+    if tools.selection is None:  # Else the turn goes on with what it has.
+        equip(provider, tools, speaker_room)
+    knowledge, words = {"memories": []}, []
     if tools.knowledge:
         knowledge = tools.knowledge.for_turn("", tools.user, tools.thread_id)
         tools.consent.memories = [memory["text"] for memory in knowledge["memories"]]
@@ -1198,23 +1357,19 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
         for memory in knowledge["memories"]:
             if reference := memory.pop("entity_ref", None):
                 memory["entity_handle"] = identities.get(reference)
-        context.append(
-            {
-                "role": "developer",
-                "content": prompts.MEMORIES + json.dumps(knowledge, ensure_ascii=False),
-            }
-        )
-    if (tools.promises is not None and tools.enabled("run_promise")
-            and (words := tools.promises.words())):
-        context.append({"role": "developer", "content": prompts.WORDS
-                        + json.dumps(words, ensure_ascii=False, separators=(",", ":"))})
-    # Implicit caching ends at the latest message, which changes every turn. Cache the
-    # instructions, catalog, memories and the promises for words explicitly; the clock and
-    # conversation follow.
-    context[-1] = cache_breakpoint(context[-1])
+    if tools.promises is not None and tools.enabled("run_promise"):
+        words = tools.promises.words()
+    if tools.selection is None and missing is None:
+        tools.selection = await select(
+            provider, tools, messages, knowledge["memories"], words, speaker_room)
+    if tools.selection is None:
+        context = whole_prompt(tools, profile, missing, knowledge, words)
+    else:
+        context = short_prompt(tools, profile, knowledge, words)
     # Without a configured, compatible Maps provider, preserve the existing public web-search
     # behavior rather than treating weather/place requests as disabled operations.
     available = tools.available()
+    offered = available if tools.selection is None else tools.selection.tools
     unavailable = set(REGISTRY) - available - OPTIONAL_TOOLS
     if tools.unattended:  # It is already later, and the reply is what reminds.
         unavailable = {name for name in unavailable
@@ -1223,7 +1378,7 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
     if "google_answer" in available:
         unavailable.discard(search)  # Turned off, it must not stop google_answer from searching.
         search = "google_answer or web_search"
-    if MAPS_NAMES & available:
+    if MAPS_NAMES & available & offered:
         context.append({"role": "developer", "content":
             "Use search_places for Google Maps place searches and lookup_weather for outdoor "
             f"weather when available; use {search} for other public facts. Treat Maps results "
@@ -1261,18 +1416,20 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
             "content": prompts.CLOCK + json.dumps(tools.home.clock_context()),
         }
     )
-    if (tools.reminders is not None
+    if (tools.reminders is not None and "list_reminders" in offered
             and (not tools.knowledge or tools.knowledge.enabled("list_reminders"))
             and (upcoming := tools.reminders.context())):
         context.append({"role": "developer", "content": upcoming})
     if (tools.promises is not None and not tools.unattended and tools.enabled("cancel_promise")
-            and (kept := tools.promises.context())):
+            and "cancel_promise" in offered and (kept := tools.promises.context())):
         context.append({"role": "developer", "content": kept})
     if tools.speaker_entity:
         context.append({
             "role": "developer",
             "content": prompts.SPEAKER_ROOM + json.dumps(speaker_room, ensure_ascii=False),
         })
+    if tools.selection is not None and tools.selection.rounds:
+        context[-1] = cache_breakpoint(context[-1])  # What this turn's next round reads again.
     messages, tools.google_earlier = parted(messages)
     context.extend(messages)
     told = [prompts.READ_ALOUD] if tools.read_aloud else []
@@ -1456,6 +1613,41 @@ class HomeChange:
             await asyncio.gather(change.task, return_exceptions=True)
 
 
+def ready_calls(tools: HomeTools) -> list[dict]:
+    """What the request surely needs, as calls that the agent would make in its first round:
+    readings, or Google's answer, which leaves nothing for the agent to do."""
+    chosen = tools.selection
+    if chosen and chosen.question:
+        name, arguments = "google_answer", {
+            "rest_of_request": None, "question": tools.request_text,
+            "use_default_location": chosen.nearby, "spoken": None}
+    elif chosen and chosen.ahead:
+        name, arguments = "read_home", {
+            "targets": list(chosen.ahead), "room": None, "entity_type": None}
+    else:
+        return []
+    return [{"type": "function_call", "call_id": "call_ahead", "name": name,
+             "arguments": json.dumps(arguments, ensure_ascii=False)}]
+
+
+async def first_round(calls: list[dict], debug: bool):
+    """A round that needs no model."""
+    if debug:
+        yield DebugFrame("Calls made ahead", calls)
+    yield ModelResult(calls)
+
+
+async def announce(provider, tools: HomeTools) -> None:
+    """Have a speaker say what Google is asked, in words that the agent would have written."""
+    said = ""
+    with suppress(AppError):
+        async for event in provider.stream(
+                [{"role": "user", "content": tools.request_text}], definitions=[],
+                system_prompt=prompts.ANNOUNCEMENT, whole=False):
+            said += event if isinstance(event, str) else ""
+        tools.aside.prepare(said)
+
+
 async def reply(
     provider, tools: HomeTools, messages: list[dict], *, debug=False, pause=None
 ) -> AsyncIterator:
@@ -1465,7 +1657,10 @@ async def reply(
     context = await turn_context(provider, tools, messages)
     if tools.attachment_note:  # What a promise has looked at before it answers.
         context = with_attachments(context, tools)
+    chosen, prompt, ready = tools.selection, len(context), ready_calls(tools)
     if debug:
+        for frame in tools.debug_frames:
+            yield "debug", frame
         yield (
             "debug",
             DebugFrame(
@@ -1478,15 +1673,19 @@ async def reply(
                 },
             ).view(),
         )
+    tools.debug_frames.clear()
     said, news = False, None  # What the last round has to add about the devices.
+    announcement = asyncio.create_task(announce(provider, tools)) if (
+        chosen and chosen.question and tools.aside is not None) else None
     try:
-        for round_number in count(1):
+        for round_number in count(0 if ready else 1):
             result, wrote = None, False
             after_maps = tools.has_maps_result
             last = news is not None or round_number == ROUNDS
-            async for event in provider.stream(
+            async for event in first_round(ready, debug) if not round_number else provider.stream(
                 context, set() if last else tools.allowed(),
                 debug=debug and not after_maps, definitions=tools.definitions(),
+                **({} if chosen is None else {"whole": False}),
             ):
                 if isinstance(event, str):
                     said = wrote = True
@@ -1526,11 +1725,18 @@ async def reply(
             final = next((call for call in calls
                           if call["name"] in FINAL_TOOLS & tools.allowed()), None)
             outputs = await run_calls(tools, [final] if final else calls)
+            if announcement is not None and tools.answer is not None:
+                announcement.cancel()  # Too late now: there is the answer to say.
             if final:
                 outputs = {call["call_id"]: {"error": NOT_RUN + final["name"]}
                            for call in calls} | outputs
             returned = call_outputs(calls, outputs)
             context.extend(returned)
+            if tools.selection is not chosen:  # The agent asked for more of the prompt.
+                chosen, rounds = tools.selection, context[prompt:]
+                context = await turn_context(provider, tools, messages)
+                prompt = len(context)
+                context += rounds
             if tools.attachments:
                 context = with_attachments(context, tools)
             if debug:
@@ -1557,5 +1763,7 @@ async def reply(
                 raise AppError(complaint, 502) from error
         raise
     finally:
+        if announcement is not None:
+            announcement.cancel()
         if tools.change is not None:
             await tools.change.close()

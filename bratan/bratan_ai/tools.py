@@ -33,6 +33,8 @@ FOUND_ENTITIES = object_schema({
 SAVED_MEMORY = object_schema({"status": STRING, "memory_id": STRING, "replaced": STRING,
                               "note": STRING}, ["status"])
 ERROR = object_schema({"error": STRING})
+MEMORY_PURPOSE = ("something that the user wants remembered for good, corrected or forgotten, or "
+                  "asks whether it is remembered")
 
 CORE_TOOLS = (
     Tool(
@@ -54,6 +56,7 @@ CORE_TOOLS = (
                 "offset": OFFSET,
             },
         ),
+        home=True,
         output=FOUND_ENTITIES,
     ),
     Tool(
@@ -65,6 +68,9 @@ CORE_TOOLS = (
             "summaries may omit registered sensors. No filters may be combined with exact targets.",
             {"targets": HANDLES, "room": NULL_STRING, "entity_type": NULL_STRING},
         ),
+        purpose="what devices and sensors at home show at this moment, such as a temperature, a "
+                "battery, a weight, or whether something is on",
+        home=True,
     ),
     Tool(
         function(
@@ -91,6 +97,9 @@ CORE_TOOLS = (
             },
         ),
         writes=True,
+        purpose="changing something at home now: switching, opening, closing or setting devices, "
+                "or undoing that",
+        home=True,
     ),
     Tool(
         function(
@@ -100,6 +109,7 @@ CORE_TOOLS = (
             {"reference": NULL_STRING, "offset": OFFSET},
         ),
         requires=("knowledge",),
+        purpose=MEMORY_PURPOSE,
     ),
     Tool(
         function(
@@ -114,6 +124,8 @@ CORE_TOOLS = (
             {"handle": STRING, "power_handle": NULL_STRING},
         ),
         writes=True,
+        purpose="looking through a camera at home",
+        home=True,
     ),
     Tool(
         function(
@@ -124,6 +136,7 @@ CORE_TOOLS = (
             {"observation_id": {"type": ["integer", "null"], "minimum": 1}, "offset": OFFSET},
         ),
         requires=("journal",),
+        purpose="a detail of an earlier answer in this conversation that `before` does not show",
     ),
     Tool(
         function(
@@ -148,13 +161,26 @@ CORE_TOOLS = (
             },
         ),
         writes=True, requires=("knowledge", "memory_writes"), output=SAVED_MEMORY,
+        purpose=MEMORY_PURPOSE,
     ),
+)
+# The way out of a prompt that offers only what the request seemed to need (selection.py). Its
+# names are those of the tools left out (HomeTools.definitions).
+MORE_TOOLS = Tool(
+    function(
+        "more_tools",
+        "You have the tools, devices and memories that this request seems to need. If it cannot "
+        "be done without another tool, call this with its name before you say so: you get the "
+        "tool with its rules and go on. That something was not found is no reason to call this.",
+        {"names": {"type": "array", "minItems": 1, "items": STRING}},
+    ),
+    requires=("selection",), optional=True,
 )
 
 REGISTRY = {
     tool.name: tool
     for tool in (*CORE_TOOLS, *REMINDER_TOOLS, *PROMISE_TOOLS, *HISTORY_TOOLS, WEB_SEARCH_TOOL,
-                 *SETUP_TOOLS, *MAPS_TOOLS, GOOGLE_ANSWER_TOOL)
+                 *SETUP_TOOLS, *MAPS_TOOLS, GOOGLE_ANSWER_TOOL, MORE_TOOLS)
 }
 TOOLS = [tool.definition for tool in REGISTRY.values()]
 WRITE_TOOLS = names(REGISTRY.values(), writes=True)
@@ -164,7 +190,7 @@ FINAL_TOOLS = names(REGISTRY.values(), final=True)
 
 
 def tool_definitions() -> list[dict]:
-    """Each tool's input and result schemas, for Settings → Tools."""
+    """The input and result schemas of each tool that Settings → Tools can turn off."""
     return [
         {
             "name": tool.name,
@@ -172,5 +198,5 @@ def tool_definitions() -> list[dict]:
             "input": tool.definition["parameters"],
             "output": {"oneOf": [tool.output, ERROR]},
         }
-        for tool in REGISTRY.values()
+        for tool in REGISTRY.values() if tool is not MORE_TOOLS
     ]

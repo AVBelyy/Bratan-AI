@@ -325,7 +325,7 @@ const BratanTrace = (() => {
         legend("models", "waiting, tools", data.playing_ms ? "sent at " + seconds(data.ttfu_ms) : ""), ...told(tts), details(false)]);
     }
 
-    function addCalls(items, round) {
+    function addCalls(items, round, when) {
       const box = node("div", "trace-round"), dot = node("i");
       for (const item of items) {
         const args = parse(item.arguments), text = describe(args, names), title = words(item.name);
@@ -337,7 +337,7 @@ const BratanTrace = (() => {
         round.calls.push(title);
         box.append(step.element);
       }
-      dot.title = "Round " + rounds.length + " · " + seconds(round.end - round.start);
+      dot.title = when || "Round " + rounds.length + " · " + seconds(round.end - round.start);
       box.prepend(dot);
       steps.append(box);
     }
@@ -364,6 +364,8 @@ const BratanTrace = (() => {
         round.end = now;
         round.output = data;
         if (asked.length) addCalls(asked, round);
+      } else if (label === "Calls made ahead") {
+        addCalls(data, { end: now, calls: [] }, "Before the model");
       } else if (label === "Home Assistant tool results") {
         for (const item of data) {
           const call = calls.get(item.call_id);
@@ -385,7 +387,7 @@ const BratanTrace = (() => {
         if (label === "Google answer timing") finished = now;  // Google wrote the end of this reply.
         const step = bubble("note", label);
         step.set("", typeof data?.approved === "boolean" ? { text: data.approved ? "approved" : "not approved" } :
-          outcome(data ?? "", {}), 0, () => [part("Event", data)]);
+          outcome(data ?? "", {}), data?.ms ?? 0, () => [part("Event", data)]);
         steps.append(step.element);
       }
       showModel();

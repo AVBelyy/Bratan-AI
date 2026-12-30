@@ -96,6 +96,7 @@ Speaker calls without an `answered` or `stopped` turn point to false wakes.
 
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
 the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time;
+`selection`, how many tools and devices [Jev](guide.md#prompt-selection) picked, and its time;
 `agent_change`, the time that devices took, and how many `failed` or were `late` to confirm it;
 `agent_rerouted`, a round that went over HTTP because OpenAI's WebSocket did not answer;
 `stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_silent`, `tts_fallback`, `provider_blocked` and

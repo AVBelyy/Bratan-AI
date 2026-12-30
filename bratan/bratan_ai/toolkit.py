@@ -63,6 +63,11 @@ TRANSCRIPT = ("The request may be a speech transcript with errors: fix those who
               "clear from context, leave anything else as it is, and add nothing of your own.")
 
 
+# The purpose of the public searches (Tool.purpose).
+LOOKUP = ("a fact about the outside world to look up, such as news, people, companies, products, "
+          "prices or events")
+
+
 @dataclass(frozen=True)
 class Tool:
     """An agent tool: the schema the model sees, and what the backend needs to know of it.
@@ -86,6 +91,12 @@ class Tool:
     aside: bool = False
     # Its text is the whole reply, which the model neither sees nor continues (assistant.reply).
     final: bool = False
+    # What a request needs it for, as selection.py asks about it, in words that go on after "Is
+    # this necessary to do what the user asks: ". Tools with the same purpose come together.
+    purpose: str = ""
+    brings: tuple[str, ...] = ()  # Other tools that its rules send the agent to.
+    # Whether it is about devices, and so needs their rows of the catalog.
+    home: bool = False
     output: dict = field(default_factory=lambda: OBJECT)  # Result schema for Settings → Tools.
 
     @property

@@ -12,7 +12,7 @@ METERS = {"seconds": (3600, "audio hour"), "characters": (1_000_000, "1M charact
 
 
 def component_for(billing: str | None) -> str:
-    if billing in ("web-search", "google-answer"):
+    if billing in ("web-search", "google-answer", "selection"):
         return billing.replace("-", "_")
     for prefix, component in (("transcription", "stt"), ("speech", "tts"), ("voice", "audio_llm")):
         if (billing or "").startswith(prefix):

@@ -6,7 +6,8 @@ owns its parameters, and a route selects a supported adapter, not an arbitrary e
 
 Another speech provider is a row in PROVIDERS and ROUTES here, its settings in settings.py and its
 adapter in speech_providers.py. The calls, reminders, prices and Settings know none by name.
-Gemini writes the replies of one tool (google_answer.py).
+Gemini writes the replies of one tool (google_answer.py), and Jev chooses what of its prompt the
+Text LLM gets (typesafe.py).
 """
 
 from .external_costs import RATE_SOURCES
@@ -29,13 +30,16 @@ PROVIDERS = {
                "key": "a Google Cloud API key for the Agent Platform API",
                "use": "Replies from Google Search. Takes a Google Cloud API key for the Agent "
                       "Platform API."},
+    "typesafe": {"label": "TypeSafe", "key": "a TypeSafe API key",
+                 "use": "Prompt selection (Jev).", "pricing_url": "https://typesafe.ai/pricing"},
 }
 
 
 # component -> installed adapter -> stable setting IDs. Keep dormant adapter parameters when
 # switching. An external adapter names its meters, and the setting older dashboards still send its
 # rate in. A fallback is one of the route's adapters, with the same settings, unless it names its
-# own: OpenAI's STT upload is a separate, buffered one, not its streaming model.
+# own: OpenAI's STT upload is a separate, buffered one, not its streaming model. An optional route
+# may have no provider: its selector also takes "none".
 ROUTES = {
     "stt": {
         "label": "Speech recognition (STT)", "selector": "stt_provider",
@@ -54,6 +58,16 @@ ROUTES = {
         "adapters": {
             "openai": {"model": "model",
                        "fields": ["effort", "max_output_tokens", "prompt_cache_minutes"]},
+        },
+    },
+    "selection": {
+        "label": "Prompt selection", "selector": "selection_provider", "optional": True,
+        "note": "Picks the tools, devices and memories that a request needs, so that the Text LLM "
+                "reads a short prompt. For that it gets the request, the names of devices and the "
+                "memories. With None, or without an answer in time, the Text LLM reads everything.",
+        "adapters": {
+            "typesafe": {"model": "jev_model", "fields": ["jev_server", "jev_ms", "jev_google"],
+                         "meters": ["input"]},
         },
     },
     "tts": {
@@ -116,6 +130,10 @@ FIELDS = {
         "If Google has not begun to answer by then, Bratan says that search is unavailable.",
     ),
     "prompt_cache_minutes": ("Keep prompt cache", ""),  # The dashboard tells what each saves.
+    "jev_server": ("Server", "The one in the US keeps the data there and costs a tenth more."),
+    "jev_ms": ("Time limit (milliseconds)", "After it the Text LLM reads everything."),
+    "jev_google": ("Straight to Google",
+                   "With google_answer on, a question for a web search skips the Text LLM."),
 }
 
 

@@ -93,6 +93,7 @@ def output(data):
     )
 
 
+PURPOSE = "the weather outdoors, or places to go to, such as shops and restaurants"
 MAPS_TOOLS = (
     Tool(
         function(
@@ -117,7 +118,7 @@ MAPS_TOOLS = (
                 "spoken": ASIDE,
             },
         ),
-        requires=("google_maps",), optional=True, public=True, aside=True,
+        requires=("google_maps",), optional=True, public=True, aside=True, purpose=PURPOSE,
         output=output(
             object_schema(
                 {
@@ -139,7 +140,7 @@ MAPS_TOOLS = (
             "location; use '$home' for the configured default location.",
             {"location": STRING, "times": {"type": "array", "items": WHEN}},
         ),
-        requires=("google_maps",), optional=True, public=True,
+        requires=("google_maps",), optional=True, public=True, purpose=PURPOSE,
         output=output(
             object_schema(
                 {

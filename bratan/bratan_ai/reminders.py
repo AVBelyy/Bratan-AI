@@ -71,6 +71,7 @@ WHEN = {
     }),
     "description": "HA local time. Fill the fields the user gave and set the rest to null.",
 }
+PURPOSE = "reminders and timers: making, changing, listing or cancelling them"
 REMINDER_TOOLS = (
     Tool(
         function(
@@ -108,7 +109,7 @@ REMINDER_TOOLS = (
                 "spoken": NULL_STRING,
             },
         ),
-        writes=True, requires=("reminders",),
+        writes=True, requires=("reminders",), purpose=PURPOSE,
     ),
     Tool(
         function(
@@ -129,7 +130,7 @@ REMINDER_TOOLS = (
                 "spoken": NULL_STRING,
             },
         ),
-        writes=True, requires=("reminders",),
+        writes=True, requires=("reminders",), purpose=PURPOSE,
     ),
     Tool(
         function(
@@ -139,7 +140,7 @@ REMINDER_TOOLS = (
             "with outcomes.",
             {"scope": enum("upcoming", "recent")},
         ),
-        requires=("reminders",),
+        requires=("reminders",), purpose=PURPOSE,
     ),
 )
 LATE = timedelta(minutes=2)  # A later push shows the time it was due.

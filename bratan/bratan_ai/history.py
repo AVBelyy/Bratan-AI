@@ -98,6 +98,8 @@ TRANSFORMS = [
         {"op": enum("compare"), "column": STRING, "left": STRING, "right": STRING, "as": STRING}
     ),
 ]
+PURPOSE = ("what devices and sensors at home showed earlier: when something happened, how often, a "
+           "minimum, a maximum or a trend")
 HISTORY_TOOLS = (
     Tool(
         function(
@@ -152,7 +154,7 @@ HISTORY_TOOLS = (
                 "refresh": {"type": "boolean"},
             },
         ),
-        requires=("history",),
+        requires=("history",), purpose=PURPOSE, brings=("read_home",), home=True,
     ),
     Tool(
         function(
@@ -165,7 +167,7 @@ HISTORY_TOOLS = (
             "original request accompany every page.",
             {"result_ref": STRING, "offset": OFFSET},
         ),
-        requires=("history",),
+        requires=("history",), purpose=PURPOSE, home=True,
     ),
 )
 

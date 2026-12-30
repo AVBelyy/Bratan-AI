@@ -19,7 +19,7 @@ from .diagnostics import diagnostic_token
 from .errors import AppError
 from .event_stream import EventStream
 from .google_maps import home_address, lat_lng
-from .toolkit import ASIDE, STRING, TRANSCRIPT, Tool, function, object_schema
+from .toolkit import ASIDE, LOOKUP, STRING, TRANSCRIPT, Tool, function, object_schema
 
 PROVIDER = "gemini"  # Its key, prices and receipts (model_registry.PROVIDERS).
 MODELS = "https://aiplatform.googleapis.com/v1/publishers/google/models/"
@@ -58,7 +58,7 @@ GOOGLE_ANSWER_TOOL = Tool(
     ),
     # A promise may want a message only if something is so, and Google always answers.
     requires=("google_answer", "user"), optional=True, on=False, public=True, aside=True,
-    final=True, output=object_schema({"status": STRING}),
+    final=True, purpose=LOOKUP, output=object_schema({"status": STRING}),
 )
 INSTRUCTIONS = """\
 You are a home voice assistant. Search Google, then answer the user's question. Your text is \

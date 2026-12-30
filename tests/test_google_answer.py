@@ -885,9 +885,11 @@ def test_the_tools_page_shows_which_tools_are_on(tmp_path):
             _, body = await http.get("/api/knowledge")
             return {tool["name"] for tool in json.loads(body)["tools"] if tool["enabled"]}
 
-        assert await on() == set(REGISTRY) - {"google_answer"}
+        everything = set(REGISTRY) - {"more_tools"}  # The app offers that one itself.
+        assert await on() == everything - {"google_answer"}
         for name, enabled in (("google_answer", True), ("web_search", False)):
             assert (await http.post("/api/tools", {"name": name, "enabled": enabled}))[0] == 204
-        assert await on() == set(REGISTRY) - {"web_search"}
+        assert await on() == everything - {"web_search"}
+        assert (await http.post("/api/tools", {"name": "more_tools", "enabled": False}))[0] == 400
 
     with_settings(tmp_path, test)

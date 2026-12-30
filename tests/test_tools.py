@@ -45,7 +45,7 @@ def test_a_turn_with_every_capability_is_offered_every_tool(tmp_path):
     tools.google = SimpleNamespace(ready=lambda: True)
     tools.store.replace_maps_key("fixture-google-maps-key-not-real")
     tools.store.save_settings(maps_llm_verified=1)
-    assert tools.available() == set(REGISTRY)
+    assert tools.available() == set(REGISTRY) - {"more_tools"}  # That is for a part of them.
     bare = HomeTools(SimpleNamespace(setup_mcp=None, analysis_statistics=None,
                                      analysis_segments=None), Store(tmp_path), "user")
     assert bare.available() == {"find_entities", "read_home", "control_home", "request_camera"}
@@ -59,7 +59,7 @@ def test_tools_keep_one_order_and_names():
         "run_promise", "cancel_promise",
     }
     assert PUBLIC_TOOLS == {"web_search", "search_places", "lookup_weather", "google_answer"}
-    assert OPTIONAL_TOOLS == {"search_places", "lookup_weather", "google_answer"}
+    assert OPTIONAL_TOOLS == {"search_places", "lookup_weather", "google_answer", "more_tools"}
     assert FINAL_TOOLS == {"google_answer"} == {
         name for name, tool in REGISTRY.items() if not tool.on}
 

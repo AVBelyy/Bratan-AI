@@ -24,8 +24,10 @@ GEMINI_ENTRY = re.compile(r"(Gemini .+) Global Text (Input|Output) - (?:Online )
 GOOGLE_PRICE_KEY = "Google's prices need a Google Maps key that allows the Cloud Billing API."
 # Mistral tells its prices to Enterprise plans only. OpenRouter tells everyone what Mistral asks at
 # its general address; one in a region costs a tenth more (docs.mistral.ai, Regional inference).
+# TypeSafe has no price API at all: there it is OpenRouter's list as well.
 OPENROUTER = "https://openrouter.ai/api/v1/models/"
-MISTRAL_REGIONAL = 1.1
+MISTRAL_REGIONAL = TYPESAFE_REGIONAL = 1.1
+PATCHED = re.compile(r"(\d+\.\d+)\.\d+")  # The end of jev-1.16.0, which is jev-1.16 there.
 # Mistral does tell what an API key has spent, a second after each reply and to the cent, if the
 # key has a spending limit.
 MISTRAL_SPENDING = "https://api.mistral.ai/v1/billing/spending-limits/me"
@@ -178,16 +180,17 @@ def price_from_cents(seen, spent, characters) -> float | None:
     return price
 
 
-def listed_price(model) -> float:
-    """What OpenRouter says Mistral asks for a character at its general address, in micro-USD."""
-    response = requests.get(OPENROUTER + f"mistralai/{model}/endpoints", timeout=TIMEOUT,
+def listed_price(model, author="mistralai", provider="Mistral") -> float:
+    """What OpenRouter says a provider asks at its general address for a character or a token of
+    input, in micro-USD."""
+    response = requests.get(OPENROUTER + f"{author}/{model}/endpoints", timeout=TIMEOUT,
                             allow_redirects=False)
     listed = [] if response.status_code == 404 else (
         json_response(response, "OpenRouter")["data"]["endpoints"])
     prices = [float(endpoint["pricing"]["prompt"]) * 1e6 for endpoint in listed
-              if endpoint["provider_name"] == "Mistral"]
+              if endpoint["provider_name"] == provider]
     if not prices or not valid_rate(min(prices)) or not min(prices):
-        raise RateError(f"OpenRouter lists no price of Mistral's for {model}.")
+        raise RateError(f"OpenRouter lists no price of {provider}'s for {model}.")
     return min(prices)
 
 
@@ -266,8 +269,22 @@ def fetch_mistral(store, now, timezone):
     return prices, {**seen, "price_status": status, "check_status": note, "observed_models": 1}
 
 
+def fetch_typesafe(store, now, _timezone=""):
+    """The list prices of the model in use, and of others whose answers still wait for a price."""
+    settings = store.settings()
+    regional = TYPESAFE_REGIONAL if settings["jev_server"] == "us" else 1
+    return [price_row("typesafe", "selection", model, "input", "openrouter",
+                      listed_price(PATCHED.sub(r"\1", model), "typesafe", "TypeSafe") * regional,
+                      now.date().isoformat())
+            for model in {settings["jev_model"]} | store.waiting_models("typesafe")
+            ], {"observed_models": 1}
+
+
 # The external providers whose prices are read, not entered:
 # (store, now, the home's time zone) -> price rows, metadata.
-RATE_SOURCES = {"elevenlabs": fetch_eleven, "gemini": fetch_gemini, "mistral": fetch_mistral}
+RATE_SOURCES = {"elevenlabs": fetch_eleven, "gemini": fetch_gemini, "mistral": fetch_mistral,
+                "typesafe": fetch_typesafe}
 REGIONAL = {"mistral"}  # Those whose price depends on where the home is.
-MODEL_IN_USE = {"gemini", "mistral"}  # Those asked only for its prices: a new one needs a reading.
+# Those asked only for the prices of the model in use, by the settings that these depend on besides
+# it: a change of either needs a reading.
+MODEL_IN_USE = {"gemini": (), "mistral": (), "typesafe": ("jev_server",)}

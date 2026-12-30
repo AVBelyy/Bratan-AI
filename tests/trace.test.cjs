@@ -150,6 +150,24 @@ test("a written turn has no speech, and what went wrong stands out", () => {
   ]);
 });
 
+test("what is chosen and read before the model starts has steps of its own", () => {
+  const view = show([
+    frame("Prompt selection")(.3, { model: "jev-1.16.0", questions: 90, tokens: 5400, ms: 140, tools: 1, devices: 2,
+      offered: ["read_home"], likely: { "what sensors show": .9 } }),
+    frame("Calls made ahead")(.31, [call("call_ahead", "read_home", { targets: ["sensor_0123456789ab"] })]),
+    results(.32, { call_ahead: { readings: [{ name: "Bedroom", state: 21, unit: "°C" }] } }),
+    request(.32), timing(.8, 1), output(.8, [reply]),
+  ]);
+  view.end();
+  assert.deepEqual(lines(view), [
+    "Text LLM input gpt-6-luna · low ← 20k tokens, 95% cached",
+    "Prompt selection → read_home [0.1 s]",
+    "Read home → Bedroom 21 °C",
+    "Text LLM output 1 round [0.5 s]",
+  ]);
+  assert.equal(view.element.querySelector(".trace-round").children[0].title, "Before the model");
+});
+
 test("a round that only left its timing counts too", () => {
   // After a Google Maps result, neither the request nor the output is kept.
   assert.equal(lines(show([request(0), output(1, [call("map", "search_places", { query: "Coffee" })]),

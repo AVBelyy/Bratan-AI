@@ -11,6 +11,8 @@ from .errors import AppError
 from .journal import HOUSEHOLD
 from .toolkit import NULL_STRING, OFFSET, STRING, Tool, enum, function, names
 
+PURPOSE = ("names, rooms, notes and automations in the Home Assistant setup: explaining or editing "
+           "them")
 SETUP_TOOLS = (
     Tool(
         function(
@@ -20,7 +22,7 @@ SETUP_TOOLS = (
             "Results contain exact IDs and, for devices, handles usable by existing entity tools.",
             {"kind": enum("device", "room", "label"), "query": NULL_STRING, "offset": OFFSET},
         ),
-        requires=("setup",),
+        requires=("setup",), purpose=PURPOSE, home=True,
     ),
     Tool(
         function(
@@ -33,7 +35,7 @@ SETUP_TOOLS = (
             {"device": STRING, "room": NULL_STRING, "new_name": NULL_STRING,
              "add_label": NULL_STRING},
         ),
-        writes=True, requires=("setup",),
+        writes=True, requires=("setup",), purpose=PURPOSE, home=True,
     ),
     Tool(
         function(
@@ -44,7 +46,7 @@ SETUP_TOOLS = (
             {"operation": enum("create", "update"), "room": NULL_STRING,
              "new_name": NULL_STRING, "add_alias": NULL_STRING},
         ),
-        writes=True, requires=("setup",),
+        writes=True, requires=("setup",), purpose=PURPOSE, home=True,
     ),
     Tool(
         function(
@@ -59,7 +61,7 @@ SETUP_TOOLS = (
             {"operation": enum("list", "config", "traces", "trace"),
              "automation": NULL_STRING, "trace_id": NULL_STRING, "offset": OFFSET},
         ),
-        requires=("setup",),
+        requires=("setup",), purpose=PURPOSE, home=True,
     ),
 )
 SETUP_WRITES = names(SETUP_TOOLS, writes=True)

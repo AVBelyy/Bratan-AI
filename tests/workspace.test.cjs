@@ -1086,3 +1086,40 @@ test("a fallback is chosen like the provider, and the settings of each belong to
   assert.equal(upload.children[1].textContent, "OpenAI");
   assert.equal(fallback(1).children[0].textContent, "OpenAI settings · upload-1");
 });
+test("a part that can do without a provider has None to choose, and nothing to set for it", async () => {
+  const cards = new Element("div"), fields = [
+    { key: "acme_model", label: "Model", help: "", kind: "model" }, { key: "acme_ms", label: "Limit", help: "", kind: "number" },
+    { key: "acme_server", label: "Server", help: "", kind: "choice", choices: ["general", "us"] }];
+  const context = vm.createContext({
+    document: { createElement: (tag) => new Element(tag) }, el: () => cards,
+    option: (value, textContent) => Object.assign(new Element("option"), { value, textContent }),
+    priceMoney: { format: (amount) => "$" + amount.toFixed(3) },
+    configuration: {
+      settings: { choice: "none", acme_model: "acme-1", acme_ms: 700, acme_server: "us" }, speech_keys: { acme: false }, speech_health: {},
+      costs: { providers: { acme: { prices: [
+        { component: "choosing", model: "acme-1", kind: "input", micro_usd: 0.0231, source: "openrouter", scope: "", observed: "2026-12-30" }] } } },
+      model_registry: {
+        providers: { acme: { label: "Acme", key: "an Acme API key", synced: true } },
+        meters: { input: { amount: 1e6, unit: "1M input tokens" } },
+        routes: { choosing: { label: "Choosing", note: "Chooses.", selector: "choice", optional: true,
+          adapters: { acme: { model: "acme_model", fields, meters: ["input"] } } } },
+      } },
+  });
+  vm.runInContext(readFileSync(resolve(staticDir, "models.js"), "utf8"), context);
+  vm.runInContext("renderModelSettings(configuration.settings)", context);
+  const inputs = () => cards.children[0].querySelectorAll(".setting-row").map(({ children: [, input] }) => input);
+  const problems = () => cards.querySelectorAll(".model-health:not([hidden])").map(({ textContent }) => textContent);
+  const [select, ...others] = inputs();
+  assert.deepEqual(select.children.map(({ value, textContent }) => [value, textContent]), [["none", "None"], ["acme", "Acme"]]);
+  assert.deepEqual([select.value, others, problems()], ["none", [], []]);
+
+  select.value = "acme";
+  await select.dispatch("change");
+  assert.deepEqual(inputs().map(({ id, value }) => [id, value]),
+    [["provider-choosing", "acme"], ["model-acme_model", "acme-1"], ["model-acme_ms", 700], ["model-acme_server", "us"]]);
+  assert.deepEqual(inputs().at(-1).children.map(({ textContent }) => textContent), ["General", "US"]);
+  assert.deepEqual(problems(), ["Add an Acme API key in Settings → Providers."]);
+  const [, price] = cards.children[0].children.at(-1).children;
+  assert.equal(price.children[0].children[0].value, "0.0231");  // A part of a cent shows.
+  assert.equal(vm.runInContext("modelSettingsBody()", context).choice, "acme");
+});

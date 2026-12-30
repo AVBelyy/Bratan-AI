@@ -46,9 +46,9 @@ from .runtime import (
     runtime,
 )
 from .satellite import Satellites, satellite_listener
-from .speech_providers import eleven_context
+from .speech_providers import ProviderHealth, eleven_context
 from .store import SpendingTab, Store, charged_to
-from .tools import REGISTRY, tool_definitions
+from .tools import tool_definitions
 from .wake_check import WakeChecker, WakeClips
 from .web_settings import (
     admin_key,
@@ -343,8 +343,8 @@ async def tool_permission(request: Request) -> Response:
     app = runtime(request)
     body = await json_body(request)
     name, enabled = body.get("name"), body.get("enabled")
-    if (not isinstance(name, str) or type(enabled) is not bool
-            or name not in REGISTRY):
+    if (type(enabled) is not bool
+            or name not in [tool["name"] for tool in tool_definitions()]):
         raise AppError("Choose a valid tool and enabled state.")
     app.knowledge.set_tool(name, enabled)
     return Response(status_code=204)
@@ -559,7 +559,8 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
                 "integration": "demo", "device_class": item.domain, "unit": item.unit,
                 "enabled": True, "hidden": False,
             } for item in await home.catalog()])
-        provider = DemoProvider() if demo else OpenAIProvider(store)
+        health = ProviderHealth()
+        provider = DemoProvider() if demo else OpenAIProvider(store, health)
         app.state.runtime = Runtime(
             store=store, home=home, provider=provider,
             journal=Journal(store), knowledge=Knowledge(store), inventory=inventory,
@@ -568,7 +569,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             satellites=Satellites(store, enabled=satellite_tls is not None and not demo,
                                   checker=WakeChecker(options),
                                   clips=WakeClips(Path(directory) / "wake_clips")),
-            options=options,
+            options=options, speech_health=health,
         )
         watcher = None if demo else asyncio.create_task(home.watch())
         app.state.runtime.costs = Costs(store, home)

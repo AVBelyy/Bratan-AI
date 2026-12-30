@@ -12,8 +12,9 @@ const sourceLabels = {
 };
 const componentLabels = {
   stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", audio_llm: "Audio LLM",
-  google_answer: "Google answers",
+  google_answer: "Google answers", selection: "Prompt selection",
 };
+const choiceLabels = { default: "Provider default", inherit: "Use Text LLM setting", general: "General", us: "US" };
 const speechProvider = (provider) => configuration?.model_registry?.providers[provider];
 const providerLabel = (provider) => speechProvider(provider)?.label || provider;
 const billingPlan = (provider) => configuration.settings[speechProvider(provider)?.plan?.key];
@@ -102,8 +103,7 @@ function buildModelField(field) {
   const input = modelNode(kind === "choice" || cache || list ? "select" : "input");
   input.id = caption.htmlFor;
   if (kind === "choice") {
-    for (const value of choices) input.append(option(value, value === "default" ? "Provider default"
-      : value === "inherit" ? "Use Text LLM setting" : value));
+    for (const value of choices) input.append(option(value, choiceLabels[value] || value));
   } else if (cache) {
     for (const minutes of choices) input.append(option(minutes, cacheChoice(minutes)));
   } else if (list) {
@@ -153,6 +153,7 @@ function modelHealthText(health, route, provider) {
 
 // What keeps a chosen provider from serving calls, if anything does.
 function providerProblem(route, provider) {
+  if (!route.adapters[provider] && !route.fallback?.adapters[provider]) return "";  // None is chosen.
   const { key } = speechProvider(provider), health = configuration.speech_health?.[provider];
   if (route.selector && key && !configuration.demo && !configuration.speech_keys?.[provider]) {
     return "Add " + key + " in Settings → Providers.";
@@ -209,7 +210,7 @@ function updateModelCards() {
       const rate = rates.find((row) => row.kind === kind);
       if (input.dataset.model !== model) {
         input.dataset.model = model || "";
-        input.value = rate ? String(Number((rate.micro_usd * amount / 1e6).toFixed(2))) : "";
+        input.value = rate ? String(Number((rate.micro_usd * amount / 1e6).toFixed(4))) : "";
       }
       clear.hidden = !speechProvider(provider).synced || rate?.source !== "manual";
     }
@@ -225,7 +226,7 @@ function rateControls(component, provider, adapter) {
     const { amount, unit } = configuration.model_registry.meters[kind];
     const label = modelNode("label", "USD / " + unit);
     const input = modelNode("input");
-    input.type = "number"; input.min = "0"; input.max = "10000"; input.step = "0.01";
+    input.type = "number"; input.min = "0"; input.max = "10000"; input.step = "0.0001";
     input.setAttribute("aria-label", "USD / " + unit);
     label.append(input);
     const save = modelNode("button", synced ? "Override" : "Set tariff");
@@ -327,15 +328,16 @@ function renderModelCards(chosen) {
     heading.append(modelNode("h3", route.label));
     card.append(heading);
     if (route.note) card.append(modelNode("p", route.note, "muted"));
+    const none = route.optional ? [["none", "None"]] : [];
     card.append(providerSelect("provider-" + component, "Provider", "",
-      providers.map((id) => [id, providerLabel(id)]), provider, (value) => {
+      [...none, ...providers.map((id) => [id, providerLabel(id)])], provider, (value) => {
         modelDraft[route.selector] = value;
         renderModelCards();
       }), problemLine(route, provider));
     for (const failure of configuration.call_failures?.[component] || []) {
       card.append(modelNode("p", callFailureText(failure), "model-health"));
     }
-    card.append(...adapter.fields.map(buildModelField), rateControls(component, provider, adapter));
+    if (adapter) card.append(...adapter.fields.map(buildModelField), rateControls(component, provider, adapter));
     if (route.fallback) card.append(...fallbackControls(component, route, provider, expanded.has(component)));
     cards.push(card);
   }

@@ -68,8 +68,7 @@ automations, or garage doors, doors and gates.
 
 Bratan reads Home Assistant's registries, services and dashboards when it starts, and again
 whenever entities, devices, rooms or dashboards change. Nothing needs to be exposed to Assist.
-Each turn, the model gets a compact catalog of the home without states, and reads states with
-tools. See [agent context](agent-context.md).
+Each turn, the model gets a compact catalog without states: see [agent context](agent-context.md).
 
 **Devices → Inventory** shows the catalog. There you can give an entity your own label, room and
 note for Bratan without changing Home Assistant, and your edits follow it through renames.
@@ -90,7 +89,6 @@ prompt and turns tools on or off.
 When its home tools can't answer, Bratan searches the web through OpenAI, once per turn. After
 that, the turn can't change anything. By voice, a search can go out in a pause, before you finish.
 The agent is told to keep private details out unless you ask for it: an instruction, not a filter.
-
 With [Google Maps](google-maps.md) set up, places and weather come from there instead.
 
 **Settings → Location and units** sets where local searches look, as for the weather: **Off** (the
@@ -100,16 +98,11 @@ and the weather: as Home Assistant shows them, or all in °C or °F, and in metr
 
 ### Answers by Google
 
-With the optional `google_answer` tool, Gemini searches Google and writes the reply itself. It is
-for one public question, such as a score or opening hours:
-
-- Google's words are the whole reply, read aloud as they are. The agent never sees them, and
-  debug traces leave them out. Follow-ups go to Google too, with its last five answers in the
-  conversation.
-- If you ask for something else too, such as a change at home, the agent does that first and then
-  searches through OpenAI.
-- If Google hasn't begun to answer within the time limit, Bratan says that search is unavailable.
-  If Google refuses the request, Bratan searches through OpenAI.
+With the optional `google_answer` tool, Gemini searches Google and answers one public question, such
+as a score or opening hours. Its words are the whole reply: the agent never sees them, and debug
+traces leave them out. Follow-ups go to Google with its last five answers in the conversation. If
+you ask for something else too, or Google refuses the question, Bratan searches through OpenAI. If
+Google hasn't begun to answer within the time limit, Bratan says that search is unavailable.
 
 To turn it on:
 
@@ -123,9 +116,16 @@ To turn it on:
    your [Google Maps](google-maps.md) key: the Gemini key doesn't work there.
 4. Enable `google_answer` in **Settings → Prompt and tools → Tools and schemas**.
 
-**Settings → Models → Google answers** takes prices by hand and sets the time limit, 10 seconds by
-default, and the model: `gemini-3.8-flash`, or for example `gemini-3.5-flash-lite`, which is faster
-but more often wrong.
+**Settings → Models → Google answers** sets the time limit, prices and the model: for example,
+`gemini-3.5-flash-lite` is faster than `gemini-3.8-flash`, but more often wrong.
+
+## Prompt selection
+
+For every request, the agent reads the whole home catalog, your memories and the rules of all its
+tools. Jev, a small model by TypeSafe, can first pick what the request needs, which makes answers
+faster and cheaper. Save a TypeSafe API key in **Settings → Providers** and choose TypeSafe in
+**Settings → Models → Prompt selection**. Without its answer in time, the agent reads everything.
+With `google_answer` on, Jev can also send a public question straight to Google.
 
 ## Voice
 
@@ -181,17 +181,15 @@ tell. It changes devices, tells you something, answers a request or makes a furt
 ## Home Assistant MCP
 
 Home Assistant's MCP server (the **Model Context Protocol** integration) is optional. Bratan
-reaches it with its own app access and needs no extra key.
+reaches it with its own app access and needs no extra key; it uses [these
+tools](agent-context.md#home-assistant-mcp).
 
 - With the integration's main URL set to **Device control** and **Read-only**, Bratan can ask it
-  for a summary of the exposed entities in a room or of a type. Exact readings and all device
-  changes go through Bratan's own path.
+  for a summary of a room or a type of device, but never for exact readings or changes.
 - On Home Assistant 2026.12 or newer, Bratan can also move or rename devices, add existing labels to
   them, and create, rename or add aliases to rooms, when you ask explicitly. It can read an
   automation's configuration and recent runs to explain why it did or didn't run. On a speaker,
   Bratan says such a change back and waits for your "yes".
-
-See [agent context](agent-context.md#home-assistant-mcp) for the tools Bratan uses.
 
 ## Debug traces
 
@@ -220,6 +218,9 @@ What leaves your home:
   conversation, the local time, your units and, for local questions, the location set for
   searches, with the Home zone's exact coordinates when they use it. Google may keep its searches
   and this context for up to three days.
+- **TypeSafe**, if it selects prompts, gets your request with up to three before it, the names,
+  aliases and notes of devices and rooms, your memories, the words that promises wait for and the
+  speaker's room, but no states or replies.
 - **Photon** (photon.komoot.io), a public geocoder, gets the Home zone rounded to about 100 m
   when searches use the home zone.
 
@@ -234,8 +235,8 @@ its own cost under its title. The prices come from different places:
 - **OpenAI**: what it charged your organization, read every hour with the Admin key.
 - **ElevenLabs**: its usage analytics or the price you entered, per hour of audio sent.
 - **Inworld**: the price you entered, per million characters.
-- **Mistral**: the price that OpenRouter lists, read every hour without a key, and 10% more in the
-  Americas; what the key has spent, if that says otherwise; or the price you entered.
+- **Mistral** and **TypeSafe**: the price that OpenRouter lists, read every hour, 10% more for a US
+  server; for Mistral, what its key has spent, if that says otherwise; or the price you entered.
 - **Google Gemini**: Google's list prices, read every hour, or the ones you entered, per million
   tokens. Discounts and the fee for more than 5,000 searches a month aren't counted.
 

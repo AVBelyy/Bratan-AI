@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections import Counter
 from datetime import UTC, datetime, tzinfo
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -73,6 +74,10 @@ def entity_summary(entity):
     }
 
 
+PART_NOTE = (
+    "These rows are what the request seems to be about. Of the types and classes in all_here "
+    "every device is listed; left_out counts how many more there are of the others."
+)
 SECONDARY_NOTE = (
     "Diagnostic and configuration entities (HA entity_category), read-only: read them by "
     "handle; find_entities returns full metadata."
@@ -84,13 +89,23 @@ def secondary(entity) -> bool:
     return bool(entity.category) and not (capabilities(entity) or entity.aliases or entity.note)
 
 
-def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
+def left_out(entities, home) -> dict:
+    """What a catalog of a part of the home tells about the rest."""
+    listed, every = (Counter(entity.device_class or entity.domain for entity in some)
+                     for some in (entities, home))
+    more = every - listed
+    return {"note": PART_NOTE, "all_here": sorted({*listed} - {*more}),
+            "left_out": {kind: more[kind] for kind in sorted({*listed} & {*more})}}
+
+
+def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES, home=None):
     """Pack metadata without states, keyword ranking or silently omitted rows. A device's model,
     integration and hub appear once, and read-only diagnostic and configuration entities get a
-    short row: find_entities returns their full metadata."""
-    by_id = {entity.id: entity_handle(entity) for entity in entities}
+    short row: find_entities returns their full metadata. If these are only the entities that a
+    request may mean, `home` has all of them, for the rooms and for what is left out."""
+    by_id = {entity.id: entity_handle(entity) for entity in home or entities}
     room_names = {row["name"]: set(row.get("aliases") or ()) for row in rooms}
-    for entity in entities:
+    for entity in home or entities:
         if entity.area:
             room_names.setdefault(entity.area, set()).update(entity.area_aliases)
     details = {}
@@ -179,6 +194,10 @@ def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES):
             if identity in by_identity
         },
     }
+    if home:
+        for key in ("entity_types", "total", "included", "complete", "continuation"):
+            del data[key]
+        data |= left_out(ordered[:included], home)
     used_devices = {row[4] for row in rows} | {row[2] for row in short}
     if listed_devices := {name: row for name, row in devices.items() if name in used_devices}:
         data["devices_columns"] = ["model", "integration", "connected_via"]

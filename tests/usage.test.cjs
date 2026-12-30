@@ -168,25 +168,28 @@ test("usage scales both axes to the visible peak with matching ticks", () => {
   assert.equal(usageAxisScale(0, 0)[1].show, false);
 });
 
-test("what Google answered has its own line and series, and its holds are apart", () => {
-  const context = vm.createContext({ window: { setInterval() {} }, providerLabel: (id) => id === "gemini" ? "Google Gemini" : id });
+for (const [component, name, model, provider, maker] of [
+  ["google_answer", "Google answers", "gemini-3.8-flash", "gemini", "Google Gemini"],
+  ["selection", "Prompt selection", "jev-1.16.0", "typesafe", "TypeSafe"],
+]) test(name + " have their own line and series, and their holds are apart", () => {
+  const context = vm.createContext({ window: { setInterval() {} }, providerLabel: (id) => id === provider ? maker : id });
   vm.runInContext(readFileSync(resolve(__dirname, "../bratan/bratan_ai/static/usage.js"), "utf8"), context);
-  const lines = context.spendingLines({ text_reported: 300, google_answer_reported: 381, google_answer_reserved: 10_000,
-    web_search_reserved: 5_000, google_answer_unpriced: 20_000 });
+  const lines = context.spendingLines({ text_reported: 300, [component + "_reported"]: 381, [component + "_reserved"]: 10_000,
+    web_search_reserved: 5_000, [component + "_unpriced"]: 20_000 });
   assert.deepEqual(Array.from(lines, ({ label, amount, reserved }) => [label, amount, Boolean(reserved)]), [
-    ["Google answers", 381, false], ["Text LLM", 300, false],
-    ["Google answers · awaiting price", 20_000, true], ["Reserved", 15_000, true]]);
+    [name, 381, false], ["Text LLM", 300, false],
+    [name + " · awaiting price", 20_000, true], ["Reserved", 15_000, true]]);
   const receipts = [
-    [10, 381, 228, 56, "google_answer_reported", "gemini-3.8-flash", "gemini", "google_answer", "price_list"],
-    [11, 10_000, null, null, "google_answer_unpriced", "gemini-3.8-flash", "gemini", "google_answer", null],
-    [12, 10_000, null, null, "google_answer_reserved", "gemini-3.8-flash", "gemini", "google_answer", null],
+    [10, 381, 228, 56, component + "_reported", model, provider, component, "price_list"],
+    [11, 10_000, null, null, component + "_unpriced", model, provider, component, null],
+    [12, 10_000, null, null, component + "_reserved", model, provider, component, null],
   ];
   const labels = ["model", "component", "provider"].map((group) => {
     const { amount, costs } = context.cumulativeUsage(receipts, 0, 20, group).at(-1);
     assert.equal(amount, 381);
     return Object.keys(costs).map((series) => context.usageSeriesStyle(series).label);
   });
-  assert.deepEqual(labels.map((names) => Array.from(names)), [["gemini-3.8-flash"], ["Google answers"], ["Google Gemini"]]);
+  assert.deepEqual(labels.map((names) => Array.from(names)), [[model], [name], [maker]]);
 });
 
 test("web search fees appear separately from model tokens in Usage and thread totals", () => {

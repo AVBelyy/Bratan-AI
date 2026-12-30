@@ -26,13 +26,14 @@ DEFAULT_MODELS = {
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}")
 CLOCK = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
 USD = re.compile(r"[0-9]{1,5}(?:\.[0-9]{1,2})?")
+RATE = re.compile(r"[0-9]{1,5}(?:\.[0-9]{1,4})?")
 
 
 @dataclass(frozen=True)
 class Setting:
-    """kind is one of: model, choice, flag, number, clock, usd (stored in micro-USD), list
-    (stored comma-separated), label or text. Numbers, amounts and labels have bounds; a number may
-    have choices instead."""
+    """kind is one of: model, choice, flag, number, clock, usd (stored in micro-USD), rate (the
+    same, with more decimals), list (stored comma-separated), label or text. Numbers, amounts and
+    labels have bounds; a number may have choices instead."""
 
     kind: str
     default: object
@@ -79,7 +80,8 @@ class Setting:
                 label = value.strip()
                 if not label or (label.isprintable() and len(label) <= self.maximum):
                     return label
-            case "usd" if isinstance(value, str) and USD.fullmatch(value):
+            case "usd" | "rate" if isinstance(value, str) and (
+                    USD if self.kind == "usd" else RATE).fullmatch(value):
                 amount = int(Decimal(value) * 1_000_000)
                 if self.minimum <= amount <= self.maximum:
                     return amount
@@ -142,6 +144,16 @@ SETTINGS = {
     "google_answer_model": Setting("model", "gemini-3.8-flash", "Enter a Gemini model ID."),
     "google_answer_seconds": Setting("number", 10, "Choose a time limit from 2 to 20 seconds.",
                                      2, 20),
+    # Who chooses what each request needs of the Text LLM's prompt (selection.py), if anyone does.
+    # A model with its patch number stays the same until another one is entered.
+    "selection_provider": Setting("choice", "none", "Choose who selects the prompt, or none.",
+                                  choices=("none", "typesafe")),
+    "jev_model": Setting("model", "jev-1.16.0", "Enter a Jev model ID."),
+    "jev_server": Setting("choice", "general", "Choose a TypeSafe server.",
+                          choices=("general", "us")),
+    "jev_ms": Setting("number", 700, "Choose a time limit from 200 to 3,000 milliseconds.",
+                      200, 3_000, 50),
+    "jev_google": Setting("flag", True, "Choose whether public questions go to Google at once."),
     "maps_llm_verified": Setting("flag", False, "Confirm compliant Maps data handling by the LLM."),
     "parallel_tools": Setting("flag", True, "Choose whether to enable parallel read tools."),
     "web_search_location": Setting("choice", "off", "Choose a location source for web search.",

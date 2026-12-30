@@ -45,13 +45,16 @@ function spendingLines(summary = {}) {
     { label: "Text LLM", amount: sum("text_reported", "text_estimated") },
     { label: "web_search", amount: sum("web_search_reported") },
     { label: "Google answers", amount: sum("google_answer_reported") },
+    { label: "Prompt selection", amount: sum("selection_reported") },
     { label: "Reserved", reserved: true,
       amount: sum("live_reserved", "speech_reserved", "text_reserved", "transcription_reserved",
-        "web_search_reserved", "google_answer_reserved") },
+        "web_search_reserved", "google_answer_reserved", "selection_reserved") },
     { label: "web_search · awaiting OpenAI price", reserved: true, pending: true,
       amount: sum("web_search_unpriced") },
     { label: "Google answers · awaiting price", reserved: true, pending: true,
       amount: sum("google_answer_unpriced") },
+    { label: "Prompt selection · awaiting price", reserved: true, pending: true,
+      amount: sum("selection_unpriced") },
     { label: "Awaiting prices", reserved: true, pending: true, amount: sum("unpriced") },
   ].filter((line) => line.amount).sort((left, right) =>
     Boolean(left.reserved) - Boolean(right.reserved) || right.amount - left.amount);
@@ -60,7 +63,7 @@ function spendingLines(summary = {}) {
 const usageModelPalette = ["#1685ad", "#8664c5", "#c67917", "#258968", "#7c8433", "#a86642", "#626cc7"];
 const usageModelColors = new Map();
 
-const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", google_answer: "Google answers", audio_llm: "Audio LLM", prompt_cache: "Prompt cache renewals"};
+const usageComponentLabels = {stt: "STT", tts: "TTS", llm: "Text LLM", web_search: "Web search", google_answer: "Google answers", selection: "Prompt selection", audio_llm: "Audio LLM", prompt_cache: "Prompt cache renewals"};
 let usageGroup = "model";
 let usageModelCollisions = new Set();
 

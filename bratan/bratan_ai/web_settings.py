@@ -27,6 +27,17 @@ SEARCH_LOCATION = frozenset(f"web_search_{field}" for field in (
     "home_landmark", "home_city", "home_region",
 ))
 [GOOGLE] = ROUTES["google_answer"]["adapters"]  # Writes the replies of the google_answer tool.
+# Who selects the prompt's parts, and the settings that decide whether it answers, besides its key.
+SELECTION = ROUTES["selection"]
+[(SELECTOR, ITS)] = SELECTION["adapters"].items()
+SELECTED_BY = (SELECTION["selector"], ITS["model"], *MODEL_IN_USE[SELECTOR])
+
+
+def resume_selection(app: Runtime) -> None:
+    """Ask it again after a change that may cure what paused it."""
+    app.speech_health.clear(SELECTOR)
+    if jev := getattr(app.provider, "jev", None):  # Not in the demo.
+        jev.resume()
 
 
 async def overview(request: Request) -> Response:
@@ -60,7 +71,7 @@ def providers_in_use(component, values) -> list[str]:
     route = ROUTES[component]
     if route["selector"] is None:
         return list(route["adapters"])
-    return [values[route["selector"]], values[route["fallback"]["selector"]]]
+    return [values[part["selector"]] for part in (route, route.get("fallback")) if part]
 
 
 def speech_changes(prior, proposed):
@@ -99,6 +110,17 @@ async def check_google(app: Runtime, model: str, *, key: str | None = None) -> N
     would go to OpenAI. Without a key there is nothing to ask yet."""
     if key or app.store.has_speech_key(GOOGLE):
         await asyncio.to_thread(check_access, key or app.store.speech_key(GOOGLE), model)
+
+
+async def check_selection(app: Runtime, prior: dict, proposed: dict) -> None:
+    """Once chosen, and with a new model or address, the provider must take the key and answer."""
+    if proposed[SELECTION["selector"]] != SELECTOR or all(
+            proposed[name] == prior[name] for name in SELECTED_BY):
+        return
+    if not app.store.has_speech_key(SELECTOR):
+        raise AppError(f"Add the {PROVIDERS[SELECTOR]['label']} API key before selecting this "
+                       "provider.")
+    await app.provider.jev.check(proposed, app.store.speech_key(SELECTOR))
 
 
 def costs_view(app: Runtime) -> dict:
@@ -195,6 +217,8 @@ async def settings(request: Request) -> Response:
     google_model = changed.get("google_answer_model", prior["google_answer_model"])
     if not app.demo and google_model != prior["google_answer_model"]:
         await check_google(app, google_model)
+    if not app.demo:
+        await check_selection(app, prior, {**prior, **changed})
     if "model" in changed and changed["model"] != prior["model"]:
         changed["maps_llm_verified"] = 0
     app.store.save_settings(**changed)
@@ -207,6 +231,8 @@ async def settings(request: Request) -> Response:
         plan = facts.get("plan")  # Its tariffs belong to one.
         if provider in renewed or plan and current[plan] != prior[plan]:
             app.speech_health.clear(provider)  # Calls try it again with its new settings or place.
+    if any(current[name] != prior[name] for name in SELECTED_BY):
+        resume_selection(app)
     # Old clients can still edit tariffs; record them against the selected model only.
     for (provider, component), adapter in EXTERNAL.items():
         if adapter.get("rate") in changed:
@@ -216,8 +242,9 @@ async def settings(request: Request) -> Response:
     if update_location:
         await app.home.search_location.resolve(app.store)
     for (provider, _), adapter in EXTERNAL.items():
-        if (provider in MODEL_IN_USE and not app.demo
-                and current[adapter["model"]] != prior[adapter["model"]]):
+        if provider in MODEL_IN_USE and not app.demo and any(
+                current[name] != prior[name]
+                for name in (adapter["model"], *MODEL_IN_USE[provider])):
             await app.costs.refresh_provider(provider)
     return await overview(request)
 
@@ -251,11 +278,15 @@ async def speech_key(request: Request) -> Response:
         app.store.speech_vaults[provider].check(key)
         if provider == GOOGLE:
             await check_google(app, app.store.settings()["google_answer_model"], key=key)
+        elif provider == SELECTOR:
+            await app.provider.jev.check(app.store.settings(), key)
         app.store.replace_speech_key(provider, key)
         await app.costs.refresh_provider(provider)
     else:
         raise AppError("Enter an API key.")
     app.speech_health.clear(provider)
+    if provider == SELECTOR:
+        resume_selection(app)
     return JSONResponse({"has_key": app.store.has_speech_key(provider)})
 
 
@@ -341,7 +372,7 @@ async def provider_prices(request: Request) -> Response:
         if (kind := body.get("kind", adapter["meters"][0])) not in adapter["meters"]:
             raise AppError("Unknown provider meter.")
         model = SETTINGS[adapter["model"]].check(body.get("model"))
-        rate = Setting("usd", 0, f"Enter the {label} USD per {METERS[kind][1]}.",
+        rate = Setting("rate", 0, f"Enter the {label} USD per {METERS[kind][1]}.",
                        0, 10_000_000_000)
         amount = None if body.get("clear") is True else rate.check(body.get("amount"))
         if amount is None and provider not in RATE_SOURCES:

@@ -21,6 +21,7 @@ from .markup import CitationFilter, without_markup
 from .model_socket import ENDS, RESPONSE_HEADERS, ModelSocket, Unanswered
 from .prompt_cache import AUTO, CacheKeeper, cached_items, estimate
 from .store import CALL_HOLD, IMAGE_CALL_HOLD, Store
+from .typesafe import Jev
 from .web_search import (
     WEB_SEARCH_INSTRUCTIONS,
     WEB_SEARCH_MODEL,
@@ -291,9 +292,10 @@ class SocketFirst:
 
 
 class OpenAIProvider:
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, health=None):
         self.store = store
         self.maps, self.google = GoogleMaps(store), GoogleAnswers(store)
+        self.jev = Jev(store, health)
         self.uncached_models = set()  # Models that rejected explicit prompt-cache options.
         self.socket = ModelSocket()
         self.cache = CacheKeeper(self.renew_cache, self.cache_minutes)
@@ -301,6 +303,7 @@ class OpenAIProvider:
     def warm(self):
         """Open the connections to OpenAI in the background before the agent needs them."""
         global pool_warmed
+        self.jev.warm()
         if key := self.store.api_key():
             self.socket.open(key)
         if monotonic() - pool_warmed < WARM_SECONDS:
@@ -403,17 +406,19 @@ class OpenAIProvider:
             self.store.settle_usage(search_receipt, WEB_SEARCH_MODEL, {"calls": calls},
                                     unpriced_hold=calls * fee_hold)
 
-    def send(self, key: str, body: dict, *, hold=CALL_HOLD, only_http=False, component=None):
+    def send(self, key: str, body: dict, *, hold=CALL_HOLD, only_http=False, component=None,
+             whole=True):
         """Send a request over the standing connection if it can take it, else over HTTP. Returns
         its events. One sent again over HTTP is a second request to OpenAI, with its own receipt."""
-        # What a request without the agent's cached prompt reads or writes is another cache: its
-        # receipt must not pass for the agent's (Store.prompt_pauses).
-        receipt = self.store.reserve(hold, model=body["model"], component=component,
-                                     billing="" if cached_items(body) else "text-other")
+        # What a request without the agent's whole cached prompt reads or writes is another cache:
+        # its receipt must not pass for the agent's (Store.prompt_pauses).
+        receipt = self.store.reserve(hold, model=body["model"], component=component, billing=""
+                                     if whole and cached_items(body) else "text-other")
         if not only_http:
             lane = self.socket.request(key, body, Charge(self.store, receipt, body).hear)
             if lane is not None:
-                return SocketFirst(lane, partial(self.send, key, body, hold=hold, only_http=True))
+                return SocketFirst(lane, partial(self.send, key, body, hold=hold, only_http=True,
+                                                 whole=whole))
         return EventStream(self._charged(key, body, receipt))
 
     def _charged(self, key: str, body: dict, receipt: int):
@@ -435,8 +440,11 @@ class OpenAIProvider:
         debug=False,
         system_prompt: str | None = None,
         forced: str | None = None,
+        whole=True,
     ):
-        """The model's answer, which is one call of the `forced` tool if there is one."""
+        """The model's answer, which is one call of the `forced` tool if there is one. The next
+        request needs the agent's `whole` prompt again: that is worth keeping cached. Of another
+        one, only what it marks is cached at all."""
         settings = self.store.settings()
         model = settings["model"]
         key = self.store.require_key()
@@ -460,11 +468,11 @@ class OpenAIProvider:
         }
         if settings["effort"] != "default":
             body["reasoning"] = {"effort": settings["effort"]}
-        if model not in self.uncached_models and any(
+        if model not in self.uncached_models and (not whole or any(
             isinstance(item.get("content"), list)
             and any("prompt_cache_breakpoint" in part for part in item["content"])
             for item in items
-        ):
+        )):
             body["prompt_cache_options"] = {"mode": "explicit"}
         else:
             body["input"] = without_cache_hints(body["input"])
@@ -493,7 +501,7 @@ class OpenAIProvider:
         hold = IMAGE_CALL_HOLD if has_image else CALL_HOLD
         clock = RoundClock(model)
         # Maps results stay out of the connection's memory at OpenAI.
-        events = self.send(key, body, hold=hold, only_http=maps_content or has_image)
+        events = self.send(key, body, hold=hold, only_http=maps_content or has_image, whole=whole)
         citations = CitationFilter()
         try:
             if debug:
@@ -512,7 +520,7 @@ class OpenAIProvider:
                 body = {name: value for name, value in body.items()
                         if name != "prompt_cache_options"}
                 body["input"] = without_cache_hints(body["input"])
-                events = self.send(key, body, hold=hold)
+                events = self.send(key, body, hold=hold, whole=whole)
                 if debug:
                     yield DebugFrame("OpenAI Responses request", body)
                 event = await events.next()
@@ -538,7 +546,7 @@ class OpenAIProvider:
                     continue
                 response = event["response"]
                 clock.finish(kind.removeprefix("response."), response.get("usage"))
-                if response.get("usage"):
+                if whole and response.get("usage"):
                     self.cache.note(body)
                 yield RoundTiming(clock.view())
                 if kind == "response.completed":

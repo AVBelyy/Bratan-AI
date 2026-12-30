@@ -24,9 +24,6 @@ flowchart TD
     Model -->|Answer| Request
 ```
 
-The model runs on OpenAI. The catalog, permissions, device control, history calculations and
-storage all run in the app.
-
 ## What every turn includes
 
 The context starts with a part that stays the same from turn to turn, which each request caches
@@ -51,8 +48,12 @@ no live states. A large home's catalog says it is incomplete; the model browses 
 `find_entities`. Memories over the budget are read in pages with `read_knowledge`. Memories are
 data, not permission to act.
 
-Readings carry timestamps in Home Assistant's time zone, with the offset, so the model doesn't
-have to convert times from UTC.
+Readings carry timestamps in Home Assistant's time zone, with the offset.
+
+With [prompt selection](guide.md#prompt-selection), the model gets only what Jev finds likely to be
+needed: tools with their rules, kinds of devices and memories. Readings that the request clearly
+asks for are taken before the model starts. An answer to a question or a confirmation card keeps
+what that is about, and a promise that comes due gets the whole context.
 
 ## Tools
 
@@ -71,6 +72,7 @@ have to convert times from UTC.
 | `web_search` | Search the public web, once per turn |
 | `google_answer` | Let [Google answer](guide.md#answers-by-google) in the model's place; off by default |
 | `search_places`, `lookup_weather` | Find places and forecasts with [Google Maps](google-maps.md) |
+| `more_tools` | Get tools that [prompt selection](guide.md#prompt-selection) left out |
 | `find_home_setup`, `update_device_setup`, `update_room_setup`, `inspect_automation` | Find and change devices and rooms, and read automations, through [MCP](#home-assistant-mcp) |
 
 Chat and voice send the same list of tools, so they share OpenAI's prompt cache. Not every tool
@@ -122,8 +124,3 @@ server or key.
 
 Device control never goes through MCP: Home Assistant's own intents pick targets by name and
 room, and can't check an exact plan first.
-
-## Debug traces
-
-A turn's debug trace shows the model's actual input, the tools it had, the catalog's size and the
-results, so you can see what the model saw without another settings page.

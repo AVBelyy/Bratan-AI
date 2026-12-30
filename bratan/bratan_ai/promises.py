@@ -89,6 +89,8 @@ RECIPIENT = {"person": {**NULL_STRING, "description": "Null for the requester, e
              "delivery": enum(*DELIVERIES), "room": NULL_STRING,
              "icon": {**NULL_STRING, "description": "An MDI icon for the push, such as mdi:cart, "
                       "or null."}}
+PURPOSE = ("what shall happen at home by itself, at a later time, whenever something happens or "
+           "whenever the user says certain words: arranging, listing or cancelling that")
 PROMISE_TOOLS = (
     Tool(
         function(
@@ -174,7 +176,7 @@ PROMISE_TOOLS = (
                 },
             },
         ),
-        writes=True, requires=("promises",),
+        writes=True, requires=("promises",), purpose=PURPOSE, home=True,
     ),
     Tool(
         function(
@@ -195,7 +197,7 @@ PROMISE_TOOLS = (
                         "that fits it: a room alone stands for everything in it, with type light "
                         "for just its lamps. device is a handle. Else null."}},
         ),
-        writes=True, requires=("promises",),
+        writes=True, requires=("promises",), purpose=PURPOSE, home=True,
     ),
     Tool(
         function(
@@ -205,7 +207,7 @@ PROMISE_TOOLS = (
             "has just done, use control_home.",
             {"id": STRING},
         ),
-        writes=True, requires=("promises",),
+        writes=True, requires=("promises",), purpose=PURPOSE, home=True,
     ),
 )
 STEPS = ("control_home", "tell", "ask", "create_promise")
