@@ -62,9 +62,10 @@ ROUTES = {
     },
     "selection": {
         "label": "Prompt selection", "selector": "selection_provider", "optional": True,
-        "note": "Picks the tools, devices and memories that a request needs, so that the Text LLM "
-                "reads a short prompt. For that it gets the request, the names of devices and the "
-                "memories. With None, or without an answer in time, the Text LLM reads everything.",
+        "note": "Picks the tools and devices that a request needs, so that the Text LLM reads a "
+                "short prompt. For that it gets the request with up to three before it, the names "
+                "of devices and rooms and the words that promises wait for. With None, or without "
+                "an answer in time, the Text LLM reads everything.",
         "adapters": {
             "typesafe": {"model": "jev_model", "fields": ["jev_server", "jev_ms", "jev_google"],
                          "meters": ["input"]},
