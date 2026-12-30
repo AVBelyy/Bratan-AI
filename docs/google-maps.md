@@ -33,7 +33,7 @@ Google gets the search and, for searches near home, the location you set. The mo
 other private details out of its searches; this is an instruction, not a filter.
 
 Bratan doesn't save what Google returns, not even in debug traces: they show only counts, timings
-and errors. The answer itself, with its links, stays in the chat.
+and errors. The answer itself stays in the chat.
 
 ## Cost
 

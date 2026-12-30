@@ -107,7 +107,7 @@ MAPS_TOOLS = (
             "near: '$home' for implicit local requests, an explicit public anchor, or null "
             "if query specifies the location. limit: null for default (1-10). extended_details "
             "only for qualitative or specialized details. max_walk_minutes: null unless a "
-            "walking limit is requested; requires near. Cite sources.",
+            "walking limit is requested; requires near.",
             {
                 "query": STRING,
                 "near": NULL_STRING,
@@ -136,7 +136,7 @@ MAPS_TOOLS = (
             "location's today (0=today); hour is 0-23 or null for the whole day. Both null means "
             "now. Use a public location relevant to the request; translations and spelling "
             "corrections are allowed. Do not include private home or conversation data in the "
-            "location; use '$home' for the configured default location. Cite sources.",
+            "location; use '$home' for the configured default location.",
             {"location": STRING, "times": {"type": "array", "items": WHEN}},
         ),
         requires=("google_maps",), optional=True, public=True,

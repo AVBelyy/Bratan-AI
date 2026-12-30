@@ -29,7 +29,6 @@ from bratan_ai.knowledge import Knowledge
 from bratan_ai.provider import OpenAIProvider
 from bratan_ai.rates import price_row
 from bratan_ai.search_location import SearchLocation
-from bratan_ai.speech import speech_text
 from bratan_ai.store import SpendingTab, Store, charged_to
 from bratan_ai.tools import REGISTRY
 from bratan_ai.units import Units
@@ -68,7 +67,6 @@ FOUND = {"webSearchQueries": ["secret query"],
          "groundingChunks": [page("example.org", "https://example.org/match")]}
 REPLY = [part(ANSWER[:8], usage={"promptTokenCount": 228}), part(ANSWER[8:]),
          part(finish="STOP", usage=USAGE, **FOUND)]
-SOURCES = " ([example.org](https://example.org/match))"
 
 
 class Google:
@@ -191,7 +189,7 @@ def test_a_request_names_the_model_in_its_address_and_the_key_only_in_a_header(t
     async def scenario():
         return await said(await begun(store))
 
-    assert "".join(asyncio.run(scenario())) == ANSWER + SOURCES
+    assert "".join(asyncio.run(scenario())) == ANSWER
     [request] = google.requests
     assert request.url == ("https://aiplatform.googleapis.com/v1/publishers/google/models/"
                            "models%2F..%2Fx:streamGenerateContent?alt=sse")
@@ -201,7 +199,7 @@ def test_a_request_names_the_model_in_its_address_and_the_key_only_in_a_header(t
 
 # What the user gets.
 
-def test_the_words_come_as_google_writes_them_then_its_sources(tmp_path, google):
+def test_the_words_come_as_google_writes_them(tmp_path, google):
     rest = threading.Event()
     google.replies = [[part("", usage={"promptTokenCount": 228}), REPLY[0], rest, *REPLY[1:]]]
 
@@ -213,7 +211,7 @@ def test_the_words_come_as_google_writes_them_then_its_sources(tmp_path, google)
         words = answer.stream()
         assert await anext(words) == ANSWER[:8]
         rest.set()
-        assert [text async for text in words] == [ANSWER[8:], SOURCES]
+        assert [text async for text in words] == [ANSWER[8:]]  # Without links to its sources.
         view = answer.view()
         assert 0 <= view["first_text_ms"] <= view["done_ms"]
         assert view | {"first_text_ms": 0, "done_ms": 0} == {
@@ -222,34 +220,6 @@ def test_the_words_come_as_google_writes_them_then_its_sources(tmp_path, google)
         assert not any(secret in str(view) for secret in SECRETS)
 
     asyncio.run(scenario())
-    assert speech_text(ANSWER + SOURCES) == ANSWER  # A speaker leaves the sources out.
-
-
-ONE, TWO = page("one.example", "https://one.example/"), page("two.example", "https://two.example/")
-
-
-@pytest.mark.parametrize(("chunks", "supports", "links"), [
-    ([ONE, TWO], [], "[one.example](https://one.example/), [two.example](https://two.example/)"),
-    ([ONE, TWO], [{"groundingChunkIndices": [1]}, {}], "[two.example](https://two.example/)"),
-    ([ONE, ONE], [], "[one.example](https://one.example/)"),
-    ([page(" [One]\n two ", "https://one.example/")], [], "[One two](https://one.example/)"),
-    ([page(str(number), f"https://{number}.example/") for number in range(9)], [],
-     ", ".join(f"[{number}](https://{number}.example/)" for number in range(5))),
-    # No link that could not be opened or would break the text.
-    ([page("one", "http://one.example/"), page(None, "https://one.example/"), {},
-      page("one", "https://one.example/(a"), page("[]", "https://one.example/")], [], ""),
-    ([], [], "")])
-def test_the_sources_are_the_pages_that_google_used(tmp_path, google, chunks, supports, links):
-    google.replies = [[part(ANSWER), part(finish="STOP", usage=USAGE, groundingChunks=chunks,
-                                          groundingSupports=supports)]]
-
-    async def scenario():
-        return await said(await begun(paid(tmp_path)))
-
-    words = asyncio.run(scenario())
-    assert words == [ANSWER, *([f" ({links})"] if links else [])]
-    # Google gets its words back without the links.
-    assert parted([withheld(QUESTION, "".join(words))])[1] == [(QUESTION, ANSWER)]
 
 
 THOUGHT = {"candidates": [{"content": {"parts": [{"text": "Hmm.", "thought": True}]}}]}
@@ -376,7 +346,7 @@ def test_googles_text_is_the_whole_reply_and_no_other_call_runs(tmp_path, google
     tools = home_tools(store)
     with caplog.at_level(logging.INFO, "uvicorn.error"):
         text, frames = asyncio.run(answered(model, tools, debug=True))
-    assert text == ANSWER + SOURCES
+    assert text == ANSWER
     assert len(model.requests) == len(google.requests) == 1  # The model writes nothing after it.
     model.search_web.assert_not_awaited()
     ignored = {"error": "Not run. Call it again if the request still needs it: nothing runs "
@@ -395,7 +365,7 @@ def test_words_that_the_model_wrote_first_stay_apart(tmp_path, google):
     google.replies = [REPLY]
     store = paid(tmp_path)
     text, _ = asyncio.run(answered(Luna(store, "Секунду.", asks()), home_tools(store)))
-    assert text == "Секунду.\n\n" + ANSWER + SOURCES
+    assert text == "Секунду.\n\n" + ANSWER
 
 
 @pytest.mark.parametrize(("web_search", "late", "reason", "error", "instruction"), [
@@ -646,7 +616,7 @@ def test_a_chat_keeps_the_answer_and_its_cost_but_does_not_tell_the_model(tmp_pa
 
             page = await ask("Кто выиграл?")
             [turn] = page["turns"]
-            assert turn["response"] == ANSWER + SOURCES
+            assert turn["response"] == ANSWER
             # Without a price the hold counts, and the receipt waits for one.
             assert page["thread"]["spending"] == {"google_answer_unpriced": 10_000}
             assert prices(runtime.store) == 1
@@ -694,7 +664,7 @@ def test_a_follow_up_goes_to_google_with_its_earlier_answers(tmp_path, google, s
             browser = SimpleNamespace(client_state=None, send_json=AsyncMock())
             session = VoiceConversation(browser, runtime, HOUSEHOLD, household=True)
             first = await spoken_turn(session, "Кто выиграл?")
-            assert first.complete is whole and (first.result == ANSWER + SOURCES) is whole
+            assert first.complete is whole and (first.result == ANSWER) is whole
             second = await spoken_turn(session, "А кто забил?")
             assert second.complete
             # Google sees what it said, if it came to its end. The model only knows of it.
@@ -743,7 +713,7 @@ def test_a_speaker_says_what_is_asked_until_google_answers(tmp_path, google, wit
             await call.socket.event("audio_end")
             assert ("aside" in call.socket.kinds()) is not within
             assert call.voices[0].said == ["Ищу счёт матча."] and heard(call.socket) == ANSWER
-            assert saved_turn(call.runtime)["response"] == ANSWER + SOURCES
+            assert saved_turn(call.runtime)["response"] == ANSWER
 
     asyncio.run(scenario())
 

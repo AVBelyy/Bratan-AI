@@ -9,7 +9,6 @@ next question, as in its own example of a chat with Google Search.
 
 import asyncio
 import json
-import re
 from datetime import datetime
 from time import monotonic
 from urllib.parse import quote
@@ -19,22 +18,21 @@ import requests
 from .diagnostics import diagnostic_token
 from .errors import AppError
 from .event_stream import EventStream
-from .google_maps import home_address, lat_lng, source
+from .google_maps import home_address, lat_lng
 from .toolkit import ASIDE, STRING, TRANSCRIPT, Tool, function, object_schema
 
 PROVIDER = "gemini"  # Its key, prices and receipts (model_registry.PROVIDERS).
 MODELS = "https://aiplatform.googleapis.com/v1/publishers/google/models/"
 MAX_OUTPUT_TOKENS = 2_000  # Its thinking included.
-MAX_SOURCES = 5
 EARLIER = 5  # Its latest answers in a conversation, which it gets back.
-LINKS = re.compile(r" \((?:(?:, )?\[[^\]]+\]\([^)]+\))+\)$")  # What stream() adds to the words.
 GOOGLE_ANSWER_TOOL = Tool(
     function(
         "google_answer",
         "Answer the user with Google Search. This is a final answer tool: Google's text becomes "
         "the whole reply, shown and read aloud word for word. You never see it and write nothing "
-        "after it. Call it alone: every other call in the same response is ignored, further "
-        "google_answer calls included, and results of earlier calls do not reach the user. "
+        "after it. It has no links: when the user wants a link or a source, use web_search. Call "
+        "it alone: every other call in the same response is ignored, further google_answer calls "
+        "included, and results of earlier calls do not reach the user. "
         "Prefer it to web_search when the whole request is one public question about something "
         "current or checkable, such as news, scores, opening hours or prices. When the request "
         "also needs the home, memories, reminders, an action, a comparison or a second lookup, "
@@ -84,7 +82,7 @@ def withheld(question: str, answer: str | None) -> dict:
             "google_answer replied to the request above, and you cannot see its text. It was "
             f"asked: {json.dumps(question, ensure_ascii=False)} {again}To act on it or save it, "
             "use web_search first: what you remember may differ.",
-            "google": (question, LINKS.sub("", answer)) if answer else None}
+            "google": (question, answer) if answer else None}
 
 
 def parted(messages: list[dict]) -> tuple[list[dict], list[tuple[str, str]]]:
@@ -194,29 +192,13 @@ class Answer:
         return ""
 
     async def stream(self):
-        """Its words as they come, then links to its sources, which a speaker leaves out."""
+        """Its words as they come."""
         words = self.words
         while words:
             yield words
             words = await self.next_words()
         if self.outcome != "STOP":
             raise AppError("Google did not finish its answer.", 502)
-        if links := ", ".join(f"[{row['title']}]({row['url']})" for row in self.sources()):
-            yield f" ({links})"
-
-    def sources(self) -> list[dict]:
-        """The pages that Google gives for its words, or else all that it found."""
-        pages = [page.get("web") or {} for page in self.found.get("groundingChunks", ())]
-        used = {index for support in self.found.get("groundingSupports", ())
-                for index in support.get("groundingChunkIndices") or ()}
-        rows = {}
-        for index, page in enumerate(pages):
-            row = source({"title": page.get("title"), "url": page.get("uri")})
-            if row is None or used and index not in used or re.search(r"[\s()<>]", row["url"]):
-                continue  # A link that Markdown could not hold is no use either.
-            if title := re.sub(r"[\[\]\s]+", " ", row["title"]).strip():
-                rows.setdefault(row["url"], {**row, "title": title})
-        return list(rows.values())[:MAX_SOURCES]
 
     def view(self) -> dict:
         """What the log and the trace may tell: everything but what Google said or searched for."""
