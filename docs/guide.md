@@ -219,8 +219,8 @@ What leaves your home:
   searches, with the Home zone's exact coordinates when they use it. Google may keep its searches
   and this context for up to three days.
 - **TypeSafe**, if it selects prompts, gets your request with up to three before it, the names,
-  aliases and notes of devices and rooms, your memories, the words that promises wait for and the
-  speaker's room, but no states or replies.
+  aliases and notes of devices and rooms and the words that promises wait for, but no states,
+  memories or replies.
 - **Photon** (photon.komoot.io), a public geocoder, gets the Home zone rounded to about 100 m
   when searches use the home zone.
 

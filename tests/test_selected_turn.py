@@ -18,8 +18,9 @@ from bratan_ai.journal import HOUSEHOLD
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.promises import Promises
 from bratan_ai.reminders import Reminders
+from bratan_ai.selection import NONE
 from bratan_ai.store import Store
-from bratan_ai.toolkit import LOOKUP
+from bratan_ai.toolkit import LOOKUP, TRANSCRIPT
 from bratan_ai.tools import REGISTRY
 from core_socket import Core, device, lamp, shade
 from test_google_answer import ANSWER, REPLY, Luna, google, paid  # noqa: F401 - a fixture
@@ -28,14 +29,15 @@ from test_speaker import logged
 
 WARMTH = device("sensor", "warmth", "21.5", device_class="temperature", unit_of_measurement="°C")
 DAMP = device("sensor", "damp", "40", device_class="humidity", unit_of_measurement="%")
-SHOWS = {"show at this moment": .95, "Example warmth": .9, "measurement: temperature": .9}
-CHANGES = {"changing something at home now": .95, "measurement: light": .9}
+SHOWS = {"show at this moment": .95, "Example warmth": .9, "temperature": .9}
+CHANGES = {"controlling devices now": .95, "light": .9, "show at this moment": .06}
 PUBLIC = {"only for public information": .9, "search the web": .9, LOOKUP: .9}
 CLOCK = {"now": "2026-12-30T12:00:00+00:00", "weekday": "Wednesday", "timezone": "UTC"}
 
 
 class Chooser:
-    """TypeSafe's part: how likely the yes to each question is, by words of the question."""
+    """TypeSafe's part: how likely the yes to each question is, by words of the question, and how
+    likely each option of a choice is, by its own."""
 
     def __init__(self, likely, *, ready=True, error=None):
         self.likely, self.on, self.error, self.asked = likely, ready, error, []
@@ -47,9 +49,15 @@ class Chooser:
         self.asked.append(SimpleNamespace(state=state, questions=questions))
         if self.error:
             raise self.error
-        return {name: next((how for part, how in self.likely.items()
-                            if part in question["instructions"]), .01)
-                for name, question in questions.items()}, {"questions": len(questions), "ms": 5}
+        return {name: self.answer(question) for name, question in questions.items()}, {
+            "questions": len(questions), "ms": 5}
+
+    def answer(self, question):
+        if question["type"] == "choice":
+            shares = {option: self.likely.get(option, 0) for option in question["criteria"]}
+            return {**shares, NONE: max(0, 1 - sum(shares.values()))}
+        return next((how for part, how in self.likely.items()
+                     if part in question["instructions"]), .01)
 
 
 class Agent(Luna):
@@ -102,6 +110,11 @@ def parts(items):
         found.append((item.get("role", item.get("type")), content if isinstance(content, str) else
                       content[0]["text"], "prompt_cache_breakpoint" in str(content)))
     return [part for part in found if not part[1].startswith("Unavailable tools: ")]
+
+
+def rules_about(tools):
+    """The rules of a short prompt with these tools: speech errors are in it without the web."""
+    return f"{prompts.rules_for(tools)}\n{TRANSCRIPT}"
 
 
 def told(items, prefix):
@@ -181,7 +194,7 @@ def test_without_the_catalog_nothing_is_chosen(tmp_path):
 
 # What the agent gets.
 
-def test_a_request_gets_the_tools_devices_and_memories_that_it_needs(tmp_path, caplog):
+def test_a_request_gets_the_tools_and_devices_that_it_needs(tmp_path, caplog):
     async def scenario():
         core, store = Core(lamp("on", "desk"), lamp("on", "ceiling"), shade("open"), WARMTH,
                            device("switch", "dock", "on")), Store(tmp_path)
@@ -189,7 +202,7 @@ def test_a_request_gets_the_tools_devices_and_memories_that_it_needs(tmp_path, c
         store.save_default_target("light", "example_ceiling")
         store.save_default_target("cover", "example_shade")
         tools = turn_tools(store, core.home, promises=with_promise(store, core.home))
-        model = Agent(store, {**CHANGES, "Be brief.": .5, "Example dock": .4},
+        model = Agent(store, {**CHANGES, "Example dock": .4},
                       change(([lamp("on", "desk")], "turn_off", None)))
         words, frames = await answered(
             model, tools, {"role": "user", "content": "Is it dark?"},
@@ -200,55 +213,59 @@ def test_a_request_gets_the_tools_devices_and_memories_that_it_needs(tmp_path, c
         assert '["good night"]' in str(asked.questions) and "public" not in str(asked.questions)
 
         first, second = model.requests
-        assert first.allowed == {"control_home", "more_tools"} and model.whole == [False, False]
+        assert first.allowed == {"control_home", "find_entities", "more_tools"}
+        assert model.whole == [False, False]
         assert model.offered[0].keys() == first.allowed
         control, more = model.offered[0]["control_home"], model.offered[0]["more_tools"]
         # A strict list of some handles would make the agent take a wrong one.
         assert control == REGISTRY["control_home"].definition and "entity_" not in str(control)
         others = more["parameters"]["properties"]["names"]["items"]["enum"]
-        assert {"read_home", "find_entities"} <= set(others) and "control_home" not in others
+        assert "read_home" in others and not first.allowed & {*others}
 
         rules, catalog, memories, clock, *talk = parts(first.items)
-        assert rules == ("developer", prompts.rules_for({"control_home"}), True)
+        assert rules == ("developer", rules_about({"control_home"}), True)
         assert clock[2] and not any(end for *_, end in (catalog, memories, *talk))
         assert [text for _, text, _ in talk] == ["Is it dark?", "No.", "request"]
-        assert told(first.items, prompts.SOME_MEMORIES) == {"memories": [
-            {"id": "m0", "text": "Be brief.", "source": "manual"}]}
+        assert [row["text"] for row in told(first.items, prompts.KNOWN)["memories"]] == [
+            "Be brief.", "The study is upstairs."]
         home = told(first.items, prompts.CATALOG)
         assert {row[1] for row in home["entities"]} == {
             "Example desk", "Example ceiling", "Example dock"}
         assert home["defaults"] == {
             "light": entity_handle(SimpleNamespace(identity="example_ceiling"))}
-        assert home["all_here"] == ["light", "switch"] and home["left_out"] == {}
+        assert home["all_here"] == ["light", "switch"]
+        assert home["left_out"] == {"cover": 1, "temperature": 1}
         assert not {"total", "complete", "continuation", "entity_types"} & home.keys()
         assert second.items[:len(first.items)] == first.items
         shown = frames["Prompt selection"]
-        assert (shown["tools"], shown["devices"], shown["offered"]) == (1, 3, ["control_home"])
-        assert shown["likely"]["changing something at home now: switching, opening, closing or "
-                               "setting devices, or undoing that"] == .95
+        assert (shown["tools"], shown["devices"]) == (2, 3)
+        assert shown["offered"] == ["control_home", "find_entities"]
+        assert shown["likely"] == {
+            "controlling devices now: switching, opening, closing, starting or setting them, or "
+            "undoing that": .95, "kind: light": .9, "name: Example dock": .4}
         core.home.stop()
 
     with caplog.at_level(logging.INFO, "uvicorn.error"):
         asyncio.run(scenario())
-    assert logged(caplog, "selection", outcome="ok", tools=1, devices=3, ahead=0, google=False)
+    assert logged(caplog, "selection", outcome="ok", tools=2, devices=3, ahead=0, google=False)
 
 
-def test_a_chat_gets_nothing_but_the_rules(tmp_path):
+def test_a_chat_gets_the_rules_and_the_memories(tmp_path):
     store = Store(tmp_path)
     remember(store, "The study is upstairs.")
     model, home = Agent(store, {}, "Hello!"), DemoHome()
     words, frames = asyncio.run(answered(model, turn_tools(
         store, home, promises=with_promise(store, home))))
-    assert words == "Hello!" and model.offered[0].keys() == {"more_tools"}
+    assert words == "Hello!" and not model.offered[0]
     assert [text.partition("\n")[0][:9] for _, text, _ in parts(model.requests[0].items)] == [
-        "Reply in ", "Home Assi", "request"]  # The rules, the clock.
+        "Reply in ", "Approved ", "Home Assi", "request"]  # The third one is the clock.
     assert not any(end for *_, end in parts(model.requests[0].items))  # It reads this only once.
     assert frames["Prompt selection"]["devices"] == 0
 
 
 @pytest.mark.parametrize(("likely", "seen", "unseen"), [
     ({"good night": .9}, [prompts.WORDS, prompts.CATALOG], ["Promises: p_1.", prompts.MEMORIES]),
-    ({"by itself, at a later time": .9}, [prompts.WORDS, "Promises: p_1."], [prompts.MEMORIES]),
+    ({"by itself at a later time": .9}, [prompts.WORDS, "Promises: p_1."], [prompts.MEMORIES]),
     ({"remembered for good": .9}, [prompts.MEMORIES], [prompts.WORDS, prompts.CATALOG])],
     ids=["its words", "promises", "memories"])
 def test_what_a_tool_needs_to_know_comes_with_it(tmp_path, likely, seen, unseen):
@@ -264,10 +281,14 @@ def test_a_catalog_of_a_part_tells_what_it_leaves_out(tmp_path):
     async def scenario():
         core = Core(lamp("on", "desk"), lamp("on", "ceiling"), WARMTH, DAMP)
         entities, store = await core.home.catalog(), Store(tmp_path)
-        chosen = [item for item in entities if item.name in ("Example desk", "Example damp")]
+        chosen = [next(item for item in entities if item.name == name)
+                  for name in ("Example desk", "Example damp")]
         part = catalog_context(chosen, store, home=entities)
-        assert part["all_here"] == ["humidity"] and part["left_out"] == {"light": 1}
-        assert "left_out" in part["note"]
+        assert [row[1] for row in part["entities"]] == ["Example desk", "Example damp"]
+        part = catalog_context(chosen[::-1], store, home=entities)
+        assert [row[1] for row in part["entities"]] == ["Example damp", "Example desk"]
+        assert part["all_here"] == ["humidity"]
+        assert part["left_out"] == {"light": 1, "temperature": 1} and "left_out" in part["note"]
         core.home.stop()
 
     asyncio.run(scenario())
@@ -281,7 +302,8 @@ def test_the_agent_can_have_the_tools_that_it_misses(tmp_path):
         steps = [[call("more_tools", "nothing", names=["read_home"])],
                  [call("more_tools", "wrong", names="control_home")],
                  [change(([lamp()], "turn_off", None), call_id="off")], ["Off."]]
-        model = Agent(store, SHOWS | {"Example warmth": .3, "temperature": .2},
+        model = Agent(store, SHOWS | {"Example warmth": .3, "temperature": .2,
+                                      "controlling devices now": .1, "camera": .1},
                       call("more_tools", "more", names=["control_home", "read_home", "?"]),
                       answer=lambda items, number: steps[number - 1])
         tools = turn_tools(store, core.home)
@@ -290,7 +312,7 @@ def test_the_agent_can_have_the_tools_that_it_misses(tmp_path):
         first, second = model.requests[:2]
         assert "control_home" not in first.allowed and "control_home" in second.allowed
         assert second.allowed == first.allowed | {"control_home", "find_entities"}
-        assert parts(second.items)[0][1] == prompts.rules_for(second.allowed)
+        assert parts(second.items)[0][1] == rules_about(second.allowed)
         asked, given = second.items[-2:]  # The conversation of the turn goes on.
         assert asked["call_id"] == given["call_id"] == "more"
         assert json.loads(given["output"]) == {"status": "added", "tools": ["control_home"]}
@@ -428,7 +450,7 @@ def test_what_google_does_not_answer_is_the_agents_again(tmp_path, google):  # n
     tools = turn_tools(store, DemoHome(), text="Who won?", google_on=True)
     words, _ = asyncio.run(answered(model, tools))
     assert words == "They did."
-    assert model.requests[0].allowed == {"web_search", "more_tools"}
+    assert model.requests[0].allowed == {"web_search"}
     assert "503" in model.requests[0].items[-1]["output"]
     model.search_web.assert_awaited_once()
 

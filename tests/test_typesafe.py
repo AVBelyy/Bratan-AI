@@ -23,7 +23,9 @@ from urllib3.exceptions import ProtocolError
 KEY = "fixture-typesafe-" + "t" * 24
 MODEL = "jev-1.16.0"
 STATE = {"message": "Lights off"}
-QUESTIONS = {name: {"type": "noul", "instructions": f"Is it {name}?"} for name in ("a0", "b0")}
+QUESTIONS = {"a0": {"type": "noul", "instructions": "Is it about a lamp?"}, "b0": {
+    "type": "choice", "instructions": "Which one is it?", "criteria": {"Desk": None, "Hall": ""}}}
+LIKELY = {"a0": .9, "b0": {"Desk": .7, "Hall": .3}}
 CHOSEN = {"selection_provider": "typesafe"}
 
 
@@ -34,9 +36,10 @@ def reply(status=200, body=None, **headers):
 
 
 def answers(tokens=100, **likely):
-    likely = likely or {"a0": .9, "b0": .1}
+    likely = likely or LIKELY
     return reply(body={"model": MODEL, "usage": {"input_tokens": tokens}, "answers": {
-        name: {"type": "noul", "noul": how} for name, how in likely.items()}})
+        name: {"type": "choice", "probabilities": how} if isinstance(how, dict) else {
+            "type": "noul", "noul": how} for name, how in likely.items()}})
 
 
 class Side:
@@ -104,7 +107,7 @@ def receipts(store):
 def test_a_request_tells_the_key_only_in_a_header_and_is_paid_by_its_tokens(jev, side):
     side.replies = [answers(5000), answers()]
     likely, facts = asked(jev)
-    assert likely == {"a0": .9, "b0": .1}
+    assert likely == LIKELY
     assert (facts["model"], facts["questions"], facts["tokens"]) == (MODEL, 2, 5000)
     [sent] = side.requests
     assert (sent.method, sent.url) == ("POST", "https://api.typesafe.ai/v1/systemone")
@@ -128,6 +131,7 @@ def test_a_request_tells_the_key_only_in_a_header_and_is_paid_by_its_tokens(jev,
     (reply(429, {}), "http_429", "TypeSafe reached a rate or spending limit."),
     (reply(body={"answers": {}}), "answer", "TypeSafe's answer cannot be read."),
     (answers(a0=.5), "answer", "TypeSafe's answer cannot be read."),
+    (answers(a0=.5, b0={"Desk": 1}), "answer", "TypeSafe's answer cannot be read."),
     (requests.ReadTimeout(), "connection", "The connection to TypeSafe was interrupted.")])
 def test_after_two_failures_in_a_row_turns_do_without_it_for_a_while(
         jev, side, clock, caplog, answer, code, words):

@@ -1,4 +1,4 @@
-"""TypeSafe's Jev: how likely each of many statements about a request is, in one short answer.
+"""TypeSafe's Jev: short questions about a request, each answered with probabilities.
 
 It writes nothing itself. selection.py makes the questions and decides what the answers mean. A
 turn waits for it only as long as Settings allows, and does without it after that."""
@@ -39,6 +39,13 @@ def refusal(status: int, model: str, body) -> str:
     told = told.get("message", told.get("msg")) if isinstance(told, dict) else told
     return f"TypeSafe answered {model} with HTTP {status}." + (
         f" {' '.join(told.split())[:200]}" if isinstance(told, str) else "")
+
+
+def likely(question: dict, answer: dict) -> float | dict[str, float]:
+    """How likely the yes is, or for a choice each of its options."""
+    if question["type"] == "choice":
+        return {option: float(answer["probabilities"][option]) for option in question["criteria"]}
+    return float(answer["noul"])
 
 
 class Refused(AppError):
@@ -87,8 +94,8 @@ class Jev:
                     raise
 
     async def ask(self, state: dict, questions: dict) -> tuple[dict, dict]:
-        """How likely each question's yes is, and what the trace tells of the request. An
-        AppError if that is not known in time."""
+        """How likely each question's yes is, or each option of a choice, and what the trace tells
+        of the request. An AppError if that is not known in time."""
         settings, started = self.store.settings(), monotonic()
         seconds = settings["jev_ms"] / 1000
         facts = {"model": settings["jev_model"], "questions": len(questions)}
@@ -145,7 +152,8 @@ class Jev:
                 raise (Refused if 400 <= status < 500 and status not in BUSY else AppError)(
                     refusal(status, model, told), 502, code=f"http_{status}")
             tokens = told["usage"]["input_tokens"]
-            return {name: float(told["answers"][name]["noul"]) for name in questions}, tokens
+            return {name: likely(question, told["answers"][name])
+                    for name, question in questions.items()}, tokens
         except requests.RequestException as error:
             tokens = len(body) // 4  # It may have been read, and only the answer says how much.
             raise AppError("The connection to TypeSafe was interrupted.", 502,

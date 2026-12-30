@@ -50,10 +50,10 @@ data, not permission to act.
 
 Readings carry timestamps in Home Assistant's time zone, with the offset.
 
-With [prompt selection](guide.md#prompt-selection), the model gets only what Jev finds likely to be
-needed: tools with their rules, kinds of devices and memories. Readings that the request clearly
-asks for are taken before the model starts. An answer to a question or a confirmation card keeps
-what that is about, and a promise that comes due gets the whole context.
+With [prompt selection](guide.md#prompt-selection), the model gets only the tools, with their rules,
+and the devices that Jev finds likely to be needed. Readings that the request clearly asks for are
+taken before the model starts. An answer to a question or a confirmation card keeps what that is
+about, and a promise that comes due gets the whole context.
 
 ## Tools
 

@@ -62,7 +62,8 @@ class ChoosingModel(PayingModel):
 
     def choose(self, method, address, *, data, **options):
         return reply(body={"usage": {"input_tokens": 5_000}, "answers": {
-            name: {"noul": .01} for name in json.loads(data)["questions"]}})
+            name: {"noul": .01, "probabilities": dict.fromkeys(question.get("criteria", ()), 0)}
+            for name, question in json.loads(data)["questions"].items()}})
 
 
 both_models = pytest.mark.parametrize(("model", "chosen"), [

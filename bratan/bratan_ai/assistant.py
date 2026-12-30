@@ -53,7 +53,7 @@ from .selection import (
 )
 from .setup import SETUP_WRITES, HomeSetup, SetupConfirmation
 from .store import Store
-from .toolkit import CAMERAS, enum
+from .toolkit import CAMERAS, TRANSCRIPT, enum
 from .tools import (
     FINAL_TOOLS,
     MORE_TOOLS,
@@ -1265,30 +1265,26 @@ def at_home(selection: Selection) -> bool:
 def short_prompt(tools: HomeTools, profile, knowledge, words) -> list[dict]:
     """Of the same, what this request needs."""
     chosen = tools.selection
-    context = [{"role": "developer", "content": prompts.rules_for(chosen.tools)}]
+    # That a request may have speech errors is otherwise told only by the tools for the web.
+    context = [{"role": "developer",
+                "content": f"{prompts.rules_for(chosen.tools)}\n{TRANSCRIPT}"}]
     if chosen.rounds:  # Other requests that need the same tools read them as well.
         context[-1] = cache_breakpoint(context[-1])
     if at_home(chosen):
-        types = {entity.domain for entity in chosen.entities}
-        defaults = set(tools.store.default_targets().values())
-        listed = dict.fromkeys((*chosen.entities, *(
-            entity for entity in tools.entities
-            if entity.identity in defaults and entity.domain in types)))
         context.append({"role": "developer", "content": prompts.CATALOG + json.dumps(
-            catalog_context([*listed], tools.store, home=tools.entities,
+            catalog_context(chosen.entities, tools.store, home=tools.entities,
                             rooms=profile.rooms.values() if profile else ()),
             ensure_ascii=False, separators=(",", ":"))})
     if MEMORIES & chosen.tools:
         context.append(told(prompts.MEMORIES, knowledge))
-    elif memories := [memory for memory in knowledge["memories"]
-                      if memory["id"] in chosen.memories]:
-        context.append(told(prompts.SOME_MEMORIES, {"memories": memories}))
+    elif knowledge["memories"]:  # All of them: to choose among them would cost as much.
+        context.append(told(prompts.KNOWN, {"memories": knowledge["memories"]}))
     if words and PROMISES & chosen.tools:
         context.append(told_words(words))
     return context
 
 
-async def select(provider, tools: HomeTools, messages, memories, words, room) -> Selection | None:
+async def select(provider, tools: HomeTools, messages, words, room) -> Selection | None:
     """What of the prompt the request needs. None stands for all of it: when nothing chooses that,
     or not in time, and for a promise that comes due, whose tools change nothing anyway."""
     chooser = getattr(provider, "jev", None)
@@ -1300,16 +1296,17 @@ async def select(provider, tools: HomeTools, messages, memories, words, room) ->
     questions = Questions(
         offered, tools.entities, words=[json.dumps(row["said"], ensure_ascii=False)
                                         for row in words],
-        memories=memories, follow_up=bool(request.before),
+        follow_up=bool(request.before),
         search="google_answer" in tools.allowed() and tools.store.settings()["jev_google"])
     try:
-        answers, facts = await chooser.ask(request.state(room), questions.asked)
+        answers, facts = await chooser.ask(request.state(), questions.asked)
     except AppError as error:
         log_step("selection", outcome=error.code or "failed")
         tools.debug_frames.append(DebugFrame("Prompt selection", {"error": str(error)}).view())
         return None
     names, handles = tools.awaited()
-    selection = questions.select(answers, request, wanted=names, handles=handles)
+    selection = questions.select(answers, request, room=room, wanted=names, handles=handles,
+                                 defaults=tools.store.default_targets().values())
     facts |= {"tools": len(selection.tools),
               "devices": len(selection.entities) if at_home(selection) else 0}
     log_step("selection", outcome="ok", **facts, ahead=len(selection.ahead),
@@ -1360,8 +1357,7 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
     if tools.promises is not None and tools.enabled("run_promise"):
         words = tools.promises.words()
     if tools.selection is None and missing is None:
-        tools.selection = await select(
-            provider, tools, messages, knowledge["memories"], words, speaker_room)
+        tools.selection = await select(provider, tools, messages, words, speaker_room)
     if tools.selection is None:
         context = whole_prompt(tools, profile, missing, knowledge, words)
     else:

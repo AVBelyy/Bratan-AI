@@ -89,8 +89,9 @@ RECIPIENT = {"person": {**NULL_STRING, "description": "Null for the requester, e
              "delivery": enum(*DELIVERIES), "room": NULL_STRING,
              "icon": {**NULL_STRING, "description": "An MDI icon for the push, such as mdi:cart, "
                       "or null."}}
-PURPOSE = ("what shall happen at home by itself, at a later time, whenever something happens or "
-           "whenever the user says certain words: arranging, listing or cancelling that")
+PURPOSE = ("what the assistant has promised to do, or what shall happen by itself at a later time, "
+           "whenever something happens or whenever the user says certain words: arranging, "
+           "listing, changing or cancelling that")
 PROMISE_TOOLS = (
     Tool(
         function(
@@ -176,7 +177,8 @@ PROMISE_TOOLS = (
                 },
             },
         ),
-        writes=True, requires=("promises",), purpose=PURPOSE, home=True,
+        writes=True, requires=("promises",), purpose=PURPOSE, brings=("create_reminder",),
+        home=True,
     ),
     Tool(
         function(

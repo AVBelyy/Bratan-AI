@@ -75,8 +75,10 @@ def entity_summary(entity):
 
 
 PART_NOTE = (
-    "These rows are what the request seems to be about. Of the types and classes in all_here "
-    "every device is listed; left_out counts how many more there are of the others."
+    "These rows were picked from the whole home, the likeliest first: what the request may mean, "
+    "and some that it does not. Call find_entities only for a device that is not among them. "
+    "all_here names the types and classes of which every device is listed, at home or in one "
+    "room; left_out counts what else there is at home."
 )
 SECONDARY_NOTE = (
     "Diagnostic and configuration entities (HA entity_category), read-only: read them by "
@@ -91,18 +93,22 @@ def secondary(entity) -> bool:
 
 def left_out(entities, home) -> dict:
     """What a catalog of a part of the home tells about the rest."""
-    listed, every = (Counter(entity.device_class or entity.domain for entity in some)
-                     for some in (entities, home))
-    more = every - listed
-    return {"note": PART_NOTE, "all_here": sorted({*listed} - {*more}),
-            "left_out": {kind: more[kind] for kind in sorted({*listed} & {*more})}}
+    listed, every = (Counter((entity.device_class or entity.domain, entity.area)
+                             for entity in some) for some in (entities, home))
+    missing, more = every - listed, Counter()
+    for (kind, _), count in missing.items():
+        more[kind] += count
+    here = {f"{kind} in {room}" if kind in more else kind for kind, room in listed
+            if kind not in more or room and (kind, room) not in missing}
+    return {"note": PART_NOTE, "all_here": sorted(here), "left_out": dict(sorted(more.items()))}
 
 
 def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES, home=None):
     """Pack metadata without states, keyword ranking or silently omitted rows. A device's model,
     integration and hub appear once, and read-only diagnostic and configuration entities get a
     short row: find_entities returns their full metadata. If these are only the entities that a
-    request may mean, `home` has all of them, for the rooms and for what is left out."""
+    request may mean, the likeliest first, `home` has all of them, for the rooms and for what is
+    left out."""
     by_id = {entity.id: entity_handle(entity) for entity in home or entities}
     room_names = {row["name"]: set(row.get("aliases") or ()) for row in rooms}
     for entity in home or entities:
@@ -117,7 +123,8 @@ def catalog_context(entities, store, *, rooms=(), budget=CATALOG_BYTES, home=Non
     devices = {name: list(next(iter(found))) for name, found in sorted(details.items())
                if len(found) == 1}
     rows, short, used = [], [], 0
-    ordered = sorted(entities, key=lambda e: (e.area.casefold(), e.domain, e.name.casefold(), e.id))
+    ordered = entities if home else sorted(
+        entities, key=lambda e: (e.area.casefold(), e.domain, e.name.casefold(), e.id))
     for entity in ordered:
         brief = secondary(entity)
         if brief:

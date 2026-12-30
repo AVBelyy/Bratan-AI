@@ -97,7 +97,7 @@ CORE_TOOLS = (
             },
         ),
         writes=True,
-        purpose="changing something at home now: switching, opening, closing or setting devices, "
+        purpose="controlling devices now: switching, opening, closing, starting or setting them, "
                 "or undoing that",
         home=True,
     ),
@@ -169,9 +169,9 @@ CORE_TOOLS = (
 MORE_TOOLS = Tool(
     function(
         "more_tools",
-        "You have the tools, devices and memories that this request seems to need. If it cannot "
-        "be done without another tool, call this with its name before you say so: you get the "
-        "tool with its rules and go on. That something was not found is no reason to call this.",
+        "You have the tools that this request seems to need. If it cannot be done without another "
+        "one, call this with its name before you say so: you get it with its rules and go on. "
+        "That something was not found is no reason to call this.",
         {"names": {"type": "array", "minItems": 1, "items": STRING}},
     ),
     requires=("selection",), optional=True,
