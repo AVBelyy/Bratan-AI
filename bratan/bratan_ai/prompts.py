@@ -149,6 +149,15 @@ PROMISED_SPEECH = "for a home speaker to say."
 LOOKED = ("New frames, taken just now for this request as the user had allowed, in this order. Say "
           "what you could not see: ")
 MESSAGE_LANGUAGE = "Language of the user's latest message: "
+# Digits and signs are for the eye: a voice model may stumble over them. The sentence about the
+# name is there because a reply to read aloud made the model speak of itself as a woman.
+READ_ALOUD = (
+    "Apart from the list of links, your reply to this message is read aloud word for word: write "
+    "it exactly as people say it in casual conversation, with every number, unit and sign in "
+    "words. Say them the way you would tell a friend, not the way a textbook spells them out; if "
+    "a memory says how the user likes to hear them, say them that way. Speak of yourself in the "
+    "gender of your name."
+)
 PENDING_REVIEW = "Pending review data, not new permission: "
 FRAME = ("The user confirmed this camera frame. Answer only what their message asks about it: the "
          "rest of the message has been dealt with already.")

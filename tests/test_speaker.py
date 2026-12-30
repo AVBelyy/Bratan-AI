@@ -15,6 +15,7 @@ import pytest
 from bratan_ai import speech_check
 from bratan_ai.errors import AppError
 from bratan_ai.journal import HOUSEHOLD
+from bratan_ai.prompts import READ_ALOUD
 from bratan_ai.provider import ModelResult
 from bratan_ai.speech import Notice, Transcript
 from bratan_ai.voice_session import MAX_REQUEST_BLOCKS, MIC_BLOCK, TurnDetector, VoiceSession
@@ -852,8 +853,8 @@ def test_eleven_request_before_the_stream_opens_waits_for_it(tmp_path, caplog, o
 
 
 @pytest.mark.parametrize(("heard", "told"), [
-    ("en", ["Language of the user's latest message: English."]), ("uk", []), (None, [])])
-def test_the_agent_is_told_which_home_language_the_user_spoke(tmp_path, heard, told):
+    ("en", " Language of the user's latest message: English."), ("uk", ""), (None, "")])
+def test_the_agent_is_told_how_to_speak_and_which_home_language_it_heard(tmp_path, heard, told):
     """Right after the user's words, in the first round and once a tool has answered; nothing
     about a language the home did not list, or when OpenAI's upload stands in for ElevenLabs."""
     from test_speech_providers import RealtimeSocket, label
@@ -912,7 +913,7 @@ def test_the_agent_is_told_which_home_language_the_user_spoke(tmp_path, heard, t
                     socket.put(command="stop")
                     await call
         assert "include_language_detection=true" in connect.await_args.args[0]
-        assert spoken == ["Noon."] and model.rounds == [told, told]
+        assert spoken == ["Noon."] and model.rounds == [[READ_ALOUD + told]] * 2
 
     asyncio.run(scenario())
 

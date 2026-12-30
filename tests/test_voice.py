@@ -195,13 +195,34 @@ def test_bare_link_citations_after_a_reply_leave_nothing_to_say():
     " (<https://example.org/a>; <https://example.org/b>)",
     " ([Example](https://example.org/a); https://example.org/b?x=1;y=2)",
     " (https://en.wikipedia.org/wiki/Coffee_(drink))",
-    " (https://example.org/a — https://example.org/b)",  # no citation, but no word either
+    " (https://example.org/a — https://example.org/b)",
+    " ([Example](https://example.org/a) · [Other one](https://example.org/b_(c)))",
+    " (https://example.org/a https://example.org/b)",
+    " (Источник: [Example](https://example.org/a))",
+    " (Sources consulted: https://example.org/a; [Example](https://example.org/b))",
 ])
 def test_sources_in_brackets_stay_out_of_speech(sources):
+    from bratan_ai.speech import SpeechText, speech_text
+
+    for text, said in ((f"Кафе открыто до восьми.{sources}", "Кафе открыто до восьми."),
+                       (f"Кафе (у парка){sources} открыто.", "Кафе (у парка) открыто.")):
+        assert speech_text(text) == said
+        spoken = SpeechText()  # A voice call has the reply letter by letter.
+        parts = [spoken.feed(char) for char in text]
+        assert "".join([*parts, spoken.flush()]).split() == said.split()
+
+
+@pytest.mark.parametrize(("text", "said"), [
+    ("(подробнее в [архиве](https://example.org/a))", "(подробнее в архиве)"),
+    ("(с 9:00, [вход](https://example.org/a) свободный)", "(с 9:00, вход свободный)"),
+    ("(билет 20 $: [касса](https://example.org/a))", "(билет 20 $: касса)"),
+    ("(адрес: Main St, [карта](https://example.org/a))", "(адрес: Main St, карта)"),
+    ("([касса](https://example.org/a) и [вход](https://example.org/b))", "(касса и вход)"),
+])
+def test_brackets_with_words_of_their_own_are_spoken(text, said):
     from bratan_ai.speech import speech_text
 
-    assert speech_text(f"Кафе открыто до восьми.{sources}") == "Кафе открыто до восьми."
-    assert speech_text(f"Кафе (у парка){sources} открыто.") == "Кафе (у парка) открыто."
+    assert speech_text(text) == said
 
 
 def test_long_speech_keeps_all_sentences_after_the_former_limit():
@@ -266,7 +287,7 @@ def test_bare_yes_uses_prior_clarification_and_original_full_request(tmp_path):
                         yield "Saved."
                         yield ModelResult([])
                         return
-                    question = items[-1]["content"]
+                    question = [i["content"] for i in items if i.get("role") == "user"][-1]
                     questions.append(question)
                     if len(questions) == 1:
                         yield "Should I remember the office sensor as your default?"

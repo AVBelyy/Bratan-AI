@@ -27,7 +27,8 @@ LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 SPOKEN_REPLY = {
     "role": "developer",
     "content": "Delivery channel: voice. Write simple spoken prose. Put any web citations "
-               "together in a final parenthesized list of links for the chat transcript.",
+               "together in a final parenthesized list of Markdown links for the chat "
+               "transcript.",
 }
 # An unsaved call keeps its recent exchanges in memory, up to this many bytes of text.
 HISTORY_BYTES = 24_000
@@ -145,6 +146,7 @@ class VoiceConversation:
             reminders=getattr(self.app, "reminders", None),
             promises=getattr(self.app, "promises", None),
             language=getattr(text, "language", None),  # Only a Transcript may have one.
+            read_aloud=True,
         )
         tools.pending_setup, tools.last_turn = self.pending_setup, self.last_turn
         tools.write_gate = turn.gate

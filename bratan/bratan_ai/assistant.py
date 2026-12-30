@@ -269,6 +269,7 @@ class HomeTools:
         reminders=None,
         promises=None,
         language=None,
+        read_aloud=False,
         unattended=False,
         looks=(),
     ):
@@ -276,6 +277,7 @@ class HomeTools:
         self.knowledge = knowledge
         self.request_text, self.allow_memory = request_text, allow_memory
         self.language = language  # The request's, in English, when speech recognition told it.
+        self.read_aloud = read_aloud  # The reply is for the ear, as in a voice call.
         self.journal, self.thread_id = journal, thread_id
         self.speaker_entity = speaker_entity
         self.reminders, self.promises = reminders, promises
@@ -1253,9 +1255,12 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
         })
     messages, tools.google_earlier = parted(messages)
     context.extend(messages)
+    told = [prompts.READ_ALOUD] if tools.read_aloud else []
     if tools.language:  # Otherwise the reply may follow the language of the memories and history.
-        context.append({"role": "developer",
-                        "content": prompts.MESSAGE_LANGUAGE + tools.language + "."})
+        # The last words weigh most: before the others, these did not keep a reply in English.
+        told.append(prompts.MESSAGE_LANGUAGE + tools.language + ".")
+    if told:
+        context.append({"role": "developer", "content": " ".join(told)})
     if tools.pending_review:
         context.append(
             {

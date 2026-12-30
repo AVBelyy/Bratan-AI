@@ -187,8 +187,8 @@ def sentences(text: str):
 
 
 # Inline links can have a parenthesized part in the URL. A parenthesized list of links, Markdown
-# or bare, is a citation, while a link in the middle of a sentence may carry meaningful words in
-# its label.
+# or bare, is a citation, also with a heading such as "Sources:", while a link in the middle of
+# a sentence may carry meaningful words in its label.
 LINK_LABEL = r"\[([^\[\]\n]+)\]"
 LINK_DESTINATION = r"\((?:[^()\n]|\([^()\n]*\))*\)"
 MARKDOWN_LINK = re.compile(LINK_LABEL + LINK_DESTINATION)
@@ -196,11 +196,12 @@ CITATION_LINK = r"\[[^\[\]\n]+\]" + LINK_DESTINATION
 # A bare URL keeps a balanced parenthesized part, and a comma or semicolon only when more of the
 # URL follows it: a closing bracket or a list separator after a URL belongs to the text.
 URL_PART = r"(?:[^\s<>()\[\];,]|[;,](?=[^\s)\]])|\([^\s<>()]*\))"
-BARE_LINK = rf"<https?://[^\s<>]+>|https?://{URL_PART}+"
+BARE_LINK = rf"<https?://[^\s<>]+>|https?://{URL_PART}++"
 CITATION = rf"(?:{CITATION_LINK}|{BARE_LINK})"
 # The lookbehind keeps a Markdown link's destination from passing for a citation.
 LINK_CITATIONS = re.compile(
-    rf"[ \t\u00a0]*(?<!\])\(\s*{CITATION}(?:\s*[,;]\s*{CITATION})*\s*\)", re.I
+    rf"[ \t\u00a0]*(?<!\])\((?:[^\d()\[\]\n.,:]{{1,40}}:)?\s*{CITATION}"
+    rf"(?:\s*(?:[^\w\s()\[\]<>]\s*)?{CITATION})*\s*\)", re.I  # At most one sign between two.
 )
 BARE_URL = re.compile(BARE_LINK, re.I)
 UNFINISHED_LINK = re.compile(r"\[[^\[\]\n]+\]\(https?://[^\n]*\Z", re.I)

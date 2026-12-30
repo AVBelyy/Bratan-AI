@@ -12,7 +12,7 @@ from bratan_ai.home import HomeAssistant, HomeBase
 from bratan_ai.journal import Journal
 from bratan_ai.knowledge import Knowledge
 from bratan_ai.mcp import HomeContextMCP
-from bratan_ai.prompts import TEXT_PROMPT
+from bratan_ai.prompts import READ_ALOUD, TEXT_PROMPT
 from bratan_ai.provider import ModelResult
 from bratan_ai.store import Store
 from bratan_ai.units import Units
@@ -62,6 +62,30 @@ def test_speaker_room_tracks_home_assistant_and_is_scoped_to_the_current_turn(tm
                 assert tools.consent.speaker_room == "Study"
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("known", "told"), [
+    ({}, []),  # A typed message.
+    ({"language": "Russian"}, ["Language of the user's latest message: Russian."]),
+    ({"read_aloud": True}, [READ_ALOUD]),
+    ({"language": "Russian", "read_aloud": True},
+     [READ_ALOUD + " Language of the user's latest message: Russian."]),
+])
+def test_only_a_reply_for_the_ear_is_to_be_written_as_people_speak(tmp_path, known, told):
+    class Provider:
+        async def stream(self, messages, *_args, **_kwargs):
+            self.messages = messages
+            yield ModelResult([])
+
+    async def scenario():
+        provider, said = Provider(), {"role": "user", "content": "Какая температура?"}
+        tools = HomeTools(Home(), Store(tmp_path), "reader", **known)
+        assert [event async for event in reply(provider, tools, [said])] == []
+        after = provider.messages[provider.messages.index(said) + 1:]
+        assert after == [{"role": "developer", "content": text} for text in told]
+
+    asyncio.run(scenario())
+
 
 def test_exact_read_does_not_depend_on_exposure_or_mcp(tmp_path):
     async def scenario():

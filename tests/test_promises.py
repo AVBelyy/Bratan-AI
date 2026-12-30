@@ -530,7 +530,8 @@ def test_a_spoken_yes_allows_the_look_that_was_asked_about(tmp_path, saved):
             if allowed == {"record_consent"}:
                 async for event in super().stream(items, allowed, **kwargs):
                     yield event
-            elif items[-1].get("type") == "function_call_output" or "Hello" in str(items[-1]):
+            elif items[-1].get("type") == "function_call_output" or "Hello" == [
+                    item["content"] for item in items if item.get("role") == "user"][-1]:
                 yield "May I look?"
                 yield ModelResult([])
             else:
