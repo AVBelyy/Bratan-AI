@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from collections import Counter
 from datetime import UTC, datetime, tzinfo
 from functools import lru_cache
@@ -10,6 +11,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .controls import capabilities
 
 CATALOG_BYTES = 96_000
+# A moment with its offset, as ISO 8601 writes it, with a T or a space before the time.
+MOMENT = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)")
 
 
 def time_zone(name) -> tuple[tzinfo, str]:
@@ -25,21 +28,18 @@ def in_america(timezone: str) -> bool:
     return timezone.startswith("America/")
 
 
-def local_reading(reading, timezone):
-    """Render authoritative aware timestamps in HA time; preserve historical key names."""
-    zone, timezone = time_zone(timezone)
-    result = {**reading, "timezone": timezone}
-    for key in ("last_changed", "ha_updated_at", "observed_at", "retrieved_at"):
-        value = result.get(key)
-        if not isinstance(value, str):
-            continue
+def in_home_time(data: str, timezone: str) -> str:
+    """Data for the model with every moment in Home Assistant's zone. In UTC the evening has the
+    next day's date already, which the model then takes for today's."""
+    zone, _ = time_zone(timezone)
+
+    def local(moment):
         try:
-            stamp = datetime.fromisoformat(value)
-            if stamp.tzinfo is not None:
-                result[key] = stamp.astimezone(zone).isoformat()
-        except ValueError:
-            pass
-    return result
+            return datetime.fromisoformat(moment[0]).astimezone(zone).isoformat(moment[0][10])
+        except (ValueError, OverflowError):  # There is no such day, or none before it.
+            return moment[0]
+
+    return MOMENT.sub(local, data)
 
 
 def entity_handle(entity):

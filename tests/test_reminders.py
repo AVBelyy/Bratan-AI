@@ -24,6 +24,7 @@ from bratan_ai.reminders import (
     Courier,
     Reminders,
     chime,
+    day_of,
     from_now,
     push_content,
     resolve_due,
@@ -216,6 +217,15 @@ def test_a_confirmation_can_say_how_far_ahead_a_reminder_is():
         assert from_now(now + ahead, now) == text
 
 
+@pytest.mark.parametrize(("due", "day"), [
+    ("2026-12-28T23:59", "Monday"), ("2026-12-29T00:00", "yesterday, Tuesday"),
+    ("2026-12-30T19:30", "today, Wednesday"), ("2026-12-31T19:30", "tomorrow, Thursday"),
+    ("2027-01-01T00:00", "Friday")])
+def test_a_day_that_is_near_is_named_as_people_name_it(due, day):
+    evening = datetime(2026, 12, 30, 19, 22, tzinfo=ZoneInfo(ZONE))
+    assert day_of(datetime.fromisoformat(due).replace(tzinfo=evening.tzinfo), evening) == day
+
+
 def test_people_reach_companion_phones_through_their_device_trackers():
     async def scenario():
         home = HomeAssistant("fixture")
@@ -276,6 +286,7 @@ def test_a_reminder_goes_to_the_requester_and_a_speaker_only_when_asked(tmp_path
         assert soon["from_now"] == "30 s"
         due = datetime.fromisoformat(row(store, soon["reminder"]["id"])["due"])
         assert timedelta(seconds=28) <= due - datetime.now(UTC) <= timedelta(seconds=30)
+        assert soon["reminder"]["day"].endswith(f"{due.astimezone(ZoneInfo(ZONE)):%A}")
         stored = row(store, result["reminder"]["id"])
         assert (stored["text"], stored["person"], stored["speaker"], stored["origin"]) == (
             "buy milk", "person.alex", None, "chat")

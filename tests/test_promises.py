@@ -91,7 +91,7 @@ def test_a_promise_for_a_time(tmp_path):
     due = datetime.fromisoformat(row["due"])
     assert timedelta(minutes=19) < due - datetime.now(UTC) <= timedelta(minutes=20)
     assert made["due"] == due.astimezone(ZoneInfo("Europe/Berlin")).isoformat(timespec="minutes")
-    assert made["weekday"] == f"{due.astimezone(ZoneInfo('Europe/Berlin')):%A}"
+    assert made["day"].endswith(f"{due.astimezone(ZoneInfo('Europe/Berlin')):%A}")
     assert (row["kind"], row["status"], row["owner"], row["origin"], row["thread_id"]) == (
         "time", "waiting", "user-alex", "chat", "thread-1")
     kept = json.loads(row["plan"])
@@ -103,7 +103,7 @@ def test_a_promise_for_a_time(tmp_path):
 def test_a_promise_that_repeats_on_weekdays(tmp_path):
     answer, row = make(tmp_path, promise(at=when(time="07:30"), weekdays=["sat", "sun"]))
     made = answer["promise"]
-    assert made["repeats_on"] == ["sat", "sun"] and made["weekday"] in ("Saturday", "Sunday")
+    assert made["repeats_on"] == ["sat", "sun"] and made["day"].endswith(("Saturday", "Sunday"))
     assert row["repeats"] == 1 and "T07:30" in made["due"]
     plan = json.loads(row["plan"])
     assert (plan["clock"], plan["days"]) == ("07:30", ["sat", "sun"])

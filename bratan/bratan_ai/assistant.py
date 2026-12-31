@@ -18,7 +18,7 @@ from .context import (
     catalog_text,
     entity_handle,
     entity_summary,
-    local_reading,
+    in_home_time,
     time_zone,
 )
 from .controls import (
@@ -468,6 +468,10 @@ class HomeTools:
         return (frozenset(names & self.allowed()),
                 tuple(HANDLE.findall(json.dumps(plans, ensure_ascii=False))))
 
+    @property
+    def timezone(self) -> str:
+        return self.home.clock_context()["timezone"]
+
     async def catalog(self):
         async with self._catalog_lock:
             if self.entities is None:
@@ -533,10 +537,8 @@ class HomeTools:
         current = await self.home.read(entity)
         if not current or current.identity != entity.identity:
             raise AppError("This entity is unavailable.", 404)
-        timezone = self.home.clock_context()["timezone"]
-        return local_reading(
-            {**entity_summary(current), **current.reading(), "retrieved_at": utcnow()}, timezone
-        )
+        return {**entity_summary(current), **current.reading(), "retrieved_at": utcnow(),
+                "timezone": self.timezone}
 
     async def read_home(self, arguments):
         targets = arguments.get("targets")
@@ -587,7 +589,7 @@ class HomeTools:
                         "status": "needs_narrowing",
                         "reason": "Choose a room, type or exact entities.",
                     }
-                return local_reading(result, self.home.clock_context()["timezone"])
+                return {**result, "timezone": self.timezone}
             except AppError:
                 pass
         selected = [
@@ -929,7 +931,7 @@ class HomeTools:
             if location is None:
                 return NO_PLACE
         self.begin_search({"question": question}, location)
-        zone, _ = time_zone(self.home.clock_context()["timezone"])
+        zone, _ = time_zone(self.timezone)
         try:
             self.answer = await self.google.begin(
                 question, now=datetime.now(zone), units=self.home.units.elsewhere(),
@@ -1440,7 +1442,10 @@ async def turn_context(provider, tools: HomeTools, messages: list[dict]) -> list
     if tools.selection is not None and tools.selection.rounds:
         context[-1] = cache_breakpoint(context[-1])  # What this turn's next round reads again.
     messages, tools.google_earlier = parted(messages)
-    context.extend(messages)
+    context.extend(message if isinstance(message["content"], str) else {
+        **message, "content": [  # What was saved then, not words.
+            {**part, "text": in_home_time(part["text"], tools.timezone)} if "text" in part
+            else part for part in message["content"]]} for message in messages)
     told = [prompts.READ_ALOUD] if tools.read_aloud else []
     if tools.language:  # Otherwise the reply may follow the language of the memories and history.
         # The last words weigh most: before the others, these did not keep a reply in English.
@@ -1517,19 +1522,18 @@ def function_calls(result: ModelResult) -> list[dict]:
     return [item for item in result.output if item["type"] == "function_call"]
 
 
-def call_outputs(calls: list[dict], outputs: dict[str, dict]) -> list[dict]:
-    """The calls' results as the model reads them."""
-    return [
-        {
-            "type": "function_call_output",
-            "call_id": call["call_id"],
-            "output": json.dumps(
-                outputs.get(call["call_id"], {"error": "Tool batch limit reached."}),
-                ensure_ascii=False,
-            ),
-        }
-        for call in calls
-    ]
+def call_outputs(calls: list[dict], outputs: dict[str, dict], timezone: str) -> list[dict]:
+    """The calls' results as the model reads them. A public search may tell of another place, in
+    that place's time."""
+    returned = []
+    for call in calls:
+        output = json.dumps(outputs.get(call["call_id"], {"error": "Tool batch limit reached."}),
+                            ensure_ascii=False)
+        if call["name"] not in PUBLIC_TOOLS:
+            output = in_home_time(output, timezone)
+        returned.append({"type": "function_call_output", "call_id": call["call_id"],
+                         "output": output})
+    return returned
 
 
 def traced_outputs(calls, outputs, returned, *, after_maps) -> list[dict]:
@@ -1739,7 +1743,7 @@ async def reply(
             if final:
                 outputs = {call["call_id"]: {"error": NOT_RUN + final["name"]}
                            for call in calls} | outputs
-            returned = call_outputs(calls, outputs)
+            returned = call_outputs(calls, outputs, tools.timezone)
             context.extend(returned)
             if tools.selection is not chosen:  # The agent asked for more of the prompt.
                 chosen, rounds = tools.selection, context[prompt:]

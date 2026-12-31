@@ -6,7 +6,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 
-from .context import entity_handle, local_reading
+from .context import entity_handle
 from .errors import AppError
 from .journal import HOUSEHOLD
 from .toolkit import NULL_STRING, OFFSET, STRING, Tool, enum, function, names
@@ -422,15 +422,6 @@ class HomeSetup:
         else:
             raise AppError("Choose an automation and a diagnostic operation.")
         clean = safe_diagnostics(data)
-        timezone = self.home.clock_context()["timezone"]
-        for field, timestamps in (
-            ("automations", ("last_triggered",)),
-            ("traces", ("start", "finish")),
-            ("steps", ("timestamp",)),
-        ):
-            for row in clean.get(field, []):
-                self.local_times(row, timestamps, timezone)
-        self.local_times(clean, ("start", "finish"), timezone)
         if len(json.dumps(clean, ensure_ascii=False).encode()) > 32_000:
             return {
                 "status": "needs_narrowing",
@@ -440,13 +431,7 @@ class HomeSetup:
         if self.home.units.chosen:
             clean["units"] = ("These numbers are in the units that Home Assistant shows. "
                               "find_entities and read_home may give the same device in others.")
-        return {"source": "ha_mcp", "timezone": timezone, **clean}
-
-    @staticmethod
-    def local_times(row, keys, timezone):
-        for key in keys:
-            if key in row:
-                row[key] = local_reading({"retrieved_at": row[key]}, timezone)["retrieved_at"]
+        return {"source": "ha_mcp", "timezone": self.home.clock_context()["timezone"], **clean}
 
     @staticmethod
     def automation_id(target, entities):

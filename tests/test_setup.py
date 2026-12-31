@@ -425,7 +425,9 @@ class DiagnosticModel:
                 "trace",
             )
         else:
-            assert outputs[2]["steps"][0]["result"]["result"] is False
+            step = outputs[2]["steps"][0]
+            assert step["timestamp"] == "2026-12-09T13:00:00-05:00"
+            assert step["result"]["result"] is False
             yield "Не прошло условие."
             yield ModelResult([])
 
@@ -445,7 +447,6 @@ def test_automation_tools_compose_with_existing_search_and_scope_trace_ids(tmp_p
         assert steps == [("delta", "Не прошло условие.")]
         results = {record["source"]: record["data"]["result"] for record in tools.observations}
         trace = results["inspect_automation"]["steps"][0]
-        assert trace["timestamp"] == "2026-12-09T13:00:00-05:00"
         assert "changed_variables" not in trace
         config = await tools.run(
             "inspect_automation", {"operation": "config", "automation": "вечерние шторы"}

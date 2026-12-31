@@ -48,7 +48,7 @@ no live states. A large home's catalog says it is incomplete; the model browses 
 `find_entities`. Memories over the budget are read in pages with `read_knowledge`. Memories are
 data, not permission to act.
 
-Readings carry timestamps in Home Assistant's time zone, with the offset.
+Everything about the home carries times in Home Assistant's zone, with the offset.
 
 With [prompt selection](guide.md#prompt-selection), the model gets only the tools, with their rules,
 and the devices that Jev finds likely to be needed. Readings that the request clearly asks for are

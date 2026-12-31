@@ -1,10 +1,12 @@
 import asyncio
+import json
 import sqlite3
 from contextlib import closing
 from unittest.mock import AsyncMock
 
 import pytest
-from bratan_ai.assistant import HomeTools, entity_handle, reply
+from bratan_ai.assistant import HomeTools, call_outputs, entity_handle, reply, turn_context
+from bratan_ai.context import in_home_time
 from bratan_ai.controls import capabilities
 from bratan_ai.entities import Entity
 from bratan_ai.errors import AppError
@@ -217,21 +219,35 @@ def test_security_domains_and_truncated_groups_are_not_writable():
     assert not capabilities(group)
 
 
-def test_fresh_timestamps_are_rendered_in_ha_timezone_with_dst_offsets():
-    from bratan_ai.context import local_reading
+@pytest.mark.parametrize(("written", "told"), [
+    ("2026-12-31T00:22:00.226233+00:00", "2026-12-30T19:22:00.226233-05:00"),
+    ("2026-07-09T06:17:29Z", "2026-07-09T02:17:29-04:00"),
+    ("2026-12-31 00:22:00+00:00", "2026-12-30 19:22:00-05:00"),
+    ("2026-12-30T19:30-05:00", "2026-12-30T19:30:00-05:00"),
+    # Without an offset nobody knows whose time it is, and these two days do not exist there.
+    ("2026-12-31T00:22:00", None), ("2026-02-30T10:00:00+00:00", None),
+    ("0001-01-01T00:00:00+00:00", None)])
+def test_a_moment_is_told_in_home_time(written, told):
+    data = json.dumps({"rows": [{"start": written, "note": f"Since {written}."}]})
+    assert in_home_time(data, "America/New_York") == data.replace(written, told or written)
 
-    result = local_reading(
-        {
-            "last_changed": "2026-12-09T06:17:29+00:00",
-            "ha_updated_at": "2026-07-09T06:17:29+00:00",
-            "retrieved_at": "2026-12-09T14:20:00+00:00",
-        },
-        "America/New_York",
-    )
-    assert result["last_changed"] == "2026-12-09T01:17:29-05:00"
-    assert result["ha_updated_at"] == "2026-07-09T02:17:29-04:00"
-    assert result["retrieved_at"] == "2026-12-09T09:20:00-05:00"
-    assert result["timezone"] == "America/New_York"
+
+def test_the_model_reads_what_tools_return_and_what_was_saved_in_home_time(tmp_path):
+    moment, local = "2026-12-31T00:22:00+00:00", "2026-12-30T19:22:00-05:00"
+    calls = [{"name": name, "call_id": name} for name in ("analyze_history", "web_search")]
+    at_home, public = call_outputs(
+        calls, {call["name"]: {"at": moment} for call in calls}, "America/New_York")
+    assert json.loads(at_home["output"]) == {"at": local}
+    assert json.loads(public["output"]) == {"at": moment}  # It may tell of another place.
+
+    home, picture = Home(), {"type": "input_image", "image_url": "data:"}
+    home.clock_context = lambda: {"now": local, "timezone": "America/New_York"}
+    said = {"role": "user", "content": f"What was it at {moment}?"}
+    saved = {"role": "user", "content": [{"type": "input_text", "text": moment}, picture]}
+    context = asyncio.run(turn_context(
+        object(), HomeTools(home, Store(tmp_path), "reader"), [saved, said]))
+    assert context[-2:] == [
+        {"role": "user", "content": [{"type": "input_text", "text": local}, picture]}, said]
 
 
 def test_large_installations_do_not_expand_the_control_schema_without_bound(tmp_path):

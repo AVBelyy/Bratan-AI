@@ -5,7 +5,7 @@ import json
 from datetime import UTC
 
 import pytest
-from bratan_ai.context import local_reading, time_zone
+from bratan_ai.context import time_zone
 from bratan_ai.demo import DemoHome, DemoProvider
 from bratan_ai.entities import entity_from_state
 from bratan_ai.errors import AppError
@@ -24,11 +24,6 @@ def test_only_so_many_calls_wait_to_connect():
 @pytest.mark.parametrize("name", ["Mars/Olympus", "../zone", None])
 def test_an_unknown_time_zone_is_utc(name):
     assert time_zone(name) == (UTC, "UTC")
-
-
-def test_a_time_that_is_none_stays_as_home_assistant_wrote_it():
-    reading = local_reading({"last_changed": "yesterday"}, "UTC")
-    assert reading["last_changed"] == "yesterday"
 
 
 @pytest.mark.parametrize(("state", "registry"), [

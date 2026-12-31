@@ -40,6 +40,7 @@ from .reminders import (
     MAX_SPOKEN,
     WEEKDAYS,
     WHEN,
+    day_of,
     from_now,
     insert,
     parse_clock,
@@ -503,7 +504,7 @@ class Promises:
                 raise AppError("For a time that repeats give weekdays, all seven for every day.")
             promise["due"] = stored(due)
             shown = {"after_that": from_now(due, now)} if nested else {
-                "due": due.isoformat(timespec="minutes"), "weekday": f"{due:%A}",
+                "due": due.isoformat(timespec="minutes"), "day": day_of(due, now),
                 "from_now": from_now(due, now)}
             if weekdays:
                 shown["repeats_on"] = list(weekdays)

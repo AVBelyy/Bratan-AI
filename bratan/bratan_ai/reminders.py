@@ -233,6 +233,12 @@ def cap_urgency(urgency: str, limit: str) -> str:
     return URGENCIES[min(URGENCIES.index(urgency), URGENCIES.index(limit))]
 
 
+def day_of(due: datetime, now: datetime) -> str:
+    """The day as people say it: a date alone is easily taken for the one that was asked for."""
+    near = {-1: "yesterday, ", 0: "today, ", 1: "tomorrow, "}
+    return f"{near.get((due.date() - now.date()).days, '')}{due:%A}"
+
+
 def from_now(due: datetime, now: datetime) -> str:
     """How far ahead a reminder is due, so the confirmation follows what was stored."""
     seconds = max(0, round((due - now).total_seconds()))
@@ -509,7 +515,7 @@ class Reminders:
         due = due_of(reminder).astimezone(zone)
         item = {
             "id": reminder["id"], "text": reminder["text"],
-            "due": due.isoformat(timespec="minutes"), "weekday": f"{due:%A}",
+            "due": due.isoformat(timespec="minutes"), "day": day_of(due, datetime.now(zone)),
             "for": reminder["person_name"],
             "where": f"speaker: {reminder['room']}" if reminder["speaker"] else "push",
             "urgency": reminder["urgency"], "status": reminder["status"],
