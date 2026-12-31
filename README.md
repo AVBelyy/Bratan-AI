@@ -9,8 +9,7 @@ Chat with it in Home Assistant, or just talk to it from any room.</p>
 
 Bratan (Russian for “bro”) is a Home Assistant OS app powered by OpenAI. It reads your rooms,
 devices, aliases and dashboards straight from Home Assistant, so there is nothing to expose and
-no phrases to teach. Ask it anything about the house in the languages your household speaks: type
-in the dashboard, or talk to speakers around the home.
+no phrases to teach. Ask it anything about the house in the languages your household speaks.
 
 ## Why Bratan
 
@@ -23,10 +22,10 @@ in the dashboard, or talk to speakers around the home.
   several speakers hear you, the one that heard you best answers.
 - **Safe by design.** Every change is an exact plan, checked against your permissions before it
   runs and verified after. For each kind of device, changes run at once, wait for your explicit
-  “yes”, need a button, or are blocked. Locks, alarms, garage doors, scripts and automations
-  are out of its reach.
-- **Remembers and reminds.** Teach it nicknames, preferences and routines. Reminders arrive on
-  your phone, or a speaker says them in the room you named.
+  “yes”, need a button, or are blocked. It never operates locks, alarms, garage doors, scripts
+  or automations.
+- **Keeps its promises.** Ask it to act later: at a time, when something happens at home, or when
+  you say “good night”. It remembers your preferences and reminds you by phone or speaker.
 - **Honest about cost.** You see what every conversation cost, and local caps ($1 a day and $10
   a month by default) stop runaway spending.
 
@@ -40,7 +39,7 @@ in the dashboard, or talk to speakers around the home.
 | “Is the car in the driveway?” | Takes one camera frame, with your consent, and looks. |
 | “Remind me in the kitchen at six to start dinner.” | The kitchen speaker says it at six. Snooze it by voice. |
 | “¿Qué luces están encendidas?” | Answers in Spanish, or in whatever language you ask. |
-| “Will it rain tomorrow?” | Looks up the forecast for your area. |
+| “When I leave, turn off the lights.” | Waits until your phone has left home, then does it. |
 | “Why didn't the porch light come on last night?” | Reads the automation and its recent runs. |
 
 ## Quick start
@@ -51,14 +50,13 @@ You need Home Assistant OS and an OpenAI API key.
 
 1. Click the button above to add this repository to Home Assistant, then install **Bratan AI**.
    Start it and open its **Web UI**: **Devices → Inventory** has already filled in.
-2. In **Settings → Providers**, add your API key, and an OpenAI Admin key if you want **Usage**
-   to show what OpenAI charged. ElevenLabs, Inworld, Mistral and Google Maps are optional extras.
+2. In **Settings → Providers**, add your API key, and an OpenAI Admin key to see what Bratan
+   costs. The other providers are optional.
 3. Open **Chat** and ask away. Over HTTPS, **Start voice** lets you talk to Bratan from the
    browser.
 
 To talk from speakers around the house, pair an ESPHome voice speaker such as Home Assistant
-Voice PE: see [room speakers](satellite/README.md). The [guide](docs/guide.md) covers
-permissions, settings and options.
+Voice PE: see [room speakers](satellite/README.md).
 
 ### Try it without Home Assistant
 
@@ -76,7 +74,7 @@ Open http://127.0.0.1:8080 and ask “What is the temperature?” or “Turn on 
 
 ## Learn more
 
-- [Guide](docs/guide.md): installation, permissions, reminders, data, spending and app options
+- [Guide](docs/guide.md): installation, permissions, promises, privacy, spending and options
 - [Voice conversations](docs/live.md): how a spoken turn flows, its timing and diagnostics
 - [Room speakers](satellite/README.md): ESPHome speakers, wake word firmware and the audio protocol
 - [Explicit consent](docs/consent.md): how consent and camera power are checked
