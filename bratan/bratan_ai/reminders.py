@@ -30,6 +30,7 @@ from functools import cache
 from websockets.exceptions import WebSocketException
 
 from .context import time_zone
+from .diagnostics import provider_call
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .settings import PARTS_OF_DAY, URGENCIES
@@ -422,7 +423,8 @@ async def synthesize(app, text: str) -> bytes:
     async with asyncio.timeout(45):
         voice, backup = speech_route("tts", app, settings), backup_voice(app, settings)
         try:
-            await voice.say(text, emit)
+            with provider_call(voice.provider, "tts", voice.model):
+                await voice.say(text, emit)
         except SPEECH_ERRORS as error:
             if backup is None or not can_fallback(error):
                 raise
@@ -430,7 +432,8 @@ async def synthesize(app, text: str) -> bytes:
             pcm.clear()
             LOGGER.info("reminder tts_fallback provider=%s target=%s error=%s",
                         voice.provider, backup.provider, type(error).__name__)
-            await backup.say(text, emit)
+            with provider_call(backup.provider, "tts", backup.model):
+                await backup.say(text, emit)
     return bytes(pcm)
 
 

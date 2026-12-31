@@ -6,6 +6,7 @@ opens its streams, so that a call or a reminder works with any of them alike (sp
 import asyncio
 import base64
 import json
+import logging
 import re
 import time
 from contextlib import suppress
@@ -27,7 +28,13 @@ from websockets.exceptions import (
 )
 
 from .context import in_america
-from .diagnostics import ConnectStages, connection_stats
+from .diagnostics import (
+    Answered,
+    ConnectStages,
+    connection_stats,
+    log_provider,
+    provider_failed,
+)
 from .errors import AppError
 from .model_registry import EXTERNAL, PROVIDERS, ROUTES
 from .rates import METERS, price_row
@@ -100,6 +107,9 @@ ELEVEN_ACCOUNT_ERRORS = frozenset({"auth_error", "quota_exceeded", "unaccepted_t
 INWORLD_REFUSALS = {3: "invalid_argument", 5: "not_found", 7: "permission_denied",
                     16: "unauthenticated"}
 BLOCK_SECONDS = 600
+# The HTTP statuses that a wrong key or setting, or an account without money, gets every time, with
+# advice for those that may come without words.
+REFUSALS = {400: "", 401: "", 402: "A spending limit is reached, or no credits are left.", 403: ""}
 # Inworld and Mistral take square brackets for steering tags and drop the words in them.
 STEERING_BRACKETS = str.maketrans("[]", "()")
 # Mistral makes a nonsense syllable of an emoji (in 4 of 12 replies on Dec 29).
@@ -212,8 +222,7 @@ class ProviderHealth:
         now = time.time()
         self.errors[provider] = {"code": code, "message": provider_message(message),
                                  "at": now, "until": now + BLOCK_SECONDS}
-        LOGGER.warning("speech provider=%s event=provider_blocked code=%s seconds=%d",
-                       provider, code, BLOCK_SECONDS)
+        log_provider("paused", provider, code=code, seconds=BLOCK_SECONDS)
 
     def blocked(self, provider) -> dict | None:
         entry = self.errors.get(provider)
@@ -224,7 +233,7 @@ class ProviderHealth:
 
     def clear(self, provider):
         if self.errors.pop(provider, None) is not None:
-            LOGGER.info("speech provider=%s event=provider_unblocked", provider)
+            log_provider("resumed", provider, level=logging.INFO)
 
     def view(self) -> dict:
         return {provider: entry for provider in list(self.errors)
@@ -260,19 +269,21 @@ class ElevenTranscriber:
     def log(self, event, **fields):
         self.mark(event, provider="elevenlabs", model=self.model, **fields)
 
-    def fail(self, reason):
+    def fail(self, reason, cause=None):
+        """The stream is of no more use. `cause` is ElevenLabs' part in it, if it had one."""
         if self.failure is None:
             self.failure = reason
             self.log("stt_unavailable", reason=reason, **connection_stats(self.socket))
+            provider_failed("elevenlabs", "stt", self.model, cause)
         if self.pending is not None and not self.pending.done():
             self.pending.set_exception(AppError("ElevenLabs transcription is unavailable.", 502))
             self.pending.exception()
 
-    def refuse(self, code, message, status=400):
+    def refuse(self, code, message, status=400, cause=None):
         """A key, account or settings error: calls skip ElevenLabs for a while."""
         if self.health is not None:
             self.health.block("elevenlabs", code, message)
-        raise AppError(message, status)
+        raise AppError(message, status) from cause
 
     async def open(self):
         stages = ConnectStages(self.log, "stt")
@@ -293,18 +304,19 @@ class ElevenTranscriber:
                     )
                 except InvalidStatus as error:
                     status = error.response.status_code
-                    if status in (400, 401, 403):
-                        self.refuse(f"http_{status}",
-                                    f"ElevenLabs refused the connection (HTTP {status}).", 502)
+                    if status in REFUSALS:
+                        self.refuse(f"http_{status}", f"ElevenLabs refused the connection "
+                                    f"(HTTP {status}). {REFUSALS[status]}".rstrip(), 502, error)
                     raise
                 event = json.loads(await self.socket.recv())
                 kind = diagnostic_token(event.get("message_type"))
                 if kind != "session_started":
                     self.log("stt_provider_error", code=kind)
+                    refused = "ElevenLabs refused the transcription session."
                     if kind in ELEVEN_ACCOUNT_ERRORS or kind == "invalid_request":
-                        self.refuse(kind, provider_message(event.get("error"))
-                                    or "ElevenLabs refused the transcription session.", 502)
-                    raise AppError("ElevenLabs refused the transcription session.", 502)
+                        self.refuse(kind, provider_message(event.get("error")) or refused, 502,
+                                    Answered(None, event))
+                    raise AppError(refused, 502) from Answered(None, event)
             if self.health is not None:
                 self.health.clear("elevenlabs")
             self.reader = asyncio.create_task(self.read())
@@ -315,7 +327,7 @@ class ElevenTranscriber:
             self.connect_failure = {"error": type(error).__name__, "stage": failed["stage"],
                                     "ms": stages.ms()}
             self.log("stt_connect_failed", connect_ms=stages.ms(), **failed, **error_fields(error))
-            self.fail(f"connect:{type(error).__name__}")
+            self.fail(f"connect:{type(error).__name__}", error)
 
     async def read(self):
         latest = monotonic()
@@ -331,7 +343,7 @@ class ElevenTranscriber:
                 elif kind == "committed_transcript":
                     transcript = event.get("text")
                     if not isinstance(transcript, str) or len(transcript) > 6000:
-                        self.fail("invalid_transcript")
+                        self.fail("invalid_transcript", ValueError())
                         return
                     commit_ms = ms(self.commit_at) if self.commit_at is not None else None
                     if self.failure in ("commit_timeout", "commit_cancelled"):
@@ -356,11 +368,14 @@ class ElevenTranscriber:
                     self.log("stt_provider_error", code=diagnostic_token(kind))
                     if kind in ELEVEN_ACCOUNT_ERRORS and self.health is not None:
                         self.health.block("elevenlabs", kind, event.get("error"))
-                    self.fail(diagnostic_token(kind) or "provider_error")
+                    self.fail(diagnostic_token(kind) or "provider_error", Answered(None, event))
                     return
-            self.fail("idle" if monotonic() - latest > ELEVEN_IDLE else "closed")
+            if monotonic() - latest > ELEVEN_IDLE:
+                self.fail("idle")
+            else:
+                self.fail("closed", ConnectionResetError())
         except (OSError, ValueError, WebSocketException) as error:
-            self.fail(f"read:{type(error).__name__}")
+            self.fail(f"read:{type(error).__name__}", error)
 
     async def begin(self):
         self.settle()
@@ -391,7 +406,7 @@ class ElevenTranscriber:
             if pcm:
                 self.dirty = True
         except (OSError, WebSocketException) as error:
-            self.fail(f"send:{type(error).__name__}")
+            self.fail(f"send:{type(error).__name__}", error)
 
     async def append(self, pcm):
         if not self.available or not pcm:
@@ -423,7 +438,7 @@ class ElevenTranscriber:
             async with asyncio.timeout(self.commit_timeout() if bounded else None):
                 text = await self.pending
         except TimeoutError as error:
-            self.fail("commit_timeout")
+            self.fail("commit_timeout", error)
             raise AppError("ElevenLabs transcription timed out.", 504) from error
         except asyncio.CancelledError:
             self.fail("commit_cancelled")
@@ -562,9 +577,7 @@ class InworldSpeech:
     """Bidirectional TTS using one context per reply and flushes at sentence boundaries."""
 
     provider, strategy_name = "inworld", "manual"
-    # The HTTP statuses that a wrong key or setting gets every time, with advice for those that
-    # may come without words.
-    refusals = dict.fromkeys((400, 401, 403), "")
+    refusals = REFUSALS
 
     def __init__(self, store, key, mark=None, *, model, voice, max_seconds,
                  tariff=None, snapshot=None, health=None, connect_timeout=INWORLD_CONNECT_TIMEOUT):
@@ -589,11 +602,11 @@ class InworldSpeech:
     def note(self, event, **fields):
         self.mark(event, provider=self.provider, model=self.model, **fields)
 
-    def refuse(self, code, message, status=400):
+    def refuse(self, code, message, status=400, cause=None):
         """A key, account or settings error: calls skip the provider for a while."""
         if self.health is not None:
             self.health.block(self.provider, code, message)
-        raise AppError(message, status)
+        raise AppError(message, status) from cause
 
     async def send(self, event):
         await self.socket.send(json.dumps({"contextId": self.id, **event}))
@@ -617,7 +630,7 @@ class InworldSpeech:
         except ConnectionClosedOK as error:
             if refused_key(error):
                 self.refuse("closed", "Inworld closed the connection without creating "
-                            "the speech context. Check the API key.", 502)
+                            "the speech context. Check the API key.", 502, error)
             raise
         if "contextCreated" not in created:
             raise AppError("Inworld did not create the speech context.", 502)
@@ -646,7 +659,7 @@ class InworldSpeech:
                     if status in self.refusals:
                         advice = refusal_reason(error.response.body) or self.refusals[status]
                         self.refuse(f"http_{status}", f"{self.label} refused the connection "
-                                    f"(HTTP {status}). {advice}".rstrip(), 502)
+                                    f"(HTTP {status}). {advice}".rstrip(), 502, error)
                     raise
                 await self.create(stages)
             self.note("tts_context_created", context_id=self.id, strategy=self.strategy_name,
@@ -655,6 +668,7 @@ class InworldSpeech:
             self.note("tts_connect_cancelled" if isinstance(error, asyncio.CancelledError)
                       else "tts_connect_failed", connect_ms=stages.ms(), **stages.failed(),
                       **error_fields(error))
+            provider_failed(self.provider, "tts", self.model, error)
             raise
 
     async def result(self):
@@ -664,10 +678,11 @@ class InworldSpeech:
         if "error" in event or status.get("code", 0):
             code = status.get("code") or "provider_error"
             self.note("tts_provider_error", code=code)
+            told = Answered(None, event.get("error") or status)
             if not self.created and code in INWORLD_REFUSALS:
                 self.refuse(INWORLD_REFUSALS[code], provider_message(status.get("message"))
-                            or "Inworld refused the speech context.", 502)
-            raise AppError("Inworld rejected the speech request.", 502)
+                            or "Inworld refused the speech context.", 502, told)
+            raise AppError("Inworld rejected the speech request.", 502) from told
         if result.get("contextId") not in (None, self.id):
             raise AppError("Inworld sent an unexpected context.", 502)
         if "contextCreated" in result:
@@ -986,8 +1001,7 @@ class MistralSpeech(InworldNativeSpeech):
     Closing the connection gives up what is not said yet."""
 
     provider, strategy_name, patience = "mistral", "responsive", MISTRAL_PATIENCE
-    refusals = {400: "", 401: "Check the API key.",
-                402: "A spending limit is reached, or no credits are left.",
+    refusals = {**REFUSALS, 401: "Check the API key.",
                 403: "Check the model ID and what the key may use."}
 
     def __init__(self, *args, host, expressiveness, language, **kwargs):
@@ -1037,7 +1051,8 @@ class MistralSpeech(InworldNativeSpeech):
             error = event.get("error") or {}
             self.note("tts_provider_error", code=error.get("code"))
             raise AppError(provider_message(error.get("message"))
-                           or "Mistral rejected the speech request.", 502)
+                           or "Mistral rejected the speech request.", 502) from Answered(
+                               None, error)
         return event
 
     async def configure(self, **options):
@@ -1057,7 +1072,7 @@ class MistralSpeech(InworldNativeSpeech):
             # a passing "Internal server error" (1 of 295 openings on Dec 29).
             reason = provider_message(error.rcvd and error.rcvd.reason)
             if "not found" in reason:
-                self.refuse("session", reason, 502)
+                self.refuse("session", reason, 502, error)
             raise
         if self.health is not None:
             self.health.clear(self.provider)

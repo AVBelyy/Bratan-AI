@@ -33,7 +33,6 @@ MOST_ROWS = 100  # Of the catalog.
 MOST_AHEAD = 6  # The readings that are taken before the agent asks for them.
 EARLIER, LONGEST, LONGEST_EARLIER = 3, 4_000, 300  # Requests, and characters of each,
 LONGEST_FACTS = 200  # and of what is told about an option.
-SHOWN = 0.1  # The trace leaves out what is less likely.
 NONE = "none of these"
 READ, CHANGE = "read_home", "control_home"  # What a request can want of a device that it means.
 FINDER = "find_entities"  # With every home tool: the catalog may lack what the request means.
@@ -319,11 +318,15 @@ class Questions:
             question, question and answers["nearby0"] >= CLEAR, self.likely(answers))
 
     def likely(self, answers: dict) -> dict[str, float]:
-        """What the model said, for the trace, without what is unlikely."""
-        said = {self.about[name]: how for name, how in answers.items()
-                if not isinstance(how, dict) and how >= SHOWN}
+        """What the model said, for the trace, the likeliest first: tools by their names, and of a
+        choice only the options that count."""
+        names = {purpose: ", ".join(tool.name for tool in self.tools if tool.purpose == purpose)
+                 for purpose in self.purposes}
+        said = {names.get(self.about[name], self.about[name]): how
+                for name, how in answers.items() if not isinstance(how, dict)}
         for name in ("kind", "name", "room"):
             said |= {f"{name}: {self.about[name][option][0]}": how
                      for option, how in self.shares(answers, name).items()
                      if option != NONE and how >= MEANT}
-        return dict(sorted(said.items(), key=lambda row: -row[1]))
+        return {what: round(how, 3) for what, how in sorted(said.items(),
+                                                            key=lambda row: -row[1])}

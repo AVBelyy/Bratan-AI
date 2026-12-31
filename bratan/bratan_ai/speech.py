@@ -17,7 +17,14 @@ import requests
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
-from .diagnostics import ConnectStages, connection_stats, diagnostic_token
+from .diagnostics import (
+    Answered,
+    ConnectStages,
+    connection_stats,
+    diagnostic_token,
+    provider_call,
+    provider_failed,
+)
 from .errors import AppError
 from .markup import without_markup
 from .options import Options
@@ -321,6 +328,7 @@ class SpeechStream:
             self.mark("tts_connect_cancelled" if isinstance(error, asyncio.CancelledError)
                       else "tts_connect_failed", connect_ms=stages.ms(), **stages.failed(),
                       **error_fields(error))
+            provider_failed("openai", "tts", self.model, error)
             raise
         self.mark("tts_opened", connect_ms=stages.ms())
 
@@ -403,17 +411,20 @@ class SpeechStream:
                             LOGGER.info("Voice synthesis hit the token limit for a speech segment")
                             self.mark("tts_segment_truncated", segment=number)
                             break
-                        raise AppError("The speech service did not finish the reply.", 502)
+                        raise AppError("The speech service did not finish the reply.", 502) from (
+                            None if status == "completed" else
+                            Answered(None, failure or status_details))
                     elif kind == "error":
                         failure = details(event, "error")
                         self.mark("tts_provider_error", segment=number, response_id=response_id,
                                   type=diagnostic_token(failure.get("type")),
                                   code=diagnostic_token(failure.get("code")))
                         requested = bool(pcm)
-                        raise AppError("The speech service rejected the request.", 502)
+                        raise AppError("The speech service rejected the request.",
+                                       502) from Answered(None, failure)
                 else:
-                    raise AppError(
-                        "The speech connection closed before the reply was complete.", 502)
+                    raise AppError("The speech connection closed before the reply was complete.",
+                                   502) from ConnectionResetError()
         except (Exception, asyncio.CancelledError) as error:
             self.mark("tts_segment_cancelled" if isinstance(error, asyncio.CancelledError)
                       else "tts_segment_failed", segment=number, stage=stage,
@@ -484,7 +495,8 @@ class Transcript(str):
 async def transcribe(store, key: str, pcm: bytes, rate: int,
                      *, model: str = DEFAULT_MODELS["upload_stt_model"]) -> Transcript:
     """Upload a completed, bounded utterance using duration-based transcription."""
-    return await asyncio.to_thread(_transcribe, store, key, pcm, rate, model)
+    with provider_call("openai", "stt", model):
+        return await asyncio.to_thread(_transcribe, store, key, pcm, rate, model)
 
 
 def _transcribe(store, key, pcm, rate, model):

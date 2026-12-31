@@ -9,6 +9,7 @@ from time import monotonic
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
+from .diagnostics import Answered, provider_failed
 from .errors import AppError
 from .speech import (
     SENTENCE_END,
@@ -116,15 +117,17 @@ class LiveTranscriber:
                 }},
             }}))
         except (OSError, TimeoutError, WebSocketException) as error:
-            self.fail(f"connect:{type(error).__name__}")
+            self.fail(f"connect:{type(error).__name__}", error)
             return
         self.reader = asyncio.create_task(self.read())
         self.mark("stt_opened", connect_ms=round((monotonic() - started) * 1000))
 
-    def fail(self, reason: str) -> None:
+    def fail(self, reason: str, cause=None) -> None:
+        """The stream is of no more use. `cause` is OpenAI's part in it, if it had one."""
         if self.failure is None:
             self.failure = reason
             self.mark("stt_unavailable", reason=reason)
+            provider_failed("openai", "stt", self.model, cause)
         error = AppError("Live transcription is unavailable.", 502)
         for future in [*self.commits, *self.transcripts.values()]:
             if not future.done():
@@ -153,6 +156,7 @@ class LiveTranscriber:
                     if not future.done():
                         future.set_result(transcript)
                 elif kind == "conversation.item.input_audio_transcription.failed":
+                    self.refused(event)
                     future = self.transcripts.setdefault(
                         event.get("item_id"), asyncio.get_running_loop().create_future())
                     if not future.done():
@@ -161,6 +165,7 @@ class LiveTranscriber:
                 elif kind == "error":
                     code = (event.get("error") or {}).get("code") or "error"
                     self.mark("stt_error_event", code=code)
+                    self.refused(event)
                     if self.commits:
                         # A rejected commit (for example an empty buffer) has no committed event.
                         future = self.commits.pop(0)
@@ -168,9 +173,12 @@ class LiveTranscriber:
                             future.set_exception(
                                 AppError("The live transcription rejected audio.", 502))
                             future.exception()
-            self.fail("closed")
+            self.fail("closed", ConnectionResetError())
         except (OSError, ValueError, WebSocketException) as error:
-            self.fail(f"read:{type(error).__name__}")
+            self.fail(f"read:{type(error).__name__}", error)
+
+    def refused(self, event: dict) -> None:
+        provider_failed("openai", "stt", self.model, Answered(None, event.get("error")))
 
     async def begin(self) -> None:
         """Start a new utterance: discard uncommitted audio and hold toward its transcription."""
@@ -204,7 +212,7 @@ class LiveTranscriber:
                 transcript = await future
         except TimeoutError as error:
             # The session's commit order is now uncertain; the rest of the call uses uploads.
-            self.fail("commit_timeout")
+            self.fail("commit_timeout", error)
             raise AppError("Live transcription timed out.", 504) from error
         if len(transcript) > 6000:
             raise AppError("The transcription service returned an invalid result.", 502)
@@ -216,7 +224,7 @@ class LiveTranscriber:
         try:
             await self.socket.send(json.dumps(event))
         except (OSError, WebSocketException) as error:
-            self.fail(f"send:{type(error).__name__}")
+            self.fail(f"send:{type(error).__name__}", error)
 
     def settle(self) -> None:
         if self.receipt is not None:

@@ -196,6 +196,8 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
 
     def test_only_a_rejected_cache_option_counts_as_unsupported_caching(self):
         class Response:
+            content = None
+
             def __init__(self, status, payload):
                 self.status_code, self.payload = status, payload
 

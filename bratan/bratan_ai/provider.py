@@ -12,7 +12,7 @@ import requests
 from urllib3.exceptions import ProtocolError
 
 from .context import time_zone
-from .diagnostics import diagnostic_token
+from .diagnostics import Answered, diagnostic_token, provider_call, provider_failed
 from .errors import AppError
 from .event_stream import EventStream
 from .google_answer import GoogleAnswers
@@ -231,6 +231,11 @@ def rejected_parameter(response) -> str | None:
         return None
 
 
+def refused(event: dict) -> Answered:
+    """OpenAI's error in an event of a response."""
+    return Answered(None, event.get("error") or (event.get("response") or {}).get("error"))
+
+
 def tool_choice(tools: list[dict], allowed) -> str | dict:
     """Let the model call only the allowed tools while the request still lists all of them."""
     if allowed is None or not tools:
@@ -392,11 +397,17 @@ class OpenAIProvider:
                         detail = response.get("incomplete_details") or response.get("error") or {}
                         reason = detail.get("reason") or detail.get("code")
                         LOGGER.info("Hosted web search %s (%s)", kind, reason or "unknown")
-                        raise AppError("OpenAI did not complete the web search.", 502, code=reason)
+                        raise AppError("OpenAI did not complete the web search.", 502,
+                                       code=reason) from Answered(None, detail)
                     return public_result(response.get("output", []))
                 elif kind == "error":
-                    break
-            raise AppError("OpenAI ended the web search before completing it.", 502)
+                    raise AppError("OpenAI ended the web search before completing it.",
+                                   502) from refused(event)
+            raise AppError("OpenAI ended the web search before completing it.",
+                           502) from ConnectionResetError()
+        except Exception as error:
+            provider_failed("openai", "web_search", model, error)
+            raise
         finally:
             output = response.get("output", [])
             reported = ((response.get("tool_usage") or {}).get("web_search") or {})
@@ -539,7 +550,7 @@ class OpenAIProvider:
                 if kind not in {"response.completed", "response.incomplete", "response.failed"}:
                     if kind == "error":
                         clock.finish("error")
-                        raise AppError("OpenAI stopped the response.", 502)
+                        raise AppError("OpenAI stopped the response.", 502) from refused(event)
                     if kind == "response.function_call_arguments.delta":
                         clock.token()
                     event = await events.next()
@@ -558,15 +569,17 @@ class OpenAIProvider:
                     return
                 if kind == "response.incomplete":
                     raise AppError("The response hit its output limit: raise the reply limit in "
-                                   "Settings → Models, or ask for less.", 502)
-                raise AppError("OpenAI could not complete the response.", 502)
+                                   "Settings → Models, or ask for less.", 502, code="reply_limit")
+                raise AppError("OpenAI could not complete the response.", 502) from refused(event)
             clock.finish("ended_early")
-            raise AppError("OpenAI ended the connection before completing the response.", 502)
+            raise AppError("OpenAI ended the connection before completing the response.",
+                           502) from ConnectionResetError()
         except (asyncio.CancelledError, GeneratorExit):
             clock.finish("abandoned")
             raise
-        except Exception:
+        except Exception as error:
             clock.finish("failed")
+            provider_failed("openai", "llm", model, error)
             raise
         finally:
             clock.log()
@@ -585,9 +598,10 @@ class OpenAIProvider:
         """Send one prompt-cache renewal; what OpenAI reports is charged to no conversation."""
         events = self.send(self.store.require_key(), body, only_http=True,
                            component="prompt_cache")
-        while (event := await events.next()) is not None:
-            if event.get("type") == "error":
-                raise AppError("OpenAI stopped the response.", 502)
+        with provider_call("openai", "prompt_cache", body["model"]):
+            while (event := await events.next()) is not None:
+                if event.get("type") == "error":
+                    raise AppError("OpenAI stopped the response.", 502) from refused(event)
 
     @staticmethod
     def _events(key: str, body: dict):
@@ -604,7 +618,8 @@ class OpenAIProvider:
                         404: "The selected model is unavailable to this OpenAI project.",
                         429: "OpenAI reached a rate, credit, or spend limit.",
                     }.get(response.status_code, "OpenAI rejected the request.")
-                    raise AppError(message, 502)
+                    raise AppError(message, 502) from Answered.over_http(
+                        response.status_code, response.content)
                 headers = getattr(response, "headers", None) or {}
                 server_ms = str(headers.get("openai-processing-ms", ""))
                 yield {"type": RESPONSE_HEADERS, "meta": {

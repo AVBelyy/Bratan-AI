@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import requests
 
-from .diagnostics import diagnostic_token
+from .diagnostics import Answered, diagnostic_token, provider_call
 from .errors import AppError
 from .event_stream import EventStream
 from .google_maps import home_address, lat_lng
@@ -194,11 +194,13 @@ class Answer:
     async def stream(self):
         """Its words as they come."""
         words = self.words
-        while words:
-            yield words
-            words = await self.next_words()
-        if self.outcome != "STOP":
-            raise AppError("Google did not finish its answer.", 502)
+        with provider_call(PROVIDER, "google_answer", self.model):
+            while words:
+                yield words
+                words = await self.next_words()
+            if self.outcome != "STOP":
+                raise AppError("Google did not finish its answer.", 502) from Answered(
+                    None, {"reason": self.outcome})
 
     def view(self) -> dict:
         """What the log and the trace may tell: everything but what Google said or searched for."""
@@ -237,7 +239,8 @@ class GoogleAnswers:
         body = request_body(question, now, units, location, earlier)
         receipt = self.store.reserve(billing="google-answer", provider=PROVIDER, model=model)
         answer = Answer(model, EventStream(self._events(key, model, body, receipt)))
-        await answer.begin(settings["google_answer_seconds"])
+        with provider_call(PROVIDER, "google_answer", model):
+            await answer.begin(settings["google_answer_seconds"])
         return answer
 
     def _events(self, key: str, model: str, body: dict, receipt: int):
@@ -249,7 +252,8 @@ class GoogleAnswers:
                       timeout=(4, 60)) as response:
                 if response.status_code != 200:
                     raise AppError(refusal(response.status_code, model), 502,
-                                   code="provider_error")
+                                   code="provider_error") from Answered.over_http(
+                                       response.status_code, response.content)
                 began = True
                 for line in response.iter_lines(chunk_size=65536):
                     if line.startswith(b"data: "):

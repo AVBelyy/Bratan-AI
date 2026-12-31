@@ -1,8 +1,10 @@
-"""Timings and socket statistics for the logs and traces: where a provider connection spends its
-time, what TCP saw when it failed, how late the event loop runs, and which calls speech failed.
-None of it holds audio, text or credentials."""
+"""Timings and socket statistics for the logs and traces: why a provider failed, where a connection
+to one spends its time, what TCP saw when it failed, how late the event loop runs, and which calls
+speech failed. None of it holds audio, text or credentials."""
 
 import asyncio
+import json
+import logging
 import re
 import socket
 import struct
@@ -10,12 +12,26 @@ import sys
 import threading
 import time
 from collections import Counter, deque
+from contextlib import contextmanager
 from functools import partial
 from time import monotonic
 from urllib.parse import urlsplit
 
+import requests
 from websockets.asyncio.client import ClientConnection
+from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
+from .errors import AppError
+
+LOGGER = logging.getLogger("uvicorn.error").getChild("provider")
+# In a provider's error: its credits are gone, a spending limit is reached or a bill is unpaid. The
+# word "billing" alone does not tell: errors about too many requests send there too.
+NO_MONEY = re.compile(r"credit|(?<!su)spend|insufficient_quota|usage_limit|payment_required"
+                      r"|payment.failure|budget.exhausted|billing_disabled|\bquota_exceeded",
+                      re.IGNORECASE)
+ERROR_CODES = ("code", "reason", "type", "error_type", "message_type", "status")
+# Errors of the app itself in place of a provider's work, besides those with a status below 500.
+OWN_ERRORS = {"reply_limit", "notice_translation", "no_speech_connection", "unspeakable"}
 TCP_INFO = getattr(socket, "TCP_INFO", None)  # Linux only; elsewhere no statistics are read.
 TCP_INFO_BYTES = 104  # struct tcp_info up to tcpi_total_retrans.
 TCP_STATES = {1: "established", 2: "syn_sent"}
@@ -25,6 +41,89 @@ def diagnostic_token(value):
     """Only short protocol identifiers/codes, never headers, messages or content verbatim."""
     return (value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,100}", value)
             and not value.startswith(("sk-", "Bearer")) else None)
+
+
+class Answered(Exception):
+    """What a provider said instead of doing what it was asked: the cause of the AppError that
+    tells the user. `told` is its error, as data or as text."""
+
+    def __init__(self, status: int | None, told=None):
+        super().__init__()
+        self.status, self.told = status, told
+
+    @classmethod
+    def over_http(cls, status: int, body: bytes | None) -> Answered:
+        try:
+            told = json.loads(body or b"null")
+        except ValueError:
+            told = body.decode(errors="replace")
+        return cls(status, told)
+
+
+def answer_in(error) -> Answered | None:
+    """What the provider itself said in this error, if it did."""
+    if isinstance(error, InvalidStatus):  # It refused to open a WebSocket.
+        return Answered.over_http(error.response.status_code, error.response.body)
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        return Answered.over_http(error.response.status_code, error.response.content)
+    if isinstance(error, ConnectionClosed) and error.rcvd:
+        return Answered(None, {"code": error.rcvd.code, "reason": error.rcvd.reason})
+    return error if isinstance(error, Answered) else None
+
+
+def error_codes(told) -> list[str]:
+    """The codes in a provider's error, whatever its form: the innermost first, and names before
+    numbers. Its messages may hold anything, so they stay out."""
+    if not isinstance(told, dict):
+        return [code for item in told for code in error_codes(item)] if isinstance(
+            told, list) else []
+    own = [diagnostic_token(str(told[name])) for name in ERROR_CODES if told.get(name)]
+    return [*error_codes([*told.values()]), *sorted(filter(None, own), key=str.isdigit)]
+
+
+def why_failed(error) -> dict:
+    """The reason of a provider's failure, in the same few words for all of them, and what the
+    provider said."""
+    reason = isinstance(error, AppError) and error.code or "bad_answer"
+    while error is not None:
+        if answer := answer_in(error):
+            money = answer.status == 402 or NO_MONEY.search(json.dumps(answer.told))
+            return {"reason": "no_money" if money else "error", "status": answer.status,
+                    "code": next(iter(error_codes(answer.told)), None)}
+        if isinstance(error, TimeoutError | requests.Timeout):
+            return {"reason": "timeout"}
+        if isinstance(error, ValueError | KeyError | TypeError):
+            return {"reason": "bad_answer"}
+        if isinstance(error, OSError | WebSocketException):
+            return {"reason": "connection", "error": type(error).__name__}
+        error = error.__cause__ or error.__context__
+    return {"reason": reason}
+
+
+def log_provider(event: str, provider: str, *, level=logging.WARNING, **fields) -> None:
+    """A line about a provider, the same for all of them."""
+    LOGGER.log(level, "provider event=%s provider=%s%s", event, provider, "".join(
+        f" {name}={value}" for name, value in fields.items() if value is not None))
+
+
+def provider_failed(provider: str, component: str, model: str | None, error) -> None:
+    """Tell in the log that a provider did not do what it was asked, once for each time: a search
+    for reason=no_money finds the one that wants money."""
+    own = isinstance(error, AppError) and (error.status < 500 or error.code in OWN_ERRORS)
+    if own or not isinstance(error, Exception) or getattr(error, "in_log", False):
+        return  # Such as asyncio.CancelledError: nobody waited for it any longer.
+    error.in_log = True  # Others that see the same error do not tell of it again.
+    log_provider("failed", provider, component=component, model=model, **why_failed(error))
+
+
+@contextmanager
+def provider_call(provider: str, component: str, model: str | None = None):
+    """Whatever fails in it is told in the log by provider_failed()."""
+    try:
+        yield
+    except Exception as error:
+        provider_failed(provider, component, model, error)
+        raise
 
 
 def tcp_fields(raw: bytes) -> dict:

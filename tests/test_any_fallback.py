@@ -29,6 +29,8 @@ PARTS = ["Свет в спальне ", "выключен. ", "На улице 3
          "а к вечеру обещают снег. ", "Закрыть окно", "?"]
 REPLY = "".join(PARTS)
 NOTICE = Notice("The request timed out.", "Привет")
+WHY = {"refuses": "connection", "hangs": "timeout", "dies": "connection", "is mute": "bad_answer",
+       "is silent": "timeout"}  # What the log tells of each fault.
 
 
 def base64ed(audio):
@@ -187,6 +189,14 @@ async def heard(speech):
     return " ".join(pcm.decode("utf-16-le").split())
 
 
+def failures(caplog):
+    """The voices that failed, and why, as the log tells it."""
+    return [(line["provider"], line["component"], line["reason"]) for line in (
+        dict(field.split("=") for field in record.getMessage().split()[1:])
+        for record in caplog.records if record.name.endswith(".provider"))
+        if line["event"] == "failed"]
+
+
 def left(app, made):
     """What a reply that is over has left behind."""
     return ([server for server in made if server.opened and not server.closed],
@@ -201,7 +211,8 @@ NOTHING = [], [], 0
 @pytest.mark.parametrize("fault", [
     "none", "refuses", "hangs", "dies", "is mute", "is silent", "is paused"])
 @every_pair
-def test_the_fallback_says_the_whole_reply(tmp_path, chosen, behind, native, fault, pause):
+def test_the_fallback_says_the_whole_reply(
+        tmp_path, caplog, chosen, behind, native, fault, pause):
     async def scenario():
         app, voices = home(tmp_path, chosen, behind, native), {}
         if fault == "is paused":
@@ -228,13 +239,15 @@ def test_the_fallback_says_the_whole_reply(tmp_path, chosen, behind, native, fau
         assert left(app, made) == NOTHING
 
     run(scenario())
+    assert failures(caplog) == ([(chosen, "tts", WHY[fault])] if fault in WHY else [])
 
 
 @pytest.mark.parametrize(("fault", "others"), [
     *((fault, fault) for fault in ("refuses", "hangs", "dies", "is mute", "is silent")),
     ("is silent", "refuses"), ("is silent", "hangs")])
 @every_pair
-def test_a_reply_that_nobody_can_say_ends(tmp_path, chosen, behind, native, fault, others):
+def test_a_reply_that_nobody_can_say_ends(
+        tmp_path, caplog, chosen, behind, native, fault, others):
     async def scenario():
         app = home(tmp_path, chosen, behind, native)
         with providers(chosen, fault, others) as made:
@@ -249,6 +262,8 @@ def test_a_reply_that_nobody_can_say_ends(tmp_path, chosen, behind, native, faul
         assert left(app, made) == NOTHING
 
     run(scenario())
+    assert sorted(failures(caplog)) == sorted([(chosen, "tts", WHY[fault]),
+                                               (behind, "tts", WHY[others])])
 
 
 @pytest.mark.parametrize(("fault", "said"), [
@@ -446,7 +461,7 @@ def test_a_notice_is_said_by_whoever_can(tmp_path, chosen, behind, native, fault
 @pytest.mark.parametrize("faulty", ["nobody", "the chosen one", "both"])
 @pytest.mark.parametrize("fault", ["refuses", "dies", "is silent"])
 @every_pair
-def test_a_reminder_is_said_too(tmp_path, chosen, behind, native, fault, faulty):
+def test_a_reminder_is_said_too(tmp_path, caplog, chosen, behind, native, fault, faulty):
     async def scenario():
         app = home(tmp_path, chosen, behind, native)
         said = reminders.synthesize(app, "Пора выключить духовку.")
@@ -462,3 +477,5 @@ def test_a_reminder_is_said_too(tmp_path, chosen, behind, native, fault, faulty)
         assert left(app, made) == NOTHING
 
     run(scenario())
+    assert failures(caplog) == [(voice, "tts", WHY[fault]) for voice in {
+        "nobody": [], "the chosen one": [chosen], "both": [chosen, behind]}[faulty]]

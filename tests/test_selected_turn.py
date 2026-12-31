@@ -39,11 +39,9 @@ class Chooser:
     """TypeSafe's part: how likely the yes to each question is, by words of the question, and how
     likely each option of a choice is, by its own."""
 
-    def __init__(self, likely, *, ready=True, error=None):
-        self.likely, self.on, self.error, self.asked = likely, ready, error, []
-
-    def ready(self):
-        return self.on
+    def __init__(self, likely, *, chosen=True, trouble=None, error=None):
+        self.likely, self.error, self.asked = likely, error, []
+        self.chosen, self.trouble = lambda: chosen, lambda: trouble
 
     async def ask(self, state, questions):
         self.asked.append(SimpleNamespace(state=state, questions=questions))
@@ -141,10 +139,13 @@ def with_promise(store, home, said="good night"):
 
 # Without a choice.
 
-@pytest.mark.parametrize("chooser", [
-    Chooser(CHANGES, ready=False), Chooser(CHANGES, error=AppError("Late.", 504, code="timeout"))],
-    ids=["not ready", "too late"])
-def test_without_a_choice_the_agent_gets_what_it_always_got(tmp_path, caplog, chooser):
+@pytest.mark.parametrize(("chooser", "outcome", "why"), [
+    (Chooser(CHANGES, chosen=False), None, None),
+    (Chooser(CHANGES, trouble="No credits."), "paused", "Paused: No credits."),
+    (Chooser(CHANGES, error=AppError("Late.", 504, code="timeout")), "timeout", "Late.")],
+    ids=["nobody chooses", "paused", "too late"])
+def test_without_a_choice_the_agent_gets_what_it_always_got(
+        tmp_path, caplog, chooser, outcome, why):
     async def requests(name, **options):
         core, store = Core(lamp("on"), WARMTH), Store(tmp_path / name)
         remember(store, "The study is upstairs.")
@@ -165,9 +166,12 @@ def test_without_a_choice_the_agent_gets_what_it_always_got(tmp_path, caplog, ch
     assert parts(second.requests[0].items)[0][1] == prompts.AGENT_RULES
     assert [end for *_, end in parts(second.requests[0].items)][:5] == [
         False, False, False, True, False]  # The rules, catalog, memories and promises are cached.
-    if chooser.error:  # The trace and the log tell why.
-        assert now[1].pop("Prompt selection") == {"error": "Late."}
-        assert logged(caplog, "selection", outcome="timeout")
+    # The trace and the log tell why, and the trace also what was asked in vain.
+    assert len(logged(caplog, "selection", outcome=outcome)) == bool(why)
+    shown = now[1].pop("Prompt selection", {})
+    assert (shown.get("model"), shown.get("error")) == ("jev-1.16.0" if why else None, why)
+    assert [shown[part] for part in ("input",) if part in shown] == [
+        vars(asked) for asked in chooser.asked]
     assert now[1].keys() == before[1].keys()
 
 
@@ -238,16 +242,48 @@ def test_a_request_gets_the_tools_and_devices_that_it_needs(tmp_path, caplog):
         assert not {"total", "complete", "continuation", "entity_types"} & home.keys()
         assert second.items[:len(first.items)] == first.items
         shown = frames["Prompt selection"]
-        assert (shown["tools"], shown["devices"]) == (2, 3)
+        assert shown["input"] == vars(asked)
+        assert (shown["model"], shown["tools"], shown["devices"]) == ("jev-1.16.0", 2, 3)
         assert shown["offered"] == ["control_home", "find_entities"]
-        assert shown["likely"] == {
-            "controlling devices now: switching, opening, closing, starting or setting them, or "
-            "undoing that": .95, "kind: light": .9, "name: Example dock": .4}
+        assert shown["others"] == sorted(others)
+        assert {*shown["listed"]} == {"Example desk", "Example ceiling", "Example dock"}
+        assert [*shown["likely"].items()][:4] == [
+            ("control_home", .95), ("kind: light", .9), ("name: Example dock", .4),
+            ("read_home", .06)]
         core.home.stop()
 
     with caplog.at_level(logging.INFO, "uvicorn.error"):
         asyncio.run(scenario())
     assert logged(caplog, "selection", outcome="ok", tools=2, devices=3, ahead=0, google=False)
+
+
+@pytest.mark.parametrize("likely", [None, CHANGES], ids=["the whole prompt", "a choice"])
+def test_a_request_without_a_room_is_about_the_speakers(tmp_path, likely):
+    """The agent is told where the speaker is, whoever chooses the prompt. Who chooses is not: it is
+    asked which room the request names. If none, the devices of all rooms stay, those around the
+    speaker first."""
+    async def scenario():
+        core, store = Core(lamp("off", "one"), lamp("off", "two"),
+                           device("assist_satellite", "speaker", "idle")), Store(tmp_path)
+        core.home._areas = {room: {"area_id": room, "name": room.title()}
+                            for room in ("attic", "study")}
+        for entity_id, room in (("light.example_one", "attic"), ("light.example_two", "study"),
+                                ("assist_satellite.example_speaker", "study")):
+            core.home._registry[entity_id]["area_id"] = room
+        model = Agent(store, likely, "Which one?")
+        _, frames = await answered(model, turn_tools(
+            store, core.home, speaker_entity="assist_satellite.example_speaker"))
+        items = model.requests[0].items
+        assert told(items, prompts.SPEAKER_ROOM) == "Study"
+        rooms = [row[3] for row in told(items, prompts.CATALOG)["entities"] if row[2] == "light"]
+        assert rooms == (["Study", "Attic"] if likely else ["Attic", "Study"])
+        if likely:
+            assert [asked.state for asked in model.jev.asked] == [{"message": "request"}]
+            assert frames["Prompt selection"]["listed"] == [
+                "Example two · Study", "Example one · Attic"]
+        core.home.stop()
+
+    asyncio.run(scenario())
 
 
 def test_a_chat_gets_the_rules_and_the_memories(tmp_path):

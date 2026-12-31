@@ -1287,8 +1287,17 @@ def short_prompt(tools: HomeTools, profile, knowledge, words) -> list[dict]:
 async def select(provider, tools: HomeTools, messages, words, room) -> Selection | None:
     """What of the prompt the request needs. None stands for all of it: when nothing chooses that,
     or not in time, and for a promise that comes due, whose tools change nothing anyway."""
-    chooser = getattr(provider, "jev", None)
-    if chooser is None or tools.unattended or not tools.request_text or not chooser.ready():
+    chooser, settings = getattr(provider, "jev", None), tools.store.settings()
+    if chooser is None or tools.unattended or not tools.request_text or not chooser.chosen():
+        return None
+
+    def trace(**shown):
+        tools.debug_frames.append(DebugFrame(
+            "Prompt selection", {"model": settings["jev_model"], **shown}).view())
+
+    if (trouble := chooser.trouble()) is not None:
+        log_step("selection", outcome="paused")
+        trace(error=f"Paused: {trouble}")
         return None
     offered = [tool for name, tool in REGISTRY.items() if name in tools.allowed()]
     request = read_request(tools.request_text, messages,
@@ -1297,22 +1306,26 @@ async def select(provider, tools: HomeTools, messages, words, room) -> Selection
         offered, tools.entities, words=[json.dumps(row["said"], ensure_ascii=False)
                                         for row in words],
         follow_up=bool(request.before),
-        search="google_answer" in tools.allowed() and tools.store.settings()["jev_google"])
+        search="google_answer" in tools.allowed() and settings["jev_google"])
+    given, started = {"state": request.state(), "questions": questions.asked}, time.monotonic()
     try:
-        answers, facts = await chooser.ask(request.state(), questions.asked)
+        answers, facts = await chooser.ask(**given)
     except AppError as error:
-        log_step("selection", outcome=error.code or "failed")
-        tools.debug_frames.append(DebugFrame("Prompt selection", {"error": str(error)}).view())
+        ms = round((time.monotonic() - started) * 1000)
+        log_step("selection", outcome=error.code or "failed", ms=ms)
+        trace(error=str(error), ms=ms, input=given)
         return None
     names, handles = tools.awaited()
     selection = questions.select(answers, request, room=room, wanted=names, handles=handles,
                                  defaults=tools.store.default_targets().values())
     facts |= {"tools": len(selection.tools),
               "devices": len(selection.entities) if at_home(selection) else 0}
-    log_step("selection", outcome="ok", **facts, ahead=len(selection.ahead),
-             google=selection.question)
-    tools.debug_frames.append(DebugFrame("Prompt selection", {
-        **facts, "offered": sorted(selection.tools), "likely": selection.likely}).view())
+    facts["google"] = selection.question
+    log_step("selection", outcome="ok", **facts, ahead=len(selection.ahead))
+    trace(**facts, input=given, likely=selection.likely, offered=sorted(selection.tools),
+          others=sorted(selection.others), listed=[
+              " · ".join(filter(None, (entity.name, entity.area))) for entity in selection.entities
+          ] if facts["devices"] else [])
     return selection
 
 

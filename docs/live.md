@@ -35,8 +35,8 @@ With a fallback, a slow or failed ElevenLabs request also goes to OpenAI's uploa
 first transcript wins. If the speech provider connects late, is silent for 3 seconds or fails
 before reply audio, its fallback says the reply: another provider, or the same one again. Once
 audio has started, nothing is retried, and 10 seconds of silence end the reply. Only OpenAI says
-local notices in the request's language. A refused key, model or voice, or a missing tariff, pauses
-the provider for 10 minutes or until its settings change; **Settings → Models** shows why.
+local notices in the request's language. A refused key, model or voice, or no credits or tariff,
+pauses the provider for 10 minutes or until its settings change; **Settings → Models** shows why.
 
 ## Settings and limits
 
@@ -69,8 +69,7 @@ Bratan logs each step of a call as `voice call=<id> turn=<n> side=<side> ms=<sin
 event=<name>`, without transcripts or reply text. Its lines are in the app's **Log** tab, or
 `ha apps logs <app slug>`. The speaker integration logs its side of the same call in Home
 Assistant's log (`ha core logs`) once `custom_components.bratan_voice: info` is set under
-`logger.logs` in `configuration.yaml`. Search both for the same call id; the timestamps line them
-up.
+`logger.logs` in `configuration.yaml`. Search both for the same call id.
 
 Each turn ends with one `event=turn_summary` line. The turn's debug trace holds the same numbers
 as **Voice turn timing**.
@@ -96,14 +95,14 @@ Speaker calls without an `answered` or `stopped` turn point to false wakes.
 
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
 the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time;
-`selection`, how many tools and devices [Jev](guide.md#prompt-selection) picked, and its time;
-`agent_change`, the time that devices took, and how many `failed` or were `late` to confirm it;
-`agent_rerouted`, a round that went over HTTP because OpenAI's WebSocket did not answer;
-`stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_silent`, `tts_fallback`, `provider_blocked` and
-`tts_failed_midstream`; `second_…`, the speech of a sentence added after a change;
-`write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
-ElevenLabs, Inworld and Mistral add connection, first-result and finish times, audio, usage and
-cost.
+`selection`, what [Jev](guide.md#prompt-selection) picked; `agent_change`, the time that devices
+took, and how many `failed` or were `late`; `agent_rerouted`, a round that went over HTTP because
+OpenAI's WebSocket did not answer; `stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_silent`,
+`tts_fallback` and `tts_failed_midstream`; `second_…`, the speech of a sentence added after a
+change; `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
+
+A provider that fails, in a call or not, leaves a line `provider event=failed provider=<name>`
+with the `reason`: `no_money`, `timeout`, `connection`, `bad_answer` or `error`.
 
 The speech check runs Silero VAD on the microphone audio. Enforced, a sound without speech
 neither starts a turn, except the first after a wake word, nor resumes one (`speech_vetoed`).

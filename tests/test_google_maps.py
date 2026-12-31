@@ -570,8 +570,8 @@ def test_a_failed_maps_request_says_why_and_is_counted(tmp_path, monkeypatch, an
         store.replace_maps_key(KEY)
     answer = answer or {}
     response = MagicMock(status_code=answer.get("status", 200))
-    response.__enter__.return_value = response
-    response.iter_content.return_value = [answer.get("body", b"")]
+    response.__enter__.return_value, response.content = response, answer.get("body", b"")
+    response.iter_content.return_value = [response.content]
     session = Mock(post=Mock(return_value=response, side_effect=answer.get("error")))
     monkeypatch.delattr(google_maps.HTTP, "session", raising=False)
     monkeypatch.setattr(google_maps.requests, "Session", lambda: session)

@@ -128,7 +128,7 @@ def test_a_request_tells_the_key_only_in_a_header_and_is_paid_by_its_tokens(jev,
 @pytest.mark.parametrize(("answer", "code", "words"), [
     (reply(503), "http_503", "TypeSafe answered jev-1.16.0 with HTTP 503."),
     (reply(529, {}), "http_529", "TypeSafe is overloaded."),
-    (reply(429, {}), "http_429", "TypeSafe reached a rate or spending limit."),
+    (reply(429, {}), "http_429", "TypeSafe reached a rate limit."),
     (reply(body={"answers": {}}), "answer", "TypeSafe's answer cannot be read."),
     (answers(a0=.5), "answer", "TypeSafe's answer cannot be read."),
     (answers(a0=.5, b0={"Desk": 1}), "answer", "TypeSafe's answer cannot be read."),
@@ -142,7 +142,8 @@ def test_after_two_failures_in_a_row_turns_do_without_it_for_a_while(
     fails(jev, code)
     assert jev.ready()
     fails(jev, code)
-    assert not jev.ready() and "event=paused" in caplog.text
+    assert not jev.ready() and jev.trouble() == words
+    assert f"provider event=paused provider=typesafe code={code} seconds=30" in caplog.text
     clock.now += 31
     assert jev.ready()
     fails(jev, code)
@@ -176,18 +177,25 @@ def fails_while(jev, late):
     return asyncio.run(run())
 
 
-def test_it_waits_as_long_as_typesafe_says(jev, side, clock):
+def test_it_waits_as_long_as_typesafe_says(jev, side, clock, caplog):
     side.replies = [reply(429, {}, retry_after="5"), reply(429, {}, retry_after="soon")]
     fails(jev, "http_429")
     assert not jev.ready() and jev.failures == 0
+    assert jev.trouble() == "TypeSafe reached a rate limit."
+    assert "provider event=paused provider=typesafe code=http_429 seconds=5" in caplog.text
     clock.now += 6
     assert jev.ready()
     fails(jev, "http_429")
     assert jev.ready() and jev.failures == 1
+    side.replies = [reply(429, {}, retry_after="7")]  # To a check of new settings.
+    with pytest.raises(AppError, match="reached a rate limit"):
+        asyncio.run(jev.check(jev.store.settings(), "fixture"))
+    assert jev.trouble() == "TypeSafe reached a rate limit."
 
 
 @pytest.mark.parametrize(("status", "body", "words"), [
     (401, {}, "TypeSafe rejected the API key."),
+    (402, {}, "TypeSafe has no credits left."),
     (403, {}, "TypeSafe does not let this key use Jev."),
     (400, {"detail": {"error_type": "api_usage_error", "message": "Unknown\n model: jev-9"}},
      "TypeSafe answered jev-1.16.0 with HTTP 400. Unknown model: jev-9"),
@@ -199,7 +207,7 @@ def test_it_waits_as_long_as_typesafe_says(jev, side, clock):
 def test_what_every_request_would_meet_is_shown_in_settings(jev, side, status, body, words):
     side.replies = [reply(status, body)]
     assert fails(jev, f"http_{status}") == words
-    assert jev.health.view()["typesafe"]["message"] == words
+    assert jev.health.view()["typesafe"]["message"] == words == jev.trouble()
     assert not jev.ready()
     jev.health.clear("typesafe")
     assert jev.ready()

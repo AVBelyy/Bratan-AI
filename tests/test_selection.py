@@ -417,6 +417,8 @@ def test_google_gets_a_question_that_goes_on_from_its_own_answer():
 def test_the_trace_tells_what_was_likely():
     chosen = select({CONTROL: .95, "camera": .05, "kind": {"light": .9},
                      "name": {"Desk lamp": .4, "Spot": .01}, "room": {"Study": .8}})
-    assert [(name.split(":")[0], how) for name, how in chosen.likely.items()] == [
-        (CONTROL, .95), ("kind", .9), ("room", .8), ("name", .4)]
-    assert chosen.likely["name: Desk lamp"] == .4
+    assert [*chosen.likely.items()][:5] == [
+        ("control_home", .95), ("kind: light", .9), ("room: Study", .8), ("name: Desk lamp", .4),
+        ("request_camera", .05)]
+    assert chosen.likely["web_search, google_answer"] == .01  # They are asked about as one.
+    assert "name: Spot" not in chosen.likely

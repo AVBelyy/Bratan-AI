@@ -634,6 +634,7 @@ def test_provider_health_pauses_a_provider_until_it_expires_or_is_cleared():
 
 @pytest.mark.parametrize(("connect", "code"), [
     (lambda: refusing(http_error(401)), "http_401"),
+    (lambda: refusing(http_error(402)), "http_402"),
     (lambda: connected(greeting({"message_type": "auth_error",
                                  "error": "You must be authenticated to use this endpoint."})),
      "auth_error"),
@@ -643,7 +644,8 @@ def test_provider_health_pauses_a_provider_until_it_expires_or_is_cleared():
     (lambda: connected(greeting({"message_type": "rate_limited"})), None),
     (lambda: refusing(http_error(503)), None),
     (lambda: refusing(OSError("unreachable")), None),
-], ids=["http_401", "auth_error", "invalid_request", "rate_limited", "http_503", "network"])
+], ids=["http_401", "http_402", "auth_error", "invalid_request", "rate_limited", "http_503",
+        "network"])
 def test_eleven_key_and_model_refusals_pause_elevenlabs(tmp_path, connect, code):
     """Only errors that recur on every request pause the provider; outages do not."""
     async def scenario():
@@ -772,9 +774,10 @@ def inworld_refusal(code, message):
     (lambda: connected(scripted(create=[{}])), None, "did not create"),
     (lambda: connected(scripted(create=[{"contextId": "other"}])), None, "unexpected context"),
     (lambda: refusing(http_error(401)), "http_401", "HTTP 401"),
+    (lambda: refusing(http_error(402)), "http_402", "no credits are left"),
     (lambda: refusing(http_error(503)), None, None),
 ], ids=["voice", "model", "key", "going_away", "unavailable", "no_context", "other_context",
-        "refused", "down"])
+        "refused", "no money", "down"])
 def test_inworld_refusals_at_open_pause_inworld(tmp_path, native, connect, code, message):
     async def scenario():
         health = ProviderHealth()

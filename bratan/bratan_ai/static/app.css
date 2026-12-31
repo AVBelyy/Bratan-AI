@@ -464,6 +464,7 @@ dialog::backdrop { background: #0008; }
   padding: var(--trace-gap) 0 var(--trace-gap) 14px; border-inline-start: 2px solid color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .trace-round { position: relative; }
+.trace-group:not(.modelled) .trace-round > i { display: none; }  /* Google alone answered: there is no line. */
 .trace-round > i { position: absolute; inset-inline-start: -19px; top: 13px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--surface); }
 
 .trace-detail { padding: .1rem .7rem .6rem; }

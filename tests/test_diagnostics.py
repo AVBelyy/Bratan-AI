@@ -1,6 +1,9 @@
-"""Connection stages, TCP statistics, event-loop lag and failed calls for the logs."""
+"""Why providers fail, connection stages, TCP statistics, event-loop lag and failed calls for the
+logs."""
 
 import asyncio
+import json
+import logging
 import socket
 import struct
 import time
@@ -8,14 +11,137 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import requests
 from bratan_ai.diagnostics import (
+    Answered,
     CallFailures,
     ConnectStages,
     LoopLag,
+    provider_call,
+    provider_failed,
     running,
     tcp_fields,
     tcp_stats,
+    why_failed,
 )
+from bratan_ai.errors import AppError
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
+from websockets.frames import Close
+from websockets.http11 import Response
+
+
+def over_http(status, told):
+    """A refusal over HTTP, as the app tells the user of it."""
+    error = AppError("Refused.", 502)
+    error.__cause__ = Answered.over_http(
+        status, told if isinstance(told, bytes) else json.dumps(told).encode())
+    return error
+
+
+def openai(code, kind=None, message=""):
+    return {"error": {"message": message, "type": kind, "param": None, "code": code}}
+
+
+def google(code, status, reason=None, message=""):
+    details = [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason,
+                "domain": "googleapis.com", "metadata": {"consumer": "projects/1"}}]
+    return {"error": {"code": code, "message": message, "status": status,
+                      "details": details if reason else []}}
+
+
+def mistral(code, kind, message):
+    return {"object": "error", "message": message, "type": kind, "param": None, "code": code}
+
+
+def upgrade(status, told):
+    """A refusal to open a WebSocket."""
+    return InvalidStatus(Response(status, "Refused", Headers(), json.dumps(told).encode()))
+
+
+# Each provider's own errors, as its documentation has them (December 2026).
+
+@pytest.mark.parametrize(("error", "status", "code"), [
+    (over_http(429, openai("credit_balance_exhausted", "insufficient_quota")), 429,
+     "credit_balance_exhausted"),
+    (over_http(429, openai("project_spend_limit_exceeded")), 429, "project_spend_limit_exceeded"),
+    (over_http(429, openai("organization_usage_limit_exceeded")), 429,
+     "organization_usage_limit_exceeded"),
+    (Answered(None, openai(None, "insufficient_quota")["error"]), None, "insufficient_quota"),
+    (over_http(402, {"detail": {"error_type": "no_credits", "message": "Top up."}}), 402,
+     "no_credits"),
+    (over_http(402, b"<html>"), 402, None),
+    (over_http(402, mistral("2308", "billing_wallet_depleted", "Out of credits.")), 402,
+     "billing_wallet_depleted"),
+    (over_http(403, mistral("2307", "billing_spend_check_denied", "Spend check denied.")), 403,
+     "billing_spend_check_denied"),
+    (Answered(None, {"message": "API budget exhausted.", "code": 2303}), None, "2303"),
+    (Answered(None, {"message": "Please resolve your last payment failure.", "code": 2302}), None,
+     "2302"),
+    (Answered(None, {"message_type": "quota_exceeded", "error": "You have used it up."}), None,
+     "quota_exceeded"),
+    (upgrade(402, {"detail": {"type": "payment_required", "code": "insufficient_credits"}}), 402,
+     "insufficient_credits"),
+    (over_http(403, google(403, "PERMISSION_DENIED", "BILLING_DISABLED")), 403,
+     "BILLING_DISABLED"),
+    (over_http(429, google(429, "RESOURCE_EXHAUSTED", message="Your prepayment credits are "
+                                                              "depleted.")), 429,
+     "RESOURCE_EXHAUSTED")])
+def test_a_provider_without_money_is_told_from_one_that_fails(error, status, code):
+    assert why_failed(error) == {"reason": "no_money", "status": status, "code": code}
+
+
+@pytest.mark.parametrize(("error", "status", "code"), [
+    (over_http(429, openai("rate_limit_exceeded", "requests", "Rate limit reached. Add a payment "
+                           "method at https://platform.openai.com/account/billing.")), 429,
+     "rate_limit_exceeded"),
+    (over_http(503, openai("server_is_overloaded")), 503, "server_is_overloaded"),
+    (over_http(429, mistral("1300", "rate_limited", "Rate limit exceeded")), 429, "rate_limited"),
+    (Answered(None, {"message_type": "rate_limited", "error": "Slow down."}), None,
+     "rate_limited"),
+    (Answered(None, {"code": 8, "message": "Too many concurrent requests"}), None, "8"),
+    (over_http(429, google(429, "RESOURCE_EXHAUSTED", "RATE_LIMIT_EXCEEDED", "You exceeded your "
+                           "current quota, please check your plan and billing details.")), 429,
+     "RATE_LIMIT_EXCEEDED"),
+    (over_http(429, google(429, "RESOURCE_EXHAUSTED", "RESOURCE_QUOTA_EXCEEDED")), 429,
+     "RESOURCE_QUOTA_EXCEEDED"),
+    (over_http(403, google(403, "PERMISSION_DENIED", "CONSUMER_SUSPENDED")), 403,
+     "CONSUMER_SUSPENDED"),
+    (over_http(422, {"detail": [{"type": "missing", "msg": "Field required"}]}), 422, "missing"),
+    (over_http(500, b"<html>"), 500, None), (over_http(500, ["Error"]), 500, None),
+    (requests.HTTPError(response=SimpleNamespace(status_code=500, content=None)), 500, None),
+    (ConnectionClosedError(Close(1011, "Internal server error"), None), None, "1011")])
+def test_what_a_provider_says_when_it_fails_is_told_by_its_code(error, status, code):
+    assert why_failed(error) == {"reason": "error", "status": status, "code": code}
+
+
+@pytest.mark.parametrize(("cause", "why"), [
+    (TimeoutError(), {"reason": "timeout"}), (requests.ReadTimeout(), {"reason": "timeout"}),
+    (requests.ConnectionError(), {"reason": "connection", "error": "ConnectionError"}),
+    (requests.HTTPError(), {"reason": "connection", "error": "HTTPError"}),
+    (ConnectionClosedError(None, None), {"reason": "connection",
+                                         "error": "ConnectionClosedError"}),
+    (ValueError(), {"reason": "bad_answer"}), (None, {"reason": "bad_answer"})])
+def test_a_provider_that_says_nothing_fails_by_what_the_app_saw(cause, why):
+    error = AppError("Try again.", 502)
+    error.__cause__ = cause
+    assert why_failed(error) == why
+    assert why_failed(AppError("No sound.", 502, code="no_answer")) == {"reason": "no_answer"}
+
+
+def test_the_log_tells_of_a_failure_once_and_without_what_was_said(caplog):
+    error = over_http(429, openai("credit_balance_exhausted", message="A secret message."))
+    with caplog.at_level(logging.INFO, "uvicorn.error"):
+        with pytest.raises(AppError), provider_call("openai", "tts", "gpt-voice"):
+            with provider_call("openai", "llm", "gpt-6-luna"):
+                raise error
+        for nothing in (None, asyncio.CancelledError(), AppError("Add a key."),
+                        AppError("Too long.", 502, code="reply_limit")):
+            provider_failed("openai", "llm", "gpt-6-luna", nothing)
+    [line] = caplog.records
+    assert (line.levelname, line.getMessage()) == (
+        "WARNING", "provider event=failed provider=openai component=llm model=gpt-6-luna "
+                   "reason=no_money status=429 code=credit_balance_exhausted")
 
 
 def test_tcp_statistics_are_read_from_linux_tcp_info():

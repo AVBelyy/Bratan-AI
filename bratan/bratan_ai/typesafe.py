@@ -5,13 +5,13 @@ turn waits for it only as long as Settings allows, and does without it after tha
 
 import asyncio
 import json
-import logging
 import threading
 from time import monotonic
 
 import requests
 from urllib3.exceptions import ProtocolError
 
+from .diagnostics import Answered, log_provider, provider_call
 from .errors import AppError
 
 PROVIDER = "typesafe"
@@ -25,13 +25,13 @@ CHECK_SECONDS = 10  # For a new key or model in Settings.
 # After failures in a row, turns do without it for this long, then twice as long, and so on.
 FAILURES, PAUSE, LONGEST_PAUSE = 2, 30, 600
 BUSY = frozenset((408, 409, 425, 429))  # Refusals that pass by themselves, unlike other 4xx.
-LOGGER = logging.getLogger("uvicorn.error").getChild("selection")
 
 
 def refusal(status: int, model: str, body) -> str:
     """Why TypeSafe refused a request. What it says itself is about the model or the questions."""
-    known = {401: "TypeSafe rejected the API key.", 403: "TypeSafe does not let this key use Jev.",
-             429: "TypeSafe reached a rate or spending limit.", 529: "TypeSafe is overloaded."}
+    known = {401: "TypeSafe rejected the API key.", 402: "TypeSafe has no credits left.",
+             403: "TypeSafe does not let this key use Jev.",
+             429: "TypeSafe reached a rate limit.", 529: "TypeSafe is overloaded."}
     if status in known:
         return known[status]
     told = body.get("detail") if isinstance(body, dict) else None
@@ -60,11 +60,21 @@ class Jev:
         self.used = self.warmed = -IDLE_SECONDS
         self.resume()
 
+    def chosen(self) -> bool:
+        """Whether Settings has it."""
+        return (self.store.settings()["selection_provider"] == PROVIDER
+                and self.store.has_speech_key(PROVIDER))
+
+    def trouble(self) -> str | None:
+        """What it failed with, while turns do without it for that."""
+        blocked = self.health.blocked(PROVIDER) if self.health else None
+        if blocked:
+            return blocked["message"]
+        return self.told if monotonic() < self.paused else None
+
     def ready(self) -> bool:
         """Whether a turn may ask it now."""
-        return (self.store.settings()["selection_provider"] == PROVIDER
-                and self.store.has_speech_key(PROVIDER) and monotonic() >= self.paused
-                and not (self.health and self.health.blocked(PROVIDER)))
+        return self.chosen() and self.trouble() is None
 
     def warm(self) -> None:
         """Open the connection in the background, before a request needs it."""
@@ -100,33 +110,40 @@ class Jev:
         seconds = settings["jev_ms"] / 1000
         facts = {"model": settings["jev_model"], "questions": len(questions)}
         try:
-            async with asyncio.timeout(seconds):
-                answers, tokens = await asyncio.to_thread(
-                    self.request, self.store.speech_key(PROVIDER), settings, state, questions,
-                    seconds)
+            with provider_call(PROVIDER, COMPONENT, settings["jev_model"]):
+                async with asyncio.timeout(seconds):
+                    answers, tokens = await asyncio.to_thread(
+                        self.request, self.store.speech_key(PROVIDER), settings, state, questions,
+                        seconds)
         except TimeoutError as error:
-            self.failed("timeout")
-            raise AppError("TypeSafe did not answer in time.", 504, code="timeout") from error
-        except Refused as error:
-            if self.health:
-                self.health.block(PROVIDER, error.code, str(error))
-            raise
+            late = AppError("TypeSafe did not answer in time.", 504, code="timeout")
+            self.failed(late)
+            raise late from error
         except AppError as error:
-            if error.code != "spending_cap" and self.ready():  # Else it is paused already.
-                self.failed(error.code)
+            self.failed(error)
             raise
         self.failures = 0
         return answers, {**facts, "tokens": tokens, "ms": round((monotonic() - started) * 1000)}
 
     def resume(self) -> None:
-        self.failures, self.paused = 0, 0.0
+        self.failures, self.paused, self.told = 0, 0.0, ""
 
-    def failed(self, reason) -> None:
-        self.failures += 1
-        if self.failures >= FAILURES:
-            pause = min(LONGEST_PAUSE, PAUSE * 2 ** (self.failures - FAILURES))
-            self.paused = monotonic() + pause
-            LOGGER.warning("selection event=paused reason=%s seconds=%d", reason, pause)
+    def pause(self, code: str, seconds: int, told: str) -> None:
+        self.paused, self.told = monotonic() + seconds, told
+        log_provider("paused", PROVIDER, code=code, seconds=seconds)
+
+    def failed(self, error: AppError) -> None:
+        """Do without it for a while, if this was not the first time or would happen again."""
+        if error.code == "spending_cap":
+            return
+        if isinstance(error, Refused):
+            if self.health:
+                self.health.block(PROVIDER, error.code, str(error))
+        elif monotonic() >= self.paused:  # Else TypeSafe has said for how long.
+            self.failures += 1
+            if self.failures >= FAILURES:
+                self.pause(error.code, min(LONGEST_PAUSE, PAUSE * 2 ** (
+                    self.failures - FAILURES)), str(error))
 
     def request(self, key: str, settings: dict, state: dict, questions: dict,
                 seconds: float) -> tuple[dict, int]:
@@ -147,10 +164,11 @@ class Jev:
                 told = None
             if response.status_code != 200:
                 status = response.status_code
+                why = refusal(status, model, told)
                 if (wait := response.headers.get("retry-after", "")).isdigit():
-                    self.paused = monotonic() + min(int(wait), LONGEST_PAUSE)
+                    self.pause(f"http_{status}", min(int(wait), LONGEST_PAUSE), why)
                 raise (Refused if 400 <= status < 500 and status not in BUSY else AppError)(
-                    refusal(status, model, told), 502, code=f"http_{status}")
+                    why, 502, code=f"http_{status}") from Answered(status, told)
             tokens = told["usage"]["input_tokens"]
             return {name: likely(question, told["answers"][name])
                     for name, question in questions.items()}, tokens

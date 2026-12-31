@@ -150,10 +150,16 @@ test("a written turn has no speech, and what went wrong stands out", () => {
   ]);
 });
 
-test("what is chosen and read before the model starts has steps of its own", () => {
+const asked = { state: { message: "How warm is it?", before: ["Hello", "Is it on?"] }, questions: {
+  need0: { type: "noul", instructions: "Is this necessary?" }, everything0: { type: "noul", instructions: "Is it all?" },
+  room0: { type: "choice", instructions: "Which room?", criteria: { Bedroom: null, "none of these": null } } } };
+const choice = { model: "jev-1.16.0", questions: 3, tokens: 5400, ms: 140, tools: 1, devices: 2, google: false, input: asked,
+  offered: ["read_home"], others: ["control_home"], listed: ["Climate · Bedroom", "Floor"], likely: { read_home: .9 } };
+const selection = frame("Prompt selection");
+
+test("what is chosen and read before the model starts has steps of its own", async () => {
   const view = show([
-    frame("Prompt selection")(.3, { model: "jev-1.16.0", questions: 90, tokens: 5400, ms: 140, tools: 1, devices: 2,
-      offered: ["read_home"], likely: { "what sensors show": .9 } }),
+    selection(.3, choice),
     frame("Calls made ahead")(.31, [call("call_ahead", "read_home", { targets: ["sensor_0123456789ab"] })]),
     results(.32, { call_ahead: { readings: [{ name: "Bedroom", state: 21, unit: "°C" }] } }),
     request(.32), timing(.8, 1), output(.8, [reply]),
@@ -161,11 +167,65 @@ test("what is chosen and read before the model starts has steps of its own", () 
   view.end();
   assert.deepEqual(lines(view), [
     "Text LLM input gpt-6-luna · low ← 20k tokens, 95% cached",
-    "Prompt selection → read_home [0.1 s]",
+    "Prompt selection jev-1.16.0 → read home · 2 devices [0.1 s]",
     "Read home → Bedroom 21 °C",
     "Text LLM output 1 round [0.5 s]",
   ]);
   assert.equal(view.element.querySelector(".trace-round").children[0].title, "Before the model");
+
+  // Inside is what the model that chooses was asked, what it said, and what came of it.
+  const step = bubbles(view)[1];
+  await step.unfold();
+  const items = step.querySelectorAll(".trace-item");
+  assert.deepEqual(items.map(({ children: [summary] }) => summary.children.slice(0, 2).map((part) => part.textContent)), [
+    ["Message", "How warm is it?"], ["Before", "Hello Is it on?"], ["Room", "Bedroom, none of these"],
+    ["Questions", "Is this necessary? Is it all?"]]);
+  await items[2].unfold();
+  assert.deepEqual(JSON.parse(items[2].children.at(-1).textContent), asked.questions.room0);
+  assert.deepEqual(step.querySelectorAll(".trace-part").map((head) => head.children[0].textContent), ["Answers", "Chosen"]);
+  for (const words of ["Climate · Bedroom", "control_home", "3 questions, 5400 tokens"]) assert.ok(step.textContent.includes(words), words);
+});
+
+test("a selection that failed says why, and one from an earlier version is still shown", async () => {
+  const chosen = async (data) => {
+    const [, step] = bubbles(show([selection(.3, data), request(.3), output(.8, [reply])]));
+    await step.unfold();
+    return [line(step), step.querySelectorAll(".trace-item").length, step.querySelectorAll(".trace-part").length];
+  };
+  const { input, google, others, listed, ...before } = choice, { model } = choice;
+  assert.deepEqual(await chosen({ model, error: "TypeSafe did not answer in time.", ms: 700, input }),
+    ["! Prompt selection jev-1.16.0 → TypeSafe did not answer in time. [0.7 s]", 4, 0]);
+  assert.deepEqual(await chosen({ model, error: "Paused: TypeSafe has no credits left." }),
+    ["! Prompt selection jev-1.16.0 → Paused: TypeSafe has no credits left.", 0, 0]);
+  assert.deepEqual(await chosen({ error: "Late." }), ["! Prompt selection → Late.", 0, 0]);
+  assert.deepEqual(await chosen(before), ["Prompt selection jev-1.16.0 → read home · 2 devices [0.1 s]", 0, 2]);
+  assert.deepEqual(await chosen({ ...choice, input: { ...asked, state: { message: "Hi" } }, offered: [], devices: 0 }),
+    ["Prompt selection jev-1.16.0 → no tools [0.1 s]", 3, 2]);
+});
+
+test("the time of a selection is a part of the input's, also when the question goes straight to Google", async () => {
+  const said = spoken(9, { stt_model: "scribe", outcome: "answered", tentative_endpoint_ms: 200, stt_final_ms: 300, confirmed_ms: 1000,
+    agent_first_text_ms: 1100, agent_finished_ms: 1500, tts_model: "gpt-voice", tts_first_audio_ms: 1400, ttfu_ms: 1500 });
+  const rows = async (...frames) => {
+    const view = show([...frames, said]), last = bubbles(view).at(-1);
+    await last.unfold();
+    return [lines(view), last.querySelectorAll(".trace-row").map((row) => row.textContent),
+      last.querySelectorAll(".trace-row")[2].querySelectorAll(".other").length];
+  };
+  const [, thought, grey] = await rows(selection(.5, choice), request(.6), timing(1.5, 1), output(1.5, [reply]));
+  assert.deepEqual([thought, grey], [["Pause1.0 s", "STT0.1 s", "Input0.3 s", "Text LLM0.9 s", "TTS0.3 s"], 1]);
+  const [told, timed] = await rows(selection(.5, { ...choice, google: true }),
+    frame("Calls made ahead")(.5, [call("ask", "google_answer", { question: "Who won?" })]), results(1.1, { ask: { status: "answered" } }),
+    frame("Google answer timing")(1.5, { outcome: "complete", model: "gemini-3.8-flash", first_text_ms: 600, done_ms: 1000 }));
+  assert.deepEqual(told, [
+    "STT scribe [0.1 s]",
+    "Prompt selection jev-1.16.0 → a question for Google [0.1 s]",
+    "Google answer Who won? → answered [0.6 s]",
+    "Google answer timing → complete · gemini-3.8-flash · first text 0.6 s",
+    "5 events",
+    "TTS gpt-voice → first sound at 1.5 s [0.3 s]",
+  ]);
+  assert.deepEqual(timed, ["Pause1.0 s", "STT0.1 s", "Input0.2 s", "Google1.0 s", "TTS0.3 s"]);
 });
 
 test("a round that only left its timing counts too", () => {

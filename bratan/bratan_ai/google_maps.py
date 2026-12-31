@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
+from .diagnostics import Answered, provider_call
 from .errors import AppError
 from .toolkit import ASIDE, NULL_STRING, STRING, Tool, function, object_schema
 from .units import CELSIUS, FAHRENHEIT, Units, convert
@@ -432,7 +433,7 @@ class GoogleMaps:
             if not hasattr(HTTP, "session"):
                 HTTP.session = requests.Session()
                 HTTP.session.trust_env = False
-            with HTTP.session.post(
+            with provider_call("google_maps", "maps"), HTTP.session.post(
                 BASE + method,
                 json=body,
                 headers={"X-Goog-Api-Key": key},
@@ -448,7 +449,8 @@ class GoogleMaps:
                         403: "Google Maps denied access; check API key and project restrictions.",
                         429: "Google Maps reached a request quota.",
                     }.get(response.status_code, "Google Maps could not complete the request.")
-                    raise AppError(message, 502, code="provider_error")
+                    raise AppError(message, 502, code="provider_error") from Answered.over_http(
+                        response.status_code, response.content)
                 content = bytearray()
                 for chunk in response.iter_content(16_384):
                     content.extend(chunk)

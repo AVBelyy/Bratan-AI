@@ -10,6 +10,7 @@ const BratanTrace = (() => {
     act: "M11 21h-1l1-7H7.5c-.58 0-.57-.32-.38-.66.19-.34.05-.08.07-.12C8.48 10.94 10.42 7.54 13 3h1l-1 7h3.5c.49 0 .56.33.47.51l-.07.15C12.96 17.55 11 21 11 21z",
     note: "M11 7h2v2h-2zm0 4h2v6h-2zm1-9C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z",
     attention: "M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z",
+    choose: "M4.25 5.61C6.27 8.2 10 13 10 13v6c0 .55.45 1 1 1h2c.55 0 1-.45 1-1v-6s3.72-4.8 5.74-7.39c.51-.66.04-1.61-.79-1.61H5.04c-.83 0-1.3.95-.79 1.61z",
     heard: "M12 14c1.66 0 2.99-1.34 2.99-3L15 5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z",
     model: "M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z",
     said: "M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z",
@@ -71,14 +72,14 @@ const BratanTrace = (() => {
     return box;
   }
 
-  // One piece of the model's input: whose it is, how it begins and how much it is. A tap shows it.
-  function entry(name, value) {
+  // One piece of a model's input: whose it is, how it begins and how much it is. A tap shows it.
+  function entry(name, value, beginning) {
     const box = node("details", "trace-item"), summary = node("summary");
     const text = typeof value === "string" ? value :
       Array.isArray(value) && value.every((item) => typeof item?.text === "string") ?
         value.map((item) => item.text).join("\n") : undefined;
-    const start = text ? text.replace(/\s+/g, " ").trim().slice(0, 160) :
-      Array.isArray(value) ? value.map((item) => item.name ?? item.type).join(", ") : describe(value, new Map());
+    const start = beginning ?? (text ? text.replace(/\s+/g, " ").trim().slice(0, 160) :
+      Array.isArray(value) ? value.map((item) => item.name ?? item.type).join(", ") : describe(value, new Map()));
     summary.append(node("b", "", name), node("span", "", start), node("span", "", size(text ?? JSON.stringify(value))));
     box.append(summary);
     box.addEventListener("toggle", () => {
@@ -96,6 +97,16 @@ const BratanTrace = (() => {
     const names = { function_call: "Call", function_call_output: "Result", reasoning: "Reasoning" };
     return [...input.map((item) => entry(names[item.type] ?? words(item.role ?? item.type ?? "item"),
       item.content ?? item.output ?? item)), entry("Tools", tools), entry("Settings", settings)];
+  }
+
+  // What the model that selects the prompt was given: the request, the lists it chooses from, and
+  // the questions that it answers with yes or no.
+  function selected({ state, questions }) {
+    const all = Object.entries(questions), lists = all.filter(([, item]) => item.criteria);
+    const others = all.filter(([, item]) => !item.criteria).map(([, item]) => item.instructions);
+    return [entry("Message", state.message), ...(state.before ? [entry("Before", state.before.join("\n"))] : []),
+      ...lists.map(([id, item]) => entry(words(id.replace(/\d+$/, "")), item, Object.keys(item.criteria).join(", "))),
+      entry("Questions", others, others.join(" "))];
   }
 
   // What was asked, without keys, empty values and flags: "Living blackout, Study blackout · open".
@@ -242,7 +253,7 @@ const BratanTrace = (() => {
     const heard = bubble("heard", "STT"), said = bubble("said", "TTS"), other = bubble("note", "");
     const input = bubble("model", "Text LLM input", "model"), output = bubble("model", "Text LLM output", "model");
     const frames = [], names = new Map(), calls = new Map(), rounds = [];
-    let voice, request, amount, change, finished = NaN, seen = 0;
+    let voice, request, amount, chosen, google, change, finished = NaN, seen = 0;
     element.append(heard.element, input.element, steps, output.element, other.element, said.element);
     const events = () => [allEvents()];
     if (spoken) {
@@ -297,9 +308,10 @@ const BratanTrace = (() => {
 
     // Where the time went, from the last word of the user to the first of the reply.
     function turnRows() {
-      const model = bars(voice.rounds, voice.zero);
+      const model = bars(voice.rounds, voice.zero), alone = google && !model.length ? bars([google], voice.zero) : [];
+      const [first] = [...model, ...alone], choice = chosen ? bars([chosen], voice.zero) : [];
       const lines = [["Pause", [[0, at("confirmed"), "other"]]], ["STT", [[at("tentative_endpoint"), at("stt_final")]]],
-        ["Input", model.length ? [[at("stt_final"), model[0][0], "other"]] : []], ["Text LLM", model],
+        ["Input", first ? [[at("stt_final"), first[0], "other"], ...choice] : []], ["Text LLM", model], ["Google", alone],
         ["TTS", [[at("agent_first_text"), at("tts_first_audio")]]], ["Speaker", [[at("ttfu"), at("playing"), "other"]]]]
         .map(([name, items]) => [name, items.filter(([from, to]) => from >= 0 && to > from)]).filter(([, items]) => items.length);
       const span = Math.max(1, ...lines.flatMap(([, items]) => items.map(([, to]) => to)));
@@ -364,6 +376,15 @@ const BratanTrace = (() => {
         round.end = now;
         round.output = data;
         if (asked.length) addCalls(asked, round);
+      } else if (label === "Prompt selection") {
+        const { model, ms, offered, devices, error } = data, step = bubble("choose", label);
+        chosen = { start: now - ms, end: now };
+        step.set(model ?? "", error ? { text: error, attention: true } : { text: data.google ? "a question for Google" :
+          joined(offered.map(plain).join(", ") || "no tools", devices && count(devices, "device")) }, ms ?? 0, () => [
+          ...(data.input ? selected(data.input) : []), ...(error ? [] : [part("Answers", data.likely),
+            part("Chosen", { tools: offered, can_ask_for: data.others, devices: data.listed }),
+            node("p", "trace-facts", count(data.questions, "question") + ", " + count(data.tokens, "token"))])]);
+        steps.append(step.element);
       } else if (label === "Calls made ahead") {
         addCalls(data, { end: now, calls: [] }, "Before the model");
       } else if (label === "Home Assistant tool results") {
@@ -384,7 +405,10 @@ const BratanTrace = (() => {
         voice = { data, rounds: [...rounds], zero: finished - data.agent_finished_ms };
         showVoice(data);
       } else if (!QUIET.test(label)) {
-        if (label === "Google answer timing") finished = now;  // Google wrote the end of this reply.
+        if (label === "Google answer timing") {  // Google wrote the end of this reply.
+          google = { start: now - data.done_ms, end: now };
+          finished = now;
+        }
         const step = bubble("note", label);
         step.set("", typeof data?.approved === "boolean" ? { text: data.approved ? "approved" : "not approved" } :
           outcome(data ?? "", {}), data?.ms ?? 0, () => [part("Event", data)]);

@@ -73,6 +73,8 @@ class Google:
     """Google's side: one reply for each request. A reply is a status, an error, or what comes on
     the stream: events, bytes, errors, and threading events to wait for."""
 
+    content = b""
+
     def __init__(self, *replies):
         self.replies, self.requests = list(replies), []
 

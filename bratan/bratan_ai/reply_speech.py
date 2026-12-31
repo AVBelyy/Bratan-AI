@@ -6,6 +6,7 @@ from time import monotonic
 
 from websockets.exceptions import WebSocketException
 
+from .diagnostics import provider_failed
 from .errors import AppError
 from .speech import CONNECT_TIMEOUT, SPEECH_RATE, Notice, SpeechText, speech_parts
 from .speech_providers import can_fallback
@@ -143,6 +144,7 @@ class ReplySpeech:
                         return
                 rest = self.unheard()
             except SPEECH_ERRORS as error:
+                provider_failed(self.voice.provider, "tts", self.voice.model, error)
                 code = getattr(error, "code", None)
                 if self.pcm_bytes:
                     self.failure = "midstream"
@@ -171,6 +173,7 @@ class ReplySpeech:
                     self.voice = self.session.voice
                     await self.speak_fallback(rest, None, attempt="untranslated")
             except SPEECH_ERRORS as fallback:
+                provider_failed(self.voice.provider, "tts", self.voice.model, fallback)
                 self.failure = (
                     str(fallback) if isinstance(fallback, AppError)
                     else "The voice service could not finish the reply."
@@ -237,15 +240,17 @@ class ReplySpeech:
             return await self.race({self.opening}, deadline)
         done, _ = await asyncio.wait({self.opening}, timeout=limit)
         if not done:
-            await self.give_up_opening()
-            raise TimeoutError("The speech provider did not connect after the first text.")
+            raise await self.give_up_opening()
         self.opening.result()
         return None
 
-    async def give_up_opening(self):
+    async def give_up_opening(self) -> TimeoutError:
         self.opening.cancel()
         await asyncio.gather(self.opening, return_exceptions=True)
         self.mark_tts("tts_connect_limit", after_ms=round(self.voice.open_limit * 1000))
+        error = TimeoutError("The speech provider did not connect after the first text.")
+        provider_failed(self.voice.provider, "tts", self.voice.model, error)
+        return error
 
     async def heard(self, saying):
         """Wait until the provider has said this. Before the reply's first sound it has
@@ -291,13 +296,18 @@ class ReplySpeech:
                     waiting -= ready
                     await self.give_up_opening()
                 # The provider first when both are ready at once: it is the voice the home chose.
-                for tasks, stream in ((ready, self.stream), ({opening_backup}, backup)):
+                for voice, tasks, stream in ((self.voice, ready, self.stream),
+                                             (self.backup, {opening_backup}, backup)):
                     if done & tasks:
                         waiting -= tasks
-                        if any(task.exception() is None for task in done & tasks):
+                        failures = [task.exception() for task in done & tasks]
+                        if None in failures:
                             winner = stream
                             break
+                        provider_failed(voice.provider, "tts", voice.model, failures[0])
             beside = winner is backup
+            if beside and ready <= waiting:
+                provider_failed(self.voice.provider, "tts", self.voice.model, TimeoutError())
             voice = self.backup if beside else self.voice
             self.mark_tts("tts_hedge_result", winner=voice.provider if winner else "none",
                           beside=beside, ms=round((monotonic() - started) * 1000))
@@ -363,7 +373,8 @@ class ReplySpeech:
 
     async def emit(self, pcm: bytes):
         if self.pcm_bytes + len(pcm) > SPEECH_RATE * 2 * self.session.options.reply_speech_seconds:
-            raise AppError("The reply is too long to play. Ask for a shorter answer.", 502)
+            raise AppError("The reply is too long to play. Ask for a shorter answer.", 502,
+                           code="reply_limit")
         self.pcm_bytes += len(pcm)
         self.pcm.put_nowait(pcm)
         if not self.sound.done():

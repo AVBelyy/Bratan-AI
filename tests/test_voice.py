@@ -614,13 +614,14 @@ def uploaded(status, body):
     return response
 
 
-@pytest.mark.parametrize(("response", "heard", "cost"), [
-    (uploaded(200, {"text": " Hi ", "usage": {"type": "duration", "seconds": 2}}), "Hi", 150),
-    (uploaded(200, {"text": None}), "returned an invalid result", 75),
-    (uploaded(401, {}), "could not transcribe", 0),
-    (requests.ConnectionError("offline"), "could not transcribe", 75)])
+@pytest.mark.parametrize(("response", "heard", "cost", "why"), [
+    (uploaded(200, {"text": " Hi ", "usage": {"type": "duration", "seconds": 2}}), "Hi", 150, []),
+    (uploaded(200, {"text": None}), "returned an invalid result", 75, ["bad_answer"]),
+    (uploaded(401, {}), "could not transcribe", 0, ["error status=401"]),
+    (requests.ConnectionError("offline"), "could not transcribe", 75,
+     ["connection error=ConnectionError"])])
 def test_an_upload_costs_what_openai_reports_and_nothing_when_refused(
-        tmp_path, response, heard, cost):
+        tmp_path, caplog, response, heard, cost, why):
     store = Store(tmp_path)
     price(store)
     with patch("bratan_ai.speech.post_openai", side_effect=[response]):
@@ -631,3 +632,6 @@ def test_an_upload_costs_what_openai_reports_and_nothing_when_refused(
             with pytest.raises(AppError, match=heard):
                 asyncio.run(upload)
     assert store.usage()["daily"] == cost and store.usage()["unsettled"] == 0
+    assert [record.getMessage() for record in caplog.records] == [
+        "provider event=failed provider=openai component=stt model=gpt-transcribe reason=" + reason
+        for reason in why]
