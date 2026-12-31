@@ -95,11 +95,11 @@ Speaker calls without an `answered` or `stopped` turn point to false wakes.
 
 Other useful events: `speech_started` and `speech_resumed`, with the sound's level (`rms`) and
 the background (`floor`); `agent_round` and `agent_tool`, each model round and tool with its time;
-`selection`, what [Jev](guide.md#prompt-selection) picked; `agent_change`, the time that devices
-took, and how many `failed` or were `late`; `agent_rerouted`, a round that went over HTTP because
-OpenAI's WebSocket did not answer; `stt_hedge`, `stt_deadline`, `stt_fallback`, `tts_silent`,
-`tts_fallback` and `tts_failed_midstream`; `second_…`, the speech of a sentence added after a
-change; `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
+`agent_selection`, what [Jev](guide.md#prompt-selection) picked; `agent_change`, the time that
+devices took, and how many `failed` or were `late`; `agent_rerouted`, a round that went over HTTP
+because OpenAI's WebSocket did not answer; `stt_hedge`, `stt_deadline`, `stt_fallback`,
+`tts_silent`, `tts_fallback` and `tts_failed_midstream`; `second_…`, the speech of a sentence added
+after a change; `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
 
 A provider that fails, in a call or not, leaves a line `provider event=failed provider=<name>`
 with the `reason`: `no_money`, `timeout`, `connection`, `bad_answer` or `error`.
