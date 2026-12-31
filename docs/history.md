@@ -13,7 +13,7 @@ an analysis and optional transforms. Every period includes its start and exclude
 
 | Period | Meaning |
 | --- | --- |
-| `all_available` | Everything the recorder kept; single values only |
+| `all_available` | Everything the recorder kept, but no series of statistics |
 | `interval` | A time-zone-aware start, and an end that defaults to now |
 | `rolling` | The last so many hours |
 | `calendar` | This or an earlier hour, day, week, month or year, in Home Assistant's time zone or another one. A current period ends now. Weeks start on Monday, and days and months follow daylight saving time. |
@@ -23,6 +23,7 @@ an analysis and optional transforms. Every period includes its start and exclude
 | `aggregate` | Metrics over the period: `min`, `max`, `mean`, `time_mean`, `change`, `last` |
 | `series` | The same metrics per `5minute`, `hour`, `day`, `week` or `month` |
 | `duration` | How many seconds a condition held, such as "on" or "above 25" |
+| `occurrences` | When a condition held, or each state, from the latest: start, end and duration |
 | `transitions` | How many times the state changed, optionally from and to given states |
 
 - `min` and `max` come from every recorded value, not from sampled graph points.
@@ -31,12 +32,12 @@ an analysis and optional transforms. Every period includes its start and exclude
 - `change` comes from the recorder's running sums, which handle meter resets. It is not the sum
   of the readings.
 - `last` is the last numeric state before each period ends, or null when it is unknown or the
-  recorded states don't reach that point. It needs a bounded period. For a counter that resets
-  daily, use it rather than `max`: a late reset can leave the previous day's value in the maximum.
+  recorded states don't reach that point. For a counter that resets daily, use it rather than
+  `max`: a late reset can leave the previous day's value in the maximum.
 
-A `duration` condition uses the entity's current unit. Unknown, unavailable and non-numeric
-states never count as zero or as time in the condition. If the statistics have no minimum or
-maximum, a bounded request can use recorded states instead, and the result says so.
+A condition uses the entity's current unit. Unknown, unavailable and non-numeric states never
+count as zero or as time in the condition, and don't end an occurrence that goes on after them.
+If the statistics have no minimum or maximum, a bounded request can use recorded states instead.
 
 Transforms run in order after the calculation: `subtract` (one column from another),
 `compare` (two targets, with matching buckets and units), `difference` (between neighboring
@@ -79,8 +80,7 @@ Bratan sets these limits; the model can't raise them.
 
 - At most 4 targets, 8 transforms, 8,192 records per calculation and an estimated 16,384 source
   records per turn.
-- Recorded states are read with `recorder.get_history` without truncation. There is no fallback
-  to unbounded history requests.
+- Recorded states are read with `recorder.get_history` without truncation.
 - One history read runs at a time, with a 10-second deadline. After a read fails or times out,
   reads pause for 30 seconds, because Home Assistant may still be running the query.
 - Calculations run in a separate worker process, each with 2 seconds of time and CPU, 256 MiB of

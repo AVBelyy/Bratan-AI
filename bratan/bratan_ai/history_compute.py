@@ -13,6 +13,7 @@ MAX_BYTES = 2_000_000
 CPU_SECONDS = 2  # Each calculation's CPU budget in the worker, matching the app's time budget.
 FRAME = 4  # Requests and results are framed by their length as 4 big-endian bytes.
 METRICS = {"min", "max", "mean", "time_mean", "change", "last"}
+MISSING = {"unknown", "unavailable", "", None}  # Empty while an entity does not exist.
 RESERVED = {"target", "name", "unit", "start", "end", "recorded_intervals"}
 
 
@@ -80,6 +81,37 @@ def matches(state, predicate):
     }[op]()
 
 
+def occurrences(spans, joined):
+    """The times when something held for one target, from its states in their order: (first, last,
+    state, held), where held is None for a missing state. With `joined`, what held before and after
+    that is one occurrence: devices are missing for a moment whenever the home restarts."""
+    found, current, until = [], None, None
+    for begin, end, state, held in spans:
+        if held is None:
+            continue
+        gap = round(begin - until) if until is not None else None
+        if held and current and joined:
+            current["duration_seconds"] += end - begin
+            current["end"] = end
+            if gap:
+                current["unknown_seconds"] = current.get("unknown_seconds", 0) + gap
+            if state != current.get("state"):
+                current.pop("state", None)
+        elif held:
+            current = {"state": state, "start": begin, "end": end, "duration_seconds": end - begin}
+            if gap != 0:
+                current["may_have_begun_earlier"] = True
+            found.append(current)
+        else:
+            if current and gap:
+                current["may_have_ended_later"] = True
+            current = None
+        until = end
+    if current:
+        current["continues" if until == spans[-1][1] else "may_have_ended_later"] = True
+    return found
+
+
 def transform(rows, operations):
     rows = [dict(row) for row in rows]
     for operation in operations:
@@ -106,7 +138,7 @@ def transform(rows, operations):
         elif op in {"sort", "top_k"}:
             if (
                 column not in {"start", "end", "name", "target"}
-                and len({r["unit"] for r in rows}) > 1
+                and len({r.get("unit") for r in rows}) > 1
             ):
                 raise AnalysisError("unsupported", "Numeric ranking requires comparable units.")
             present = [row for row in rows if row.get(column) is not None]
@@ -119,7 +151,8 @@ def transform(rows, operations):
             )
             rows = present[: operation["k"]] if op == "top_k" else present + absent
         elif op == "filter":
-            if type(operation["value"]) in (int, float) and len({r["unit"] for r in rows}) > 1:
+            if (type(operation["value"]) in (int, float)
+                    and len({r.get("unit") for r in rows}) > 1):
                 raise AnalysisError("unsupported", "A numeric filter requires comparable units.")
             predicate = {"op": operation["op_compare"], "value": operation["value"]}
             rows = [
@@ -196,12 +229,16 @@ def compute(payload):
     request, period = payload["request"], payload["period"]
     analysis, kind = request["analysis"], payload["kind"]
     metrics = analysis.get("metrics", [])
+    predicate = analysis.get("predicate")
     first = timestamp(period["start"]) if period["start"] else None
+    if first is None and kind == "segments":
+        first = min(record["start"] for record in records)
     last, timezone = timestamp(period["end"]), period["timezone"]
     tz = ZoneInfo(timezone)
 
-    def iso(ts):
-        return datetime.fromtimestamp(ts, tz).isoformat() if ts is not None else None
+    def iso(ts, precision="auto"):
+        if ts is not None:
+            return datetime.fromtimestamp(ts, tz).isoformat(timespec=precision)
 
     if kind == "base":
         base = records
@@ -228,7 +265,8 @@ def compute(payload):
     else:
         series = analysis["type"] == "series"
         cells, intervals, approximate = {}, defaultdict(list), False
-        for target in targets:
+        listed, spans = analysis["type"] == "occurrences", defaultdict(list)
+        for target in () if listed else targets:
             # Fill missing buckets explicitly so rolling operations never bridge missing data.
             cursor = first
             while cursor < last:
@@ -288,7 +326,7 @@ def compute(payload):
                 approximate = True
             state = record.get("state")
             known = (
-                state not in {"unknown", "unavailable", None}
+                state not in MISSING
                 if kind == "segments"
                 else any(record.get(key) is not None for key in metrics)
             )
@@ -302,12 +340,17 @@ def compute(payload):
                     pass
                 if (
                     analysis["type"] in {"aggregate", "series"}
-                    or analysis["type"] == "duration"
-                    and type(analysis["predicate"]["value"]) in (int, float)
+                    or predicate
+                    and type(predicate["value"]) in (int, float)
                 ):
                     known = value is not None
             if known:
                 intervals[target["handle"]].append((begin, end))
+            if listed:
+                held = predicate is None or (
+                    matches(state, predicate) if known or predicate["value"] in MISSING else None)
+                spans[target["handle"]].append((begin, end, state, held))
+                continue
             cursor = begin
             while cursor < end:
                 bucket_start, bucket_end = (
@@ -318,7 +361,7 @@ def compute(payload):
                 if known:
                     cell["recorded_intervals"] += 1
                     if analysis["type"] == "duration":
-                        matched = matches(state, analysis["predicate"])
+                        matched = matches(state, predicate)
                         if matched:
                             cell["duration_seconds"] += stop - cursor
                     elif analysis["type"] == "transitions":
@@ -355,7 +398,16 @@ def compute(payload):
                             cell["_change"].append(number(record["change"]))
                 cursor = stop
             previous[target["handle"]] = (state, end) if known and kind == "segments" else None
-        base = []
+        base = [
+            {"target": target["handle"], "name": target["name"], **found,
+             "start": iso(found["start"], "seconds"), "end": iso(found["end"], "seconds"),
+             "duration_seconds": round(found["duration_seconds"], 1)}
+            for found, target in sorted(
+                ((found, target) for target in targets for found in occurrences(
+                    spans[target["handle"]], joined=predicate is not None
+                )[-(analysis.get("latest") or 0):]),
+                key=lambda item: -item[0]["start"])
+        ]
         coverage_details = []
         for target in targets:
             covered, until = 0.0, first

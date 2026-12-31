@@ -29,6 +29,7 @@ TURN_SOURCE_ROWS = 16_384
 MAX_OUTPUT_BYTES = 10_000
 MAX_OUTPUT_ROWS = 40
 CACHE_BYTES = 48_000_000
+EVER = datetime.fromtimestamp(0, UTC).isoformat()  # Before anything that is recorded.
 
 
 INTEGER = {"type": "integer"}
@@ -61,6 +62,10 @@ ANALYSES = [
         }
     ),
     object_schema({"type": enum("duration"), "predicate": PREDICATE}),
+    object_schema({
+        "type": enum("occurrences"), "predicate": {"anyOf": [{"type": "null"}, PREDICATE]},
+        "latest": {"type": ["integer", "null"], "minimum": 1, "maximum": 100,
+                   "description": "How many of each target, 1 for the last time; null for all."}}),
     object_schema(
         {"type": enum("transitions"), "from_state": NULL_STRING, "to_state": NULL_STRING}
     ),
@@ -105,7 +110,7 @@ HISTORY_TOOLS = (
         function(
             "analyze_history",
             "Analyze discovered entities' history with aggregate, series, "
-            "duration or transitions. "
+            "duration, occurrences or transitions. "
             "Targets accept returned entity_ handles or exact discovered "
             "entity_id values; prefer handles. "
             "Choose an explicit period; calendar periods use HA's timezone "
@@ -118,7 +123,9 @@ HISTORY_TOOLS = (
             "meter consumption from recorded sums. duration returns seconds "
             "matching a predicate (supply the "
             "display unit for numeric thresholds); transitions counts actual "
-            "from/to changes, not an initial state. "
+            "from/to changes, not an initial state; occurrences lists when a predicate "
+            "held, or with null each state, with start, end and duration_seconds, the "
+            "latest first. "
             "Transforms run after the base analysis: subtract, compare "
             "targets, difference, rolling_mean (window "
             "in consecutive buckets), filter, sort, top_k. Nulls stay "
@@ -199,7 +206,7 @@ def validate_object(value, choices):
         )
     for key, description in definition["properties"].items():
         item = value[key]
-        types = description.get("type")
+        types = description.get("type") or [one["type"] for one in description["anyOf"]]
         types = types if isinstance(types, list) else [types]
         valid = (
             (item is None and "null" in types)
@@ -253,11 +260,9 @@ def validate_request(request: dict, arguments: dict) -> None:
         raise AnalysisError(
             "unsupported", "Analyze raw-state metrics separately from compiled mean/change."
         )
-    if analysis["type"] == "duration":
-        validate_object(analysis["predicate"], [PREDICATE])
-        if isinstance(analysis["predicate"]["value"], str) and analysis["predicate"][
-            "op"
-        ] not in {"eq", "ne"}:
+    if predicate := analysis.get("predicate"):
+        validate_object(predicate, [PREDICATE])
+        if isinstance(predicate["value"], str) and predicate["op"] not in {"eq", "ne"}:
             raise AnalysisError("unsupported", "State strings support eq and ne only.")
     if not isinstance(request["transforms"], list) or len(request["transforms"]) > 8:
         raise AnalysisError("unsupported", "Use at most eight history transformations.")
@@ -350,7 +355,7 @@ def resolve_period(period, home_timezone, now=None):
 
 
 def source_kind(period, analysis):
-    if analysis["type"] in {"duration", "transitions"} or set(analysis.get("metrics", [])) & {
+    if "metrics" not in analysis or set(analysis["metrics"]) & {
         "time_mean",
         "last",
     }:
@@ -596,11 +601,11 @@ class HistoryAnalysis:
         kind = "segments" if raw else source_kind(period, analysis)
         metrics = analysis.get("metrics", [])
         resolution = "5minute" if analysis.get("bucket") == "5minute" else "hour"
-        if kind != "summary" and first is None:
+        if kind == "statistics" and first is None:
             raise AnalysisError(
                 "needs_narrowing",
-                "All-available is supported for scalar statistics only. "
-                "Give an explicit period for a series, duration or transition count.",
+                "All-available is not supported for a series of statistics. "
+                "Give an explicit period.",
             )
         step = 300 if resolution == "5minute" else 3600
         edges = []
@@ -646,9 +651,8 @@ class HistoryAnalysis:
             )
         async with gate.lock, asyncio.timeout(10):
             if raw:
-                records = self.segments(
-                    await self.home.analysis_segments(entities, period["start"], period["end"])
-                )
+                records = self.segments(await self.home.analysis_segments(
+                    entities, period["start"] or EVER, period["end"]))
             else:
                 read_start, read_end = period["start"], period["end"]
                 if kind == "statistics":
@@ -981,7 +985,7 @@ class HistoryAnalysis:
                 "interval means; time_mean integrates available raw numeric state durations",
                 "occurrence_times": "interval only"
                 if source["kind"] != "segments"
-                else "recorded transitions",
+                else "exact: occurrences lists them",
             }
             if source["kind"] == "summary":
                 meta["limitations"].append(
@@ -1041,8 +1045,9 @@ class HistoryAnalysis:
 
     @staticmethod
     def check_predicate(analysis, targets):
-        if analysis["type"] == "duration" and type(analysis["predicate"]["value"]) in (int, float):
-            if any(analysis["predicate"]["unit"] != target["unit"] for target in targets):
+        predicate = analysis.get("predicate")
+        if predicate and type(predicate["value"]) in (int, float):
+            if any(predicate["unit"] != target["unit"] for target in targets):
                 raise AnalysisError(
                     "unsupported", "Numeric predicates must specify each target's display unit."
                 )

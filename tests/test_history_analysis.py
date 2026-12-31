@@ -1095,8 +1095,10 @@ def test_a_period_that_is_none_is_refused(period):
     ({"period": {"type": "interval", "start": "x" * 161, "end": None}}, "short strings"),
     ({"analysis": {"type": "aggregate", "metrics": []}}, "supported numeric metrics"),
     ({"analysis": {"type": "aggregate", "metrics": ["last", "mean"]}}, "separately"),
-    ({"analysis": {"type": "duration", "predicate": {"op": "lt", "value": "on", "unit": None}}},
-     "eq and ne only"),
+    *(({"analysis": {"predicate": {"op": "lt", "value": "on", "unit": None}, **analysis}},
+       "eq and ne only") for analysis in (
+           {"type": "duration"}, {"type": "occurrences", "latest": None})),
+    ({"analysis": {"type": "occurrences", "predicate": None, "latest": 0}}, "allowed range"),
     ({"transforms": ranking(1) * 5}, "at most eight")])
 def test_a_history_request_that_cannot_be_calculated_is_refused(changes, refusal):
     with pytest.raises(AnalysisError, match=refusal):
@@ -1194,6 +1196,71 @@ def test_a_calculation_uses_only_what_lies_in_the_period():
     assert changes["rows"][0]["count"] is None
 
 
+def is_(value, op="eq", unit=None):
+    return {"op": op, "value": value, "unit": unit}
+
+
+def listed(predicate, *states, transforms=(), targets=1, latest=None):
+    """When something held in the first two days: the hours of the recorded states go in, those of
+    the occurrences come out."""
+    def hour(moment):
+        return (datetime.fromisoformat(moment) - FIRST) / timedelta(hours=1)
+
+    result = compute(calculation(
+        "segments", {"type": "occurrences", "predicate": predicate, "latest": latest},
+        *((first, last, {"state": state}) for first, last, state in states),
+        transforms=transforms, targets=targets))
+    return [{**{key: value for key, value in row.items() if key not in ("target", "name")},
+             "start": hour(row["start"]), "end": hour(row["end"]),
+             "duration_seconds": row["duration_seconds"] / 3600} for row in result["rows"]]
+
+
+def held(first, last, state, **more):
+    return {"state": state, "start": first, "end": last, "duration_seconds": last - first} | more
+
+
+GONE = "unavailable"
+
+
+@pytest.mark.parametrize(("predicate", "states", "found"), [
+    (is_("on"), [(0, 1, "off"), (1, 2, "on"), (2, 3, "off"), (3, 5, "on"), (5, 48, "off")],
+     [held(3, 5, "on"), held(1, 2, "on")]),
+    # A device that was away for a while did the same before and after, as far as is known.
+    (is_("on"), [(0, 1, "off"), (1, 2, "on"), (2, 3, GONE), (3, 4, "on"), (4, 48, "off")],
+     [held(1, 4, "on", duration_seconds=2, unknown_seconds=3600)]),
+    (is_("on"), [(0, 1, "off"), (1, 2, "on"), (3, 4, "on"), (4, 5, ""), (5, 6, "on"),
+                 (6, 48, "off")], [held(1, 6, "on", duration_seconds=3, unknown_seconds=7200)]),
+    (is_("on"), [(0, 1, "on"), (1, 2, GONE), (2, 48, "off")],
+     [held(0, 1, "on", may_have_begun_earlier=True, may_have_ended_later=True)]),
+    (is_("on"), [(0, 1, "off"), (1, 2, GONE), (2, 3, "on"), (3, 48, GONE)],
+     [held(2, 3, "on", may_have_begun_earlier=True, may_have_ended_later=True)]),
+    (is_("on"), [(0, 1, "off"), (1, 48, "on")], [held(1, 48, "on", continues=True)]),
+    (is_("on"), [(0, 48, "off")], []),
+    # Several states can hold, and then none of them is named.
+    (is_("home", "ne"), [(0, 1, "home"), (1, 2, "work"), (2, 3, "gym"), (3, 48, "home")],
+     [{key: value for key, value in held(1, 3, "").items() if key != "state"}]),
+    (is_(25, "gt", "°C"), [(0, 1, "20"), (1, 2, "26"), (2, 3, "none"), (3, 4, "26"), (4, 48, "9")],
+     [held(1, 4, "26", duration_seconds=2, unknown_seconds=3600)]),
+    (is_(GONE), [(0, 1, "on"), (1, 2, GONE), (2, 48, "on")], [held(1, 2, GONE)]),
+    # Without a condition each state is one, a missing one too.
+    (None, [(0, 1, "off"), (1, 2, GONE), (2, 48, "off")],
+     [held(2, 48, "off", continues=True), held(1, 2, GONE),
+      held(0, 1, "off", may_have_begun_earlier=True)])])
+def test_occurrences_say_when_something_held(predicate, states, found):
+    assert listed(predicate, *states) == found
+
+
+def test_occurrences_are_filtered_and_ranked_like_other_rows():
+    states = [(0, 1, "off"), (1, 2, "on"), (2, 3, "off"), (3, 5, "on"), (5, 6, "off"), (6, 9, "on"),
+              (9, 48, "off")]
+    longest = {"op": "top_k", "by": "duration_seconds", "order": "descending", "k": 1}
+    short = {"op": "filter", "column": "duration_seconds", "op_compare": "lt", "value": 9000}
+    assert listed(is_("on"), *states, transforms=[longest]) == [held(6, 9, "on")]
+    assert listed(is_("on"), *states, transforms=[short]) == [held(3, 5, "on"), held(1, 2, "on")]
+    # A device without records, the second one here, has none.
+    assert listed(is_("on"), *states, latest=1, targets=2) == [held(6, 9, "on")]
+
+
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
 @pytest.mark.parametrize("hard", [resource.RLIM_INFINITY, 1])
 def test_the_worker_answers_each_calculation_within_its_limits(monkeypatch, platform, hard):
@@ -1270,6 +1337,37 @@ def test_history_that_cannot_answer_says_why(tmp_path, request_changes, home_cha
     result = asyncio.run(analyzed(tmp_path, home, **request_changes))
     assert result["status"] in ("needs_narrowing", "insufficient_data")
     assert refusal in result["reason"]
+
+
+def test_when_something_last_happened_needs_no_dates(tmp_path):
+    async def scenario():
+        home, journal, thread, handles = setup(tmp_path)
+        home.analysis_segments.return_value = {THERMOMETER: [
+            segment(minute, minute + 1, "30" if minute % 2 else "20") for minute in range(100)]}
+        engine = HistoryAnalysis(home, journal, "reader", thread)
+        warm = {"type": "occurrences", "predicate": is_(25, "gt", "°C"), "latest": None}
+        first = await engine.analyze(query(
+            next(iter(handles)), period={"type": "all_available"}, analysis=warm), handles)
+        (_, start, _), _ = home.analysis_segments.await_args
+        assert datetime.fromisoformat(start) == datetime(1970, 1, 1, tzinfo=UTC)
+        assert first["status"] == "ok" and first["row_count"] == 50 and first["next_offset"] == 40
+        assert first["rows"][0]["start"] == segment(99, 100)["start"]
+        assert first["effective_period"]["start"] == FIRST.isoformat()
+        covered, until = first["coverage"]["targets"][0], first["requested_period"]["end"]
+        assert covered["represented_seconds"] == 6000
+        assert covered["requested_seconds"] == pytest.approx(timestamp(until) - FIRST.timestamp())
+        earliest = {"op": "sort", "by": "start", "order": "ascending"}
+        turned = await engine.analyze(follow(first["result_ref"], transforms=[earliest]), handles)
+        assert turned["rows"][0]["start"] == segment(1, 2)["start"]
+        last = await engine.analyze(
+            follow(first["result_ref"], analysis={**warm, "latest": 1}), handles)
+        assert last["rows"] == first["rows"][:1] and last["next_offset"] is None
+        other_unit = await engine.analyze(follow(first["result_ref"], analysis={
+            **warm, "predicate": is_(77, "gt", "°F")}), handles)
+        assert "display unit" in other_unit["reason"]
+        assert home.analysis_segments.await_count == 1  # The rest came from what was read.
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize(("period", "highest"), [(minutes(10, 20), 21), (interval(1), 31)])
