@@ -13,7 +13,13 @@ import pytest
 from bratan_ai import model_socket
 from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.errors import AppError
-from bratan_ai.provider import ROUND_LOG, ModelResult, OpenAIProvider, RoundTiming
+from bratan_ai.provider import (
+    ROUND_LOG,
+    CacheOptionsRejected,
+    ModelResult,
+    OpenAIProvider,
+    RoundTiming,
+)
 from bratan_ai.store import SPENDING, SpendingTab, Store, charged_to
 from openai_prices import price
 from test_consent import Home
@@ -47,6 +53,7 @@ class OpenAI:
         self.connections, self.sockets, self.keys = [], [], []  # One entry for each connection.
         self.context = []  # All that the model is given for each answer over the connection.
         self.posted = []  # The requests over HTTP.
+        self.marks = True  # Whether the model knows cache marks.
         self.starts = asyncio.Event()
         self.starts.set()
         self.numbers = iter(range(1, 1000))
@@ -58,6 +65,8 @@ class OpenAI:
 
     def http(self, key, body):
         self.posted.append(body)
+        if not self.marks and "prompt_cache_options" in body:
+            raise CacheOptionsRejected
         yield from said("Hi over HTTP.")
 
     async def handle(self, socket):
@@ -74,6 +83,10 @@ class OpenAI:
                 await socket.send(json.dumps({**event, "stream_id": lane}))
 
             async with before:  # A lane answers its requests in order.
+                if not self.marks and "prompt_cache_options" in request:
+                    await tell({"type": "error", "status": 400, "error": {
+                        "code": "invalid_parameter", "param": "prompt_cache_options"}})
+                    return
                 if request.get("generate") is False:
                     await self.starts.wait()
                 previous = request.get("previous_response_id")
@@ -174,6 +187,10 @@ async def until(condition):
             await asyncio.sleep(0.002)
 
 
+async def connected(provider):
+    await until(lambda: provider.socket.outbox is not None)
+
+
 async def ready(provider):
     """The connection holds the latest request's start."""
     await until(lambda: provider.socket.root is not None)
@@ -225,8 +242,8 @@ def test_speech_opens_the_connection_with_the_start_of_the_latest_request(
     async def scenario():
         async with model(tmp_path, monkeypatch) as (provider, openai):
             provider.warm()  # No request is known yet: only the connection opens.
-            await until(lambda: provider.socket.outbox is not None)
-            await ask(provider)
+            await connected(provider)
+            assert (await ask(provider)).words == ["Hi."]
             await ready(provider)
             assert len(openai.connections) == len(openai.given()) == 1
             # It closes after some quiet minutes,
@@ -238,7 +255,7 @@ def test_speech_opens_the_connection_with_the_start_of_the_latest_request(
             await ready(provider)
             assert openai.given(0) == openai.given(1) and not openai.asked()
             assert (await ask(provider)).words == ["Hi."]
-            assert len(openai.posted) == 1 and len(openai.connections) == 2
+            assert not openai.posted and len(openai.connections) == 2
 
     monkeypatch.setattr(model_socket, "CHECK_SECONDS", 0.01)
     with caplog.at_level(logging.INFO, "uvicorn.error"):
@@ -247,23 +264,31 @@ def test_speech_opens_the_connection_with_the_start_of_the_latest_request(
     assert caplog.text.count("socket_closed") == 1 and "socket_failed" not in caplog.text
 
 
-def test_a_changed_start_goes_over_http_once(tmp_path, monkeypatch):
+def test_a_request_with_another_start_goes_whole_once(tmp_path, monkeypatch):
     async def scenario():
         async with model(tmp_path, monkeypatch) as (provider, openai):
-            changes = [dict(), dict(catalog="another catalog"),
-                       dict(definitions=[*TOOLS, {**TOOLS[0], "name": "control_home"}]),
-                       dict(definitions=[*TOOLS, {**TOOLS[0], "name": "control_home"}])]
+            provider.warm()
+            await connected(provider)
+            more = [*TOOLS, {**TOOLS[0], "name": "control_home"}]
+            changes = [dict(), dict(catalog="another catalog"), dict(definitions=more),
+                       dict(definitions=more)]
             for number, change in enumerate(changes, 1):
                 if number == len(changes):
                     provider.store.save_settings(model="gpt-example")
-                assert (await ask(provider, **change)).words == ["Hi over HTTP."]
+                assert (await ask(provider, **change)).words == ["Hi."]
                 await ready(provider)
                 assert (await ask(provider, **change)).words == ["Hi."]
-                assert len(openai.posted) == len(openai.given()) == number
-            assert [len(given["input"]) for given in openai.context] == [4] * 4
+                # OpenAI got it whole, then its start, and what follows that with the next one.
+                whole, start, rest = openai.connections[0][-3:]
+                assert "previous_response_id" not in whole and rest["previous_response_id"]
+                assert start["generate"] is False
+                assert whole["input"] == [*start["input"], *rest["input"]]
+                assert len(openai.given()) == number
+                # Either way the model is given the same.
+                assert openai.context[-1]["input"] == openai.context[-2]["input"]
             assert openai.context[-1]["model"] == "gpt-example"
-            assert openai.context[1]["input"][1]["content"][0]["text"] == "another catalog"
-            assert len(openai.connections) == 1
+            assert openai.context[2]["input"][1]["content"][0]["text"] == "another catalog"
+            assert len(openai.connections) == 1 and not openai.posted
 
     asyncio.run(scenario())
 
@@ -298,38 +323,54 @@ def test_a_start_that_changes_again_on_its_way_is_not_mistaken_for_the_next(
 def test_the_app_may_reuse_and_change_what_it_sent(tmp_path, monkeypatch):
     async def scenario():
         async with model(tmp_path, monkeypatch) as (provider, openai):
+            provider.warm()
+            await connected(provider)
             context, definitions = items(), [dict(TOOLS[0])]
 
-            async def ask_with_them():
-                return [event async for event in provider.stream(context, definitions=definitions)
-                        if isinstance(event, str)]
+            async def given():
+                async for _ in provider.stream(context, definitions=definitions):
+                    pass
+                await ready(provider)
+                [*_, asked] = openai.context
+                assert "previous_response_id" not in asked  # It had another start.
+                return asked["input"][1]["content"][0]["text"], asked["tools"][0]["name"]
 
-            assert await ask_with_them() == ["Hi over HTTP."]
-            await ready(provider)
+            assert await given() == ("example catalog", "read_home")
             context[0]["content"][0]["text"] = "a changed catalog"
-            assert await ask_with_them() == ["Hi over HTTP."]
-            await ready(provider)
+            assert await given() == ("a changed catalog", "read_home")
             definitions[0]["name"] = "another_tool"
-            assert await ask_with_them() == ["Hi over HTTP."]
+            assert await given() == ("a changed catalog", "another_tool")
 
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("kind", ["no breakpoint", "image", "cache renewal"])
+def test_a_request_without_a_start_goes_whole_and_gives_none(tmp_path, monkeypatch):
+    async def scenario():
+        async with model(tmp_path, monkeypatch) as (provider, openai):
+            await ask(provider)
+            await ready(provider)
+            words = [event async for event in provider.stream(items()[-1:], definitions=[])
+                     if isinstance(event, str)]
+            assert words == ["Hi."] and len(openai.given()) == 1
+            [asked] = openai.asked()
+            assert asked["input"][1:] == items()[-1:] and "previous_response_id" not in asked
+            assert (await ask(provider)).words == ["Hi."]  # The one that it holds still counts.
+            assert openai.asked()[-1]["previous_response_id"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind", ["image", "cache renewal"])
 def test_other_requests_go_over_http(tmp_path, monkeypatch, kind):
     async def scenario():
         async with model(tmp_path, monkeypatch) as (provider, openai):
             await ask(provider)
             await ready(provider)
-            context = items()
-            if kind == "image":
-                context[-1]["content"] = [{"type": "input_image", "image_url": "data:example"}]
-            elif kind == "no breakpoint":
-                context = context[-1:]
             if kind == "cache renewal":
                 await provider.renew_cache(openai.posted[0])
             else:
-                async for _ in provider.stream(context, definitions=TOOLS):
+                async for _ in provider.stream([*items(), {"role": "user", "content": [
+                        {"type": "input_image", "image_url": "data:example"}]}], definitions=TOOLS):
                     pass
             assert len(openai.posted) == 2 and not openai.asked()
             assert (await ask(provider)).words == ["Hi."]
@@ -498,8 +539,10 @@ def test_requests_at_once_have_their_own_answers(tmp_path, monkeypatch):
             asking = [asyncio.create_task(ask(provider, f"Room {number}"))
                       for number in range(8)]
             await until(lambda: len(openai.context) == len(asking))
-            # One more than the connection has lanes does not wait for one.
-            assert (await ask(provider, "The cellar")).words == ["Hi over HTTP."]
+            # One more than the connection has lanes does not wait for one, but gives its start.
+            cellar = await ask(provider, "The cellar", catalog="another catalog")
+            assert cellar.words == ["Hi over HTTP."]
+            await ready(provider)
             gate.set()
             answers = await asyncio.gather(*asking)
             assert [answer.words for answer in answers] == [
@@ -589,7 +632,7 @@ def test_a_request_does_not_wait_for_a_connection_that_closes(tmp_path, monkeypa
             await ready(provider)
             openai.sockets[0].transport.pause_reading()  # The server does not answer the close.
             monkeypatch.setattr(model_socket, "QUIET_SECONDS", 0)
-            await until(lambda: provider.socket.root is None)
+            await until(lambda: not provider.socket.until)
             assert not provider.socket.task.done()
             async with asyncio.timeout(0.5):
                 assert (await ask(provider)).words == ["Hi over HTTP."]
@@ -667,6 +710,59 @@ def test_a_start_that_openai_refuses_ends_the_connection(tmp_path, monkeypatch, 
     with caplog.at_level(logging.INFO, "uvicorn.error"):
         asyncio.run(scenario())
     assert "code=model_not_found" in caplog.text
+
+
+def test_a_refused_start_does_not_break_the_answer_under_way(tmp_path, monkeypatch, caplog):
+    async def scenario():
+        async with model(tmp_path, monkeypatch) as (provider, openai):
+            refused = asyncio.Event()
+
+            async def answer(request, socket):
+                yield {"type": "response.output_text.delta", "delta": "It is "}
+                await socket.send(json.dumps({
+                    "type": "error", "stream_id": model_socket.START,
+                    "error": {"code": "server_error", "message": "Private text."}}))
+                await refused.wait()
+                for event in said("warm."):
+                    yield event
+
+            openai.answer = answer
+            openai.starts.clear()
+            provider.warm()
+            await connected(provider)
+            asking = asyncio.create_task(ask(provider))
+            await until(lambda: not provider.socket.until)
+            assert (await ask(provider)).words == ["Hi over HTTP."]  # The next one does not try.
+            refused.set()
+            assert (await asking).words == ["It is ", "warm."]
+            await until(provider.socket.task.done)
+            assert len(openai.given()) == 1  # Nor did it give its start to be kept for a moment.
+
+    with caplog.at_level(logging.INFO, "uvicorn.error"):
+        asyncio.run(scenario())
+    assert "event=start_refused code=server_error" in caplog.text
+    assert "Private text" not in caplog.text and "socket_failed" not in caplog.text
+
+
+def test_a_model_that_knows_no_cache_marks_gets_its_requests_whole(tmp_path, monkeypatch):
+    async def scenario():
+        async with model(tmp_path, monkeypatch) as (provider, openai):
+            openai.marks = False
+            provider.warm()
+            await connected(provider)
+            assert (await ask(provider)).words == ["Hi over HTTP."]
+            assert ["prompt_cache_options" in body for body in openai.posted] == [True, False]
+            await until(provider.socket.task.done)
+            provider.socket.retry_at = 0.0
+            provider.warm()
+            await connected(provider)
+            for _ in range(2):
+                assert (await ask(provider)).words == ["Hi."]
+            # It refused the start of the first request, so the next connection did not give it.
+            assert len(openai.given(0)) == 1 and not openai.given(1)
+            assert len(openai.asked(1)) == len(openai.posted) == 2
+
+    asyncio.run(scenario())
 
 
 def test_a_new_api_key_is_not_used_on_the_old_ones_connection(tmp_path, monkeypatch):

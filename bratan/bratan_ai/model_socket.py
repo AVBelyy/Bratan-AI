@@ -1,12 +1,14 @@
 """A standing WebSocket to OpenAI's Responses API for the agent's requests.
 
-Nearly all of a request is its stable start: the tools, instructions, home catalog and memories.
-The connection gives OpenAI that start once, without asking for an answer, and each request then
-continues it in a lane of its own with only what follows: 8 KB instead of 100, at the same price.
-OpenAI holds the start in the connection's memory, until the connection closes.
+Nearly all of a request is its start: the tools, instructions, home catalog and memories. The first
+request with a start goes whole, and the connection then gives OpenAI that start, without asking
+for an answer. The next ones continue it, each in a lane of its own, with only what follows: 8 KB
+instead of 100, at the same price. OpenAI holds the start in the connection's memory, until the
+connection closes.
 
-The connection opens when someone begins to speak and closes after some quiet minutes. No request
-waits for it: one that it cannot take, or that gets no answer there, goes over HTTP.
+The connection opens when someone begins to speak, or with a request, and closes after some quiet
+minutes. No request waits for it: one that it cannot take, or that gets no answer there, goes over
+HTTP.
 """
 
 import asyncio
@@ -33,7 +35,7 @@ QUIET_SECONDS = 10 * 60
 LIFE_SECONDS = 55 * 60  # OpenAI ends a connection after an hour.
 CHECK_SECONDS = 30
 RETRY_SECONDS = 60
-# OpenAI accepts a request in about 0.1 s. One that it has not by then goes over HTTP.
+# OpenAI accepts a request in about 0.3 s. One that it has not by then goes over HTTP.
 ACCEPT_SECONDS = 1.5
 EVENT_SECONDS = 18  # As long as a response over HTTP may pause.
 
@@ -105,27 +107,27 @@ class ModelSocket:
             self.task = asyncio.create_task(self.run(key), context=Context())
 
     def request(self, key: str, body: dict, heard) -> Lane | None:
-        """The events of a request that continues the start OpenAI holds; `heard` gets them too,
-        to the end. None: it goes over HTTP, and the connection gets its start for the next one."""
-        count = cached_items(body)
-        if not count:
-            return None
+        """The events of a request, which `heard` gets too, to the end. It continues its start if
+        OpenAI holds that, else it goes whole. None: it goes over HTTP, for no connection is open
+        or none of its lanes is free."""
         self.open(key)
         message = {"type": "response.create",
                    **{name: value for name, value in body.items() if name != "stream"}}
+        count, lane = cached_items(body), None
         start = {**message, "stream_id": START, "generate": False, "input": body["input"][:count]}
-        if self.start is None or any(self.start[part] != start[part]
-                                     for part in ("model", "tools", "input")):
+        new = count and (self.start is None or any(self.start[part] != start[part]
+                                                   for part in ("model", "tools", "input")))
+        if new:
             self.start, self.root = deepcopy(start), None
-            if self.outbox is not None:
-                self.give_start()
         name = next((name for name in LANES if name not in self.lanes), None)
-        if self.root is None or name is None or monotonic() >= self.until:
-            return None
-        lane = self.lanes[name] = Lane(self, heard)
-        self.outbox.put_nowait(json.dumps({
-            **message, "stream_id": name, "previous_response_id": self.root,
-            "input": body["input"][count:]}))
+        ready = self.outbox is not None and monotonic() < self.until
+        if ready and name is not None:
+            if count and self.root is not None:
+                message |= {"previous_response_id": self.root, "input": body["input"][count:]}
+            lane = self.lanes[name] = Lane(self, heard)
+            self.outbox.put_nowait(json.dumps({**message, "stream_id": name}))
+        if new and ready:
+            self.give_start()  # For the next one. This one goes first and does not wait for it.
         return lane
 
     def give_start(self) -> None:
@@ -155,7 +157,7 @@ class ModelSocket:
                         async with asyncio.timeout(CHECK_SECONDS):
                             raw = await socket.recv()
                         self.take(json.loads(raw))
-                self.root = None  # It takes no request while it closes.
+                self.until = 0.0  # It takes no request while it closes.
             LOGGER.info("model event=socket_closed seconds=%d", monotonic() - started)
         except Exception as error:  # noqa: BLE001 - whatever ended it, requests go over HTTP
             self.retire()
@@ -185,8 +187,13 @@ class ModelSocket:
             if not self.giving:  # Else a later start is under way in its place.
                 self.root = event["response"]["id"]
                 LOGGER.info("model event=socket_ready")
-        elif kind in ENDS:
-            # OpenAI refused the start, or it speaks of the connection itself, such as its age.
+        elif name == START and kind in ENDS:
+            # The answers under way do not need it. Nor does the next connection get it again: a
+            # model that knows no cache marks refuses each start that has them.
+            LOGGER.warning("model event=start_refused code=%s", failure(event))
+            self.start = None
+            self.retire()
+        elif kind in ENDS:  # OpenAI speaks of the connection itself, such as its age.
             raise ConnectionError(failure(event))
 
     async def close(self) -> None:

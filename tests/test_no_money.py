@@ -135,5 +135,6 @@ def test_whoever_has_no_money_is_found_by_one_search_of_the_log(
     with (patch("bratan_ai.speech.connect", connect), patch("bratan_ai.streaming.connect", connect),
           patch("bratan_ai.speech_providers.connect", connect)):
         asyncio.run(scenario())
-    assert [record.getMessage() for record in caplog.records if "failed" in record.getMessage()
+    assert [record.getMessage() for record in caplog.records
+            if "event=failed" in record.getMessage()
             ] == [f"provider event=failed provider={provider} reason=no_money {said}"]
