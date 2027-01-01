@@ -178,9 +178,12 @@ async def stream_reply(store, key: str, reply: str, emit, voice: str = SPEECH_VO
 
 
 # Sentence punctuation, with any closing quotes or brackets, followed by whitespace; or a line
-# break. Decimals such as 25.6 stay whole.
-SENTENCE_END = re.compile(r"[.!?…][\"'»”)\]]*\s+|\n+")
-SENTENCE_ENDED = re.compile(r"(?:[.!?…][\"'»”)\]]*|\n)\s*\Z")  # Text that stops where one does.
+# break. Decimals such as 25.6 stay whole. Scripts that put no space between sentences have
+# punctuation of their own.
+CLOSING = r"[\"'»”)\]」』]*"
+SENTENCE_END = re.compile(rf"[.!?…؟۔।]{CLOSING}\s+|[。！？]{CLOSING}\s*|\n+")
+SENTENCE_ENDED = re.compile(  # Text that stops where one does.
+    rf"(?:[.!?…؟۔।。！？]{CLOSING}|\n)\s*\Z")
 
 
 def sentences(text: str):
@@ -202,7 +205,7 @@ MARKDOWN_LINK = re.compile(LINK_LABEL + LINK_DESTINATION)
 CITATION_LINK = r"\[[^\[\]\n]+\]" + LINK_DESTINATION
 # A bare URL keeps a balanced parenthesized part, and a comma or semicolon only when more of the
 # URL follows it: a closing bracket or a list separator after a URL belongs to the text.
-URL_PART = r"(?:[^\s<>()\[\];,]|[;,](?=[^\s)\]])|\([^\s<>()]*\))"
+URL_PART = r"(?:[^\s<>()\[\];,。！？，、]|[;,](?=[^\s)\]])|\([^\s<>()]*\))"
 BARE_LINK = rf"<https?://[^\s<>]+>|https?://{URL_PART}++"
 CITATION = rf"(?:{CITATION_LINK}|{BARE_LINK})"
 # The lookbehind keeps a Markdown link's destination from passing for a citation.
@@ -213,7 +216,7 @@ LINK_CITATIONS = re.compile(
 BARE_URL = re.compile(BARE_LINK, re.I)
 UNFINISHED_LINK = re.compile(r"\[[^\[\]\n]+\]\(https?://[^\n]*\Z", re.I)
 BRACKETS = re.compile(r"[ \t\u00a0]*(?:\([^()\[\]\n]*\)|\[[^()\[\]\n]*\])")
-SPEECH_BOUNDARY = re.compile(r"[\[\]()]|\s+")
+SPEECH_BOUNDARY = re.compile(r"[\[\]()]|[。！？]|\s+")
 SPOKEN = re.compile(r"[^\W_]")  # A letter or a digit, in any script.
 
 
@@ -243,7 +246,7 @@ class SpeechText:
                 closers.append("]" if value == "[" else ")")
             elif closers and value == closers[-1]:
                 closers.pop()
-            elif not closers and value.isspace():
+            elif not closers and value not in {"]", ")"}:
                 cut = match.end()
         ready, self.buffer = self.buffer[:cut], self.buffer[cut:]
         return speech_text(ready)

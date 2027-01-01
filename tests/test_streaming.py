@@ -22,6 +22,7 @@ from bratan_ai.speech import (
     SPEECH_INSTRUCTIONS,
     Notice,
     SpeechStream,
+    SpeechText,
     stream_reply,
 )
 from bratan_ai.store import DEFAULT_MODELS, Store
@@ -85,13 +86,17 @@ def test_resampler_keeps_length_and_continuity_across_chunks():
     (["Да. ", "На кухне выключил свет, а в спальне включил ночник."],
      ["Да. На кухне выключил свет, а в спальне включил ночник."]),
     (["Список:\n- первое\n- второе"], ["Список:\n- первое", "- второе"]),
+    (["リビングの照明を消", "しました。寝室はまだ", "ついています。"],
+     ["リビングの照明を消しました。", "寝室はまだついています。"]),
+    (["बैठक की बत्ती बंद है। ", "रसोई की चालू है।"], ["बैठक की बत्ती बंद है।", "रसोई की चालू है।"]),
 ])
 def test_sentence_chunker_keeps_decimals_and_joins_short_sentences(deltas, segments):
-    chunker = SentenceChunker(first=12, minimum=48)
-    produced = []
+    written, chunker, produced = SpeechText(), SentenceChunker(first=12, minimum=48), []
     for delta in deltas:
-        produced.extend(chunker.feed(delta))
-    assert produced + chunker.flush() == segments
+        produced.extend(chunker.feed(written.feed(delta)))
+    # What is complete is said before the reply ends.
+    assert produced == segments[:len(produced)] and (produced or len(segments) == 1)
+    assert produced + chunker.feed(written.flush()) + chunker.flush() == segments
 
 
 def test_sentence_chunker_splits_long_text_without_losing_words():
