@@ -36,7 +36,7 @@ from .journal import HOUSEHOLD, utcnow
 from .settings import PARTS_OF_DAY, URGENCIES
 from .speech import SPEECH_RATE
 from .speech_providers import backup_voice, can_fallback, speech_route
-from .store import SPENDING, SpendingTab, charged_to
+from .store import SPENDING, SpendingTab, charged_to, insist
 from .toolkit import CAMERAS, NULL_STRING, STRING, Tool, enum, function, object_schema
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("reminders")
@@ -789,9 +789,7 @@ class Courier:
                 following = self.reminders.next_due()
             except Exception as error:
                 # Whatever it is, reminders must not be forgotten for it.
-                if isinstance(error, sqlite3.Error):
-                    LOGGER.warning("reminders unavailable error=%s", type(error).__name__)
-                else:
+                if not isinstance(error, AppError):  # The database tells of its own.
                     LOGGER.exception("reminders could not be looked at")
                 following = datetime.now(UTC) + timedelta(seconds=5)
             delay = MAX_SLEEP if following is None else (
@@ -815,7 +813,8 @@ class Courier:
             if reminder["speaker"]:
                 try:
                     reason = await self.announce(reminder, zone, late)
-                except (AppError, OSError, sqlite3.Error) as error:
+                except Exception as error:  # Whatever it is, the phone gets the reminder.
+                    LOGGER.exception("reminder id=%s could not be said", reminder["id"])
                     reason = "error_" + type(error).__name__
                 spoke = reason is None
             after = self.app.store.settings()["reminder_after_speaker"]
@@ -833,7 +832,8 @@ class Courier:
         if push_failure:
             outcome["push_failure"] = push_failure
         status = "delivered" if spoke or pushed else "failed"
-        self.reminders.settle(reminder["id"], status, outcome)
+        await insist(self.reminders.settle, reminder["id"], status, outcome,
+                     pause=PUSH_RETRY_SECONDS)
         LOGGER.info("reminder id=%s status=%s speaker=%s pushes=%d push_failure=%s late_s=%d",
                     reminder["id"], status, outcome.get("speaker", "none"), len(pushed),
                     push_failure or "none", max(0, late.total_seconds()))

@@ -8,7 +8,6 @@ gate once the turn is confirmed. finish() saves the result.
 
 import asyncio
 import json
-import logging
 from collections import deque
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
@@ -23,7 +22,6 @@ from .journal import HOUSEHOLD, utcnow
 from .provider import DebugFrame
 from .store import SPENDING, SpendingTab
 
-LOGGER = logging.getLogger("uvicorn.error").getChild("voice")
 # It stays before the conversation. After the user's words, beside prompts.READ_ALOUD, it made the
 # model choose a speaker as the delivery of a reminder (3 of 5 times, December 30).
 SPOKEN_REPLY = {
@@ -199,10 +197,7 @@ class VoiceConversation:
     async def write_frames(self, turn: SpokenTurn) -> None:
         while turn.frames:
             frames, turn.frames = turn.frames, []
-            try:
-                await asyncio.to_thread(self.app.journal.append_traces, turn.turn_id, frames)
-            except Exception:  # A lost trace must not end the call.
-                LOGGER.exception("Could not save %d debug frames", len(frames))
+            await asyncio.to_thread(self.app.journal.append_traces, turn.turn_id, frames)
 
     async def frames_saved(self, turn: SpokenTurn) -> None:
         if turn.writer is not None:
@@ -266,7 +261,8 @@ class VoiceConversation:
                 )
                 turn.tools.turn_id = turn.turn_id
                 if (tab := SPENDING.get()) is not None and tab.awaits_turn:
-                    self.app.store.assign(tab, turn.thread_id, turn.turn_id)
+                    with suppress(AppError):  # What it cost does not stop the open turn.
+                        self.app.store.assign(tab, turn.thread_id, turn.turn_id)
         turn.committed = True
         self.history = deque(
             recent([*self.history, {"role": "user", "content": turn.text}]), maxlen=100

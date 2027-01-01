@@ -1,7 +1,9 @@
 """Durable threads and action receipts, scoped to HA users and household voice."""
 
 import json
+import logging
 import sqlite3
+from contextlib import suppress
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -10,6 +12,7 @@ from . import traces
 from .errors import AppError
 from .google_answer import withheld
 
+LOGGER = logging.getLogger("uvicorn.error").getChild("journal")
 HOUSEHOLD = "household"
 CONTEXT_BYTES = 12_000
 OBSERVATION_BYTES = 12_000
@@ -49,6 +52,7 @@ def refused_plan(observations, words) -> dict | None:
 class Journal:
     def __init__(self, store):
         self.store = store
+        self.answering = set()  # The turns that are being answered now.
         with store.connect() as db:
             # Work that the previous run left unfinished: a turn it was answering is
             # interrupted, and a confirmed change it was dispatching has an uncertain outcome.
@@ -128,14 +132,18 @@ class Journal:
         self.append_traces(turn_id, [(utcnow(), event)])
 
     def append_traces(self, turn_id: int, frames: list[tuple[str, dict]]) -> None:
-        """Save frames, each with the time it was made. The database is locked only to insert."""
-        blobs = {}
-        rows = [(turn_id, created, json.dumps(traces.pack(blobs, frame), ensure_ascii=False))
-                for created, frame in frames]
-        with self.store.connect() as db:
-            traces.save(db, blobs, utcnow())
-            db.executemany("INSERT INTO trace_event(turn_id, created, payload) VALUES (?,?,?)",
-                           rows)
+        """Save frames, each with the time it was made. The database is locked only to insert, and
+        a frame that is lost does not end the answer that it is about."""
+        try:
+            blobs = {}
+            rows = [(turn_id, created, json.dumps(traces.pack(blobs, frame), ensure_ascii=False))
+                    for created, frame in frames]
+            with self.store.connect() as db:
+                traces.save(db, blobs, utcnow())
+                db.executemany(
+                    "INSERT INTO trace_event(turn_id, created, payload) VALUES (?,?,?)", rows)
+        except Exception:
+            LOGGER.exception("Could not save %d debug frames", len(frames))
 
     def trace(self, thread_id: str, turn_id: int, user: str) -> list[dict]:
         with self.store.connect() as db:
@@ -188,6 +196,10 @@ class Journal:
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 thread = self.access(db, thread_id, user, active=True)
+                # A turn whose end could not be saved does not keep its conversation busy.
+                db.execute("""UPDATE turn SET status='interrupted' WHERE thread_id=? AND
+                    status='running' AND id NOT IN (SELECT value FROM json_each(?))""",
+                           (thread_id, json.dumps([*self.answering])))
                 messages = self._context(db, thread_id, reserved=len(text.encode()))
                 messages.append({"role": "user", "content": text})
                 cursor = db.execute("""
@@ -203,6 +215,7 @@ class Journal:
             raise AppError(
                 "A reply is already running or this request was submitted before.", 409
             ) from error
+        self.answering.add(cursor.lastrowid)
         return cursor.lastrowid, messages
 
     def preview(self, thread_id: str, user: str, text: str) -> list[dict]:
@@ -238,7 +251,10 @@ class Journal:
         self, turn_id: int, response: str, *, completed: bool, clarification=None,
         observations=(), response_sent_at: str | None = None,
     ) -> None:
-        with self.store.connect() as db:
+        """Save the answer. One that cannot be saved is given all the same: the next turn of the
+        conversation closes this one."""
+        self.answering.discard(turn_id)
+        with suppress(AppError), self.store.connect() as db:
             status = "complete" if completed else "interrupted"
             changed = db.execute("""
                 UPDATE turn SET response=?, status=?, response_sent_at=?
@@ -428,7 +444,9 @@ class Journal:
             return dict(row)
 
     def settle_review(self, key: str, outcome: dict) -> None:
-        with self.store.connect() as db:
+        """Save what came of an action. That is told also if it cannot be saved: then the action
+        counts as uncertain after a restart."""
+        with suppress(AppError), self.store.connect() as db:
             changed = db.execute(
                 "UPDATE receipt SET status=?, result=? WHERE id=? AND status='dispatching'",
                 (outcome["outcome"], json.dumps(outcome), key),

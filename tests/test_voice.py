@@ -563,10 +563,10 @@ def test_an_unsaved_call_forgets_its_oldest_exchange_first():
     ("unclear", "complete", "Which one?"),
     ("deleted before", "interrupted", "This conversation is unavailable."),
     ("deleted during", "interrupted", "This conversation was deleted during the request."),
-    ("untraced", "complete", "Done."),
+    ("uncounted", "complete", "Done."),
 ])
 def test_what_a_spoken_turn_reports_when_something_goes_wrong(
-        tmp_path, caplog, case, status, said):
+        tmp_path, case, status, said):
     async def scenario():
         app = create_app(tmp_path, demo=True)
         async with app.router.lifespan_context(app):
@@ -589,11 +589,12 @@ def test_what_a_spoken_turn_reports_when_something_goes_wrong(
             runtime.home, runtime.provider = Home(), Model()
             if case == "deleted before":
                 runtime.journal.edit(thread, "reader", "delete")
-            elif case == "untraced":
-                runtime.journal.append_traces = Mock(side_effect=OSError("full"))
+            elif case == "uncounted":
+                runtime.store.assign = Mock(side_effect=[None, AppError("Not available.", 503)])
             turn = session.begin(VoiceTurn(text="Turn it on"))
-            for _ in range(2):  # Only the first counts.
-                await session.commit(turn)
+            async with charged_to(session.turn_spending()):
+                for _ in range(2):  # Only the first counts.
+                    await session.commit(turn)
             await session.answer(turn)
             await session.finish(turn)
             await session.frames_saved(turn)
@@ -604,7 +605,6 @@ def test_what_a_spoken_turn_reports_when_something_goes_wrong(
                 assert runtime.journal.latest_home_clarification(thread, "reader")
 
     asyncio.run(scenario())
-    assert ("Could not save" in caplog.text) == (case == "untraced")
 
 
 def uploaded(status, body):

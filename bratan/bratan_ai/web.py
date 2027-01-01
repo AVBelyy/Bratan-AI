@@ -3,7 +3,6 @@ import base64
 import hashlib
 import logging
 import re
-import sqlite3
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
 from pathlib import Path
@@ -545,7 +544,7 @@ async def checkpoint(store: Store) -> None:
     """Take SQLite's waits for the disk out of the conversations."""
     while True:
         await asyncio.sleep(60)
-        with suppress(sqlite3.Error):
+        with suppress(AppError):
             await asyncio.to_thread(store.checkpoint)
 
 

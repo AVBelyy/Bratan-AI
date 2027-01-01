@@ -1,9 +1,11 @@
+import asyncio
 import json
+import logging
 import os
 import sqlite3
 import threading
 import weakref
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,6 +27,7 @@ from .schema import migrate
 from .settings import DEFAULT_MODELS, SETTINGS
 from .vault import Vault
 
+LOGGER = logging.getLogger("uvicorn.error").getChild("store")
 NO_KEY = "Add an OpenAI API key in Settings → Providers first."
 
 # What a call holds toward the spending caps while it runs, and afterwards until OpenAI's price
@@ -118,6 +121,15 @@ async def charged_to(tab: SpendingTab | None):
             SPENDING.reset(token)
 
 
+async def insist(write, *arguments, pause: float):
+    """Do a write that the app's own work depends on. While the database fails, try it again."""
+    while True:
+        try:
+            return write(*arguments)
+        except AppError:
+            await asyncio.sleep(pause)
+
+
 def default_prompt(text: str) -> bool:
     """Whether a prompt is the default, which is never stored, so that it updates with Bratan."""
     return text.strip() == TEXT_PROMPT.strip()
@@ -152,17 +164,26 @@ class Store:
 
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=2)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        # In WAL mode NORMAL never corrupts the database; a power cut may lose the last commits.
-        db.execute("PRAGMA synchronous=NORMAL")
-        db.execute(f"PRAGMA wal_autocheckpoint={LOG_PAGES}")
+        """A connection for one transaction. If the database fails, as on a full disk, that is an
+        error to tell the user of like any other."""
         try:
-            with db:
-                yield db
-        finally:
-            db.close()
+            with closing(sqlite3.connect(self.path, timeout=2)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA foreign_keys=ON")
+                # In WAL mode NORMAL never corrupts the database; a power cut may lose the last
+                # commits.
+                db.execute("PRAGMA synchronous=NORMAL")
+                db.execute(f"PRAGMA wal_autocheckpoint={LOG_PAGES}")
+                with db:
+                    yield db
+        except sqlite3.IntegrityError:
+            raise  # What was asked for conflicts with what is there.
+        except sqlite3.Error as error:
+            LOGGER.warning("database event=failed error=%s",
+                           getattr(error, "sqlite_errorname", type(error).__name__))
+            failure = AppError("Bratan's database is not available. Try again in a moment.", 503)
+            failure.in_log = True  # So no provider is blamed for it (diagnostics).
+            raise failure from error
 
     def checkpoint(self) -> None:
         """Move the log into the database. This waits for the disk, as no commit should."""

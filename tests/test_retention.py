@@ -3,7 +3,6 @@ their retention."""
 
 import asyncio
 import logging
-import sqlite3
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -173,7 +172,7 @@ def test_what_could_not_expire_is_tried_again(tmp_path, monkeypatch, caplog):
 
 def test_the_log_is_moved_into_the_database_again_and_again(monkeypatch):
     store = SimpleNamespace(checkpoint=Mock(
-        side_effect=[sqlite3.OperationalError("disk I/O error"), None]))
+        side_effect=[AppError("Bratan's database is not available.", 503), None]))
 
     async def sleep(_seconds):
         if store.checkpoint.call_count == 2:

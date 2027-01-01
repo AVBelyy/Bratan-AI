@@ -54,7 +54,7 @@ from .promises import as_value
 from .provider import DebugFrame
 from .reminders import MAX_SLEEP, STALE, choose_person
 from .speech import speech_text
-from .store import SpendingTab, charged_to
+from .store import SpendingTab, charged_to, insist
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("promises")
 HOUR = STALE.total_seconds()  # So long after its moment, a home change is no longer expected.
@@ -537,7 +537,8 @@ class PromiseKeeper:
             # A defect must not leave the promise marked as being kept.
             LOGGER.exception("promise id=%s failed", identifier)
             problems.append({"step": "promise", "reason": "error_" + type(error).__name__})
-        if self.finish(promise, plan, problems, skipped) and problems:
+        if await insist(self.finish, promise, plan, problems, skipped,
+                        pause=self.RETRY_SECONDS) and problems:
             await self.report(promise, problems, moment)
         LOGGER.info("promise id=%s kind=%s skipped=%s problems=%d late_s=%d", identifier,
                     promise["kind"], skipped, len(problems),

@@ -612,7 +612,7 @@ def test_a_push_falls_back_to_the_plain_notify_entity_and_reports_failures(tmp_p
     ({"announce_fails": True}, "speaker_unavailable"),
     ({"no_callback": True}, "no_callback"),
     ({"speech": OSError("offline")}, "speech_failed"),
-    ({"speech": sqlite3.OperationalError("locked")}, "error_OperationalError"),
+    ({"speech": TypeError("defect")}, "error_TypeError"),
 ])
 def test_a_speaker_that_cannot_say_a_reminder_hands_it_to_the_phone_with_sound(
         tmp_path, monkeypatch, change, reason):
@@ -1068,7 +1068,7 @@ def test_a_push_waits_for_a_home_that_is_still_starting(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("step", ["recover", "claim_due"])
 @pytest.mark.parametrize(("error", "said"), [
-    (sqlite3.OperationalError("database is locked"), "unavailable error=OperationalError"),
+    (AppError("Bratan's database is not available.", 503), ""),
     (TypeError("defect"), "could not be looked at")])
 def test_the_courier_outlives_any_failure_and_ends_its_deliveries(
         tmp_path, caplog, step, error, said):
@@ -1100,4 +1100,4 @@ def test_the_courier_outlives_any_failure_and_ends_its_deliveries(
         assert reminders.recover.call_count == (2 if step == "recover" else 1)
 
     asyncio.run(scenario())
-    assert said in caplog.text
+    assert said in caplog.text and bool(said) == bool(caplog.text)
