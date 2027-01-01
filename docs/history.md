@@ -81,8 +81,8 @@ Bratan sets these limits; the model can't raise them.
 - At most 4 targets, 8 transforms, 8,192 records per calculation and an estimated 16,384 source
   records per turn.
 - Recorded states are read with `recorder.get_history` without truncation.
-- One history read runs at a time, with a 10-second deadline. After a read fails or times out,
-  reads pause for 30 seconds, because Home Assistant may still be running the query.
+- History reads run one after another, each within 10 seconds including its wait. After one fails
+  or times out, reads pause for 30 seconds, because Home Assistant may still be running the query.
 - Calculations run in a separate worker process, each with 2 seconds of time and CPU, 256 MiB of
   memory on Linux, and 2 MB of input and output.
 - An answer holds at most 40 rows and 10 KB; the rest stay available by reference.

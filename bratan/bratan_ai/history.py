@@ -29,6 +29,7 @@ TURN_SOURCE_ROWS = 16_384
 MAX_OUTPUT_BYTES = 10_000
 MAX_OUTPUT_ROWS = 40
 CACHE_BYTES = 48_000_000
+SOURCE_SECONDS = 10  # For one reading, with the wait for another to end.
 EVER = datetime.fromtimestamp(0, UTC).isoformat()  # Before anything that is recorded.
 
 
@@ -645,11 +646,12 @@ class HistoryAnalysis:
         self.remaining -= estimate
         self.fetches += len(entities) + 3
         gate = self.home.recorder_gate
-        if gate.busy():
-            raise AnalysisError(
-                "needs_narrowing", "Another history read is active. Retry after it finishes."
-            )
-        async with gate.lock, asyncio.timeout(10):
+        async with asyncio.timeout(SOURCE_SECONDS), gate.lock:
+            if gate.resting():
+                raise AnalysisError(
+                    "insufficient_data",
+                    "Home Assistant just failed to read its history. Try again in half a minute.",
+                )
             if raw:
                 records = self.segments(await self.home.analysis_segments(
                     entities, period["start"] or EVER, period["end"]))
@@ -1030,6 +1032,8 @@ class HistoryAnalysis:
             reason = (
                 str(error)
                 if isinstance(error, (AnalysisError, AppError))
+                else "Home Assistant took too long to read this history."
+                if isinstance(error, TimeoutError)
                 else "Invalid history arguments or source data."
             )
             if meta:

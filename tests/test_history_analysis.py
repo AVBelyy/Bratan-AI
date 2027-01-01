@@ -701,30 +701,37 @@ def test_filter_and_difference_run_on_complete_chronological_buckets(tmp_path):
     asyncio.run(scenario())
 
 
-def test_history_lock_prevents_parallel_heavy_queries(tmp_path):
+@pytest.mark.parametrize("patience", [20, 0], ids=["in time", "too late"])
+def test_one_heavy_query_waits_for_another(tmp_path, monkeypatch, patience):
     async def scenario():
         home, journal, thread, handles = setup(tmp_path)
-        entered, release = asyncio.Event(), asyncio.Event()
+        running, release = [], asyncio.Event()
 
         async def slow(*args, **kwargs):
-            entered.set()
+            running.append(args)
             await release.wait()
             return await home.statistics(*args, **kwargs)
 
+        def analysis():
+            return HistoryAnalysis(home, journal, "reader", thread).analyze(
+                query(next(iter(handles))), handles)
+
         home.analysis_statistics.side_effect = slow
-        first = asyncio.create_task(
-            HistoryAnalysis(home, journal, "reader", thread).analyze(
-                query(next(iter(handles))), handles
-            )
-        )
-        await entered.wait()
-        second = await HistoryAnalysis(home, journal, "reader", thread).analyze(
-            query(next(iter(handles))), handles
-        )
-        assert second["status"] == "needs_narrowing" and "active" in second["reason"], second
-        release.set()
+        first = asyncio.create_task(analysis())
+        while not running:
+            await asyncio.sleep(0)
+        monkeypatch.setattr("bratan_ai.history.SOURCE_SECONDS", patience)
+        second = asyncio.create_task(analysis())
+        if patience:
+            await asyncio.sleep(0.01)
+            assert not second.done() and len(running) == 1
+            release.set()
+            assert (await second)["status"] == "ok"
+        else:
+            answer = await second
+            assert answer["status"] == "needs_narrowing" and "took too long" in answer["reason"]
+            release.set()
         assert (await first)["status"] == "ok"
-        home.analysis_statistics.assert_awaited_once()
 
     asyncio.run(scenario())
 
@@ -739,7 +746,7 @@ def test_query_timeout_enters_cooldown_and_does_not_immediately_retry_ha(tmp_pat
         first = await engine.analyze(query(next(iter(handles))), handles)
         assert first["status"] == "insufficient_data"
         second = await engine.analyze(follow(first["result_ref"]), handles)
-        assert second["status"] == "needs_narrowing"
+        assert second["status"] == "insufficient_data" and "half a minute" in second["reason"]
         home.analysis_statistics.assert_awaited_once()
 
     asyncio.run(scenario())

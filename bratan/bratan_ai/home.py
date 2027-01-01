@@ -51,8 +51,8 @@ class RecorderGate:
         self.lock = asyncio.Lock()
         self.rest_until = 0.0
 
-    def busy(self) -> bool:
-        return self.lock.locked() or self.rest_until > monotonic()
+    def resting(self) -> bool:
+        return self.rest_until > monotonic()
 
     def rest(self) -> None:
         self.rest_until = monotonic() + self.REST_SECONDS
