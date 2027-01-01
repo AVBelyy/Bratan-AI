@@ -170,6 +170,7 @@ def entity_from_state(
     hub = (devices or {}).get(device.get("via_device_id"), {})
     area_id, area = entity_area(registry, devices, areas)
     domain = entity_id.split(".", 1)[0]
+    members = strings(attributes.get("entity_id"), 101)
     actions, options = (), ()
     if available := (services or {}).get(domain):
         if features is None:
@@ -189,18 +190,18 @@ def entity_from_state(
         via=hub.get("name_by_user") or hub.get("name") or "",
         model=device.get("model") or "",
         integration=registry.get("platform") or "",
-        device_class=attributes.get("device_class") or registry.get("device_class") or "",
+        device_class=str(attributes.get("device_class") or registry.get("device_class") or ""),
         updated=state.get("last_updated"),
         observed_at=next((attributes[k] for k in ("measurement_timestamp", "measured_at")
                           if isinstance(attributes.get(k), str)), None),
         aliases=tuple(alias[:100] for alias in strings(registry.get("aliases"), 20)),
         options=options or strings(attributes.get("options") or attributes.get("event_types"), 40),
-        members=strings(attributes.get("entity_id"), 100),
+        members=members[:100],
         area_id=area_id,
         area_aliases=strings(area.get("aliases"), 20),
         actions=actions,
         ranges=told_ranges(actions, attributes, units),
         device_id=registry.get("device_id") or "",
         category=str(registry.get("entity_category") or "")[:24],
-        members_truncated=len(attributes.get("entity_id") or []) > 100,
+        members_truncated=len(members) > 100,
     )

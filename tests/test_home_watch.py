@@ -1,6 +1,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from math import inf
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -440,6 +441,40 @@ def test_aliases_are_asked_for_once_as_the_list_of_entities_has_none():
         home.stop()
 
     asyncio.run(scenario())
+
+
+def test_an_entity_whose_state_makes_no_sense_leaves_the_others_alone(caplog):
+    async def scenario():
+        home = HomeAssistant("fixture")
+        home._watching, home._fresh, home._dashboard_known = True, 1.0, True
+        home._dashboard_due, home._services = inf, SERVICES
+        odd = {**lamp("on", "1"), "entity_id": "light.example_odd"}
+        home._states = {row["entity_id"]: row for row in (lamp("on", "1"), odd)}
+        home.publish_inventory()
+        names = [[item.id for item in await home.catalog()]]
+        odd = {**odd, "attributes": {"rgb_color": [1, 2, 3], "color_mode": ["hs"]}}
+        home.apply_state_event({"entity_id": odd["entity_id"], "new_state": odd})
+        names.append([item.id for item in await home.catalog()])
+        home.publish_inventory()
+        names.append([item.id for item in await home.catalog()])
+        assert await home.read(SimpleNamespace(id=odd["entity_id"], identity="odd")) is None
+        home.stop()
+        return names
+
+    names = asyncio.run(scenario())
+    assert names == [["light.example_lamp", "light.example_odd"], *[["light.example_lamp"]] * 2]
+    assert [record.getMessage() for record in caplog.records] == [
+        "the state of light.example_odd makes no sense"]
+
+
+@pytest.mark.parametrize("value", [7, True, "light.example_desk", {"a": 1}, [None, 7]])
+def test_an_attribute_that_should_be_a_list_and_is_none_lists_nothing(value):
+    names = ("entity_id", "options", "supported_color_modes", "preset_modes")
+    state = lamp("on", "1")
+    state["attributes"] |= dict.fromkeys(names, value)
+    item = entity_from_state(state, {"id": "lamp-id", "aliases": value}, services=SERVICES)
+    assert (item.members, item.options, item.aliases, item.members_truncated) == ((), (), (), False)
+    assert item.actions == (("on", "turn_on"), ("off", "turn_off"))
 
 
 JPEG = b"\xff\xd8\xff frame"

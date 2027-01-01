@@ -105,8 +105,10 @@ def number(value) -> float | None:
 
 
 def strings(values, limit: int) -> tuple[str, ...]:
-    """The first limit strings of an attribute's list; anything else in it is skipped."""
-    return tuple(value for value in (values or []) if isinstance(value, str))[:limit]
+    """The first limit strings of an attribute's list; anything else in it is skipped. Whatever
+    made the state can have given the attribute's name to something that is no list."""
+    return tuple(value for value in values if isinstance(value, str))[:limit] if isinstance(
+        values, (list, tuple)) else ()
 
 
 def offered(domain: str, attributes: dict, services: dict, features: int) -> tuple:
@@ -117,7 +119,7 @@ def offered(domain: str, attributes: dict, services: dict, features: int) -> tup
         found += [("on", "turn_on"), ("off", "turn_off")]
     found += [("open", f"open_{domain}"), ("closed", f"close_{domain}"),
               ("playing", "media_play"), ("paused", "media_pause")]
-    modes = set(attributes.get("supported_color_modes") or ())
+    modes = set(strings(attributes.get("supported_color_modes"), 20))
     lit = {"brightness": modes - {"onoff", "unknown"}, "color": modes & COLOR_MODES,
            "color_temperature": modes & {"color_temp"}}
     for (kind, action), setting in SETTINGS.items():

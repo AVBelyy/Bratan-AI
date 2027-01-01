@@ -136,6 +136,7 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         self._tasks: set[asyncio.Task] = set()
         self._waiters: dict[str, set[asyncio.Queue]] = {}
         self._features: dict[str, int] = {}
+        self._unreadable: set[str] = set()  # Entities that the log has named.
         self._admins: dict[str, float] = {}
         self._profile = None
         self._catalog: list[Entity] = []
@@ -447,7 +448,8 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
 
     async def catalog(self) -> list[Entity]:
         profile = await self.discovery_profile()
-        return [self.current_value(item) for item in profile.entities if item.id in self._states]
+        return [now for item in profile.entities if item.id in self._states
+                and (now := self.readable(item.id, self.current_value, item))]
 
     def speaker_room(self, entity_id: str) -> str | None:
         """Use the current registry snapshot, including entities hidden from the agent catalog."""
@@ -551,6 +553,17 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
                 entries = await self.call(ws, 1, "config/label_registry/list")
         return self._devices, self._areas, {row["label_id"]: row for row in entries}
 
+    def readable(self, key: str, build, *given) -> Entity | None:
+        """What build makes of an entity, or None for one whose state makes no sense: no single
+        integration may take the rest of the home away."""
+        try:
+            return build(*given)
+        except Exception:
+            if key not in self._unreadable:
+                self._unreadable.add(key)
+                LOGGER.exception("the state of %s makes no sense", key)
+            return None
+
     def current_value(self, item):
         """The entity as it is now. A new state is always a new row, so the same row, entity and
         units give the same result: a turn reads the whole home, and most of it has not changed."""
@@ -607,7 +620,8 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
 
     def catalog_snapshot(self) -> list[Entity]:
         overrides = self._overrides()
-        items = [item for key in self._states if (item := self._entity(key, overrides))]
+        items = [item for key in self._states
+                 if (item := self.readable(key, self._entity, key, overrides))]
         return sorted(items, key=lambda entity: (entity.name.casefold(), entity.id))
 
     async def read(self, entity: Entity) -> Entity | None:
@@ -617,7 +631,7 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         reference = self._identities.get(entity.identity, entity.id)
         if reference not in self._states:
             return None
-        current = self._entity(reference, self._overrides())
+        current = self.readable(reference, self._entity, reference, self._overrides())
         return current if current and current.identity == entity.identity else None
 
     async def watch(self) -> None:
