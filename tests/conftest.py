@@ -13,9 +13,14 @@ os.environ["OMP_THREAD_LIMIT"] = "1"
 find_address = socket.getaddrinfo
 
 
+# Only the tests on the real model, which run if this is set, reach beyond this machine.
+REACHED = {"127.0.0.1", "localhost"} | (
+    {"api.openai.com"} if "BRATAN_LIVE_KEY_FILE" in os.environ else set())
+
+
 def find_local_address(host, *args, **kwargs):
-    """Tests reach nothing beyond this machine, so no slow name server can hold them up."""
-    if host in ("127.0.0.1", "localhost"):
+    """Tests look up no other address, so no slow name server can hold them up."""
+    if host in REACHED:
         return find_address(host, *args, **kwargs)
     raise socket.gaierror(socket.EAI_NONAME, "Tests look up no addresses.")
 

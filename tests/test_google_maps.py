@@ -57,6 +57,9 @@ class FixtureMaps:
     def __init__(self):
         self.requests = []
 
+    def warm(self):
+        """It has no connection to open ahead."""
+
     async def call(self, method, body, sku):
         self.requests.append((method, body, sku))
         await asyncio.sleep(0)
