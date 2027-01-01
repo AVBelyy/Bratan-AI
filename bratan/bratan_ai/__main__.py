@@ -38,6 +38,8 @@ def main() -> None:
         ws="websockets-sansio",
         ws_max_size=16_384,
         ws_max_queue=8,
+        # Home Assistant kills an app that is not gone 10 s after it was asked to stop.
+        timeout_graceful_shutdown=5,
     )
 
 

@@ -44,6 +44,7 @@ def test_the_app_starts_with_its_options_and_the_speakers_certificate(
     assert app.kwargs["options"].satellite_listener
     assert app.kwargs["satellite_tls"] == tuple(tmp_path / "ssl" / name for name in certificate)
     assert (server["host"], server["port"]) == ("0.0.0.0", 8099)
+    assert server["timeout_graceful_shutdown"] < 10  # Then Home Assistant kills the app.
 
 
 def test_a_port_and_a_directory_can_be_chosen(start, tmp_path):
