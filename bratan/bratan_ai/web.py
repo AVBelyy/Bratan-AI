@@ -3,7 +3,8 @@ import base64
 import hashlib
 import logging
 import re
-from contextlib import asynccontextmanager
+import sqlite3
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -535,6 +536,14 @@ async def expire(runtime: Runtime) -> None:
         await asyncio.sleep(6 * 3600)
 
 
+async def checkpoint(store: Store) -> None:
+    """Take SQLite's waits for the disk out of the conversations."""
+    while True:
+        await asyncio.sleep(60)
+        with suppress(sqlite3.Error):
+            await asyncio.to_thread(store.checkpoint)
+
+
 def create_app(directory: Path, token: str = "", *, demo: bool = False,
                satellite_tls: tuple[Path, Path] | None = None,
                options: Options | None = None) -> Starlette:
@@ -569,7 +578,8 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
             options=options, speech_health=health,
         )
         app.state.runtime.costs = Costs(store, home)
-        workers, works = [], [expire(app.state.runtime)]  # What goes on while the app runs.
+        # What goes on while the app runs.
+        workers, works = [], [expire(app.state.runtime), checkpoint(store)]
         if not demo:
             runtime_state = app.state.runtime
             runtime_state.reminders = Reminders(store, home, runtime_state.satellites)

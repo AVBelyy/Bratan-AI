@@ -3,8 +3,6 @@
 import asyncio
 import io
 import json
-import logging
-import sqlite3
 import zipfile
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock, patch
@@ -319,20 +317,6 @@ def test_an_unexpected_failure_is_told_without_its_details(caplog):
     response = asyncio.run(unexpected_error(None, RuntimeError("private")))
     assert response.status_code == 500 and b"private" not in response.body
     assert "Request failed (RuntimeError)" in caplog.text and "private" not in caplog.text
-
-
-def test_old_data_that_cannot_be_deleted_is_tried_again_later(tmp_path, caplog):
-    async def steps(client, runtime):
-        from bratan_ai.web import expire
-
-        runtime.journal.prune_conversations = Mock(side_effect=sqlite3.OperationalError("locked"))
-        expiring = asyncio.create_task(expire(runtime))
-        await asyncio.sleep(0)
-        expiring.cancel()
-
-    with caplog.at_level(logging.WARNING):
-        visit(tmp_path, steps)
-    assert "Could not expire old data (OperationalError)" in caplog.text
 
 
 def test_the_judges_load_when_speakers_can_call(tmp_path, monkeypatch):

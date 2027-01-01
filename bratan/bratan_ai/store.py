@@ -32,7 +32,8 @@ NO_KEY = "Add an OpenAI API key in Settings → Providers first."
 # once the call is priced, its cost replaces the hold.
 CALL_HOLD = 10_000
 IMAGE_CALL_HOLD = 100_000
-
+# The log may hold this much (40 MB) before a commit itself has to move it into the database.
+LOG_PAGES = 10_000
 
 # The category of a receipt, from how it was billed. Usage and each conversation's cost both
 # total receipts by it, so the two agree.
@@ -156,11 +157,17 @@ class Store:
         db.execute("PRAGMA foreign_keys=ON")
         # In WAL mode NORMAL never corrupts the database; a power cut may lose the last commits.
         db.execute("PRAGMA synchronous=NORMAL")
+        db.execute(f"PRAGMA wal_autocheckpoint={LOG_PAGES}")
         try:
             with db:
                 yield db
         finally:
             db.close()
+
+    def checkpoint(self) -> None:
+        """Move the log into the database. This waits for the disk, as no commit should."""
+        with self.connect() as db:
+            db.execute("PRAGMA wal_checkpoint").fetchone()
 
     def _cached(self, name, load):
         with self._lock:

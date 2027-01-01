@@ -26,9 +26,23 @@ def earlier(directory, migration):
 def test_a_change_is_not_written_through_to_the_disk_at_once(tmp_path):
     """It stays in the write-ahead log for a while: a slow disk would hold up each change."""
     store = Store(tmp_path)
+    store.checkpoint()
     before = store.path.read_bytes()
     store.save_settings(daily=7)
     assert store.settings()["daily"] == 7 and store.path.read_bytes() == before
+    store.checkpoint()
+    assert store.settings()["daily"] == 7 and store.path.read_bytes() != before
+
+
+def test_spending_is_added_up_without_reading_the_receipts(tmp_path):
+    with closing(earlier(tmp_path, schema.spending_index)) as db, db:
+        db.execute("INSERT INTO usage (created, micro_usd) VALUES ('2026-12-13T10:00:00', 7)")
+    queries = []
+    with Store(tmp_path).connect() as db:
+        db.set_trace_callback(queries.append)
+        assert Store._total(db, "2026-12", "2027-01") == 7
+        plan = db.execute("EXPLAIN QUERY PLAN " + queries[0]).fetchall()
+    assert "COVERING INDEX usage_spent" in plan[0]["detail"]
 
 
 def test_an_unedited_former_default_prompt_is_dropped_once(tmp_path, monkeypatch):

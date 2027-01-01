@@ -62,26 +62,32 @@ def test_state_events_that_arrive_during_a_snapshot_are_kept():
     asyncio.run(scenario())
 
 
-def test_a_turn_does_not_wait_while_events_have_the_home_read_again():
+def test_a_turn_waits_for_the_home_only_when_it_knows_no_current_one():
     async def scenario():
-        home, read = HomeAssistant("fixture"), asyncio.Event()
-        home._watching, home._fresh = True, 1.0
+        home, asked, answer = HomeAssistant("fixture"), [], asyncio.Event()
 
-        async def call(*_, **__):
-            read.set()
-            await asyncio.Event().wait()
+        async def call(_, number, command, **__):
+            asked.append(command)
+            await answer.wait()
+            return {} if command in ("get_services", "get_config") else []
 
         home.socket, home.call = socket, call
-        reading = asyncio.create_task(home.refresh(force=True))
-        await read.wait()
-        await asyncio.wait_for(home.refresh(), 20)
-        home._watching = False  # Its states may be old now: this one waits.
-        waiting = asyncio.create_task(home.refresh())
+        turns = [asyncio.create_task(home.refresh()) for _ in range(2)]
         await asyncio.sleep(0)
-        assert not waiting.done()
-        for task in (reading, waiting):
-            task.cancel()
-        await asyncio.gather(reading, waiting, return_exceptions=True)
+        assert not any(turn.done() for turn in turns)
+        answer.set()
+        await asyncio.gather(*turns)
+        assert asked.count("get_states") == 1  # One reading serves both.
+
+        # Events keep what is known current, also while they have the registries read again.
+        home._watching = True
+        answer.clear()
+        reading = asyncio.create_task(home.refresh(force=True))
+        await asyncio.sleep(0)
+        await asyncio.wait_for(home.refresh(), 20)
+        assert asked.count("get_states") == 2 and not reading.done()
+        answer.set()
+        await reading
 
     asyncio.run(scenario())
 

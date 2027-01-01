@@ -321,9 +321,16 @@ def chosen_fallbacks(db) -> None:
             SELECT 1 FROM setting WHERE name='tts_provider' AND value!='openai')""")
 
 
+def spending_index(db) -> None:
+    """Every paid request adds up the day's and the month's spending. With the amounts in the
+    index that reads a few of its pages, not every receipt of the month."""
+    db.execute("CREATE INDEX IF NOT EXISTS usage_spent ON usage(created, micro_usd)")
+    db.execute("DROP INDEX IF EXISTS usage_created")
+
+
 MIGRATIONS = (baseline, trace_blobs, thread_spending, openai_prices, turn_spending,
               review_observations, voice_reserves, former_default_prompts, provider_prices,
-              unused_grants, promises, chosen_fallbacks)
+              unused_grants, promises, chosen_fallbacks, spending_index)
 
 
 def migrate(db) -> int:

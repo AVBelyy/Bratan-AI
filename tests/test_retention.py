@@ -3,9 +3,10 @@ their retention."""
 
 import asyncio
 import logging
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from bratan_ai import web
@@ -168,6 +169,19 @@ def test_what_could_not_expire_is_tried_again(tmp_path, monkeypatch, caplog):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(web.expire(runtime))
     assert caplog.text.count("Could not expire old data") == 2
+
+
+def test_the_log_is_moved_into_the_database_again_and_again(monkeypatch):
+    store = SimpleNamespace(checkpoint=Mock(
+        side_effect=[sqlite3.OperationalError("disk I/O error"), None]))
+
+    async def sleep(_seconds):
+        if store.checkpoint.call_count == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(web.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(web.checkpoint(store))
 
 
 def test_the_app_closes_what_it_opened_whatever_has_failed(tmp_path, monkeypatch):
