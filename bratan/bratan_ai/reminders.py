@@ -150,8 +150,10 @@ STALE = timedelta(hours=1)  # Too late to say aloud: the phone gets it instead.
 # Most conversations are over by then.
 SPEAKER_WAIT = 60
 CALLBACK_SECONDS = 20  # The speaker integration opens its call to Bratan within this time.
-# Pushes keep trying through a Home Assistant Core restart, which takes a minute or two.
+# A Home Assistant that has just started may not know the people or their phones yet, and one that
+# is being updated does not answer at all: that is waited for, up to an hour.
 PUSH_ATTEMPTS = 6
+HOME_ATTEMPTS = 120
 PUSH_RETRY_SECONDS = 30
 MAX_SLEEP = 300
 ICON = re.compile(r"mdi:[a-z0-9]+(?:-[a-z0-9]+)*\Z")
@@ -838,31 +840,27 @@ class Courier:
 
     async def push(self, reminder, zone, *, quiet=False, spoken_in=None):
         """Push to each of the recipient's phones; returns the phones reached, or the failure."""
-        home = self.app.home
-        failure = "home_unavailable"
-        for attempt in range(PUSH_ATTEMPTS):
-            if attempt:
-                await asyncio.sleep(PUSH_RETRY_SECONDS)
+        tries = waits = 0
+        while True:
             try:
-                person = next((item for item in await home.people()
-                               if item["entity_id"] == reminder["person"]), None)
+                people = await self.app.home.people()
             except AppError:
-                continue
-            if person is None:
-                return [], "person_missing"
-            if not person["phones"]:
-                return [], "no_phone"
-            content = push_content(reminder, zone, datetime.now(UTC), quiet=quiet,
-                                   spoken_in=spoken_in)
-            sent = []
-            for phone in person["phones"]:
-                if await self.notify(phone, content):
-                    sent.append(phone["name"])
-                else:
-                    failure = "notify_failed"
-            if sent:
-                return sent, None
-        return [], failure
+                failure, waits = "home_unavailable", waits + 1
+            else:
+                tries += 1
+                person = next((item for item in people
+                               if item["entity_id"] == reminder["person"]), None)
+                phones = person["phones"] if person else []
+                content = push_content(reminder, zone, datetime.now(UTC), quiet=quiet,
+                                       spoken_in=spoken_in)
+                if sent := [phone["name"] for phone in phones
+                            if await self.notify(phone, content)]:
+                    return sent, None
+                failure = ("notify_failed" if phones else "no_phone" if person
+                           else "person_missing")
+            if tries == PUSH_ATTEMPTS or waits == HOME_ATTEMPTS:
+                return [], failure
+            await asyncio.sleep(PUSH_RETRY_SECONDS)
 
     async def notify(self, phone, content) -> bool:
         """The Companion app service with push options, else the device's plain notify entity."""

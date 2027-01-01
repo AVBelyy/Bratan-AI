@@ -1051,6 +1051,21 @@ def test_a_push_that_reaches_no_phone_says_why(tmp_path, monkeypatch, people, fa
     asyncio.run(scenario())
 
 
+def test_a_push_waits_for_a_home_that_is_still_starting(tmp_path, monkeypatch):
+    async def scenario():
+        monkeypatch.setattr("bratan_ai.reminders.PUSH_RETRY_SECONDS", 0)
+        reminders, store, home = book(tmp_path)
+        identifier = await created_id(reminders)
+        make_due(store, identifier)
+        [claimed] = reminders.claim_due(datetime.now(UTC))
+        home.people = AsyncMock(side_effect=[
+            *[AppError("Offline.", 503)] * 100, [], [{**ALEX, "phones": []}], [ALEX]])
+        await Courier(SimpleNamespace(store=store, home=home, reminders=reminders)).deliver(claimed)
+        assert row(store, identifier)["status"] == "delivered"
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("step", ["recover", "claim_due"])
 @pytest.mark.parametrize(("error", "said"), [
     (sqlite3.OperationalError("database is locked"), "unavailable error=OperationalError"),
