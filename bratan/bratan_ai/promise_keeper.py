@@ -347,10 +347,19 @@ class PromiseKeeper:
         for watch in list(connection.watches.values()):
             if watch.id not in promises or watch.id in self.broken:
                 await connection.drop(watch)
-        if fresh := promises.keys() - connection.watches.keys():
-            home = Conditions(self.app.home, await self.app.home.catalog())
-            for identifier in sorted(fresh):
-                await connection.subscribe(Watch(promises[identifier], home, self.DOUBT))
+        if fresh := sorted(promises.keys() - connection.watches.keys()):
+            watches = await self.prepared(promises, fresh)
+            if any(part.missing for watch in watches if watch.id not in self.broken
+                   for part in watch.parts):
+                # The catalog learns a moment late of what comes up as Home Assistant starts.
+                await self.app.home.refresh(force=True)
+                watches = await self.prepared(promises, fresh)
+            for watch in watches:
+                await connection.subscribe(watch)
+
+    async def prepared(self, promises: dict, identifiers: list[str]) -> list[Watch]:
+        home = Conditions(self.app.home, await self.app.home.catalog())
+        return [Watch(promises[identifier], home, self.DOUBT) for identifier in identifiers]
 
     async def listen(self) -> None:
         """The connection to Home Assistant, opened again whenever it ends."""

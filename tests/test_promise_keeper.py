@@ -853,6 +853,26 @@ def test_watching_is_tried_again_at_once(world):
     keeps(scenario())
 
 
+def test_a_device_that_the_catalog_learns_of_late_is_watched_at_once(world):
+    """As at the end of Home Assistant's start."""
+    async def scenario():
+        w = world()
+        await w.promise(becomes_true=OPEN)
+        catalog = w.home.catalog
+        w.home.refreshed.clear()
+
+        async def late():
+            return await catalog() if any(w.home.refreshed) else []
+
+        w.home.catalog = late
+        async with w.running():
+            await w.show(DOOR, "on")
+            assert len(w.said) == 1
+            assert w.home.refreshed.count(True) == 1
+
+    keeps(scenario())
+
+
 def test_what_cannot_come_true_is_told_once(world):
     async def scenario():
         w = world()
