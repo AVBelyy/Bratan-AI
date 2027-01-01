@@ -149,6 +149,11 @@ def safe_diagnostics(value):
     return value
 
 
+def oversized(answer) -> bool:
+    """Whether an answer about an automation is more than a model round should carry."""
+    return len(json.dumps(answer, ensure_ascii=False).encode()) > 32_000
+
+
 @dataclass(frozen=True)
 class SetupChange:
     tool: str
@@ -418,7 +423,9 @@ class HomeSetup:
         else:
             raise AppError("Choose an automation and a diagnostic operation.")
         clean = safe_diagnostics(data)
-        if len(json.dumps(clean, ensure_ascii=False).encode()) > 32_000:
+        if operation == "trace" and oversized(clean):
+            clean.pop("config", None)  # As it was in that run. "config" reads the present one.
+        if oversized(clean):
             return {
                 "status": "needs_narrowing",
                 "source": "ha_mcp",

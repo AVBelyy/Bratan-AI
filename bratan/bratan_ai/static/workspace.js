@@ -384,7 +384,7 @@ function renderInventory() {
   const profiled = new Set(inventoryData.profile.flatMap((entry) => [...entry.entities, entry.power]));
   const relevant = (entry) => (profiled.has(entry.identity) || entry.dashboard?.length ||
     (live.get(entry.identity)?.writable && entry.area)) && entry.enabled && !entry.hidden;
-  const rows = [...inventoryData.discovered,  ...inventoryData.overrides
+  const rows = [...inventoryData.discovered, ...inventoryData.overrides
     .filter((entry) => !present.has(entry.identity))
     .map((entry) => ({ identity: entry.identity, label: "Removed from Home Assistant" }))];
   const matches = rows.filter((item) => {

@@ -1,6 +1,6 @@
 """Registry and dashboard metadata. The model resolves language and selects targets."""
 
-from .controls import control_domain
+from .controls import capabilities, control_domain
 
 
 class DiscoveryProfile:
@@ -18,8 +18,6 @@ class DiscoveryProfile:
                 )
 
     def export(self):
-        from .controls import capabilities
-
         return [
             {
                 "area": entity.area,

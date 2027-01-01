@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -252,8 +253,6 @@ class Journal:
                            (turn_id, actor, json.dumps(payload, ensure_ascii=False)))
 
     def add_review(self, proposal, turn_id: int | None) -> dict:
-        from dataclasses import asdict
-
         key = uuid4().hex
         expires = (datetime.now(UTC) + timedelta(seconds=90)).isoformat()
         payload = asdict(proposal.entity)

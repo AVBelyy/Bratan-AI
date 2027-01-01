@@ -101,8 +101,9 @@ because OpenAI's WebSocket did not answer; `stt_hedge`, `stt_deadline`, `stt_fal
 `tts_silent`, `tts_fallback` and `tts_failed_midstream`; `second_…`, the speech of a sentence added
 after a change; `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`.
 
-A provider that fails, in a call or not, leaves a line `provider event=failed provider=<name>`
-with the `reason`: `no_money`, `timeout`, `connection`, `bad_answer` or `error`.
+Outside of calls too, a provider that fails leaves `provider event=failed provider=<name>` with the
+`reason`: `no_money`, `timeout`, `connection`, `bad_answer` or `error`. Losing Home Assistant leaves
+`home event=lost`, and its return `home event=followed`.
 
 The speech check runs Silero VAD on the microphone audio. Enforced, a sound without speech
 neither starts a turn, except the first after a wake word, nor resumes one (`speech_vetoed`).

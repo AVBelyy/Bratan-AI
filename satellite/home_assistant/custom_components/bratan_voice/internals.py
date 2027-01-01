@@ -4,7 +4,7 @@ Home Assistant's ESPHome entities offer no public way to take over a satellite's
 assistant subscription or to send an announcement through its media player, so the bridge uses
 their private attributes. Each one is named here and nowhere else. When a Home Assistant update
 renames one, `missing` names it, and the speaker stays with stock Assist instead of failing in the
-middle of a call. Checked against Home Assistant Core 2026.12.2.
+middle of a call. Checked against Home Assistant Core 2026.12.4 and 2027.1.0b0.
 """
 
 from functools import partial

@@ -1,7 +1,7 @@
 """The bridge's ESPHome internals and its reloadable speaker configuration.
 
 Home Assistant is not installed for tests: the integration runs against stub modules, with fake
-ESPHome entities shaped like those of Home Assistant Core 2026.12.2."""
+ESPHome entities shaped like those of Home Assistant Core 2026.12.4."""
 
 import asyncio
 import importlib.util

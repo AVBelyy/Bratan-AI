@@ -589,13 +589,21 @@ def test_setup_refuses_what_it_cannot_do(tmp_path, tool, arguments, refusal):
     assert not home.setup_mcp.writes
 
 
-def test_a_long_automation_is_not_shown_whole(tmp_path):
+LONG = ["wait"] * 9000
+
+
+@pytest.mark.parametrize(("operation", "answer", "shown"), [
+    ("config", {"config": {"action": LONG}}, {"status"}),
+    ("trace", {"config": {"action": LONG}, "steps": [{"path": "action/0"}]}, {"steps"}),
+    ("trace", {"config": {"action": ["wait"]}, "steps": [{"result": LONG}]}, {"status"}),
+    ("trace", {"config": {"action": ["wait"]}, "steps": []}, {"config", "steps"})])
+def test_a_long_automation_is_not_shown_whole(tmp_path, operation, answer, shown):
     home = HomeFixture()
-    home.setup_mcp.call = AsyncMock(return_value={
-        "entity_id": AUTOMATION, "config": {"action": ["wait"] * 9000}})
-    answer = asyncio.run(tools_for(home, tmp_path).run(
-        "inspect_automation", {"operation": "config", "automation": AUTOMATION}))
-    assert answer["status"] == "needs_narrowing"
+    home.setup_mcp.call = AsyncMock(return_value={"entity_id": AUTOMATION, **answer})
+    run = {"trace_id": TRACE} if operation == "trace" else {}
+    result = asyncio.run(tools_for(home, tmp_path).run(
+        "inspect_automation", {"operation": operation, "automation": AUTOMATION, **run}))
+    assert result.keys() & {"status", "config", "steps"} == shown
 
 
 @pytest.mark.parametrize(("name", "answer", "reason"), [
