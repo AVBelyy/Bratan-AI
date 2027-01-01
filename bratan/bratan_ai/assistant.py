@@ -1480,6 +1480,11 @@ async def run_calls(tools: HomeTools, calls: list[dict]) -> dict[str, dict]:
             return {"error": "Invalid tool arguments."}
         except AppError as error:
             return {"error": str(error)}
+        except Exception:  # A defect of one tool must not take the whole answer.
+            LOGGER.exception("The tool %s failed", diagnostic_token(call["name"]))
+            return {"error": "This tool failed unexpectedly. Do not repeat the call." + (
+                " It is unknown whether it changed anything: tell the user that."
+                if call["name"] in WRITE_TOOLS else "")}
 
     outputs, reads = {}, []
 

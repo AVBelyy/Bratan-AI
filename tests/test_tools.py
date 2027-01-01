@@ -14,6 +14,7 @@ from bratan_ai.assistant import (
     capture_camera_frame,
     change_batch,
     entity_handle,
+    run_calls,
 )
 from bratan_ai.entities import Entity
 from bratan_ai.errors import AppError
@@ -32,6 +33,20 @@ from test_discovery import Home, plan
 def test_every_registered_tool_has_a_method_that_runs_it():
     for name in REGISTRY:
         assert inspect.iscoroutinefunction(getattr(HomeTools, name, None)), name
+
+
+@pytest.mark.parametrize(("name", "told"), [
+    ("read_home", "Do not repeat the call."),
+    ("control_home", "It is unknown whether it changed anything: tell the user that.")])
+def test_a_defect_of_one_tool_leaves_the_others_their_results(
+        tmp_path, monkeypatch, caplog, name, told):
+    monkeypatch.setattr(HomeTools, name, AsyncMock(side_effect=KeyError("private")))
+    tools = HomeTools(Home(), Store(tmp_path), "user")
+    outputs = asyncio.run(run_calls(tools, [
+        {"call_id": tool, "name": tool, "arguments": "{}"} for tool in (name, "find_entities")]))
+    assert outputs[name]["error"].endswith(told) and "private" not in outputs[name]["error"]
+    assert "error" not in outputs["find_entities"]
+    assert f"The tool {name} failed" in caplog.text and "KeyError" in caplog.text
 
 
 def test_a_turn_with_every_capability_is_offered_every_tool(tmp_path):

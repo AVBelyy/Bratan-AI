@@ -73,7 +73,9 @@ def parse(text, what: str) -> dict:
     if isinstance(program, list) and len(program) == 1:
         [program] = program
     if not isinstance(program, dict) or None in map(
-            kind, [program] if what == "event" else split(program)[1]):
+            kind, [program] if what == "event" else split(program)[1]) or any(
+            isinstance(value, (dict, list)) for node in nodes(program) if kind(node)
+            for name in ("entity_id", "state", "to", "from") for value in listed(node.get(name))):
         raise AppError(f"Write {what} as Home Assistant's JSON, each part with its type, such as "
                        f"{EXAMPLES.get(what, EXAMPLE)}.")
     return program

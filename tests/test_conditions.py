@@ -127,6 +127,8 @@ def test_a_program_is_kept_with_handles(text, what, program):
     ("[1, 2]", "becomes_true", "each part with its type"),
     ({"entity_id": handle(DOOR), "state": "on"}, "becomes_true", "each part with its type"),
     ({"condition": "or", "conditions": [{"state": "on"}]}, "only_if", "each part with its type"),
+    (is_(DOOR, {"is": "on"}), "only_if", "each part with its type"),
+    (is_(DOOR, "on") | {"entity_id": {"id": DOOR}}, "becomes_true", "each part with its type"),
     ("the button", "event", r'such as \{"trigger": "state"'),
     ({"event": "press"}, "event", r'such as \{"trigger": "state"'),
     ({"condition": "or", "conditions": []}, "becomes_true", "Give or its conditions"),
