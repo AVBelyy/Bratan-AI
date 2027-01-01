@@ -9,6 +9,9 @@ from .controls import SET_BY, UNAVAILABLE, number, offered, shown_color, strings
 from .units import FAHRENHEIT, Units, convert, convert_shown, in_unit, whole
 
 ENTITY_ID = re.compile(r"[a-z0-9_]+\.[a-z0-9_]+\Z")
+# The attributes that name the members of a group: of Home Assistant's own groups and of Hue, and
+# of those that other integrations tell of, such as ZHA and MQTT.
+GROUPED = ("entity_id", "group_entities")
 READ_ATTRIBUTES = ("brightness", "current_position", "percentage", "current_temperature",
                    "temperature", "current_humidity", "humidity", "hvac_action", "preset_mode",
                    "fan_mode", "color_temp_kelvin")
@@ -170,7 +173,7 @@ def entity_from_state(
     hub = (devices or {}).get(device.get("via_device_id"), {})
     area_id, area = entity_area(registry, devices, areas)
     domain = entity_id.split(".", 1)[0]
-    members = strings(attributes.get("entity_id"), 101)
+    members = next(filter(None, (strings(attributes.get(name), 101) for name in GROUPED)), ())
     actions, options = (), ()
     if available := (services or {}).get(domain):
         if features is None:

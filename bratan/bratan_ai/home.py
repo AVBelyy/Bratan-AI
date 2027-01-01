@@ -16,6 +16,7 @@ from .context import time_zone
 from .controls import SETTINGS, strings
 from .entities import (
     ENTITY_ID,
+    GROUPED,
     Entity,
     entity_area,
     entity_from_state,
@@ -34,8 +35,8 @@ CORE = "http://supervisor/core"
 CORE_SOCKET = "ws://supervisor/core/websocket"
 # A change to these attributes refreshes the inventory.
 INVENTORY_ATTRIBUTES = tuple({
-    "friendly_name", "device_class", "unit_of_measurement", "options", "event_types", "entity_id",
-    "supported_color_modes",
+    "friendly_name", "device_class", "unit_of_measurement", "options", "event_types",
+    "supported_color_modes", *GROUPED,
     *(name for setting in SETTINGS.values() for name in (setting.options, *setting.limits)),
 } - {""})
 LOGGER = logging.getLogger("uvicorn.error").getChild("home")

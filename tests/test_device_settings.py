@@ -800,12 +800,13 @@ def test_a_plan_is_the_same_after_a_confirmation_card(tmp_path):
     asyncio.run(scenario())
 
 
-def test_each_lamp_of_a_group_gets_the_color_temperature_that_it_has(tmp_path):
+@pytest.mark.parametrize("attribute", ["entity_id", "group_entities"])
+def test_each_lamp_of_a_group_gets_the_color_temperature_that_it_has(tmp_path, attribute):
     async def scenario():
         narrow = light(name="narrow", min_color_temp_kelvin=2700)
         wide = light(name="wide", min_color_temp_kelvin=1000)
         group = light(name="group", min_color_temp_kelvin=1000,
-                      entity_id=[narrow["entity_id"], wide["entity_id"]])
+                      **{attribute: [narrow["entity_id"], wide["entity_id"]]})
         core, tools, [_, lone, both] = tools_for(tmp_path, narrow, wide, group)
         warm = {"targets": [both], "action": "color_temperature", "value": 2200}
         lines = await carried_out(tools, (both, "color_temperature", 2200),
