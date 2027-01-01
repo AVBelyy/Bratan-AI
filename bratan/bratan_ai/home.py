@@ -142,7 +142,8 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         self._profile = None
         self._catalog: list[Entity] = []
         self._current: dict[str, tuple] = {}  # What current_value() made, and of what.
-        self._fresh = 0.0
+        self._fresh = 0.0  # When the last reading began, and when one last failed.
+        self._failed = 0.0
         self._watching = False
         self._snapshot_lock = asyncio.Lock()
         self._inventory_write: asyncio.TimerHandle | None = None
@@ -226,9 +227,13 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         # Nobody waits for a reading that only events asked for.
         if not force and self._current_enough():
             return
+        asked = asyncio.get_running_loop().time()
         async with self._snapshot_lock:
-            if not force and self._current_enough():
+            # One reading is for all who wait: they do not ask a slow Home Assistant in turn.
+            if self._fresh >= asked or not force and self._current_enough():
                 return
+            if self._failed >= asked:
+                raise AppError("Home Assistant is temporarily unavailable.", 503)
             now = asyncio.get_running_loop().time()
             # The watcher keeps applying state events while the snapshot is read; they are
             # applied again to the new snapshot, which skips the ones it already contains.
@@ -248,6 +253,9 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
                     except AppError:
                         pass
                     await self._add_aliases(ws, registry)
+            except AppError:
+                self._failed = asyncio.get_running_loop().time()
+                raise
             finally:
                 replay, self._replay = self._replay, None
             self._states = {row["entity_id"]: row for row in states}
@@ -626,9 +634,7 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         return sorted(items, key=lambda entity: (entity.name.casefold(), entity.id))
 
     async def read(self, entity: Entity) -> Entity | None:
-        await self.refresh()
-        if not self._watching:
-            await self.refresh(force=True)
+        await self.refresh(force=not self._watching)
         reference = self._identities.get(entity.identity, entity.id)
         if reference not in self._states:
             return None

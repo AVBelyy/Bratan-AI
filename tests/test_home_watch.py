@@ -93,6 +93,34 @@ def test_a_turn_waits_for_the_home_only_when_it_knows_no_current_one():
     asyncio.run(scenario())
 
 
+# The reading under way may miss what the others ask for: they need the next one, but only one. If
+# it fails, they do not wait for Home Assistant again.
+@pytest.mark.parametrize(("fails", "expected"), [(False, 2), (True, 1)])
+def test_everyone_who_waits_for_the_home_shares_one_reading(fails, expected):
+    async def scenario():
+        home, readings, answer = HomeAssistant("fixture"), [], asyncio.Event()
+
+        async def call(_, number, command, **__):
+            if command == "get_states":
+                readings.append(command)
+                await answer.wait()
+                if fails:
+                    raise AppError("Home Assistant is temporarily unavailable.", 503)
+            return {} if command in ("get_services", "get_config") else []
+
+        home.socket, home.call = socket, call
+        first = asyncio.create_task(home.refresh(force=True))
+        await asyncio.sleep(0)
+        others = [asyncio.create_task(home.refresh(force=True)) for _ in range(3)]
+        await asyncio.sleep(0)
+        answer.set()
+        outcomes = await asyncio.gather(first, *others, return_exceptions=True)
+        assert len(readings) == expected
+        assert [isinstance(outcome, AppError) for outcome in outcomes] == [fails] * 4
+
+    asyncio.run(scenario())
+
+
 def test_a_burst_of_registry_events_reads_home_assistant_once_it_settles():
     async def scenario():
         home = HomeAssistant("fixture")
