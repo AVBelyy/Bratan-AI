@@ -13,7 +13,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 from .context import time_zone
-from .controls import SETTINGS
+from .controls import SETTINGS, strings
 from .entities import (
     ENTITY_ID,
     Entity,
@@ -245,6 +245,7 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
                         self._config = await self.call(ws, 6, "get_config")
                     except AppError:
                         pass
+                    await self._add_aliases(ws, registry)
             finally:
                 replay, self._replay = self._replay, None
             self._states = {row["entity_id"]: row for row in states}
@@ -265,6 +266,26 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
             if self._inventory_write:
                 self._inventory_write.cancel()
             self.publish_inventory()
+
+    async def _add_aliases(self, ws, registry: list[dict]) -> None:
+        """Home Assistant's list of entities leaves out their aliases, so these are asked for, and
+        again only for an entry that has changed."""
+        asked = []
+        for row in registry:
+            known = self._registry.get(row["entity_id"], {})
+            if "aliases" in known and known.get("modified_at") == row.get("modified_at"):
+                row["aliases"] = known["aliases"]
+            elif not (row.get("hidden_by") or row.get("disabled_by")):
+                asked.append(row)
+        if not asked:
+            return
+        try:
+            entries = await self.call(ws, 7, "config/entity_registry/get_entries",
+                                      entity_ids=[row["entity_id"] for row in asked])
+        except AppError:
+            return
+        for row in asked:  # None among them stands for the entity's name.
+            row["aliases"] = strings((entries.get(row["entity_id"]) or {}).get("aliases"), 20)
 
     async def refresh_dashboards(self, *, force=False):
         from .discovery import dashboard_entities

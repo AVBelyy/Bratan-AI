@@ -902,8 +902,8 @@ def test_what_a_player_offered_when_the_app_started_stays_in_the_catalog():
 
         async def call(command):
             return {"get_states": [row], "get_services": SERVICES, "get_config": {},
-                    "config/entity_registry/list": [{"id": "tv", "entity_id": key}]}.get(
-                        command, [])
+                    "config/entity_registry/list": [{"id": "tv", "entity_id": key}],
+                    "config/entity_registry/get_entries": {}}.get(command, [])
 
         await core.home.refresh(force=True)
         core.show(key, ("idle", {"supported_features": 4}))

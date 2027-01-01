@@ -63,8 +63,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         async def socket():
             yield None
 
-        async def call(_, number, __):
-            return [states, registry, devices, areas, {}, {"time_zone": "UTC"}][number - 1]
+        async def call(_, number, __, **___):
+            return [states, registry, devices, areas, {}, {"time_zone": "UTC"}, {}][number - 1]
 
         home.socket, home.call = socket, call
         await home.refresh()

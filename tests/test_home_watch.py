@@ -183,7 +183,8 @@ def test_reading_one_entity_keeps_every_inventory_override(tmp_path):
 
         async def call(_, number, command, **__):
             return {"get_states": [renamed], "config/entity_registry/list": [entry],
-                    "get_services": SERVICES, "get_config": {"time_zone": "UTC"}}.get(command, [])
+                    "config/entity_registry/get_entries": {}, "get_services": SERVICES,
+                    "get_config": {"time_zone": "UTC"}}.get(command, [])
 
         home.socket, home.call = socket, call
         await home.refresh(force=True)
@@ -383,6 +384,7 @@ def test_rooms_speakers_labels_and_actions_come_from_home_assistant():
                 {"entity_id": "light.example_lamp", "id": "lamp-id", "area_id": "study",
                  "hidden_by": "user"},
                 {"entity_id": "assist_satellite.example_browser", "platform": "browser"}],
+            "config/entity_registry/get_entries": {},
             "config/area_registry/list": [
                 {"area_id": "study", "name": "Study", "aliases": ["Office", " ", None]}],
             "config/label_registry/list": [{"label_id": "security", "name": "Security"}]})
@@ -399,6 +401,42 @@ def test_rooms_speakers_labels_and_actions_come_from_home_assistant():
         gone = entity_from_state(lamp("off", "1"), {"id": "gone"}, services=SERVICES)
         home._states.clear()
         assert await home.read(gone) is None
+        home.stop()
+
+    asyncio.run(scenario())
+
+
+def test_aliases_are_asked_for_once_as_the_list_of_entities_has_none():
+    async def scenario():
+        home = HomeAssistant("fixture")
+        keys = ["light.example_lamp", "light.example_hidden", "light.example_off"]
+        rows = [{"entity_id": key, "id": key[-4:], "modified_at": 1.0} for key in keys]
+        rows[1]["hidden_by"], rows[2]["disabled_by"] = "user", "user"
+        named = {keys[0]: {"aliases": [None, "Reading light", "x" * 200]}}
+        wire = Wire({"get_states": [lamp("off", "10:00:01")], "get_services": SERVICES,
+                     "get_config": {}, "config/entity_registry/list": rows,
+                     "config/entity_registry/get_entries": named})
+
+        async def aliases():
+            """What the lamp is also called, and which entries were read for it."""
+            wire.asked.clear()
+            await home.refresh(force=True)
+            return [item.aliases for item in home.catalog_snapshot()], [
+                message["entity_ids"] for message in wire.asked if "entity_ids" in message]
+
+        first = ("Reading light", "x" * 100)
+        with dialed(wire):
+            assert await aliases() == ([first], [keys[:1]])
+            assert await aliases() == ([first], [])
+            rows[0]["modified_at"], named[keys[0]] = 2.0, {"aliases": ["Sun"]}
+            assert await aliases() == ([("Sun",)], [keys[:1]])
+            # Without an answer the home is there all the same, and they are asked for again.
+            rows[0]["modified_at"] = 3.0
+            wire.answers["config/entity_registry/get_entries"] = Refused("unknown_error")
+            assert await aliases() == ([()], [keys[:1]])
+            wire.answers["config/entity_registry/get_entries"] = {keys[0]: None}
+            assert await aliases() == ([()], [keys[:1]])
+            assert await aliases() == ([()], [])
         home.stop()
 
     asyncio.run(scenario())
