@@ -222,7 +222,7 @@ def test_a_memory_names_its_device_and_the_inventory_can_be_downloaded(tmp_path)
     (AppError("Not now.", 503), "Not now."),
     (TimeoutError(), "The assistant timed out. You can send a shorter request."),
     (RuntimeError("private"), "The assistant could not complete the request.")])
-def test_a_reply_that_fails_says_so_and_keeps_what_was_said(tmp_path, failure, said):
+def test_a_reply_that_fails_says_so_and_keeps_what_was_said(tmp_path, caplog, failure, said):
     class Failing:
         async def stream(self, *_, **__):
             yield "So far"
@@ -238,6 +238,8 @@ def test_a_reply_that_fails_says_so_and_keeps_what_was_said(tmp_path, failure, s
         assert (turn["response"], turn["status"]) == ("So far", "interrupted")
 
     visit(tmp_path, steps)
+    # A defect is logged with the place it happened in.
+    assert ("Traceback" in caplog.text) == isinstance(failure, RuntimeError)
 
 
 def test_only_two_replies_are_written_at_once(tmp_path):
