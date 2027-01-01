@@ -230,16 +230,14 @@ def test_google_maps_transport_receipts_and_errors(tmp_path, monkeypatch):
     response.__enter__ = Mock(return_value=response)
     response.__exit__ = Mock(return_value=False)
     response.iter_content.return_value = [json.dumps(fixture_places()).encode()]
-    transport = Mock()
-    transport.post.return_value = response
-    monkeypatch.setattr(google_maps.HTTP, "session", transport, raising=False)
     client = GoogleMaps(store)
+    send = client.connections.send = Mock(return_value=response)
     body = {"textQuery": "coffee"}
     assert client._post("searchText", body, ESSENTIALS) == fixture_places()
-    assert transport.post.call_args.args == ("https://mapstools.googleapis.com/v1:searchText",)
-    assert transport.post.call_args.kwargs["headers"] == {"X-Goog-Api-Key": KEY}
-    assert transport.post.call_args.kwargs["allow_redirects"] is False
-    transport.post.side_effect = requests.Timeout("possibly private details")
+    assert send.call_args.args == ("POST", "https://mapstools.googleapis.com/v1:searchText")
+    assert send.call_args.kwargs["headers"] == {"X-Goog-Api-Key": KEY}
+    assert send.call_args.kwargs["again"] is False  # Each request is counted, and sent once.
+    send.side_effect = requests.Timeout("possibly private details")
     with pytest.raises(AppError, match="timed out") as error:
         client._post("lookupWeather", {}, ESSENTIALS)
     assert "possibly private" not in str(error.value)
@@ -572,12 +570,10 @@ def test_a_failed_maps_request_says_why_and_is_counted(tmp_path, monkeypatch, an
     response = MagicMock(status_code=answer.get("status", 200))
     response.__enter__.return_value, response.content = response, answer.get("body", b"")
     response.iter_content.return_value = [response.content]
-    session = Mock(post=Mock(return_value=response, side_effect=answer.get("error")))
-    monkeypatch.delattr(google_maps.HTTP, "session", raising=False)
-    monkeypatch.setattr(google_maps.requests, "Session", lambda: session)
+    client = GoogleMaps(store)
+    client.connections.send = Mock(return_value=response, side_effect=answer.get("error"))
     with pytest.raises(AppError, match=refusal) as refused:
-        GoogleMaps(store)._post("searchText", {}, ESSENTIALS)
-    monkeypatch.delattr(google_maps.HTTP, "session", raising=False)
+        client._post("searchText", {}, ESSENTIALS)
     assert "private" not in str(refused.value)
     assert store.maps_usage().get(ESSENTIALS, 0) == bool(answer)
 

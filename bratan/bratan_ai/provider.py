@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import threading
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
@@ -9,8 +8,8 @@ from functools import partial
 from time import monotonic
 
 import requests
-from urllib3.exceptions import ProtocolError
 
+from .connections import Connections
 from .context import time_zone
 from .diagnostics import Answered, diagnostic_token, provider_call, provider_failed
 from .errors import AppError
@@ -32,14 +31,7 @@ from .web_search import (
 
 RESPONSES = "https://api.openai.com/v1/responses"
 LOGGER = logging.getLogger("uvicorn.error").getChild("web_search")
-# One keep-alive pool for all model requests: on HA Green a new TLS connection to OpenAI takes
-# about 0.2 s, and a voice answer usually needs two model rounds.
-HTTP = requests.Session()
-HTTP.trust_env = False
-# Pooled connections idle longer than this are replaced rather than trusted.
-IDLE_SECONDS = 50
-WARM_SECONDS = 20
-pool_used = pool_warmed = 0.0
+OPENAI = Connections()  # For all requests to it: a voice answer usually needs two model rounds.
 # Where the timing lines of an answer's steps go: a voice call's own log when it set one, else here.
 ROUND_LOG: ContextVar = ContextVar("round_log", default=None)
 ROUND_LOGGER = logging.getLogger("uvicorn.error").getChild("model")
@@ -154,54 +146,13 @@ class DebugFrame:
         return {"label": self.label, "data": redact(self.data)}
 
 
-def refresh_pool():
-    global pool_used
-    if monotonic() - pool_used > IDLE_SECONDS:
-        HTTP.close()  # The server or a router may have dropped connections idle this long.
-    pool_used = monotonic()
-
-
-def pool_connections(url: str) -> int | None:
-    """How many connections the keep-alive pool has opened so far."""
-    try:
-        pools = HTTP.get_adapter(url).poolmanager.pools
-        return sum(pools[key].num_connections for key in pools.keys())
-    except (AttributeError, KeyError, TypeError):
-        return None
-
-
 def post_openai(url: str, key: str, *, headers=None, **options) -> requests.Response:
-    """POST to OpenAI on the shared keep-alive pool. The response's new_connections says how
-    many connections the pool opened meanwhile: 0 for a reused one (approximate while other
-    requests run beside it)."""
-    refresh_pool()
-    for attempt in range(2):
-        opened = pool_connections(url)
-        try:
-            response = HTTP.post(url, headers={"Authorization": f"Bearer {key}",
-                                               **(headers or {})},
-                                 allow_redirects=False, **options)
-            now = pool_connections(url)
-            response.new_connections = (None if opened is None or now is None
-                                        else max(0, now - opened))
-            return response
-        except requests.ConnectionError as error:
-            # A pooled connection closed by the server fails before the request reaches it.
-            if attempt or not (error.args and isinstance(error.args[0], ProtocolError)):
-                raise
+    return OPENAI.send("POST", url, headers={"Authorization": f"Bearer {key}", **(headers or {})},
+                       **options)
 
 
 def get_openai(url: str, key: str, **options) -> requests.Response:
-    """GET from OpenAI on the shared keep-alive pool."""
-    refresh_pool()
-    for attempt in range(2):
-        try:
-            return HTTP.get(url, headers={"Authorization": f"Bearer {key}"},
-                            allow_redirects=False, **options)
-        except requests.ConnectionError as error:
-            # A pooled connection closed by the server fails before the request reaches it.
-            if attempt or not (error.args and isinstance(error.args[0], ProtocolError)):
-                raise
+    return OPENAI.send("GET", url, headers={"Authorization": f"Bearer {key}"}, **options)
 
 
 def post_responses(key: str, body: dict):
@@ -306,24 +257,20 @@ class OpenAIProvider:
         self.cache = CacheKeeper(self.renew_cache, self.cache_minutes)
 
     def warm(self):
-        """Open the connections to OpenAI in the background before the agent needs them."""
-        global pool_warmed
+        """Open the connections that the agent's first round needs."""
         self.jev.warm()
         if key := self.store.api_key():
             self.socket.open(key)
-        if monotonic() - pool_warmed < WARM_SECONDS:
-            return
-        pool_warmed = monotonic()
+        OPENAI.open(RESPONSES)
 
-        def head():
-            refresh_pool()
-            try:
-                # Unauthenticated: OpenAI answers 401 and keeps the connection open.
-                HTTP.head(RESPONSES, timeout=5, allow_redirects=False).close()
-            except requests.RequestException:
-                pass
-
-        threading.Thread(target=head, name="openai-warm", daemon=True).start()
+    def expect(self, tool: str | None) -> None:
+        """The model begins to write a call of this tool: open the connections that it needs."""
+        if tool in MAPS_NAMES:
+            self.maps.warm()
+        elif tool == "google_answer":
+            self.google.warm()
+        if tool in MAPS_NAMES or tool == "web_search":  # What Maps found goes over HTTP only.
+            OPENAI.open(RESPONSES)
 
     async def close(self):
         self.cache.close()
@@ -551,7 +498,9 @@ class OpenAIProvider:
                     if kind == "error":
                         clock.finish("error")
                         raise AppError("OpenAI stopped the response.", 502) from refused(event)
-                    if kind == "response.function_call_arguments.delta":
+                    if kind == "response.output_item.added":
+                        self.expect(event["item"].get("name"))
+                    elif kind == "response.function_call_arguments.delta":
                         clock.token()
                     event = await events.next()
                     continue

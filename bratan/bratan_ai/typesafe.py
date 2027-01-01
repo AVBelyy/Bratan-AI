@@ -5,12 +5,11 @@ turn waits for it only as long as Settings allows, and does without it after tha
 
 import asyncio
 import json
-import threading
 from time import monotonic
 
 import requests
-from urllib3.exceptions import ProtocolError
 
+from .connections import Connections
 from .diagnostics import Answered, log_provider, provider_call
 from .errors import AppError
 
@@ -19,8 +18,6 @@ COMPONENT = "selection"
 SERVERS = {"general": "https://api.typesafe.ai", "us": "https://api.us.typesafe.ai"}
 ANSWERS = "/v1/systemone"
 MODELS = "/v1/models"
-IDLE_SECONDS = 50  # A connection idle for longer may have been dropped: it is replaced.
-WARM_SECONDS = 20
 CHECK_SECONDS = 10  # For a new key or model in Settings.
 # After failures in a row, turns do without it for this long, then twice as long, and so on.
 FAILURES, PAUSE, LONGEST_PAUSE = 2, 30, 600
@@ -55,9 +52,7 @@ class Refused(AppError):
 class Jev:
     def __init__(self, store, health=None):
         self.store, self.health = store, health  # health: ProviderHealth, which Settings shows.
-        self.http = requests.Session()
-        self.http.trust_env = False
-        self.used = self.warmed = -IDLE_SECONDS
+        self.connections = Connections()
         self.resume()
 
     def chosen(self) -> bool:
@@ -77,31 +72,9 @@ class Jev:
         return self.chosen() and self.trouble() is None
 
     def warm(self) -> None:
-        """Open the connection in the background, before a request needs it."""
-        if not self.ready() or monotonic() - max(self.used, self.warmed) < WARM_SECONDS:
-            return
-        self.warmed = monotonic()
-        address = SERVERS[self.store.settings()["jev_server"]] + MODELS
-
-        def head():
-            try:  # Without the key: the answer does not matter, the connection stays open.
-                self.send("HEAD", address, timeout=5).close()
-            except requests.RequestException:
-                pass
-
-        threading.Thread(target=head, name="typesafe-warm", daemon=True).start()
-
-    def send(self, method: str, address: str, **options) -> requests.Response:
-        if monotonic() - self.used > IDLE_SECONDS:
-            self.http.close()
-        self.used = monotonic()
-        for attempt in range(2):
-            try:
-                return self.http.request(method, address, allow_redirects=False, **options)
-            except requests.ConnectionError as error:
-                # A kept connection that the server has closed fails before the request reaches it.
-                if attempt or not (error.args and isinstance(error.args[0], ProtocolError)):
-                    raise
+        """Open the connection that a turn needs first."""
+        if self.ready():
+            self.connections.open(SERVERS[self.store.settings()["jev_server"]] + MODELS)
 
     async def ask(self, state: dict, questions: dict) -> tuple[dict, dict]:
         """How likely each question's yes is, or each option of a choice, and what the trace tells
@@ -154,10 +127,10 @@ class Jev:
         receipt = self.store.reserve(billing=COMPONENT, provider=PROVIDER, model=model)
         tokens = 0
         try:
-            response = self.send("POST", SERVERS[settings["jev_server"]] + ANSWERS, data=body,
-                                 headers={"Authorization": f"Bearer {key}",
-                                          "Content-Type": "application/json"},
-                                 timeout=(seconds, seconds))
+            response = self.connections.send(
+                "POST", SERVERS[settings["jev_server"]] + ANSWERS, data=body,
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                timeout=(seconds, seconds))
             try:
                 told = response.json()
             except ValueError:

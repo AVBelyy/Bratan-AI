@@ -109,10 +109,11 @@ class Google:
 def google(monkeypatch):
     side = Google()
 
-    def post(session, url, **options):
+    def request(session, method, url, **options):
+        assert method == "POST"
         return side.answer(session, url, **options)
 
-    monkeypatch.setattr(requests.Session, "post", post)
+    monkeypatch.setattr(requests.Session, "request", request)
     return side
 
 

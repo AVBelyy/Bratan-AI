@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import requests
-from bratan_ai import typesafe
+from bratan_ai import connections, typesafe
 from bratan_ai.errors import AppError
 from bratan_ai.external_costs import RATE_SOURCES, fetch_typesafe
 from bratan_ai.rates import price_row
@@ -18,7 +18,6 @@ from bratan_ai.store import Store
 from bratan_ai.typesafe import Jev
 from test_speaker import wait_for
 from test_speech_settings import scenario
-from urllib3.exceptions import ProtocolError
 
 KEY = "fixture-typesafe-" + "t" * 24
 MODEL = "jev-1.16.0"
@@ -74,7 +73,8 @@ def side(monkeypatch):
 @pytest.fixture
 def clock(monkeypatch):
     clock = SimpleNamespace(now=1000.0)
-    monkeypatch.setattr(typesafe, "monotonic", lambda: clock.now)
+    for module in (typesafe, connections):
+        monkeypatch.setattr(module, "monotonic", lambda: clock.now)
     return clock
 
 
@@ -221,26 +221,6 @@ def test_a_spending_cap_is_not_its_failure(jev, side):
         for _ in range(3):
             fails(jev, "spending_cap")
     assert jev.ready() and not side.requests
-
-
-def test_a_connection_that_the_server_closed_is_opened_again(jev, side):
-    gone = requests.ConnectionError(ProtocolError("Connection aborted."))
-    side.replies = [gone, answers(), gone, gone, requests.ConnectionError("No route."),
-                    requests.ConnectionError()]
-    asked(jev)
-    assert len(side.requests) == 2
-    for sent in (4, 5, 6):  # Once is enough, and nothing else is worth another try.
-        fails(jev, "connection")
-        assert len(side.requests) == sent
-
-
-def test_an_idle_connection_is_not_used_again(jev, side, clock):
-    side.replies = [answers(), answers(), answers()]
-    with patch.object(requests.Session, "close") as close:
-        for seconds, closed in ((0, 1), (40, 1), (51, 2)):
-            clock.now += seconds
-            asked(jev)
-            assert close.call_count == closed
 
 
 def test_the_connection_is_opened_before_a_request_needs_it(jev, side, clock):

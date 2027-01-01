@@ -4,19 +4,25 @@ import asyncio
 import base64
 import json
 from array import array
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from pathlib import Path
 from threading import Event
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 import requests
-from bratan_ai import prompts, provider
+from bratan_ai import google_answer, prompts, provider
 from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.diagnostics import ConnectStages
 from bratan_ai.errors import AppError
 from bratan_ai.knowledge import Knowledge
-from bratan_ai.provider import CacheOptionsRejected, DebugFrame, EventStream, OpenAIProvider
+from bratan_ai.provider import (
+    CacheOptionsRejected,
+    DebugFrame,
+    EventStream,
+    ModelResult,
+    OpenAIProvider,
+)
 from bratan_ai.speech import (
     NOTICE_INSTRUCTIONS,
     SPEECH_INSTRUCTIONS,
@@ -30,7 +36,6 @@ from bratan_ai.streaming import LiveTranscriber, Resampler, SentenceChunker
 from bratan_ai.tools import TOOLS
 from openai_prices import price
 from test_consent import Home
-from urllib3.exceptions import ProtocolError
 
 
 class Socket:
@@ -623,64 +628,43 @@ class PooledResponse:
         yield b"data: [DONE]"
 
 
-def test_model_requests_retry_only_a_pooled_connection_the_server_closed(monkeypatch):
-    attempts = []
-
-    def post(url, **kwargs):
-        attempts.append(kwargs["headers"]["Authorization"])
-        if len(attempts) == 1:
-            raise requests.ConnectionError(ProtocolError("Connection aborted.", OSError()))
-        return PooledResponse()
-
-    monkeypatch.setattr(provider.HTTP, "post", post)
+def test_openai_gets_the_key_and_its_answer_is_read_line_by_line(monkeypatch):
+    send = Mock(side_effect=[PooledResponse(), None, requests.ConnectionError("refused")])
+    monkeypatch.setattr(provider.OPENAI, "send", send)
     headers, *events = OpenAIProvider._events("key", {})
     assert headers["type"] == provider.RESPONSE_HEADERS and headers["meta"]["status"] == 200
     assert events == [{"type": "response.output_text.delta", "delta": "hi"}]
-    assert attempts == ["Bearer key", "Bearer key"]
-
-    attempts.clear()
-
-    def refused(url, **kwargs):
-        attempts.append(url)
-        raise requests.ConnectionError(OSError("refused"))
-
-    monkeypatch.setattr(provider.HTTP, "post", refused)
+    provider.get_openai("https://api.openai.com/v1/costs", "key")
+    assert [call.args for call in send.call_args_list] == [
+        ("POST", provider.RESPONSES), ("GET", "https://api.openai.com/v1/costs")]
+    assert {call.kwargs["headers"]["Authorization"] for call in send.call_args_list} == {
+        "Bearer key"}
     with pytest.raises(AppError, match="interrupted"):
         list(OpenAIProvider._events("key", {}))
-    assert len(attempts) == 1
 
 
-@pytest.mark.parametrize("offline", [False, True])
-def test_agent_warmup_opens_an_unauthenticated_connection_once_in_a_while(
-        monkeypatch, tmp_path, offline):
-    class Closable:
-        def close(self):
-            pass
-
-    heads = []
-
-    class Thread:
-        def __init__(self, target, **kwargs):
-            self.target = target
-
-        def start(self):
-            self.target()
-
-    def head(url, **options):
-        heads.append((url, options))
-        if offline:
-            raise requests.ConnectionError("offline")
-        return Closable()
-
-    monkeypatch.setattr(provider.HTTP, "head", head)
-    monkeypatch.setattr(provider.threading, "Thread", Thread)
-    monkeypatch.setattr(provider, "pool_warmed", 0.0)
+@pytest.mark.parametrize(("tool", "opened"), [
+    ("search_places", ["maps", "openai"]), ("lookup_weather", ["maps", "openai"]),
+    ("google_answer", ["google"]), ("web_search", ["openai"]), ("read_home", []), (None, [])])
+def test_a_tool_finds_its_connections_open_once_the_model_has_written_its_call(
+        tmp_path, monkeypatch, tool, opened):
+    asked = []
     model = OpenAIProvider(Store(tmp_path))
-    model.warm()
-    model.warm()
-    assert len(heads) == 1
-    url, options = heads[0]
-    assert url == provider.RESPONSES and "headers" not in options
+    for name, kept in (("maps", model.maps.connections), ("google", google_answer.GOOGLE),
+                       ("openai", provider.OPENAI)):
+        monkeypatch.setattr(kept, "open", lambda address, name=name: asked.append(name))
+    item = {"type": "function_call", "name": tool} if tool else {"type": "message"}
+    monkeypatch.setattr(model, "_events", lambda key, body: iter([
+        {"type": "response.output_item.added", "item": item},
+        {"type": "response.completed", "response": {"output": []}}]))
+
+    async def scenario():
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "fixture"}):
+            return [event async for event in model.stream(
+                [{"role": "user", "content": "x"}], definitions=TOOLS)]
+
+    assert isinstance(asyncio.run(scenario())[-1], ModelResult)
+    assert asked == opened
 
 
 def test_a_failed_model_stream_is_raised_on_the_event_loop(tmp_path):
@@ -856,23 +840,6 @@ def test_speech_that_breaks_off_is_an_error(tmp_path, event, reason):
     asyncio.run(scenario())
     assert marks[-1][0] == "tts_close_failed" and marks[-1][1]["errno"] == 54
     assert Store(tmp_path).usage()["unsettled"] == 0
-
-
-CLOSED = requests.ConnectionError(ProtocolError("Connection aborted.", OSError()))
-REFUSED = requests.ConnectionError(OSError("refused"))
-
-
-@pytest.mark.parametrize("method", ["get", "post"])
-@pytest.mark.parametrize(("failures", "answered"), [
-    ([CLOSED], True), ([CLOSED, CLOSED], False), ([REFUSED], False)])
-def test_a_request_is_sent_again_once_when_its_pooled_connection_was_closed(
-        monkeypatch, method, failures, answered):
-    send = Mock(side_effect=[*failures, PooledResponse()])
-    monkeypatch.setattr(provider.HTTP, method, send)
-    monkeypatch.setattr(provider.HTTP, "get_adapter", Mock(return_value=None))
-    with nullcontext() if answered else pytest.raises(requests.ConnectionError):
-        getattr(provider, f"{method}_openai")("https://example.org", "key")
-    assert send.call_count == len(failures) + answered
 
 
 def test_a_stream_is_read_to_its_end_after_the_event_loop_has_closed():

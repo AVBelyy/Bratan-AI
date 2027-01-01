@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 import requests
 
+from .connections import Connections
 from .diagnostics import Answered, diagnostic_token, provider_call
 from .errors import AppError
 from .event_stream import EventStream
@@ -22,6 +23,7 @@ from .google_maps import home_address, lat_lng
 from .toolkit import ASIDE, LOOKUP, STRING, TRANSCRIPT, Tool, function, object_schema
 
 PROVIDER = "gemini"  # Its key, prices and receipts (model_registry.PROVIDERS).
+GOOGLE = Connections()
 MODELS = "https://aiplatform.googleapis.com/v1/publishers/google/models/"
 MAX_OUTPUT_TOKENS = 2_000  # Its thinking included.
 EARLIER = 5  # Its latest answers in a conversation, which it gets back.
@@ -122,11 +124,8 @@ def request_body(question: str, now: datetime, units, location=None, earlier=())
 
 
 def post(key: str, model: str, action: str, body: dict, **options) -> requests.Response:
-    """Ask on a new connection: a kept one would seldom outlast the time between two questions."""
-    with requests.Session() as http:
-        http.trust_env = False
-        return http.post(f"{MODELS}{quote(model, safe='')}:{action}", json=body,
-                         headers={"x-goog-api-key": key}, allow_redirects=False, **options)
+    return GOOGLE.send("POST", f"{MODELS}{quote(model, safe='')}:{action}", json=body,
+                       headers={"x-goog-api-key": key}, **options)
 
 
 def refusal(status: int, model: str) -> str:
@@ -230,6 +229,9 @@ class GoogleAnswers:
 
     def ready(self) -> bool:
         return self.store.has_speech_key(PROVIDER)
+
+    def warm(self) -> None:
+        GOOGLE.open(MODELS)
 
     async def begin(self, question: str, *, now: datetime, units, location=None,
                     earlier=()) -> Answer:

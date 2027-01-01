@@ -7,7 +7,6 @@ import sqlite3
 from contextlib import asynccontextmanager, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
-from types import SimpleNamespace
 
 import pytest
 from bratan_ai import model_socket
@@ -143,8 +142,7 @@ async def model(tmp_path, monkeypatch):
     provider = OpenAIProvider(store)
     monkeypatch.setattr(provider, "_events", openai.http)
     monkeypatch.setattr(model_socket, "connect", connect)
-    monkeypatch.setattr("bratan_ai.provider.HTTP.head",
-                        lambda *args, **kwargs: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr("bratan_ai.provider.OPENAI.open", lambda address: None)
     async with serve(openai.handle, "127.0.0.1", 0, close_timeout=0.2) as server:
         port = server.sockets[0].getsockname()[1]
         monkeypatch.setattr(model_socket, "SOCKET", f"ws://127.0.0.1:{port}")

@@ -6,13 +6,13 @@ import logging
 import math
 import re
 from datetime import UTC, date, datetime, timedelta
-from threading import local as thread_local
 from time import monotonic
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
+from .connections import Connections
 from .diagnostics import Answered, provider_call
 from .errors import AppError
 from .toolkit import ASIDE, NULL_STRING, STRING, Tool, function, object_schema
@@ -23,7 +23,6 @@ LOGGER = logging.getLogger("uvicorn.error").getChild("google_maps")
 HOME = "$home"
 MAPS_NAMES = frozenset(("search_places", "lookup_weather"))
 METRIC = Units(CELSIUS, "metric")
-HTTP = thread_local()
 MAX_RESPONSE_BYTES = 512_000
 TURN_TIMEOUT_SECONDS = 15
 NULL_INT = {"type": ["integer", "null"]}
@@ -421,6 +420,10 @@ class GoogleMaps:
     def __init__(self, store):
         self.store = store
         self.slots = asyncio.Semaphore(3)
+        self.connections = Connections()
+
+    def warm(self) -> None:
+        self.connections.open(BASE)
 
     def _post(self, method, body, sku):
         key = self.store.maps_key()
@@ -430,15 +433,13 @@ class GoogleMaps:
         started = monotonic()
         status = "interrupted"
         try:
-            if not hasattr(HTTP, "session"):
-                HTTP.session = requests.Session()
-                HTTP.session.trust_env = False
-            with provider_call("google_maps", "maps"), HTTP.session.post(
+            with provider_call("google_maps", "maps"), self.connections.send(
+                "POST",
                 BASE + method,
+                again=False,
                 json=body,
                 headers={"X-Goog-Api-Key": key},
                 timeout=(4, 10),
-                allow_redirects=False,
                 stream=True,
             ) as response:
                 status = str(response.status_code)

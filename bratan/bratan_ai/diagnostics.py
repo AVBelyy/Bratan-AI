@@ -21,6 +21,7 @@ import requests
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
+from .connections import tls
 from .errors import AppError
 
 LOGGER = logging.getLogger("uvicorn.error").getChild("provider")
@@ -197,7 +198,7 @@ class ConnectStages:
         self.mark, self.prefix = mark, prefix
         self.started = monotonic()
         self.stage = "dns"
-        self.sock = None
+        self.sock = self.tls = None
         self.given_up = {}  # A TCP connection's statistics when it was given up.
 
     def ms(self) -> int:
@@ -211,14 +212,15 @@ class ConnectStages:
 
     def options(self) -> dict:
         """connect() options that observe the TLS and upgrade steps on the dialed socket."""
-        return {"sock": self.sock,
+        return {"sock": self.sock, "ssl": self.tls,
                 "create_connection": partial(StagedConnection, observe=self.observe)}
 
     async def dial(self, url: str):
         """A TCP connection to url's host, for connect(sock=...). Addresses are tried in the
         order DNS gives them, as asyncio's own connect does."""
         parts = urlsplit(url)
-        port = parts.port or (443 if parts.scheme in ("wss", "https") else 80)
+        self.tls = tls(url)
+        port = parts.port or (443 if self.tls else 80)
         loop = asyncio.get_running_loop()
         addresses = await loop.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)
         self.observe("dns", addresses=len(addresses))

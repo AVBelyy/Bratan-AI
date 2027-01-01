@@ -58,7 +58,7 @@ class ChoosingModel(PayingModel):
         store.save_provider_prices("typesafe", [price_row(
             "typesafe", "selection", MODEL, "input", "openrouter", .042, "2026-12-30")])
         self.jev = Jev(store)
-        self.jev.send = self.choose
+        self.jev.connections.send = self.choose
 
     def choose(self, method, address, *, data, **options):
         return reply(body={"usage": {"input_tokens": 5_000}, "answers": {

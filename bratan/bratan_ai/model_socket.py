@@ -21,6 +21,7 @@ from time import monotonic
 
 from websockets.asyncio.client import connect
 
+from .connections import tls
 from .diagnostics import diagnostic_token
 from .prompt_cache import cached_items
 
@@ -145,7 +146,7 @@ class ModelSocket:
         try:
             async with connect(
                 SOCKET, additional_headers={"Authorization": f"Bearer {key}"}, proxy=None,
-                open_timeout=5, close_timeout=1, max_size=4 * 1024 * 1024,
+                open_timeout=5, close_timeout=1, max_size=4 * 1024 * 1024, ssl=tls(SOCKET),
             ) as socket:
                 LOGGER.info("model event=socket_opened ms=%d", (monotonic() - started) * 1000)
                 self.until, self.outbox = monotonic() + LIFE_SECONDS, asyncio.Queue()
