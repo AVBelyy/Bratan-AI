@@ -24,8 +24,8 @@ home needs the home zone, or a manual location with a landmark.
 - `lookup_weather` gets the current weather or a daily or hourly forecast. It has no history, and
   a failed lookup is reported, not made up.
 
-Each tool runs once per turn, within 15 seconds for both. A failed request is never repeated. In a
-voice turn, requests wait until the turn is confirmed.
+Each tool runs once per turn, within 15 seconds for both. A failed request is never repeated. By
+voice, a request can go out in a pause, before you finish.
 
 ## Privacy
 
