@@ -39,8 +39,9 @@ def test_a_failing_database_is_an_error_like_any_other(tmp_path, disk, caplog):
     with pytest.raises(AppError, match="not available") as failure, store.connect():
         pass
     assert failure.value.status == 503
-    assert [record.getMessage() for record in caplog.records] == [
-        "database event=failed error=SQLITE_ERROR", "database event=failed error=OperationalError"]
+    assert [(record.getMessage(), bool(record.exc_info)) for record in caplog.records] == [
+        ("database event=failed error=SQLITE_ERROR", True),
+        ("database event=failed error=OperationalError", False)]
 
 
 def test_a_chat_is_answered_and_goes_on_when_its_answer_cannot_be_saved(tmp_path, disk, caplog):

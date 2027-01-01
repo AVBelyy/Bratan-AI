@@ -179,8 +179,10 @@ class Store:
         except sqlite3.IntegrityError:
             raise  # What was asked for conflicts with what is there.
         except sqlite3.Error as error:
-            LOGGER.warning("database event=failed error=%s",
-                           getattr(error, "sqlite_errorname", type(error).__name__))
+            name = getattr(error, "sqlite_errorname", type(error).__name__)
+            # A full disk explains itself. A query with a defect must be found.
+            defect = name == "SQLITE_ERROR" or not isinstance(error, sqlite3.OperationalError)
+            LOGGER.warning("database event=failed error=%s", name, exc_info=defect)
             failure = AppError("Bratan's database is not available. Try again in a moment.", 503)
             failure.in_log = True  # So no provider is blamed for it (diagnostics).
             raise failure from error
