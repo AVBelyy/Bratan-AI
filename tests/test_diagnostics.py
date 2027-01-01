@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 import requests
+from bratan_ai.connections import tls
 from bratan_ai.diagnostics import (
     Answered,
     CallFailures,
@@ -189,6 +190,26 @@ def test_dialing_marks_the_dns_lookup_and_the_tcp_connection(monkeypatch):
             sock.close()
             server.close()
             await server.wait_closed()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("scheme", "port"), [("ws", 80), ("wss", 443)])
+def test_dialing_knows_the_usual_port_and_the_tls_settings(monkeypatch, scheme, port):
+    monkeypatch.undo()
+    asked = []
+
+    async def getaddrinfo(host, port, **_):
+        asked.append((host, port))
+        return []
+
+    async def scenario():
+        asyncio.get_running_loop().getaddrinfo = getaddrinfo
+        stages = ConnectStages(lambda event, **fields: None, "stt")
+        with pytest.raises(OSError, match="No address"):
+            await stages.dial(f"{scheme}://example.org/socket")
+        assert asked == [("example.org", port)]
+        assert stages.options()["ssl"] is tls(f"{scheme}://example.org/")
 
     asyncio.run(scenario())
 

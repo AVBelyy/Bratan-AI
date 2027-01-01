@@ -615,7 +615,7 @@ def test_a_push_falls_back_to_the_plain_notify_entity_and_reports_failures(tmp_p
     ({"speech": RuntimeError("defect")}, "error_RuntimeError"),
 ])
 def test_a_speaker_that_cannot_say_a_reminder_hands_it_to_the_phone_with_sound(
-        tmp_path, monkeypatch, change, reason):
+        tmp_path, monkeypatch, caplog, change, reason):
     async def scenario():
         monkeypatch.setattr("bratan_ai.reminders.SPEAKER_WAIT", 0.05)
         monkeypatch.setattr("bratan_ai.reminders.CALLBACK_SECONDS", 0.05)
@@ -650,6 +650,7 @@ def test_a_speaker_that_cannot_say_a_reminder_hands_it_to_the_phone_with_sound(
         assert reminders.satellites.announcements == {}
 
     asyncio.run(scenario())
+    assert ("could not be said" in caplog.text) is reason.startswith("error_")  # A defect.
 
 
 class BridgeSocket:

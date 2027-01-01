@@ -93,6 +93,29 @@ def test_a_turn_waits_for_the_home_only_when_it_knows_no_current_one():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("watching", "age", "turn", "check"), [
+    (True, 600, 0, 0), (False, 14, 0, 1), (False, 16, 1, 1)])
+def test_what_no_events_keep_current_is_read_again(watching, age, turn, check):
+    """For a turn after some seconds, and always to see what a device shows now."""
+    async def scenario():
+        home, readings = HomeAssistant("fixture"), []
+
+        async def call(_, number, command, **__):
+            readings.append(command)
+            return {} if command in ("get_services", "get_config") else []
+
+        home.socket, home.call = socket, call
+        gone = SimpleNamespace(id="light.example_gone", identity="gone")
+        for ask, expected in [(home.refresh, turn), (lambda: home.read(gone), check)]:
+            home._watching, home._fresh = watching, asyncio.get_running_loop().time() - age
+            readings.clear()
+            await ask()
+            assert readings.count("get_states") == expected
+        home.stop()
+
+    asyncio.run(scenario())
+
+
 # The reading under way may miss what the others ask for: they need the next one, but only one. If
 # it fails, they do not wait for Home Assistant again.
 @pytest.mark.parametrize(("fails", "expected"), [(False, 2), (True, 1)])
@@ -503,6 +526,14 @@ def test_an_attribute_that_should_be_a_list_and_is_none_lists_nothing(value):
     item = entity_from_state(state, {"id": "lamp-id", "aliases": value}, services=SERVICES)
     assert (item.members, item.options, item.aliases, item.members_truncated) == ((), (), (), False)
     assert item.actions == (("on", "turn_on"), ("off", "turn_off"))
+
+
+@pytest.mark.parametrize("count", [100, 101])
+def test_a_group_says_when_it_has_more_members_than_are_known(count):
+    state = lamp("on", "1")
+    state["attributes"]["entity_id"] = [f"light.example_lamp_{number}" for number in range(count)]
+    item = entity_from_state(state, {"id": "lamp-id"})
+    assert (len(item.members), item.members_truncated) == (100, count > 100)
 
 
 JPEG = b"\xff\xd8\xff frame"

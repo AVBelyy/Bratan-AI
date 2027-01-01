@@ -193,7 +193,7 @@ def entity_from_state(
         via=hub.get("name_by_user") or hub.get("name") or "",
         model=device.get("model") or "",
         integration=registry.get("platform") or "",
-        device_class=str(attributes.get("device_class") or registry.get("device_class") or ""),
+        device_class=str(attributes.get("device_class") or ""),
         updated=state.get("last_updated"),
         observed_at=next((attributes[k] for k in ("measurement_timestamp", "measured_at")
                           if isinstance(attributes.get(k), str)), None),

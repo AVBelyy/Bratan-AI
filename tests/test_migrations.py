@@ -31,6 +31,9 @@ def test_a_change_is_not_written_through_to_the_disk_at_once(tmp_path, monkeypat
     store = Store(tmp_path)
     store.checkpoint()
     before = store.path.read_bytes()
+    with store.connect() as db:  # More than SQLite by itself leaves in the log.
+        assert db.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL: no wait for the disk.
+        db.execute("CREATE TABLE large AS SELECT zeroblob(5000000) AS content")
     store.save_settings(daily=7)
     backup.touch()
     store.checkpoint()
@@ -48,7 +51,8 @@ def test_spending_is_added_up_without_reading_the_receipts(tmp_path):
         db.set_trace_callback(queries.append)
         assert Store._total(db, "2026-12", "2027-01") == 7
         plan = db.execute("EXPLAIN QUERY PLAN " + queries[0]).fetchall()
-    assert "COVERING INDEX usage_spent" in plan[0]["detail"]
+        indexes = [row["name"] for row in db.execute("PRAGMA index_list(usage)")]
+    assert "COVERING INDEX usage_spent" in plan[0]["detail"] and "usage_created" not in indexes
 
 
 def test_an_unedited_former_default_prompt_is_dropped_once(tmp_path, monkeypatch):

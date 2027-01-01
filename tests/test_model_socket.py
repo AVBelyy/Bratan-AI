@@ -13,6 +13,7 @@ from bratan_ai import model_socket
 from bratan_ai.assistant import HomeTools, reply
 from bratan_ai.errors import AppError
 from bratan_ai.provider import (
+    RESPONSES,
     ROUND_LOG,
     CacheOptionsRejected,
     ModelResult,
@@ -239,15 +240,18 @@ def test_speech_opens_the_connection_with_the_start_of_the_latest_request(
         tmp_path, monkeypatch, caplog):
     async def scenario():
         async with model(tmp_path, monkeypatch) as (provider, openai):
-            provider.warm()  # No request is known yet: only the connection opens.
+            monkeypatch.setattr("bratan_ai.provider.OPENAI.open", (opened := []).append)
+            provider.warm()  # No request is known yet: only the connections open.
+            assert opened == [RESPONSES]
             await connected(provider)
             assert (await ask(provider)).words == ["Hi."]
             await ready(provider)
             assert len(openai.connections) == len(openai.given()) == 1
-            # It closes after some quiet minutes,
-            monkeypatch.setattr(model_socket, "QUIET_SECONDS", 0)
-            await until(provider.socket.task.done)
-            monkeypatch.setattr(model_socket, "QUIET_SECONDS", 600)
+            # It closes after some quiet minutes, which are no silence on an answer,
+            with monkeypatch.context() as patched:
+                patched.setattr(model_socket, "QUIET_SECONDS", 0)
+                patched.setattr(model_socket, "EVENT_SECONDS", 0)
+                await until(provider.socket.task.done)
             # and opens again when someone speaks, before there is a request.
             provider.warm()
             await ready(provider)

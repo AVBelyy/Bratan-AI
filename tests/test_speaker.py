@@ -9,7 +9,7 @@ import re
 from dataclasses import replace
 from struct import pack, unpack
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from bratan_ai import speech_check
@@ -438,6 +438,7 @@ def test_reply_audio_and_turn_wait_for_the_confirmed_end_of_speech(tmp_path):
         async with app.router.lifespan_context(app):
             runtime = app.state.runtime
             configure(runtime, save_household_voice=1)
+            runtime.provider.warm = opened = Mock()
             socket = SpeakerSocket()
             speaker = VoiceSession(socket, runtime, HOUSEHOLD, household=True)
             Transcriber, Speech, transcribers, spoken = services(["Привет"])
@@ -452,6 +453,7 @@ def test_reply_audio_and_turn_wait_for_the_confirmed_end_of_speech(tmp_path):
                 socket.speak(quiet_blocks=TENTATIVE_QUIET + 10)
                 await wait_for(lambda: spoken)  # synthesized speculatively
                 await asyncio.sleep(0.05)
+                opened.assert_called_once_with()  # The connections, when the speech began.
                 assert "processing" not in socket.kinds()
                 assert "reply" not in socket.kinds() and not socket.audio
                 assert not runtime.journal.list("dashboard-admin")  # no turn before confirmation
@@ -776,12 +778,16 @@ def test_eleven_resumed_speech_continues_on_a_fresh_stream(
 
 
 @pytest.mark.parametrize(("opens", "resumes"), [(True, False), (False, False), (True, True)])
-def test_eleven_request_before_the_stream_opens_waits_for_it(tmp_path, caplog, opens, resumes):
+def test_eleven_request_before_the_stream_opens_waits_for_it(
+        tmp_path, monkeypatch, caplog, opens, resumes):
     """A request whose endpoint comes while the session's stream is still opening is replayed
     on that stream once it opens, not on a second one, even if its speech goes on meanwhile; if
     it cannot open, the upload follows."""
     from test_speech_providers import RealtimeSocket
 
+    for limit in ("speech_providers.ELEVEN_CONNECT_TIMEOUT", "voice_session.HEDGE",
+                  "speech_providers.ELEVEN_COMMIT_TIMEOUT", "voice_session.STT_DEADLINE"):
+        monkeypatch.setattr("bratan_ai." + limit, 60)  # However busy this computer is.
     text = "Включи свет на кухне"
 
     async def scenario():

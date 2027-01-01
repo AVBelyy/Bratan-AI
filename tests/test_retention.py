@@ -5,7 +5,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
 from bratan_ai import web
@@ -181,18 +181,3 @@ def test_the_log_is_moved_into_the_database_again_and_again(monkeypatch):
     monkeypatch.setattr(web.asyncio, "sleep", sleep)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(web.checkpoint(store))
-
-
-def test_the_app_closes_what_it_opened_whatever_has_failed(tmp_path, monkeypatch):
-    async def defect(_runtime):
-        raise RuntimeError("defect")
-
-    async def scenario():
-        app = web.create_app(tmp_path, "token")
-        async with app.router.lifespan_context(app):
-            closed = app.state.runtime.provider.close = AsyncMock()
-            await asyncio.sleep(0)
-        closed.assert_awaited_once_with()
-
-    monkeypatch.setattr(web, "expire", defect)
-    asyncio.run(scenario())

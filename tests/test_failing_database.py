@@ -33,14 +33,16 @@ def disk(monkeypatch):
 
 def test_a_failing_database_is_an_error_like_any_other(tmp_path, disk, caplog):
     store = Store(tmp_path)
-    with pytest.raises(AppError, match="not available"), store.connect() as db:
-        db.execute("SELECT 1 FROM missing")
+    for defect in ("SELECT 1 FROM missing", "SELECT ?"):
+        with pytest.raises(AppError, match="not available"), store.connect() as db:
+            db.execute(defect)
     disk.full = True
     with pytest.raises(AppError, match="not available") as failure, store.connect():
         pass
-    assert failure.value.status == 503
+    assert failure.value.status == 503 and failure.value.in_log
     assert [(record.getMessage(), bool(record.exc_info)) for record in caplog.records] == [
         ("database event=failed error=SQLITE_ERROR", True),
+        ("database event=failed error=ProgrammingError", True),
         ("database event=failed error=OperationalError", False)]
 
 

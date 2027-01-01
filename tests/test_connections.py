@@ -71,6 +71,22 @@ def test_a_request_finds_the_connection_that_opened_before_it(server, clock):
     assert len({port for _, port in server.asked}) == 3
 
 
+def test_those_who_ask_at_the_same_time_open_one_connection(monkeypatch):
+    monkeypatch.setattr(connections, "threading", threads := Mock())
+    kept = Connections()
+    for _ in range(3):
+        kept.open("https://example.org")
+    assert threads.Thread.call_count == 1
+
+
+@pytest.mark.parametrize(("before", "after", "new"), [
+    (None, 1, None), (1, None, None), (1, 2, 1), (2, 1, 0)])
+def test_new_connections_are_counted_where_the_library_still_tells(before, after, new):
+    kept = Connections()
+    kept.http, kept.made = Mock(), Mock(side_effect=[before, after])
+    assert kept.send("GET", "https://example.org").new_connections == new
+
+
 def test_a_server_out_of_reach_shows_at_the_request(clock):
     kept = Connections()
     kept.http.request = Mock(side_effect=REFUSED)
