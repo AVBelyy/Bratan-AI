@@ -28,12 +28,16 @@ function showStatus(section, message = "", code = "") {
 }
 
 async function api(path, options = {}) {
+  const away = "Bratan AI does not answer. Try again in a moment.";
   const headers = { "X-Bratan-Request": "1", ...options.headers };
-  const response = await fetch("api/" + path, { ...options, headers });
+  const response = await fetch("api/" + path, { ...options, headers }).catch((error) => {
+    throw error.name === "AbortError" ? error : new Error(away);
+  });
   if (!response.ok) {
     let body = {};
     try { body = await response.json(); } catch { /* Show generic errors. */ }
-    throw Object.assign(new Error(body.error || "The app could not complete the request."),
+    // For an app that is being started or updated, Home Assistant answers with 502 or 503.
+    throw Object.assign(new Error(body.error || (response.status < 502 ? "The app could not complete the request." : away)),
       { status: response.status, code: body.code });
   }
   return response;
@@ -414,6 +418,7 @@ async function sendMessage(text) {
   const output = addMessage("assistant", "");
   const debug = debugTraces, trace = createDebugTrace(output.container, { live: true });
   let finalText = "";
+  let unsaved = true;
   let completed = false;
 
   function handleLine(line) {
@@ -433,6 +438,7 @@ async function sendMessage(text) {
     } else if (event.type === "done") {
       completed = true;
     } else if (event.type === "error") {
+      unsaved = Boolean(event.unsaved);
       throw Object.assign(new Error(event.value), { code: event.code });
     }
   }
@@ -444,6 +450,7 @@ async function sendMessage(text) {
         byte.toString(16).padStart(2, "0")).join(""),
       channel: "text", debug,
     }, controller.signal);
+    unsaved = false;
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
     try {
@@ -462,15 +469,23 @@ async function sendMessage(text) {
     if (!completed) throw new Error("The reply ended before it was complete.");
     if (!finalText.trim()) showStatus("chat", "The assistant returned no text.");
   } catch (error) {
-    if (error.code === "spending_cap" && !el("message").value) el("message").value = text;
-    showStatus("chat", error.name === "AbortError" ? "Reply stopped." : error.message, error.code);
+    if ((unsaved || error.code === "spending_cap") && !el("message").value) {
+      el("message").value = text;
+      if (unsaved) {  // The conversation does not have it.
+        for (const { container } of [input, output]) container.remove();
+        el("empty").hidden = Boolean(el("messages").querySelector(".message"));
+      }
+    }
+    const broken = { AbortError: "Reply stopped.", TypeError: "The reply ended before it was complete." };
+    showStatus("chat", broken[error.name] ?? error.message, error.code);
   } finally {
     requestController = undefined;
     trace.end();
     syncComposer();
     refreshStatus().catch(() => {});
     if (activeThreadId) refreshThreads().catch(() => {});
-    if (completed && debugTraces && !debug) refreshOpenThread().catch(() => {});  // Switched on during the reply.
+    // The app may have it after all. And the traces may have been switched on during the reply.
+    if (unsaved || completed && debugTraces && !debug) refreshOpenThread().catch(() => {});
   }
 }
 

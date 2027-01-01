@@ -443,7 +443,8 @@ async def chat(request: Request) -> Response:
             if turn_id is not None:
                 app.journal.append_trace(
                     turn_id, {"label": "Request error", "data": {"error": str(error)}})
-            yield packet("error", str(error), **error.details)
+            unsaved = {"unsaved": True} if thread_id and turn_id is None else {}
+            yield packet("error", str(error), **error.details, **unsaved)
         except TimeoutError:
             yield packet("error", "The assistant timed out. You can send a shorter request.")
         except Exception:

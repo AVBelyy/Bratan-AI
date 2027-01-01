@@ -192,6 +192,51 @@ test("the app is told once a minute that a message is being written, in vain if 
   }
 });
 
+test("a message that the app did not take goes back to where it was written", async () => {
+  const nodes = new Map();
+  const get = (id) => nodes.get(id) ?? nodes.set(id, new Element("div")).get(id);
+  get("reminder-settings-form").querySelector = () => ({});
+  get("messages").append(get("empty"));
+  let answer;
+  const window = createWindow("https://example.test/ingress/");
+  window.parent = window;
+  const context = vm.createContext({
+    AbortController, TextDecoderStream, URL, crypto, performance, setInterval() {}, window,
+    document: { getElementById: get, createElement: (tag) => new Element(tag), querySelectorAll: () => [], addEventListener() {} },
+    async fetch(path) {
+      if (path !== "api/chat") throw new TypeError("Failed to fetch");
+      return answer();
+    },
+  });
+  runDashboardScripts(context);
+  const said = (...events) => new Response(events.map((event) => JSON.stringify(event) + "\n").join(""));
+  const away = /does not answer/, full = "The home spending cap is reached.";
+  const broken = () => new Response(new ReadableStream({ start: (body) => body.error(new TypeError("network error")) }));
+  for (const [reply, status, back, kept, typed = ""] of [
+    [() => { throw new TypeError("Failed to fetch"); }, away, true, false],
+    [() => new Response("502: Bad Gateway", { status: 502 }), away, true, false],
+    [() => new Response("{}", { status: 400 }), /could not complete/, true, false],
+    [() => said({ type: "error", value: "A reply is already running.", unsaved: true }), /already running/, true, false],
+    [() => said({ type: "error", value: full, code: "spending_cap" }), /cap is reached/, true, true],
+    [() => said({ type: "error", value: "OpenAI did not answer." }), /did not answer/, false, true],
+    [broken, /ended before it was complete/, false, true],
+    [() => { throw new TypeError("Failed to fetch"); }, away, false, true, "Something else"],
+  ]) {
+    vm.runInContext('activeThreadId = "thread"; clearConversation()', context);
+    get("message").value = "";
+    answer = () => {
+      get("message").value = typed;
+      return reply();
+    };
+    await vm.runInContext('sendMessage("Turn on the lamp")', context);
+    assert.match(get("chat-status").textContent, status);
+    assert.equal(get("message").value, back ? "Turn on the lamp" : typed);
+    const written = get("messages").querySelectorAll(".message").filter((message) => !message.hidden);
+    assert.deepEqual(written.map((message) => message.children[0].textContent), kept ? ["Turn on the lamp"] : []);
+    assert.equal(get("empty").hidden, kept);
+  }
+});
+
 test("dashboard restores the thread from the URL and tracks thread changes", async () => {
   function element() {
     return {

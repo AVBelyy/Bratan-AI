@@ -233,13 +233,25 @@ def test_a_reply_that_fails_says_so_and_keeps_what_was_said(tmp_path, caplog, fa
         _, thread = await client.post("/api/threads", {})
         events = await client.ask(thread_id=thread["id"], request_id="one", text="Hello")
         assert [event["type"] for event in events] == ["delta", "error"]
-        assert events[-1]["value"] == said
+        assert events[-1]["value"] == said and "unsaved" not in events[-1]
         [turn] = runtime.journal.page(thread["id"], "local-demo-user")["turns"]
         assert (turn["response"], turn["status"]) == ("So far", "interrupted")
 
     visit(tmp_path, steps)
     # A defect is logged with the place it happened in.
     assert ("Traceback" in caplog.text) == isinstance(failure, RuntimeError)
+
+
+def test_a_message_that_its_conversation_did_not_take_is_marked_unsaved(tmp_path):
+    async def steps(client, runtime):
+        _, thread = await client.post("/api/threads", {})
+        runtime.journal.start(thread["id"], "local-demo-user", "text", "Hello", "first")
+        return [await client.ask(thread_id=key, request_id="second", text="Hello?")
+                for key in (thread["id"], "missing")]
+
+    [busy], [missing] = visit(tmp_path, steps)
+    assert "already running" in busy["value"] and "unavailable" in missing["value"]
+    assert busy["unsaved"] and missing["unsaved"]
 
 
 def test_a_message_opens_the_connections_for_its_answer_while_it_is_written(tmp_path):
