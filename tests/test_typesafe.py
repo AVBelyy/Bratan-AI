@@ -131,6 +131,7 @@ def test_a_request_tells_the_key_only_in_a_header_and_is_paid_by_its_tokens(jev,
     (reply(429, {}), "http_429", "TypeSafe reached a rate limit."),
     (reply(body={"answers": {}}), "answer", "TypeSafe's answer cannot be read."),
     (answers(a0=.5), "answer", "TypeSafe's answer cannot be read."),
+    (answers("many"), "answer", "TypeSafe's answer cannot be read."),
     (answers(a0=.5, b0={"Desk": 1}), "answer", "TypeSafe's answer cannot be read."),
     (requests.ReadTimeout(), "connection", "The connection to TypeSafe was interrupted.")])
 def test_after_two_failures_in_a_row_turns_do_without_it_for_a_while(

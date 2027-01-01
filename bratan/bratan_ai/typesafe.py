@@ -142,7 +142,8 @@ class Jev:
                     self.pause(f"http_{status}", min(int(wait), LONGEST_PAUSE), why)
                 raise (Refused if 400 <= status < 500 and status not in BUSY else AppError)(
                     why, 502, code=f"http_{status}") from Answered(status, told)
-            tokens = told["usage"]["input_tokens"]
+            tokens = len(body) // 4  # Unless the answer says how many.
+            tokens = max(0, int(told["usage"]["input_tokens"]))
             return {name: likely(question, told["answers"][name])
                     for name, question in questions.items()}, tokens
         except requests.RequestException as error:
