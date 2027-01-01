@@ -30,7 +30,6 @@ class DemoHome(HomeBase):
         return [{"outcome": outcome, "state": desired}]
 
 
-
 class DemoProvider:
     """A deterministic demo using the same tool loop with synthetic devices."""
 

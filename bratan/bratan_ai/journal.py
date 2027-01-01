@@ -15,7 +15,6 @@ OBSERVATION_BYTES = 12_000
 IMAGE_BYTES = 1_340_000
 
 
-
 def utcnow() -> str:
     return datetime.now(UTC).isoformat()
 

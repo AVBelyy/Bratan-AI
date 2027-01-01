@@ -277,13 +277,24 @@ class Satellites:
                         *(value and f"{value:.1f}" for value in (here, there)))
 
     async def choose_winner(self, heard: tuple | None = None):
-        """Decide the election, and offer its winner the conversation that another speaker has.
-        `heard`: that speaker's call and what it had heard when the wake word came."""
-        await self.settle()
-        candidates, self.candidates = self.candidates, {}
-        self.election_task = None
-        if not candidates:
-            return
+        """Hold the election. However it goes, every speaker in it gets an answer, and the next
+        wake word gets an election of its own."""
+        try:
+            await self.settle()
+        finally:
+            candidates, self.candidates = self.candidates, {}
+            self.election_task = None
+            try:
+                if candidates:
+                    self.decide(candidates, heard)
+            finally:
+                for entry in candidates.values():
+                    if not entry.result.done():
+                        entry.result.set_result(False)
+
+    def decide(self, candidates: dict, heard: tuple | None):
+        """Tell the speakers which of them won, and offer that one the conversation that another
+        speaker has. `heard`: that speaker's call and what it had heard when the wake word came."""
         with self.store.connect() as db:
             valid = {row[0] for row in db.execute("SELECT id FROM satellite")}
         entered = {key: entry for key, entry in candidates.items()

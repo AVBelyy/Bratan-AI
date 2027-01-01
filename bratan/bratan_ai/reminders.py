@@ -770,17 +770,24 @@ class Courier:
         self.wake.set()
 
     async def run(self):
-        self.reminders.recover()
+        recovered = False
         while True:
             self.wake.clear()
             try:
+                if not recovered:
+                    self.reminders.recover()
+                    recovered = True
                 for reminder in self.reminders.claim_due(datetime.now(UTC)):
                     task = asyncio.create_task(self.deliver(reminder))
                     self.tasks.add(task)
                     task.add_done_callback(self.tasks.discard)
                 following = self.reminders.next_due()
-            except sqlite3.Error as error:
-                LOGGER.warning("reminders unavailable error=%s", type(error).__name__)
+            except Exception as error:
+                # Whatever it is, reminders must not be forgotten for it.
+                if isinstance(error, sqlite3.Error):
+                    LOGGER.warning("reminders unavailable error=%s", type(error).__name__)
+                else:
+                    LOGGER.exception("reminders could not be looked at")
                 following = datetime.now(UTC) + timedelta(seconds=5)
             delay = MAX_SLEEP if following is None else (
                 following - datetime.now(UTC)).total_seconds()

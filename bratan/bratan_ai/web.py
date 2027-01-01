@@ -3,8 +3,7 @@ import base64
 import hashlib
 import logging
 import re
-import sqlite3
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -363,8 +362,6 @@ async def inventory_view(request: Request) -> Response:
     return JSONResponse(app.inventory.view())
 
 
-
-
 async def chat(request: Request) -> Response:
     app = runtime(request)
     body = await json_body(request, maximum=36_000)
@@ -533,8 +530,8 @@ async def expire(runtime: Runtime) -> None:
             if any(expired.values()):
                 RETENTION_LOGGER.info("Expired %s", " ".join(
                     f"{name}={count}" for name, count in expired.items() if count))
-        except (sqlite3.Error, OSError) as error:
-            RETENTION_LOGGER.warning("Could not expire old data (%s)", type(error).__name__)
+        except Exception:  # It is tried again, whatever it was.
+            RETENTION_LOGGER.exception("Could not expire old data")
         await asyncio.sleep(6 * 3600)
 
 
@@ -571,10 +568,8 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
                                   clips=WakeClips(Path(directory) / "wake_clips")),
             options=options, speech_health=health,
         )
-        watcher = None if demo else asyncio.create_task(home.watch())
         app.state.runtime.costs = Costs(store, home)
-        prices = None if demo else asyncio.create_task(app.state.runtime.costs.run())
-        later = []  # What acts by itself: each with its task.
+        workers, works = [], [expire(app.state.runtime)]  # What goes on while the app runs.
         if not demo:
             runtime_state = app.state.runtime
             runtime_state.reminders = Reminders(store, home, runtime_state.satellites)
@@ -583,34 +578,25 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
                                (runtime_state.promises, PromiseKeeper)):
                 worker = kind(runtime_state)
                 book.on_change = worker.poke
-                later.append((worker, asyncio.create_task(worker.run())))
+                workers.append(worker)
+                works.append(worker.run())
+            works += home.watch(), runtime_state.costs.run()
         satellites = app.state.runtime.satellites
         if satellites.enabled and satellites.checker.active:
             # The judges' models load now rather than on the first wake word.
             satellites.checker.worker.submit(satellites.checker.warm)
-        pruner = asyncio.create_task(expire(app.state.runtime))
+        tasks = [asyncio.create_task(work) for work in works]
         try:
             async with satellite_listener(app.state.runtime, *(satellite_tls or (None, None))):
                 yield
         finally:
-            pruner.cancel()
-            with suppress(asyncio.CancelledError):
-                await pruner
-            if prices:
-                prices.cancel()
-                with suppress(asyncio.CancelledError):
-                    await prices
-            for worker, task in later:
+            for task in tasks:
                 task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for worker in workers:
                 await worker.close()
-            if watcher:
-                home.stop()
-                watcher.cancel()
-                with suppress(asyncio.CancelledError):
-                    await watcher
             if not demo:
+                home.stop()
                 await provider.close()
             await app.state.runtime.history_worker.close()
             app.state.runtime.satellites.checker.close()

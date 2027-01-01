@@ -1044,12 +1044,19 @@ def test_a_push_that_reaches_no_phone_says_why(tmp_path, monkeypatch, people, fa
     asyncio.run(scenario())
 
 
-def test_the_courier_outlives_a_locked_database_and_ends_its_deliveries(tmp_path):
+@pytest.mark.parametrize("step", ["recover", "claim_due"])
+@pytest.mark.parametrize(("error", "said"), [
+    (sqlite3.OperationalError("database is locked"), "unavailable error=OperationalError"),
+    (TypeError("defect"), "could not be looked at")])
+def test_the_courier_outlives_any_failure_and_ends_its_deliveries(
+        tmp_path, caplog, step, error, said):
     async def scenario():
         reminders, store, home = book(tmp_path)
         courier = Courier(SimpleNamespace(store=store, home=home, reminders=reminders))
-        reminders.claim_due = Mock(
-            side_effect=[sqlite3.OperationalError("database is locked"), [{"id": "r_example"}]])
+        reminders.recover = Mock()
+        reminders.claim_due = Mock(side_effect=[[{"id": "r_example"}], []])
+        failing = getattr(reminders, step)
+        failing.side_effect = [error, *(failing.side_effect or [None])]
         started, ended = asyncio.Event(), asyncio.Event()
 
         async def deliver(_):
@@ -1063,9 +1070,12 @@ def test_the_courier_outlives_a_locked_database_and_ends_its_deliveries(tmp_path
         running = asyncio.create_task(courier.run())
         await asyncio.sleep(0)
         courier.poke()  # Rather than wait for its next try.
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 20)
         running.cancel()
         await courier.close()
         assert ended.is_set()
+        # A delivery under way is taken for an interrupted one only when the app starts.
+        assert reminders.recover.call_count == (2 if step == "recover" else 1)
 
     asyncio.run(scenario())
+    assert said in caplog.text

@@ -290,6 +290,26 @@ def test_a_speaker_that_hangs_up_leaves_the_election(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("step", ["settle", "decide"])
+def test_an_election_that_fails_keeps_no_speaker_from_the_next_one(tmp_path, monkeypatch, step):
+    async def scenario():
+        satellites = Satellites(Store(tmp_path), enabled=True)
+        pairing = satellites.pair("Study")["id"]
+        with monkeypatch.context() as patched:
+            patched.setattr(satellites, step, Mock(side_effect=RuntimeError("defect")))
+            failed = asyncio.create_task(satellites.elect(pairing, 500))
+            await asyncio.sleep(0)
+            election = satellites.election_task
+            # Without the wait for others, the only speaker still wins.
+            assert await asyncio.wait_for(failed, 20) == (step == "settle")
+            with pytest.raises(RuntimeError, match="defect"):
+                await election
+        satellites.won_at = None
+        assert await asyncio.wait_for(satellites.elect(pairing, 500), 20)
+
+    asyncio.run(scenario())
+
+
 def test_the_first_of_equal_speakers_wins():
     equal = SimpleNamespace(clarity=20.0, wake=SimpleNamespace(average=0.9))
     assert rank({"a": equal, "b": equal}, ["a", "b"]) == ("a", "first_arrival")

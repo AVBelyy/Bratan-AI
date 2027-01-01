@@ -38,7 +38,7 @@ INVENTORY_ATTRIBUTES = tuple({
     "supported_color_modes",
     *(name for setting in SETTINGS.values() for name in (setting.options, *setting.limits)),
 } - {""})
-LOGGER = logging.getLogger(__name__)
+LOGGER = logging.getLogger("uvicorn.error").getChild("home")
 
 
 class RecorderGate:
@@ -109,6 +109,7 @@ class HomeBase(ABC):
 class HomeAssistant(DeviceControl, Recorder, HomeBase):
     SETTLE_SECONDS = 1
     ADMIN_SECONDS = 30
+    RECONNECT_SECONDS = 5
 
     def __init__(self, token: str, inventory=None):
         self.token = token
@@ -607,6 +608,7 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
                     await self.refresh(force=True)
                     await self.refresh_dashboards(force=True)
                     self._watching = True
+                    LOGGER.info("home event=followed")
                     async for raw in ws:
                         event = json.loads(raw).get("event")
                         if not isinstance(event, dict):
@@ -621,10 +623,14 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
                                               else "registries")
             except AppError:
                 pass
+            except Exception:  # It must be followed again whatever ended that.
+                LOGGER.exception("the home could not be followed")
             finally:
+                if self._watching:
+                    LOGGER.info("home event=lost")
                 self._watching = False
                 self._fresh = 0.0
-            await asyncio.sleep(5)
+            await asyncio.sleep(self.RECONNECT_SECONDS)
 
     def fetch_core(self, path: str, *, maximum: int, params=None) -> tuple[bytes, str]:
         try:

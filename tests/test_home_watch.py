@@ -279,6 +279,33 @@ def test_the_watcher_follows_states_registries_and_dashboards():
     asyncio.run(scenario())
 
 
+def test_the_home_is_followed_again_whatever_ended_that(caplog):
+    async def scenario():
+        home = HomeAssistant("fixture")
+        home.RECONNECT_SECONDS = 0
+        news = {"entity_id": "light.example_lamp", "new_state": lamp("on", "10:00:02")}
+        states = {"get_states": [lamp("off", "10:00:01")], "get_services": SERVICES,
+                  "get_config": {}}
+        odd, next_time = ([{"event": {"event_type": "state_changed", "data": data}}]
+                          for data in (["a list"], news))
+        with dialed(Wire(events=odd), Wire(states), Wire(states), Wire(events=next_time),
+                    Wire(states)):
+            watching = asyncio.create_task(home.watch())
+            async with asyncio.timeout(20):
+                while home.entity_state("light.example_lamp") != "on":
+                    await asyncio.sleep(0.001)
+            assert home.watching
+            watching.cancel()
+            await asyncio.gather(watching, return_exceptions=True)
+        home.stop()
+
+    with caplog.at_level("INFO", logger="uvicorn.error.home"):
+        asyncio.run(scenario())
+    assert [record.getMessage() for record in caplog.records] == [
+        "home event=followed", "the home could not be followed", "home event=lost",
+        "home event=followed", "home event=lost"]
+
+
 def test_what_cannot_be_read_again_stays_known(tmp_path):
     async def scenario():
         inventory = Inventory(Store(tmp_path))

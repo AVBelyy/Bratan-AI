@@ -5,6 +5,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from bratan_ai import web
@@ -149,3 +150,36 @@ def test_the_app_expires_old_data_on_start_and_logs_what_went(tmp_path, monkeypa
     assert "Expired turns=1 threads=1 wake_clips=1\n" in caplog.text
     assert sorted(path.name for path in clips.directory.iterdir()) == [
         recent + ".json", recent + ".wav.xz"]
+
+
+def test_what_could_not_expire_is_tried_again(tmp_path, monkeypatch, caplog):
+    tries = []
+
+    def prune(_retention):
+        tries.append("turns")
+        raise TypeError("defect")
+
+    async def sleep(_seconds):
+        if len(tries) == 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(web.asyncio, "sleep", sleep)
+    runtime = SimpleNamespace(journal=SimpleNamespace(prune_conversations=prune), options=Options())
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(web.expire(runtime))
+    assert caplog.text.count("Could not expire old data") == 2
+
+
+def test_the_app_closes_what_it_opened_whatever_has_failed(tmp_path, monkeypatch):
+    async def defect(_runtime):
+        raise RuntimeError("defect")
+
+    async def scenario():
+        app = web.create_app(tmp_path, "token")
+        async with app.router.lifespan_context(app):
+            closed = app.state.runtime.provider.close = AsyncMock()
+            await asyncio.sleep(0)
+        closed.assert_awaited_once_with()
+
+    monkeypatch.setattr(web, "expire", defect)
+    asyncio.run(scenario())
