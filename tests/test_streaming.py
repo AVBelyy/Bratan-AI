@@ -242,7 +242,10 @@ def test_cancelled_commit_keeps_later_commits_aligned(tmp_path):
     asyncio.run(scenario())
 
 
-def test_live_transcriber_failure_is_reported_and_marks_the_session_unavailable(tmp_path):
+@pytest.mark.parametrize(("event", "reason"), [
+    (None, "closed"), ("{", "read:JSONDecodeError"), ("[]", "read:AttributeError")])
+def test_live_transcriber_failure_is_reported_and_marks_the_session_unavailable(
+        tmp_path, event, reason):
     marks = []
 
     async def scenario():
@@ -253,7 +256,7 @@ def test_live_transcriber_failure_is_reported_and_marks_the_session_unavailable(
             await transcriber.open()
             pending = asyncio.create_task(transcriber.commit())
             await asyncio.sleep(0)
-            socket.events.put_nowait(None)  # the server closes the session
+            socket.events.put_nowait(event)  # None: the server closes the session
             with pytest.raises(AppError):
                 await asyncio.wait_for(pending, 1)
             assert not transcriber.available
@@ -261,7 +264,7 @@ def test_live_transcriber_failure_is_reported_and_marks_the_session_unavailable(
                 await transcriber.commit()
 
     asyncio.run(scenario())
-    assert ("stt_unavailable", {"reason": "closed"}) in marks
+    assert ("stt_unavailable", {"reason": reason}) in marks
 
 
 def test_speech_stream_forwards_pcm_as_generated_and_settles_reported_usage(tmp_path):

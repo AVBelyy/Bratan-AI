@@ -13,6 +13,7 @@ from .diagnostics import Answered, provider_failed
 from .errors import AppError
 from .speech import (
     SENTENCE_END,
+    SPEECH_ERRORS,
     SPEECH_PART_LIMIT,
     check_session,
     transcription_prompt,
@@ -174,7 +175,7 @@ class LiveTranscriber:
                                 AppError("The live transcription rejected audio.", 502))
                             future.exception()
             self.fail("closed", ConnectionResetError())
-        except (OSError, ValueError, WebSocketException) as error:
+        except SPEECH_ERRORS as error:
             self.fail(f"read:{type(error).__name__}", error)
 
     def refused(self, event: dict) -> None:

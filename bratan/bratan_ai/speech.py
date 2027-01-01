@@ -18,6 +18,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .diagnostics import (
+    MISREAD,
     Answered,
     ConnectStages,
     connection_stats,
@@ -37,6 +38,8 @@ SPEECH_PART_LIMIT = 380
 CONNECT_TIMEOUT = 5
 # A voice that has text to say and gives no sound for so long will not say the rest.
 SILENCE_LIMIT = 10
+# Whatever a speech provider can fail with.
+SPEECH_ERRORS = (AppError, OSError, ValueError, WebSocketException, *MISREAD)
 # Realtime speech carries about 20 audio tokens a second: the count for a segment whose usage
 # OpenAI did not report.
 AUDIO_TOKENS_PER_SECOND = 20
@@ -149,7 +152,7 @@ async def check_session(url: str, key: str, session: dict, subject: str) -> str 
                     error = event.get("error") or {}
                     return str(error.get("message") or error.get("code")
                                or f"OpenAI refused the {subject}.")
-    except (OSError, TimeoutError, ValueError, WebSocketException) as error:
+    except SPEECH_ERRORS as error:
         raise AppError(f"OpenAI could not be reached to check the {subject}.", 502) from error
     raise AppError(f"OpenAI closed the connection while checking the {subject}.", 502)
 

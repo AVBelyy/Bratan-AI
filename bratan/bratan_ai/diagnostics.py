@@ -33,6 +33,8 @@ NO_MONEY = re.compile(r"credit|(?<!su)spend|insufficient_quota|usage_limit|payme
 ERROR_CODES = ("code", "reason", "type", "error_type", "message_type", "status")
 # Errors of the app itself in place of a provider's work, besides those with a status below 500.
 OWN_ERRORS = {"reply_limit", "notice_translation", "no_speech_connection", "unspeakable"}
+# An answer of another form than expected ends as one of these, as would a defect of the app.
+MISREAD = (AttributeError, LookupError, TypeError)
 TCP_INFO = getattr(socket, "TCP_INFO", None)  # Linux only; elsewhere no statistics are read.
 TCP_INFO_BYTES = 104  # struct tcp_info up to tcpi_total_retrans.
 TCP_STATES = {1: "established", 2: "syn_sent"}
@@ -93,7 +95,7 @@ def why_failed(error) -> dict:
                     "code": next(iter(error_codes(answer.told)), None)}
         if isinstance(error, TimeoutError | requests.Timeout):
             return {"reason": "timeout"}
-        if isinstance(error, ValueError | KeyError | TypeError):
+        if isinstance(error, (ValueError, *MISREAD)):
             return {"reason": "bad_answer"}
         if isinstance(error, OSError | WebSocketException):
             return {"reason": "connection", "error": type(error).__name__}
@@ -101,10 +103,12 @@ def why_failed(error) -> dict:
     return {"reason": reason}
 
 
-def log_provider(event: str, provider: str, *, level=logging.WARNING, **fields) -> None:
-    """A line about a provider, the same for all of them."""
+def log_provider(event: str, provider: str, *, level=logging.WARNING, traceback=None,
+                 **fields) -> None:
+    """A line about a provider, the same for all of them, with the `traceback` of an error."""
     LOGGER.log(level, "provider event=%s provider=%s%s", event, provider, "".join(
-        f" {name}={value}" for name, value in fields.items() if value is not None))
+        f" {name}={value}" for name, value in fields.items() if value is not None),
+        exc_info=traceback)
 
 
 def provider_failed(provider: str, component: str, model: str | None, error) -> None:
@@ -114,7 +118,8 @@ def provider_failed(provider: str, component: str, model: str | None, error) -> 
     if own or not isinstance(error, Exception) or getattr(error, "in_log", False):
         return  # Such as asyncio.CancelledError: nobody waited for it any longer.
     error.in_log = True  # Others that see the same error do not tell of it again.
-    log_provider("failed", provider, component=component, model=model, **why_failed(error))
+    log_provider("failed", provider, component=component, model=model, **why_failed(error),
+                 traceback=error if isinstance(error, MISREAD) else None)
 
 
 @contextmanager

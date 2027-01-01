@@ -996,7 +996,7 @@ def eleven(store, mark=lambda event, **fields: None):
 @pytest.mark.parametrize(("event", "failure"), [
     ('{"message_type": "committed_transcript", "text": null}', "invalid_transcript"),
     ('{"message_type": "committed_transcript", "text": "Unasked"}', "unexpected_commit"),
-    ("{", "read:JSONDecodeError"), (None, "closed")])
+    ("{", "read:JSONDecodeError"), ("[]", "read:AttributeError"), (None, "closed")])
 def test_an_eleven_stream_that_breaks_hears_no_more(tmp_path, event, failure):
     async def scenario():
         socket, stt = greeting({"message_type": "session_started"}), eleven(Store(tmp_path))

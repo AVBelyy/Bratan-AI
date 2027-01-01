@@ -4,15 +4,19 @@ fallback behind it when the provider is slow or fails before the reply's audio s
 import asyncio
 from time import monotonic
 
-from websockets.exceptions import WebSocketException
-
 from .diagnostics import provider_failed
 from .errors import AppError
-from .speech import CONNECT_TIMEOUT, SPEECH_RATE, Notice, SpeechText, speech_parts
+from .speech import (
+    CONNECT_TIMEOUT,
+    SPEECH_ERRORS,
+    SPEECH_RATE,
+    Notice,
+    SpeechText,
+    speech_parts,
+)
 from .speech_providers import can_fallback
 from .streaming import SentenceChunker
 
-SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
 # A provider still connecting this long after the reply's first text gets its fallback beside it,
 # and the first connection to open says the reply.
 TTS_HEDGE = 0.3

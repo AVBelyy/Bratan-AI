@@ -144,6 +144,14 @@ def test_the_log_tells_of_a_failure_once_and_without_what_was_said(caplog):
                    "reason=no_money status=429 code=credit_balance_exhausted")
 
 
+@pytest.mark.parametrize(("error", "traced"), [
+    (AttributeError(), True), (KeyError("delta"), True), (ValueError(), False)])
+def test_the_log_shows_where_an_answer_of_another_form_was_read(caplog, error, traced):
+    provider_failed("mistral", "tts", "voxtral", error)
+    [line] = caplog.records
+    assert "reason=bad_answer" in line.getMessage() and bool(line.exc_info) is traced
+
+
 def test_tcp_statistics_are_read_from_linux_tcp_info():
     values = [0] * 24
     values[0] = 1_204_000  # rto, µs

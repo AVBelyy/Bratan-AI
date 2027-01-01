@@ -30,7 +30,8 @@ PARTS = ["Свет в спальне ", "выключен. ", "На улице 3
 REPLY = "".join(PARTS)
 NOTICE = Notice("The request timed out.", "Привет")
 WHY = {"refuses": "connection", "hangs": "timeout", "dies": "connection", "is mute": "bad_answer",
-       "is silent": "timeout"}  # What the log tells of each fault.
+       "is silent": "timeout",
+       "makes no sense": "bad_answer"}  # What the log tells of each fault.
 
 
 def base64ed(audio):
@@ -84,7 +85,7 @@ class Server(RealtimeSocket):
         if isinstance(self.fault, float):
             asyncio.get_running_loop().call_later(self.fault, self.tell, events)
             return []
-        return {"is mute": events[2:], "falls silent": events[:1],
+        return {"is mute": events[2:], "falls silent": events[:1], "makes no sense": [["busy"]],
                 "breaks off": [events[0], {"type": "error", "error": {}}]}.get(self.fault, events)
 
     def spoken(self, header=b""):
@@ -209,7 +210,7 @@ NOTHING = [], [], 0
 
 @pytest.mark.parametrize("pause", [0.01, 1], ids=["", "slowly written"])
 @pytest.mark.parametrize("fault", [
-    "none", "refuses", "hangs", "dies", "is mute", "is silent", "is paused"])
+    "none", "refuses", "hangs", "dies", "is mute", "is silent", "makes no sense", "is paused"])
 @every_pair
 def test_the_fallback_says_the_whole_reply(
         tmp_path, caplog, chosen, behind, native, fault, pause):
@@ -243,7 +244,8 @@ def test_the_fallback_says_the_whole_reply(
 
 
 @pytest.mark.parametrize(("fault", "others"), [
-    *((fault, fault) for fault in ("refuses", "hangs", "dies", "is mute", "is silent")),
+    *((fault, fault) for fault in (
+        "refuses", "hangs", "dies", "is mute", "is silent", "makes no sense")),
     ("is silent", "refuses"), ("is silent", "hangs")])
 @every_pair
 def test_a_reply_that_nobody_can_say_ends(
@@ -459,7 +461,7 @@ def test_a_notice_is_said_by_whoever_can(tmp_path, chosen, behind, native, fault
 
 
 @pytest.mark.parametrize("faulty", ["nobody", "the chosen one", "both"])
-@pytest.mark.parametrize("fault", ["refuses", "dies", "is silent"])
+@pytest.mark.parametrize("fault", ["refuses", "dies", "is silent", "makes no sense"])
 @every_pair
 def test_a_reminder_is_said_too(tmp_path, caplog, chosen, behind, native, fault, faulty):
     async def scenario():
@@ -468,7 +470,7 @@ def test_a_reminder_is_said_too(tmp_path, caplog, chosen, behind, native, fault,
         with providers(*{"nobody": (None, "none"), "the chosen one": (chosen, fault),
                          "both": (None, fault)}[faulty]) as made:
             if faulty == "both":
-                with pytest.raises(OSError):
+                with pytest.raises(AttributeError if fault == "makes no sense" else OSError):
                     await said
             else:
                 assert (await said).decode("utf-16-le").strip() == "Пора выключить духовку."

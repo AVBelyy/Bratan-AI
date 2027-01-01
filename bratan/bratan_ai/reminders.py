@@ -27,14 +27,12 @@ from contextlib import suppress
 from datetime import UTC, date, datetime, time, timedelta
 from functools import cache
 
-from websockets.exceptions import WebSocketException
-
 from .context import time_zone
 from .diagnostics import provider_call
 from .errors import AppError
 from .journal import HOUSEHOLD, utcnow
 from .settings import PARTS_OF_DAY, URGENCIES
-from .speech import SPEECH_RATE
+from .speech import SPEECH_ERRORS, SPEECH_RATE
 from .speech_providers import backup_voice, can_fallback, speech_route
 from .store import SPENDING, SpendingTab, charged_to, insist
 from .toolkit import CAMERAS, NULL_STRING, STRING, Tool, enum, function, object_schema
@@ -165,7 +163,6 @@ CHANNELS = {"passive": ("Bratan quiet reminders", "low"), "active": ("Bratan rem
 CLOCK = re.compile(r"([01]\d|2[0-3]):([0-5]\d)\Z")
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 ID_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
-SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
 
 
 def fold(text) -> str:

@@ -43,6 +43,7 @@ from .speech import (
     LOGGER,
     SENTENCE_ENDED,
     SILENCE_LIMIT,
+    SPEECH_ERRORS,
     SPEECH_RATE,
     SPOKEN,
     SpeechStream,
@@ -114,7 +115,6 @@ REFUSALS = {400: "", 401: "", 402: "A spending limit is reached, or no credits a
 STEERING_BRACKETS = str.maketrans("[]", "()")
 # Mistral makes a nonsense syllable of an emoji (in 4 of 12 replies on Dec 29).
 EMOJI = re.compile("(?:[\u2300-\u27bf\u2b00-\u2bff\U0001f000-\U0001faff][\ufe0f\u200d]*)+")
-SPEECH_ERRORS = (AppError, OSError, ValueError, TimeoutError, WebSocketException)
 
 
 def ms(start):
@@ -374,7 +374,7 @@ class ElevenTranscriber:
                 self.fail("idle")
             else:
                 self.fail("closed", ConnectionResetError())
-        except (OSError, ValueError, WebSocketException) as error:
+        except SPEECH_ERRORS as error:
             self.fail(f"read:{type(error).__name__}", error)
 
     async def begin(self):
@@ -515,7 +515,7 @@ async def check_eleven(key, model, languages) -> str | None:
             event = json.loads(await socket.recv())
     except InvalidStatus as error:
         return f"HTTP {error.response.status_code}"
-    except (OSError, TimeoutError, ValueError, WebSocketException) as error:
+    except SPEECH_ERRORS as error:
         raise AppError("ElevenLabs could not be reached to check the model.", 502) from error
     if event.get("message_type") == "session_started":
         return None
@@ -547,7 +547,7 @@ async def check_inworld(key, model, voice) -> str | None:
                 return None
     except InvalidStatus as error:
         return f"HTTP {error.response.status_code}"
-    except (OSError, TimeoutError, ValueError, WebSocketException) as error:
+    except SPEECH_ERRORS as error:
         raise AppError("Inworld could not be reached to check the voice.", 502) from error
     status = result.get("status") or {}
     return provider_message(status.get("message")) or f"Inworld status {status.get('code')}."

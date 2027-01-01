@@ -612,7 +612,7 @@ def test_a_push_falls_back_to_the_plain_notify_entity_and_reports_failures(tmp_p
     ({"announce_fails": True}, "speaker_unavailable"),
     ({"no_callback": True}, "no_callback"),
     ({"speech": OSError("offline")}, "speech_failed"),
-    ({"speech": TypeError("defect")}, "error_TypeError"),
+    ({"speech": RuntimeError("defect")}, "error_RuntimeError"),
 ])
 def test_a_speaker_that_cannot_say_a_reminder_hands_it_to_the_phone_with_sound(
         tmp_path, monkeypatch, change, reason):

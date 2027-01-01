@@ -33,8 +33,8 @@ from .errors import AppError
 from .model_registry import PROVIDERS
 from .options import Options
 from .provider import ROUND_LOG, DebugFrame
-from .reply_speech import SPEECH_ERRORS, ReplySpeech
-from .speech import SPEECH_RATE, Notice, speech_text, transcribe
+from .reply_speech import ReplySpeech
+from .speech import SPEECH_ERRORS, SPEECH_RATE, Notice, speech_text, transcribe
 from .speech_check import DECIDE_MS, Note, SpeechCheck
 from .speech_providers import backup_voice, can_fallback, speech_route
 from .store import NO_KEY, charged_to
