@@ -217,6 +217,13 @@ def test_a_confirmation_can_say_how_far_ahead_a_reminder_is():
         assert from_now(now + ahead, now) == text
 
 
+@pytest.mark.parametrize("evening", ["2026-10-24T23:00", "2027-03-27T23:00"])
+@pytest.mark.parametrize(("delay", "said"), [(after(8, "hours"), "8 h"), (after(3, "days"), "3 d")])
+def test_a_change_of_the_clocks_leaves_a_delay_as_long_as_it_is(evening, delay, said):
+    now = datetime.fromisoformat(evening).replace(tzinfo=ZoneInfo(ZONE))
+    assert from_now(resolve_due(delay, now, SETTINGS), now) == said
+
+
 @pytest.mark.parametrize(("due", "day"), [
     ("2026-12-28T23:59", "Monday"), ("2026-12-29T00:00", "yesterday, Tuesday"),
     ("2026-12-30T19:30", "today, Wednesday"), ("2026-12-31T19:30", "tomorrow, Thursday"),

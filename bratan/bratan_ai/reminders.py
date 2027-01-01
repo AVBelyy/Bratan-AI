@@ -241,7 +241,10 @@ def day_of(due: datetime, now: datetime) -> str:
 
 def from_now(due: datetime, now: datetime) -> str:
     """How far ahead a reminder is due, so the confirmation follows what was stored."""
-    seconds = max(0, round((due - now).total_seconds()))
+    ahead = due - now  # By the clock on the wall, as days count.
+    if ahead < timedelta(days=2):  # Hours pass whatever the clock is set to meanwhile.
+        ahead = due.astimezone(UTC) - now.astimezone(UTC)
+    seconds = max(0, round(ahead.total_seconds()))
     if seconds < 120:
         return f"{seconds} s"
     minutes = round(seconds / 60)
