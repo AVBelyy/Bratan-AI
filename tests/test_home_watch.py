@@ -62,6 +62,30 @@ def test_state_events_that_arrive_during_a_snapshot_are_kept():
     asyncio.run(scenario())
 
 
+def test_a_turn_does_not_wait_while_events_have_the_home_read_again():
+    async def scenario():
+        home, read = HomeAssistant("fixture"), asyncio.Event()
+        home._watching, home._fresh = True, 1.0
+
+        async def call(*_, **__):
+            read.set()
+            await asyncio.Event().wait()
+
+        home.socket, home.call = socket, call
+        reading = asyncio.create_task(home.refresh(force=True))
+        await read.wait()
+        await asyncio.wait_for(home.refresh(), 20)
+        home._watching = False  # Its states may be old now: this one waits.
+        waiting = asyncio.create_task(home.refresh())
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        for task in (reading, waiting):
+            task.cancel()
+        await asyncio.gather(reading, waiting, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def test_a_burst_of_registry_events_reads_home_assistant_once_it_settles():
     async def scenario():
         home = HomeAssistant("fixture")
@@ -375,6 +399,15 @@ def test_rooms_speakers_labels_and_actions_come_from_home_assistant():
 
 
 JPEG = b"\xff\xd8\xff frame"
+
+
+@pytest.mark.parametrize("watching", [True, False])
+def test_a_camera_is_looked_up_in_the_home_as_it_is_now(watching):
+    home = HomeAssistant("fixture")
+    home._watching, home.refresh = watching, AsyncMock()
+    with pytest.raises(AppError, match="Choose an enabled camera"):
+        asyncio.run(home.snapshot("camera-id"))
+    home.refresh.assert_awaited_once_with(force=not watching)
 
 
 @pytest.mark.parametrize(("identity", "state", "answer", "status"), [

@@ -216,11 +216,18 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
         """Whether state and registry events keep the snapshot current."""
         return self._watching
 
+    def _current_enough(self) -> bool:
+        return bool(self._fresh) and (
+            self._watching or asyncio.get_running_loop().time() - self._fresh < 15)
+
     async def refresh(self, *, force=False) -> None:
+        # Nobody waits for a reading that only events asked for.
+        if not force and self._current_enough():
+            return
         async with self._snapshot_lock:
-            now = asyncio.get_running_loop().time()
-            if not force and self._fresh and (self._watching or now - self._fresh < 15):
+            if not force and self._current_enough():
                 return
+            now = asyncio.get_running_loop().time()
             # The watcher keeps applying state events while the snapshot is read; they are
             # applied again to the new snapshot, which skips the ones it already contains.
             self._replay = []
@@ -651,7 +658,7 @@ class HomeAssistant(DeviceControl, Recorder, HomeBase):
             raise AppError("Home Assistant could not provide this reading.", 503) from error
 
     async def snapshot(self, identity: str) -> tuple[bytes, str]:
-        await self.refresh(force=True)
+        await self.refresh(force=not self._watching)
         matches = [key for key, row in self._registry.items() if key.startswith("camera.")
                    and row.get("id") == identity
                    and not row.get("hidden_by") and not row.get("disabled_by")]
