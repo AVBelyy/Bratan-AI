@@ -19,7 +19,7 @@ import re
 import secrets
 import ssl
 from collections import deque
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from sqlite3 import IntegrityError, Row
@@ -53,6 +53,10 @@ SAME_PHRASE_SECONDS = 1.5
 # hands it over, or that hangs up because it heard the same wake word.
 HANDOVER_SECONDS = 1.0
 SATELLITE_PORT = 8102
+# How often a renewed certificate is looked for, and how soon a listener that could not start is
+# tried again.
+CERTIFICATE_SECONDS = 3600
+LISTENER_SECONDS = 30
 CALL_ID = re.compile("[a-f0-9]{16}")
 # Why a speaker's call is skipped, as the skip message tells it.
 SKIP_REASONS = {"lost": "election", "rejected": "wake_check"}
@@ -165,6 +169,7 @@ class Satellites:
         self.won_at = None
         # Due reminders by speaker entity, each waiting for its speaker to call back.
         self.announcements = {}
+        self.problem = None  # Why no speaker can call, if the listener could not start.
 
     def paired(self) -> list[dict]:
         with self.store.connect() as db:
@@ -654,19 +659,53 @@ class AudioSocket:
             raise WebSocketDisconnect() from error
 
 
-@asynccontextmanager
-async def satellite_listener(app, cert: Path | None, key: Path | None):
-    if cert is None or key is None:
-        yield
-        return
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(cert, key)
+class Certificate:
+    """The listener's TLS certificate and key, which may be renewed while the app runs."""
+
+    def __init__(self, *files: Path):
+        self.files, self.context, self.loaded = files, None, None
+
+    def load(self) -> ssl.SSLContext:
+        """The settings of new connections. Renewed files are tried apart first: a certificate
+        whose key is not there yet must leave the one in use alone."""
+        found = [file.stat().st_mtime_ns for file in self.files]
+        if found != self.loaded:
+            fresh = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            fresh.minimum_version = ssl.TLSVersion.TLSv1_2
+            fresh.load_cert_chain(*self.files)
+            if self.context is None:
+                self.context = fresh
+            else:
+                self.context.load_cert_chain(*self.files)
+            self.loaded = found
+        return self.context
+
+
+async def satellite_listener(app, cert: Path, key: Path) -> None:
+    """Let the speakers call. The rest of the app does without them while the port or its
+    certificate is not available."""
+    certificate, satellites = Certificate(cert, key), app.satellites
 
     async def handle(socket):
-        await app.satellites.handle(socket, app)
+        await satellites.handle(socket, app)
 
-    async with serve(handle, "0.0.0.0", SATELLITE_PORT, ssl=context, max_size=8192,
-                     max_queue=8, compression=None, origins=[None],
-                     subprotocols=[SUBPROTOCOL], close_timeout=1, open_timeout=3):
-        yield
+    while True:
+        try:
+            async with serve(handle, "0.0.0.0", SATELLITE_PORT, ssl=certificate.load(),
+                             max_size=8192, max_queue=8, compression=None, origins=[None],
+                             subprotocols=[SUBPROTOCOL], close_timeout=1, open_timeout=3):
+                LOGGER.info("voice event=listening")
+                satellites.problem = None
+                while True:
+                    await asyncio.sleep(CERTIFICATE_SECONDS)
+                    try:
+                        certificate.load()
+                    except OSError as error:
+                        LOGGER.warning("voice event=certificate_not_renewed error=%s",
+                                       type(error).__name__)
+        except Exception as error:  # It is tried again, whatever it was.
+            problem = str(error) or type(error).__name__
+            if satellites.problem != problem:
+                LOGGER.exception("voice event=not_listening error=%s", type(error).__name__)
+            satellites.problem = problem
+        await asyncio.sleep(LISTENER_SECONDS)

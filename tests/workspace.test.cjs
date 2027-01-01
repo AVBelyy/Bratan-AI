@@ -998,6 +998,26 @@ test("the tools page tells which tools are off and turns them on", async () => {
   assert.deepEqual(sent, [["api/tools", { name: "google_answer", enabled: true }]]);
 });
 
+test("the speakers page tells why no speaker can call, as long as none can", async () => {
+  const nodes = new Map();
+  const get = (id) => nodes.get(id) ?? nodes.set(id, new Element("div")).get(id);
+  let problem = "No such file: '/ssl/fullchain.pem'";
+  const context = vm.createContext({
+    document: { getElementById: get, createElement: (tag) => new Element(tag), querySelectorAll: () => [],
+      addEventListener() {} },
+    window: createWindow("https://example.test/"), URL, setInterval() {},
+    async fetch() { return { ok: true, async json() { return { enabled: true, problem, paired: [] }; } }; },
+  });
+  for (const file of ["models.js", "app.js", "hold.js", "workspace.js"]) {
+    vm.runInContext(readFileSync(resolve(staticDir, file), "utf8"), context, { filename: file });
+  }
+  await vm.runInContext("loadSatellites()", context);
+  assert.equal(get("satellite-problem").hidden, false);
+  assert.match(get("satellite-problem").textContent, /cannot call Bratan now: No such file/);
+  problem = null;
+  await vm.runInContext("loadSatellites()", context);
+  assert.equal(get("satellite-problem").hidden, true);
+});
 
 test("a paused speech provider says why and until when", () => {
   const context = vm.createContext({ document: { createElement: () => ({}) } });

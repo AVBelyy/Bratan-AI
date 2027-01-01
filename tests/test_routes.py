@@ -334,7 +334,7 @@ def test_an_unexpected_failure_is_told_without_its_details(caplog):
 def test_the_judges_load_when_speakers_can_call(tmp_path, monkeypatch):
     warm = Mock()
     monkeypatch.setattr(WakeChecker, "warm", warm)
-    monkeypatch.setattr("bratan_ai.web.satellite_listener", Mock(return_value=AsyncMock()))
+    monkeypatch.setattr("bratan_ai.web.satellite_listener", AsyncMock())
 
     async def steps(client, runtime):
         assert (await client.post("/api/satellites", {"label": "Study"}))[0] == 201

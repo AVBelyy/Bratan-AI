@@ -747,11 +747,13 @@ async function revokePairing(id, label, button) {
 
 async function loadSatellites() {
   const request = ++speakerRequest;
-  const { enabled, paired, speakers = [] } = await (await api("satellites")).json();
+  const { enabled, problem, paired, speakers = [] } = await (await api("satellites")).json();
   if (request !== speakerRequest) return enabled;
   const available = new Set(speakers.map((speaker) => speaker.entity_id));
   const pairings = new Map(paired.map((speaker) => [speaker.speaker_entity, speaker.id]));
   el("satellite-disabled").hidden = enabled;
+  el("satellite-problem").hidden = !problem;
+  el("satellite-problem").textContent = "Speakers cannot call Bratan now: " + problem;
   el("satellite-empty").hidden = !enabled || speakers.length > 0;
   el("standalone-satellite").hidden = !enabled;
 

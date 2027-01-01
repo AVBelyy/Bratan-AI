@@ -99,8 +99,8 @@ async def satellites_view(request: Request) -> Response:
         return JSONResponse(satellites.pair(speaker["name"][:80], speaker_entity=entity_id),
                             status_code=201)
     speakers = await app.home.voice_speakers() if satellites.enabled else []
-    return JSONResponse({"enabled": satellites.enabled, "paired": satellites.paired(),
-                         "speakers": speakers})
+    return JSONResponse({"enabled": satellites.enabled, "problem": satellites.problem,
+                         "paired": satellites.paired(), "speakers": speakers})
 
 
 async def wake_clips(request: Request) -> Response:

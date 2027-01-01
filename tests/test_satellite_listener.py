@@ -35,24 +35,34 @@ client = module_from_spec(spec)
 spec.loader.exec_module(client)
 
 
-@pytest.fixture(scope="module")
-def certificate(tmp_path_factory):
+def issue(directory, serial=1):
     """A certificate for this computer, as its owner makes one for the speakers."""
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
     now, public = datetime.now(UTC), key.public_key()
     signed = (
         x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(public)
-        .serial_number(1).not_valid_before(now - timedelta(days=1))
+        .serial_number(serial).not_valid_before(now - timedelta(days=1))
         .not_valid_after(now + timedelta(days=1))
         .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
         .add_extension(x509.SubjectKeyIdentifier.from_public_key(public), critical=False)
         .sign(key, hashes.SHA256()))
-    directory = tmp_path_factory.mktemp("ssl")
+    directory.mkdir(exist_ok=True)
     (directory / "cert.pem").write_bytes(signed.public_bytes(Encoding.PEM))
     (directory / "key.pem").write_bytes(
         key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
     return directory / "cert.pem", directory / "key.pem"
+
+
+@pytest.fixture(scope="module")
+def certificate(tmp_path_factory):
+    return issue(tmp_path_factory.mktemp("ssl"))
+
+
+async def until(condition):
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(.001)
 
 
 class Session:
@@ -90,10 +100,10 @@ def listening(monkeypatch, certificate, tmp_path):
     monkeypatch.setattr(satellite, "VoiceSession", Session)
 
     @asynccontextmanager
-    async def listen():
+    async def listen(files=certificate):
         satellites = Satellites(Store(tmp_path), enabled=True)
         app = SimpleNamespace(satellites=satellites, voice_slot=asyncio.Lock(),
-                              store=satellites.store)
+                              store=satellites.store, port=None)
 
         @asynccontextmanager
         async def serve(handle, host, port, **options):
@@ -103,8 +113,13 @@ def listening(monkeypatch, certificate, tmp_path):
                 yield
 
         monkeypatch.setattr(satellite, "serve", serve)
-        async with satellite.satellite_listener(app, *certificate):
+        listener = asyncio.create_task(satellite.satellite_listener(app, *files))
+        try:
+            await until(lambda: app.port or satellites.problem)
             yield f"wss://localhost:{app.port}/audio", satellites, app
+        finally:
+            listener.cancel()
+            await asyncio.gather(listener, return_exceptions=True)
 
     return listen
 
@@ -149,6 +164,52 @@ def test_a_speaker_is_answered_as_it_calls(listening, certificate, payload, answ
                 assert json.loads(await socket.recv()) == answer
         assert [session.options["wake_sound_ms"] for session in Session.made] == (
             [0] if answer == {"type": "ready"} else [])
+
+    asyncio.run(scenario())
+
+
+def test_the_app_goes_on_without_its_certificate_and_listens_once_it_is_there(
+        listening, monkeypatch, caplog, tmp_path):
+    caplog.set_level("INFO")
+    monkeypatch.setattr(satellite, "LISTENER_SECONDS", .001)
+
+    async def scenario():
+        async with listening((tmp_path / "ssl/cert.pem", tmp_path / "ssl/key.pem")) as (
+                _, satellites, app):
+            assert "cert.pem" in satellites.problem and app.port is None
+            await asyncio.sleep(.01)  # Tried again and again, told once.
+            issue(tmp_path / "ssl")
+            await until(lambda: app.port and satellites.problem is None)
+        assert [record.message for record in caplog.records if "voice" in record.name] == [
+            "voice event=not_listening error=FileNotFoundError", "voice event=listening"]
+
+    asyncio.run(scenario())
+
+
+def test_new_calls_get_a_renewed_certificate(listening, monkeypatch, caplog, tmp_path):
+    monkeypatch.setattr(satellite, "CERTIFICATE_SECONDS", .001)
+    files = certificate, key = issue(tmp_path / "ssl")
+    anyone = ssl.create_default_context()
+    anyone.check_hostname, anyone.verify_mode = False, ssl.CERT_NONE
+
+    async def serial(port):
+        _, writer = await asyncio.open_connection("127.0.0.1", port, ssl=anyone)
+        shown = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+        writer.close()
+        return x509.load_der_x509_certificate(shown).serial_number
+
+    async def scenario():
+        async with listening(files) as (_, satellites, app):
+            assert await serial(app.port) == 1
+            renewed, its_key = issue(tmp_path / "renewed", serial=2)
+            certificate.write_bytes(renewed.read_bytes())
+            await until(lambda: "certificate_not_renewed error=SSLError" in caplog.text)
+            assert await serial(app.port) == 1  # Until its key is there too.
+            key.write_bytes(its_key.read_bytes())
+            async with asyncio.timeout(5):
+                while await serial(app.port) != 2:
+                    pass
+            assert satellites.problem is None
 
     asyncio.run(scenario())
 

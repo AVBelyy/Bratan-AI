@@ -104,6 +104,7 @@ after a change; `write_gate_wait tool=<name>`; and `waiting_for_previous_answer`
 Outside of calls too, a provider that fails leaves `provider event=failed provider=<name>` with the
 `reason`: `no_money`, `timeout`, `connection`, `bad_answer` or `error`. Losing Home Assistant leaves
 `home event=lost`, its return `home event=followed`, and a full disk `database event=failed`.
+`voice event=not_listening` means that the port for the speakers did not open.
 
 The speech check runs Silero VAD on the microphone audio. Enforced, a sound without speech
 neither starts a turn, except the first after a wake word, nor resumes one (`speech_vetoed`).

@@ -596,13 +596,14 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
                 works.append(worker.run())
             works += home.watch(), runtime_state.costs.run()
         satellites = app.state.runtime.satellites
-        if satellites.enabled and satellites.checker.active:
-            # The judges' models load now rather than on the first wake word.
-            satellites.checker.worker.submit(satellites.checker.warm)
+        if satellites.enabled:
+            works.append(satellite_listener(app.state.runtime, *satellite_tls))
+            if satellites.checker.active:
+                # The judges' models load now rather than on the first wake word.
+                satellites.checker.worker.submit(satellites.checker.warm)
         tasks = [asyncio.create_task(work) for work in works]
         try:
-            async with satellite_listener(app.state.runtime, *(satellite_tls or (None, None))):
-                yield
+            yield
         finally:
             for task in tasks:
                 task.cancel()
