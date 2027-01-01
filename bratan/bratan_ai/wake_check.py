@@ -43,7 +43,6 @@ MAX_CLIP_BYTES = 5 * MIC_RATE * 2  # A device buffers at most five seconds of it
 TAIL_MS = 300  # The start of the command after the clip, kept with it.
 CLIP_WAIT_SECONDS = 1.0  # From the nomination until the clip has arrived
 JUDGES = ("peak", "speech")
-MODES = ("off", "shadow", "enforce")
 MODELS = Path("/share/microwakeword")
 # The server model hears silence before the clip, as a device listens before a word, and after
 # it, so the word's end goes through the model's whole sliding window.
