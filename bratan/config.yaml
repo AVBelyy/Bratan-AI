@@ -24,6 +24,10 @@ map:
   # microWakeWord models for checking wake words, in /share/microwakeword.
   - type: share
     read_only: true
+# A backup copies the database and its log one after the other while the app runs: meanwhile the
+# app leaves both where they are (store.py).
+backup_pre: touch /tmp/backing-up
+backup_post: rm -f /tmp/backing-up
 # Wake word clips are kept for evaluation, not restored.
 backup_exclude:
   - wake_clips

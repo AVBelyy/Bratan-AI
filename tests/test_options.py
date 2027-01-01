@@ -2,10 +2,13 @@
 
 import logging
 import re
+import shlex
+import subprocess
 from datetime import timedelta
 from pathlib import Path
 
 from bratan_ai.options import Options
+from bratan_ai.store import BACKING_UP
 
 CONFIG = Path(__file__).parents[1] / "bratan" / "config.yaml"
 
@@ -53,3 +56,13 @@ def test_each_wake_word_judge_has_a_mode_and_a_threshold(caplog):
                              "wake_check_peak_threshold": True, "wake_clip_ttl": "0d"})
     assert kept == Options()
     assert caplog.text.count("is invalid") == 4
+
+
+def test_a_backup_is_marked_where_the_app_looks_for_it(tmp_path):
+    mark = tmp_path / "mark"
+    text = CONFIG.read_text().replace(str(BACKING_UP), str(mark))
+    for moment, marked in (("pre", True), ("post", False)):
+        # As the Supervisor runs them: without a shell.
+        command = re.search(rf"^backup_{moment}: (.+)$", text, re.MULTILINE).group(1)
+        subprocess.run(shlex.split(command), check=True)
+        assert mark.exists() is marked

@@ -5,6 +5,7 @@ import json
 import sqlite3
 from contextlib import closing
 
+import bratan_ai.store
 import pytest
 from bratan_ai import schema
 from bratan_ai.journal import Journal
@@ -23,13 +24,18 @@ def earlier(directory, migration):
     return sqlite3.connect(directory / "bratan.sqlite3")
 
 
-def test_a_change_is_not_written_through_to_the_disk_at_once(tmp_path):
-    """It stays in the write-ahead log for a while: a slow disk would hold up each change."""
+def test_a_change_is_not_written_through_to_the_disk_at_once(tmp_path, monkeypatch):
+    """It stays in the write-ahead log for a while: a slow disk would hold up each change. And it
+    stays there during a backup, which copies the two files one after the other."""
+    monkeypatch.setattr(bratan_ai.store, "BACKING_UP", backup := tmp_path / "backup")
     store = Store(tmp_path)
     store.checkpoint()
     before = store.path.read_bytes()
     store.save_settings(daily=7)
+    backup.touch()
+    store.checkpoint()
     assert store.settings()["daily"] == 7 and store.path.read_bytes() == before
+    backup.unlink()
     store.checkpoint()
     assert store.settings()["daily"] == 7 and store.path.read_bytes() != before
 

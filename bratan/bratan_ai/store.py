@@ -37,6 +37,7 @@ CALL_HOLD = 10_000
 IMAGE_CALL_HOLD = 100_000
 # The log may hold this much (40 MB) before a commit itself has to move it into the database.
 LOG_PAGES = 10_000
+BACKING_UP = Path("/tmp/backing-up")  # It is there while Home Assistant backs the app up.
 
 # The category of a receipt, from how it was billed. Usage and each conversation's cost both
 # total receipts by it, so the two agree.
@@ -188,7 +189,10 @@ class Store:
             raise failure from error
 
     def checkpoint(self) -> None:
-        """Move the log into the database. This waits for the disk, as no commit should."""
+        """Move the log into the database. This waits for the disk, as no commit should. If it
+        happened between a backup's copies of the two, they would not fit together."""
+        if BACKING_UP.exists():
+            return
         with self.connect() as db:
             db.execute("PRAGMA wal_checkpoint").fetchone()
 
