@@ -616,6 +616,19 @@ def test_a_change_home_assistant_does_not_confirm_is_unverified(tmp_path, name, 
     assert outcome["status"] == "unverified" and reason in outcome["reason"]
 
 
+def test_a_confirmed_change_counts_though_the_home_cannot_be_read_again(tmp_path):
+    home = HomeFixture()
+
+    async def refresh(*, force=False):
+        if home.setup_mcp.writes:
+            raise AppError("Home Assistant is temporarily unavailable.", 503)
+
+    home.refresh = refresh
+    outcome = asyncio.run(tools_for(home, tmp_path).run(
+        "update_device_setup", {"device": "fixture-lamp", "new_name": "Desk lamp"}))
+    assert outcome["status"] == "verified"
+
+
 def test_settings_home_assistant_does_not_give_stop_the_change(tmp_path):
     home = HomeFixture()
     home.setup_mcp.call = AsyncMock(return_value={"result": None})

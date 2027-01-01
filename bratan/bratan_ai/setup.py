@@ -386,17 +386,13 @@ class HomeSetup:
                         raise AppError(
                             "Home Assistant did not confirm the requested settings.", 502
                         )
-                await self.home.refresh(force=True)
+                outcome = {"status": "verified", "settings": settings}
             except AppError as error:
                 # The wire request might have reached HA. Never replay a write automatically.
-                with suppress(AppError):
-                    await self.home.refresh(force=True)
-                return {
-                    "status": "unverified",
-                    "reason": str(error),
-                    "authorization": authorization,
-                }
-            return {"status": "verified", "settings": settings, "authorization": authorization}
+                outcome = {"status": "unverified", "reason": str(error)}
+            with suppress(AppError):  # Not knowing the new names yet changes nothing about it.
+                await self.home.refresh(force=True)
+            return {**outcome, "authorization": authorization}
 
     async def inspect(self, arguments, entities):
         operation = arguments.get("operation")
