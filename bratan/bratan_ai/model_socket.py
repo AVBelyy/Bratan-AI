@@ -154,9 +154,14 @@ class ModelSocket:
                     self.give_start()
                 writer = asyncio.create_task(self.write(socket, self.outbox))
                 while self.lanes or monotonic() < min(self.until, self.used + QUIET_SECONDS):
-                    with suppress(TimeoutError):
+                    try:
                         async with asyncio.timeout(CHECK_SECONDS):
                             raw = await socket.recv()
+                    except TimeoutError:
+                        if self.lanes and monotonic() - self.used > EVENT_SECONDS:
+                            # Whoever asked has given up. While it stays, no other can open.
+                            raise ConnectionError("silent") from None
+                    else:
                         self.take(json.loads(raw))
                 self.until = 0.0  # It takes no request while it closes.
             LOGGER.info("model event=socket_closed seconds=%d", monotonic() - started)

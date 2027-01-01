@@ -420,10 +420,12 @@ def test_a_request_without_an_answer_goes_over_http(tmp_path, monkeypatch, caplo
             openai.answer = answer
             await ask(provider)
             await ready(provider)
+            take = provider.socket.take
             if trouble == "the start is gone":
                 provider.socket.root = "resp_0"
             if trouble == "silent":
                 monkeypatch.setattr(model_socket, "ACCEPT_SECONDS", 0.05)
+                monkeypatch.setattr(model_socket, "EVENT_SECONDS", 0.1)
                 monkeypatch.setattr(provider.socket, "take", lambda event: None)
             ROUND_LOG.set(lambda event, **fields: marks.append((event, fields)))
             async with asyncio.timeout(1):
@@ -438,13 +440,14 @@ def test_a_request_without_an_answer_goes_over_http(tmp_path, monkeypatch, caplo
             provider.warm()
             assert (await ask(provider)).words == ["Hi over HTTP."]
             assert len(openai.connections) == 1
+            await until(provider.socket.task.done)
+            assert provider.store.usage()["unsettled"] == 0
             monkeypatch.setattr(provider.socket, "retry_at", 0.0)
+            monkeypatch.setattr(provider.socket, "take", take)
             openai.answer = OpenAI.answer.__get__(openai)
-            if trouble != "silent":
-                await until(provider.socket.task.done)
-                provider.warm()
-                await ready(provider)
-                assert (await ask(provider)).words == ["Hi."] and len(openai.connections) == 2
+            provider.warm()
+            await ready(provider)
+            assert (await ask(provider)).words == ["Hi."] and len(openai.connections) == 2
 
     monkeypatch.setattr(model_socket, "CHECK_SECONDS", 0.02)
     asyncio.run(scenario())
