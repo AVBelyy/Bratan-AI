@@ -19,7 +19,6 @@ from .assistant import HomeTools, reply
 from .errors import AppError
 from .google_answer import answered_question, withheld
 from .journal import HOUSEHOLD, utcnow
-from .provider import DebugFrame
 from .store import SPENDING, SpendingTab
 
 # It stays before the conversation. After the user's words, beside prompts.READ_ALOUD, it made the
@@ -239,11 +238,6 @@ class VoiceConversation:
             turn.result = "The request was interrupted. Check saved action results before retrying."
             turn.notice = True
             raise
-        except Exception:  # noqa: BLE001 - the caller hears that the request failed
-            turn.result = "The backend request failed. Check its debug trace before retrying."
-            turn.notice = True
-            frame = DebugFrame("Voice backend error", {"type": "backend_failed"})
-            await self.capture(turn, frame.view())
 
     async def commit(self, turn: SpokenTurn) -> None:
         """The user's turn is confirmed: open its journal turn and allow home changes."""

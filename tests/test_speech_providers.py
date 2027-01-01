@@ -589,7 +589,7 @@ def test_an_error_after_the_first_words_is_said_after_them(native, notice):
 
 
 @pytest.mark.parametrize(("error", "said"), [
-    (RuntimeError("private"), "The backend request failed. Check its debug trace."),
+    (RuntimeError("private"), "The assistant could not complete the request."),
     (asyncio.CancelledError(), "It was stopped.")])
 def test_an_answer_that_crashes_or_is_stopped_is_still_said(caplog, error, said):
     async def answer(consumed, turn, on_delta, pause):

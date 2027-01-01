@@ -323,7 +323,7 @@ def test_bare_yes_uses_prior_clarification_and_original_full_request(tmp_path):
     asyncio.run(scenario())
 
 
-def test_backend_exception_reports_terminal_result_and_next_turn_keeps_request(tmp_path):
+def test_a_failed_answer_reports_terminal_result_and_next_turn_keeps_request(tmp_path):
     async def scenario():
         app = create_app(tmp_path, demo=True)
         async with app.router.lifespan_context(app):
@@ -331,7 +331,7 @@ def test_backend_exception_reports_terminal_result_and_next_turn_keeps_request(t
 
             class FailingModel:
                 async def stream(self, *args, **kwargs):
-                    raise RuntimeError("fixture failure")
+                    raise AppError("The fixture failed.")
                     yield ModelResult([])
 
             runtime.home, runtime.provider = Home(), FailingModel()

@@ -783,7 +783,7 @@ class Speculation:
                 # answer() reports its own failures; anything else is a defect worth logging.
                 LOGGER.exception("voice call=%s agent crashed", self.session.call_id)
                 self.mark("agent_crashed", error=type(error).__name__)
-                self.turn.result = "The backend request failed. Check its debug trace."
+                self.turn.result = "The assistant could not complete the request."
                 self.turn.notice = True
             self.aside.end()
             turn = self.turn
