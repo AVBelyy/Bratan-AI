@@ -664,6 +664,15 @@ el("message").addEventListener("keydown", (event) => {
     el("composer").requestSubmit();
   }
 });
+// After a quiet time, a request would wait a second for new connections: they open as it is written.
+let typingTold = -Infinity;
+for (const kind of ["focus", "input"]) {
+  el("message").addEventListener(kind, () => {
+    if (performance.now() - typingTold < 60000) return;
+    typingTold = performance.now();
+    post("typing", {}).catch(() => {});  // Without it the answer only takes longer.
+  });
+}
 el("debug").addEventListener("click", () => {
   debugTraces = !debugTraces;
   el("debug").setAttribute("aria-pressed", debugTraces);

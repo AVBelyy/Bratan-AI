@@ -363,6 +363,11 @@ async def inventory_view(request: Request) -> Response:
     return JSONResponse(app.inventory.view())
 
 
+async def typing(request: Request) -> Response:
+    runtime(request).warm()
+    return Response(status_code=204)
+
+
 async def chat(request: Request) -> Response:
     app = runtime(request)
     body = await json_body(request, maximum=36_000)
@@ -632,6 +637,7 @@ def create_app(directory: Path, token: str = "", *, demo: bool = False,
         Route("/api/memory", memory, methods=["POST"]),
         Route("/api/tools", tool_permission, methods=["POST"]),
         Route("/api/inventory", inventory_view, methods=["GET", "POST"]),
+        Route("/api/typing", typing, methods=["POST"]),
         Route("/api/chat", chat, methods=["POST"]),
         Route("/api/voice-ticket", voice_ticket, methods=["POST"]),
         WebSocketRoute("/api/voice-audio", voice_audio),

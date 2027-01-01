@@ -79,6 +79,11 @@ class Runtime:
     # The last voice call's latest answer, which may still be finishing after the call.
     last_answer: asyncio.Task | None = None
 
+    def warm(self) -> None:
+        """Someone begins a request: open the connections that its answer needs."""
+        if warm := getattr(self.provider, "warm", None):
+            warm()
+
 
 def runtime(request: Request) -> Runtime:
     return request.app.state.runtime

@@ -242,6 +242,16 @@ def test_a_reply_that_fails_says_so_and_keeps_what_was_said(tmp_path, caplog, fa
     assert ("Traceback" in caplog.text) == isinstance(failure, RuntimeError)
 
 
+def test_a_message_opens_the_connections_for_its_answer_while_it_is_written(tmp_path):
+    async def steps(client, runtime):
+        assert (await client.post("/api/typing", {}))[0] == 204  # The demo has none to open.
+        runtime.provider.warm = opened = Mock()
+        assert (await client.post("/api/typing", {}))[0] == 204
+        opened.assert_called_once_with()
+
+    visit(tmp_path, steps)
+
+
 def test_only_two_replies_are_written_at_once(tmp_path):
     async def steps(client, runtime):
         for _ in range(2):

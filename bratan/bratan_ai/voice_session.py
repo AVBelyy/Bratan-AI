@@ -1331,8 +1331,7 @@ class VoiceSession(VoiceConversation):
         if self.first_onset_ms is None and self.ready_at is not None:
             self.first_onset_ms = round(self.timeline["speech_started"] - self.ready_at)
         await self.send("speech_started")
-        if warm := getattr(self.app.provider, "warm", None):
-            warm()  # The agent's connection is ready when the request is.
+        self.app.warm()
 
     async def deliver(self, speculation):
         """Stream the reply PCM to the client as it is synthesized."""

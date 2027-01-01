@@ -168,6 +168,30 @@ test("a promise shows its moment, what came of it and its program", async () => 
   assert.equal(get("reminders-status").textContent, "Cancelled.");
 });
 
+test("the app is told once a minute that a message is being written, in vain if it is away", async () => {
+  const nodes = new Map();
+  let told = 0;
+  const get = (id) => nodes.get(id) ?? nodes.set(id, new Element("div")).get(id);
+  get("reminder-settings-form").querySelector = () => ({});
+  const window = createWindow("https://example.test/ingress/");
+  window.parent = window;
+  let clock = 0;
+  const context = vm.createContext({
+    URL, window, setInterval() {}, performance: { now: () => clock },
+    document: { getElementById: get, createElement: (tag) => new Element(tag), querySelectorAll: () => [], addEventListener() {} },
+    async fetch(path) {
+      if (path === "api/typing") told += 1;
+      throw new TypeError("Failed to fetch");
+    },
+  });
+  runDashboardScripts(context);
+  for (const [at, kind, times] of [[0, "focus", 1], [5_000, "input", 1], [59_999, "input", 1], [60_000, "input", 2]]) {
+    clock = at;
+    await get("message").dispatch(kind);
+    assert.equal(told, times);
+  }
+});
+
 test("dashboard restores the thread from the URL and tracks thread changes", async () => {
   function element() {
     return {

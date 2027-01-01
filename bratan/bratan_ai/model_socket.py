@@ -6,9 +6,9 @@ for an answer. The next ones continue it, each in a lane of its own, with only w
 instead of 100, at the same price. OpenAI holds the start in the connection's memory, until the
 connection closes.
 
-The connection opens when someone begins to speak, or with a request, and closes after some quiet
-minutes. No request waits for it: one that it cannot take, or that gets no answer there, goes over
-HTTP.
+The connection opens when someone begins to speak or to write, or with a request, and closes after
+some quiet minutes. No request waits for it: one that it cannot take, or that gets no answer there,
+goes over HTTP.
 """
 
 import asyncio
